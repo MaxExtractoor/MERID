@@ -151,6 +151,37 @@ MERID_PROFIT_EXIT_REASONS = frozenset({
     "scale_out",
 })
 
+
+def _emergency_liquidation_pricing_applies(canonical_exit_reason: Any) -> bool:
+    """True when an exit is a committed EMERGENCY-class liquidation.
+
+    These reasons (expiry_liquidation incl. settlement_guard/auto_exit_99c,
+    hard_profit_lock, loss_cap, emergency, hard_risk) exist to flatten the
+    position before settlement — the alternative to selling is the
+    settlement outcome, not "hold for recovery".  When the achievable book
+    liquidation value sits below the breakeven floor, the exit must still
+    be priced marketable or the position strands to settlement behind a
+    repricing lag (2026-11-28 DOGE-0800: -564c).
+
+    ``MERID_EXIT_EMERGENCY_LIQUIDATION_PRICING=0`` restores the legacy
+    breakeven-floor clamp for these reasons.
+    """
+    if os.environ.get(
+        "MERID_EXIT_EMERGENCY_LIQUIDATION_PRICING", "1"
+    ).strip().lower() not in ("1", "true", "yes", "on"):
+        return False
+    try:
+        from merid.event_venues.kalshi.settlement_aligned_exit import (
+            ExitClass,
+            classify_canonical_reason,
+        )
+        return (
+            classify_canonical_reason(canonical_exit_reason)
+            == ExitClass.EMERGENCY
+        )
+    except Exception:
+        return False
+
 # CRITICAL FIX (2026-08-23): Statuses that prove the exchange terminally processed
 # the order and either accepted it or executed it.  ``request_completed`` alone is
 # not enough because it also includes rejected/canceled/expired statuses.
@@ -4614,6 +4645,32 @@ async def _execute_exit_order(
                         intent.price_cents = max(_min_fl, _live_liq - _slip_buf)
                 elif _live_liq >= _be_fl:
                     intent.price_cents = max(_be_fl, _live_liq - _slip_buf)
+                elif _emergency_liquidation_pricing_applies(canonical_exit_reason):
+                    # 2026-11-28 (DOGE-0800, -564c): EMERGENCY-class exits
+                    # (expiry_liquidation incl. settlement_guard,
+                    # hard_profit_lock, loss_cap, emergency, hard_risk)
+                    # are committed liquidations — the alternative is
+                    # settlement, often 0.  When the achievable
+                    # liquidation value sits BELOW the breakeven floor the
+                    # branches above leave the limit above book value; the
+                    # arbiter then holds ``unmarketable:limit>book``, each
+                    # retry reprices one step lower while the book keeps
+                    # falling, and the trading deadline strands the
+                    # position at 0 (DOGE YES@94: bids printed 9-21c for
+                    # ~30s, every attempt held/rejected, settled NO).
+                    # Price at liquidation minus a small buffer so the
+                    # IOC is marketable for the full size — the limit is
+                    # downside protection, not a profit claim.  Selling at
+                    # 9c still beats settling at 0 by 9c/contract.
+                    try:
+                        _em_buf = max(
+                            0,
+                            int(os.environ.get(
+                                "MERID_EXIT_EMERGENCY_LIQ_BUFFER_CENTS", "2"))
+                        )
+                    except (TypeError, ValueError):
+                        _em_buf = 2
+                    intent.price_cents = max(1, _live_liq - _em_buf)
             # 2026-11-08 (DOGE-1830): hard_profit_lock is emergency-class;
             # if its structured authorization is denied (generation/issuer/
             # token), degrade to the floored ordinary kind so the proposal

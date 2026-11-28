@@ -2795,3 +2795,53 @@ set the three gate flags to 0 / `MERID_EXIT_DEEP_TAIL_MAX_BID_CENTS=0`.
 settled-PnL delta on the next loss cohort; if holds strand recoverable
 salvage, tighten `MERID_EXIT_DEEP_TAIL_MAX_BID_CENTS` upward, not the
 gate off.
+
+## 2026-11-28 emergency-liquidation marketable pricing (post DOGE-0800 replay)
+
+**Incident:** `KXDOGE15M-26NOV280800-00` YES@94 ×6 settled NO = **−564c**.
+Position-monitor correctly held every sell-vs-hold eval (net_sell < p_cal
+through T-56s), then the book collapsed 90→9c in ~30s.  The committed
+EMERGENCY exits that did fire (`settlement_guard`→`expiry_liquidation`,
+plus `stale_position_snapshot`/`expiry_liquidation` retries) were priced
+**above** achievable liquidation value (limit 19c vs book 9c, then 1c vs
+deadline): the arbiter reprice block only re-priced DOWN to the
+breakeven floor when `_live_liq < _be_fl`, leaving the limit unmarketable;
+each retry stepped one rung lower while the book kept falling, and the
+trading deadline stranded the position at settlement 0.  Bids printed
+9–21c for ~30s — a marketable IOC at ~7c would have salvaged ~+54c.
+
+**Same-session cohort verdict:** SOL-0615 −370c was a *correct* salvage
+(LOSS_CAP-equivalent stopcand sold NO@36-equiv vs settle YES = saved
++216c vs 0; loss decided at entry, tail-risk by design).  XRP-0900 −28c
+was an arbiter-approved sale (net 87.4 > p_cal 85) that lost on
+settlement variance — model error, not mechanism.  Only DOGE was a
+mechanism defect.
+
+**Fix shipped (`loop_15m._execute_exit_order` arbiter reprice block):**
+new `_emergency_liquidation_pricing_applies(canonical)` — True for
+EMERGENCY-class canonical reasons (`expiry_liquidation` incl.
+settlement_guard/auto_exit_99c, `hard_profit_lock`, `loss_cap`,
+`emergency`, `hard_risk`) when `MERID_EXIT_EMERGENCY_LIQUIDATION_PRICING=1`
+(default on; `=0` restores legacy).  When live liquidation value sits
+below the breakeven floor, these exits now price at
+`max(1, live_liq − MERID_EXIT_EMERGENCY_LIQ_BUFFER_CENTS[default 2])`
+instead of staying floored/unmarketable — the limit is downside
+protection, not a profit claim; selling at 9c still beats settling 0.
+Non-emergency reasons keep the breakeven-floor clamp unchanged
+(take_profit/time_exit/signal_reversal classify OPERATIONAL;
+stale_position_snapshot UNKNOWN — neither is touched).  Classification
+verified live: settlement_guard→expiry_liquidation→EMERGENCY.
+
+**Why not gate mandatory_closeout through sell_justified:** the
+monitor-side emitters (T-120 decision :5025, T≤60 flatten :6847) already
+route through `_settlement_guard_sell_justified`; loop_15m's
+`mandatory_closeout` flag only *validates* intents the monitor emitted,
+it does not create them.  For DOGE the monitor held correctly — the
+failure was purely execution pricing, now fixed.
+
+**Verification:** AST-clean; live classification check on all 11 exit
+reasons (emergency set → EMERGENCY, operational/unknown untouched).
+**Watch:** `[EXIT-GUARD]`/`unmarketable` rejections on emergency exits
+should drop to ~zero; if an emergency exit now sells materially below
+prior marks, check `MERID_EXIT_EMERGENCY_LIQ_BUFFER_CENTS` before
+rolling back the pricing flag.
