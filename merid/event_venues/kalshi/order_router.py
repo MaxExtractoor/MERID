@@ -5427,6 +5427,154 @@ def _pf_taker_fee_cents_per_ct(price_cents: float) -> float:
     return 7.0 * p * (1.0 - p)
 
 
+def _pf_taker_qualify(
+    intent: "OrderIntent",
+    side_book: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Shared taker-alternative qualification for pf candidates.
+
+    Returns the shadow-record dict when the taker alternative qualifies
+    (ask <= MERID_PF_TAKER_MAX_ASK, asset not excluded, taker EV/ct >=
+    MERID_PF_TAKER_MIN_EDGE_CENTS), else None.  Used by both the shadow
+    telemetry writer and the enforce lane so the two can never diverge.
+    Never raises.
+    """
+    try:
+        from merid.prediction import directional_regime as _drg
+    except Exception:
+        return None
+    try:
+        if str(getattr(intent, "decision_lane", "") or "") != "pinned_fav":
+            return None
+        if (getattr(intent, "action", "") or "").lower() != "buy":
+            return None
+        if not isinstance(side_book, dict):
+            return None
+        _ask = side_book.get("ask_cents")
+        if not isinstance(_ask, (int, float)):
+            return None
+        try:
+            _ask_f = float(_ask)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(_ask_f) or not (0.0 < _ask_f <= _drg.pf_taker_max_ask_cents()):
+            return None
+        _tk = (getattr(intent, "ticker", "") or "").upper()
+        _asset: Optional[str] = None
+        for _p in ("KXBTC15M", "KXETH15M", "KXSOL15M", "KXXRP15M", "KXDOGE15M"):
+            if _tk.startswith(_p):
+                _asset = _p[2:].replace("15M", "")
+                break
+        if not _asset:
+            return None
+        _excl = {
+            a.strip().upper()
+            for a in _drg.pf_taker_exclude_assets().split(",")
+            if a.strip()
+        }
+        if _asset in _excl:
+            return None
+        _p_sel = getattr(intent, "p_selected", None)
+        if _p_sel is None:
+            return None
+        try:
+            _p_sel_f = float(_p_sel)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(_p_sel_f) or not (0.0 < _p_sel_f < 1.0):
+            return None
+        _count = float(
+            getattr(intent, "count_fp", None)
+            or getattr(intent, "count", None)
+            or 0.0
+        )
+        if not math.isfinite(_count) or _count <= 0.0:
+            _count = 1.0
+        _fee_c = _pf_taker_fee_cents_per_ct(_ask_f)
+        _ev_c = _p_sel_f * 100.0 - _ask_f - _fee_c
+        if _ev_c < _drg.pf_taker_min_edge_cents():
+            return None
+        _fade: Optional[float] = None
+        try:
+            _fade = _drg.pinned_fav_fade_return(
+                _asset, getattr(intent, "side", "") or ""
+            )
+        except Exception:
+            _fade = None
+        return {
+            "ticker": getattr(intent, "ticker", None),
+            "asset": _asset,
+            "side": getattr(intent, "side", None),
+            "limit_px": getattr(intent, "price_cents", None),
+            "taker_ask": _ask_f,
+            "count": _count,
+            "p_sel": _p_sel_f,
+            "taker_fee_c_per_ct": round(_fee_c, 4),
+            "taker_ev_c_per_ct": round(_ev_c, 4),
+            "fade_ret": _fade,
+            "intent_id": getattr(intent, "intent_id", None),
+        }
+    except Exception:
+        return None
+
+
+_PF_TAKER_ENFORCE_STATE_PATH = "data/pf_taker_enforce_state.json"
+
+
+def _pf_taker_enforce_count_today() -> int:
+    """Count of pf taker enforce submissions recorded today (UTC)."""
+    try:
+        import json as _json
+        import datetime as _dt
+        _today = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d")
+        with open(_PF_TAKER_ENFORCE_STATE_PATH, "r", encoding="utf-8") as _f:
+            _st = _json.load(_f)
+        if _st.get("date") == _today:
+            return int(_st.get("count") or 0)
+    except Exception:
+        pass
+    return 0
+
+
+def _pf_taker_enforce_record(count_delta: int = 1) -> None:
+    try:
+        import json as _json
+        import datetime as _dt
+        _today = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d")
+        _n = _pf_taker_enforce_count_today() + count_delta
+        with open(_PF_TAKER_ENFORCE_STATE_PATH, "w", encoding="utf-8") as _f:
+            _json.dump({"date": _today, "count": _n}, _f)
+    except Exception:
+        pass
+
+
+def _pf_taker_enforce_plan(
+    intent: "OrderIntent",
+    side_book: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Enforce-lane gate: returns the taker plan (price + capped count)
+    when MERID_PF_TAKER_ENFORCE is on, the daily cap has room, and the
+    shared qualification passes.  None otherwise.  Never raises."""
+    try:
+        from merid.prediction import directional_regime as _drg
+        if not _drg.pf_taker_enforce_enabled():
+            return None
+        if _pf_taker_enforce_count_today() >= _drg.pf_taker_enforce_max_per_day():
+            return None
+        _q = _pf_taker_qualify(intent, side_book)
+        if _q is None:
+            return None
+        _cap = _drg.pf_taker_enforce_max_contracts()
+        _count = min(float(_q.get("count") or 1.0), float(_cap))
+        return {
+            **_q,
+            "taker_price_cents": int(math.ceil(float(_q["taker_ask"]))),
+            "enforce_count": _count,
+        }
+    except Exception:
+        return None
+
+
 def _pf_taker_shadow_note(
     intent: "OrderIntent",
     side_book: Optional[Dict[str, Any]],
@@ -5459,77 +5607,13 @@ def _pf_taker_shadow_note(
     try:
         if not _drg.pf_taker_shadow_enabled():
             return
-        if str(getattr(intent, "decision_lane", "") or "") != "pinned_fav":
+        _q = _pf_taker_qualify(intent, side_book)
+        if _q is None:
             return
-        if (getattr(intent, "action", "") or "").lower() != "buy":
-            return
-        if not isinstance(side_book, dict):
-            return
-        _ask = side_book.get("ask_cents")
-        if not isinstance(_ask, (int, float)):
-            return
-        try:
-            _ask_f = float(_ask)
-        except (TypeError, ValueError):
-            return
-        if not math.isfinite(_ask_f) or not (0.0 < _ask_f <= _drg.pf_taker_max_ask_cents()):
-            return
-        _tk = (getattr(intent, "ticker", "") or "").upper()
-        _asset: Optional[str] = None
-        for _p in ("KXBTC15M", "KXETH15M", "KXSOL15M", "KXXRP15M", "KXDOGE15M"):
-            if _tk.startswith(_p):
-                _asset = _p[2:].replace("15M", "")
-                break
-        if not _asset:
-            return
-        _excl = {
-            a.strip().upper()
-            for a in _drg.pf_taker_exclude_assets().split(",")
-            if a.strip()
-        }
-        if _asset in _excl:
-            return
-        _p_sel = getattr(intent, "p_selected", None)
-        if _p_sel is None:
-            return
-        try:
-            _p_sel_f = float(_p_sel)
-        except (TypeError, ValueError):
-            return
-        if not math.isfinite(_p_sel_f) or not (0.0 < _p_sel_f < 1.0):
-            return
-        _count = float(
-            getattr(intent, "count_fp", None)
-            or getattr(intent, "count", None)
-            or 0.0
-        )
-        if not math.isfinite(_count) or _count <= 0.0:
-            _count = 1.0
-        _fee_c = _pf_taker_fee_cents_per_ct(_ask_f)
-        _ev_c = _p_sel_f * 100.0 - _ask_f - _fee_c
-        if _ev_c < _drg.pf_taker_min_edge_cents():
-            return
-        _fade: Optional[float] = None
-        try:
-            _fade = _drg.pinned_fav_fade_return(
-                _asset, getattr(intent, "side", "") or ""
-            )
-        except Exception:
-            _fade = None
         _rec = {
             "ts": _time.time(),
             "iso": datetime.now(timezone.utc).isoformat(),
-            "ticker": getattr(intent, "ticker", None),
-            "asset": _asset,
-            "side": getattr(intent, "side", None),
-            "limit_px": getattr(intent, "price_cents", None),
-            "taker_ask": _ask_f,
-            "count": _count,
-            "p_sel": _p_sel_f,
-            "taker_fee_c_per_ct": round(_fee_c, 4),
-            "taker_ev_c_per_ct": round(_ev_c, 4),
-            "fade_ret": _fade,
-            "intent_id": getattr(intent, "intent_id", None),
+            **_q,
         }
         try:
             with open(_PF_TAKER_SHADOW_PATH, "a", encoding="utf-8") as _f:
@@ -5539,11 +5623,11 @@ def _pf_taker_shadow_note(
         logger.info(
             "[PF-TAKER-SHADOW] ticker=%s asset=%s side=%s limit=%sc ask=%.1fc "
             "p_sel=%.4f fee=%.3fc ev=%.3fc/ct fade=%s — taker alternative "
-            "qualified (shadow, no order)",
-            _tk, _asset, getattr(intent, "side", None),
-            getattr(intent, "price_cents", None), _ask_f, _p_sel_f,
-            _fee_c, _ev_c,
-            f"{_fade:+.5f}" if _fade is not None else "n/a",
+            "qualified",
+            _q.get("ticker"), _q.get("asset"), _q.get("side"),
+            _q.get("limit_px"), float(_q["taker_ask"]), float(_q["p_sel"]),
+            _q["taker_fee_c_per_ct"], _q["taker_ev_c_per_ct"],
+            f"{_q['fade_ret']:+.5f}" if _q.get("fade_ret") is not None else "n/a",
         )
     except Exception:
         pass
@@ -18758,10 +18842,48 @@ async def _route_live(
                         reason=f"pf_submit_gate:{_pf_gate_reason}",
                         latency_ms=round(latency, 2),
                     )
-                # 2026-11-27: gates passed — shadow the taker alternative on
-                # the same fresh side-aware book before the maker order rests
-                # (logs/pf_taker_shadow.jsonl; measurement only, no order).
+                # 2026-11-27/28: gates passed — shadow the taker alternative on
+                # the same fresh side-aware book (logs/pf_taker_shadow.jsonl).
+                # 2026-11-28: when MERID_PF_TAKER_ENFORCE is on and the shared
+                # qualification passes with daily-cap room, submit the taker
+                # IOC at the ask INSTEAD of the resting maker bid — the shadow
+                # cohort went 6/6 with 4/6 total maker misses.
                 _pf_taker_shadow_note(intent, _ps_side)
+                _pf_taker_plan = _pf_taker_enforce_plan(intent, _ps_side)
+                if _pf_taker_plan is not None:
+                    _tk_px = int(_pf_taker_plan["taker_price_cents"])
+                    _tk_ct = float(_pf_taker_plan["enforce_count"])
+                    try:
+                        intent.price_cents = _tk_px
+                        if hasattr(intent, "count_fp"):
+                            intent.count_fp = _tk_ct
+                        elif hasattr(intent, "count"):
+                            intent.count = _tk_ct
+                    except Exception:
+                        pass
+                    create_request = _build_create_order_request(
+                        intent,
+                        ticker=_wire_ticker,
+                        exchange_index=_resolved_exchange_index,
+                        final_price_cents=_tk_px,
+                        effective_order_type="limit",
+                        effective_tif="ioc",
+                        expiration_ts=None,
+                        post_only=False,
+                    )
+                    _pf_taker_enforce_record()
+                    logger.warning(
+                        "[PF-TAKER-ENFORCE] ticker=%s intent_id=%s ask=%.1fc -> "
+                        "IOC limit=%dc count=%.2f p_sel=%.4f ev=%.3fc/ct "
+                        "fade=%s — taker fill instead of resting maker bid "
+                        "(day_count=%d)",
+                        intent.ticker, intent.intent_id,
+                        float(_pf_taker_plan["taker_ask"]), _tk_px, _tk_ct,
+                        float(_pf_taker_plan["p_sel"]),
+                        _pf_taker_plan["taker_ev_c_per_ct"],
+                        _pf_taker_plan.get("fade_ret"),
+                        _pf_taker_enforce_count_today(),
+                    )
 
         # Submit through the normalized execution port.  A timeout here means
         # the ack was lost in flight: the order MAY be live on the exchange.

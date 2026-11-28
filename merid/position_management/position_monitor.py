@@ -358,6 +358,35 @@ def _is_settlement_guard_override(exit_reason: ExitReason) -> bool:
     return exit_reason == ExitReason.SETTLEMENT_GUARD and _settlement_bypass_env_enabled()
 
 
+def _held_side_market_fair_cents(state: Any, held_side: Any) -> Optional[float]:
+    """Held-side market-fair hold benchmark in cents.
+
+    ``side_mid - side_spread`` (= ``bid - spread/2``): the most the market
+    itself will pay to keep the contract, net of the half-spread give-up.
+    Tight books -> benchmark ~bid (selling below mid donates edge, so the
+    arbiter holds); wide/dislocated books -> benchmark drops toward the
+    bid, letting genuine salvage sells through.  Returns None when the
+    YES-side BBO is unavailable/coherent-check fails.  Never raises.
+    """
+    try:
+        if state is None:
+            return None
+        yb = getattr(state, "best_bid_cents", None)
+        ya = getattr(state, "best_ask_cents", None)
+        if yb is None or ya is None:
+            return None
+        yb_f = float(yb)
+        ya_f = float(ya)
+        if not (0.0 < yb_f < 100.0 and 0.0 < ya_f < 100.0 and ya_f > yb_f):
+            return None
+        spread = ya_f - yb_f
+        yes_mid = (yb_f + ya_f) / 2.0
+        mid = 100.0 - yes_mid if str(held_side or "").lower() == "no" else yes_mid
+        return mid - spread
+    except Exception:
+        return None
+
+
 def _settlement_guard_sell_justified(
     position: "Position",
     snapshot: "ExitPriceSnapshot",
@@ -462,25 +491,50 @@ def _settlement_guard_sell_justified(
         p_cal = _D(str(ev.p_held_calibrated_cents))
         net_sell = _D(str(ev.net_sell_value_cents))
         margin = _D(os.environ.get("MERID_SETTLEMENT_GUARD_SELL_MARGIN_CENTS", "0"))
-        if net_sell > p_cal + margin:
+        # 2026-11-28 (ETH-1245 replay): market-fair floor.  Inside the
+        # settlement window the held-side book is the settlement-aligned
+        # estimate — ETH NO sold @91-equiv at T-117s (net 88.42) vs settle
+        # 100 while model p_cal sat stale-low vs market ~92.  bench =
+        # max(p_cal, min(market_fair, p_cal + OVERRIDE)): the market may
+        # raise the hold bar but never more than OVERRIDE cents above the
+        # model, preserving informed exits when the model leads by a wide
+        # margin.  MERID_CLOSEOUT_MARKET_FLOOR=0 restores model-only.
+        _bench = p_cal
+        try:
+            if os.environ.get(
+                "MERID_CLOSEOUT_MARKET_FLOOR", "1"
+            ).strip().lower() in ("1", "true", "yes", "on"):
+                _mf = _held_side_market_fair_cents(kalshi_state, held_side)
+                if _mf is not None:
+                    _ovr = _D(os.environ.get(
+                        "MERID_CLOSEOUT_MARKET_FLOOR_OVERRIDE_CENTS", "15"
+                    ))
+                    _mf_d = _D(str(_mf))
+                    _bench = max(p_cal, min(_mf_d, p_cal + _ovr))
+        except Exception:
+            pass
+        if net_sell > _bench + margin:
             logger.info(
                 "[SETTLEMENT-GUARD-SELL] position=%s market=%s tte=%.1fs - "
-                "market premium: net_sell=%sc > p_cal=%sc + margin=%sc",
+                "market premium: net_sell=%sc > bench=%sc (p_cal=%sc) + margin=%sc",
                 position.position_id[:8],
                 position.market_id,
                 seconds_to_expiry,
                 net_sell,
+                _bench,
                 p_cal,
                 margin,
             )
             return True
         logger.info(
             "[SETTLEMENT-GUARD-HOLD] position=%s market=%s tte=%.1fs - "
-            "no premium: net_sell=%sc <= p_cal=%sc + margin=%sc; riding to settlement",
+            "no premium: net_sell=%sc <= bench=%sc (p_cal=%sc) + margin=%sc; "
+            "riding to settlement",
             position.position_id[:8],
             position.market_id,
             seconds_to_expiry,
             net_sell,
+            _bench,
             p_cal,
             margin,
         )
@@ -531,8 +585,6 @@ _CLOSEOUT_REWRITE_UNCONDITIONAL_REASONS = frozenset({
     "market_closed",
     "loss_cap",
     "hard_stop",
-    "settlement_guard",
-    "expiry_liquidation",
     "auto_exit_99c",
     "emergency",
     "hard_risk",

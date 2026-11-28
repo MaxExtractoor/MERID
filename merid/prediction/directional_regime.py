@@ -2971,3 +2971,31 @@ def pf_taker_exclude_assets() -> str:
     """Comma-separated assets excluded from the taker shadow (default DOGE —
     77.8% realized win rate makes taker negative at any in-band price)."""
     return os.environ.get("MERID_PF_TAKER_EXCLUDE_ASSETS", "DOGE")
+
+
+def pf_taker_enforce_enabled() -> bool:
+    """off|on for the pf taker enforce lane (default off).  When on, a pf
+    buy candidate that qualifies under the same screens as the shadow
+    (ask <= MAX_ASK, EV/ct >= MIN_EDGE, asset not excluded, fade gates
+    already passed upstream) submits a marketable IOC at the ask INSTEAD
+    of the resting maker bid — the 2026-11-28 shadow cohort went 6/6 with
+    4/6 total maker misses, so the certain fill is worth the 1c spread
+    on qualifying candidates."""
+    return _env_flag("MERID_PF_TAKER_ENFORCE", False)
+
+
+def pf_taker_enforce_max_per_day() -> int:
+    """Daily cap on pf taker enforce submissions (pilot bound)."""
+    try:
+        return max(0, int(os.environ.get("MERID_PF_TAKER_ENFORCE_MAX_PER_DAY", "20")))
+    except Exception:
+        return 20
+
+
+def pf_taker_enforce_max_contracts() -> int:
+    """Per-order contract cap for pf taker enforce (pilot size bound —
+    taker pays full spread+fee, so size stays below the maker 5-6ct)."""
+    try:
+        return max(1, int(os.environ.get("MERID_PF_TAKER_ENFORCE_MAX_CONTRACTS", "3")))
+    except Exception:
+        return 3

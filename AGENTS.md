@@ -2924,3 +2924,41 @@ this lane.
 **Deliberately NOT changed:** chase cap stays min(econ, band_hi=96) —
 raising it buys -EV prices; pf RTI-fade stays shadow (needs its own
 calibration pass); taker enforce deferred pending n>=15 shadow.
+
+## 2026-11-28 (late) ETH-1245 premature-exit replay + shadow->live promotion
+
+**Incident:** `KXETH15M-26NOV281245-45` — entry sell-YES@7 (=NO@93) x5 at
+17:42:30Z, `expiry_liquidation` EMERGENCY exit buy-YES@9 (=NO@91) x5 at
+17:43:04Z (T-117s) = -10c realized; settled NO -> hold paid +35c,
+**+45c forgone**.  Arbiter inputs: net_sell 88.42 vs p_cal ~85 —
+model sat stale-low vs market ~92; the sale was "justified" only
+because the benchmark ignored the book.
+
+**Fix 1 — market-fair floor in `_settlement_guard_sell_justified`:**
+`bench = max(p_cal, min(market_fair, p_cal + MERID_CLOSEOUT_MARKET_FLOOR_
+OVERRIDE_CENTS=15))` where `market_fair = held_side_mid - held_side_
+spread` (= bid - spread/2).  Inside the settlement window the book is
+the settlement-aligned estimate: tight books ~always hold (settlement
+is free — selling below mid donates spread+fee); wide books still
+allow salvage; model leads >15c below market still get informed exits.
+Env `MERID_CLOSEOUT_MARKET_FLOOR=1`, `=0` rollback.
+
+**Fix 2 — SG/expiry_liquidation now arbiter-gated inside T-120s:**
+removed both from `_CLOSEOUT_REWRITE_UNCONDITIONAL_REASONS` — they are
+economic closeouts, not state repair.  Deep-tail (bid<=40c) still sells
+unconditionally; untrusted evals hold (ride to settlement).
+
+**Shadow -> live (operator-directed):**
+- `MERID_PINNED_FAV_FADE_VETO=shadow -> enforce` (pre-submit RTI fade)
+- `MERID_RESTING_PF_FADE_MODE=shadow -> enforce` (resting-order RTI
+  fade cancel — the leading signal the toxic-mid exemption deferred to)
+- `MERID_PF_TAKER_ENFORCE=1` — NEW lane: pf buys passing the shared
+  `_pf_taker_qualify` screens (ask<=94, EV/ct>=0.5, DOGE excluded, fade
+  gates upstream) submit IOC at ask INSTEAD of resting maker bid.
+  Pilot bounds `MAX_PER_DAY=20`, `MAX_CONTRACTS=3`; counter
+  `data/pf_taker_enforce_state.json`; shadow telemetry continues.
+  Shadow basis: 6/6 wins, +204c CF, 4/6 were total maker misses.
+
+**Rollback:** `MERID_PF_TAKER_ENFORCE=0`; `MERID_CLOSEOUT_MARKET_FLOOR=0`;
+fade modes back to `shadow`.  Watch `[PF-TAKER-ENFORCE]` fills vs
+`pf_taker_shadow.jsonl` EV; watch `[SETTLEMENT-GUARD-HOLD]` bench field.
