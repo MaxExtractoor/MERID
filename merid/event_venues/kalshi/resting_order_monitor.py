@@ -1100,6 +1100,29 @@ class RestingOrderMonitor:
                                 side_mid=_side_mid,
                                 slack_cents=_tox_slack,
                             )
+                            # 2026-11-28 near-miss replay: the book-mid cross is
+                            # a lagging spread-noise signal for 90-96c pinned-fav
+                            # favorites — the lane's fills flagged toxic went
+                            # 40W/2L over 11-26..28 (+144c naive settle-CF) and the
+                            # venue cancel race lost 27/27 anyway, so realized
+                            # behavior was already "fill".  The lane's adverse
+                            # detector is the leading RTI-fade guard (4c below).
+                            # Exempt pf -> telemetry only; rollback via
+                            # MERID_RESTING_TOXIC_MID_PF_EXEMPT=0.
+                            if (_buy_toxic or _sell_toxic) and (
+                                (record.decision_lane or "") == "pinned_fav"
+                                and _os.environ.get(
+                                    "MERID_RESTING_TOXIC_MID_PF_EXEMPT", "1"
+                                ).strip().lower() in ("1", "true", "yes")
+                            ):
+                                logger.info(
+                                    "[RESTING-TOXIC-MID-PF-EXEMPT] kalshi_order_id=%s "
+                                    "ticker=%s side=%s limit=%dc side_mid=%.1fc — "
+                                    "pf lane exempt from book-mid toxic cancel",
+                                    record.kalshi_order_id, record.ticker,
+                                    record.side, _lim, _side_mid,
+                                )
+                                _buy_toxic = _sell_toxic = False
                             if _buy_toxic:
                                 logger.warning(
                                     "[RESTING-TOXIC-MID-CANCEL] kalshi_order_id=%s ticker=%s "

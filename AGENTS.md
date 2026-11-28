@@ -2872,3 +2872,55 @@ Sibling cells unaffected.  Rollback: clear the var or drop cells as
 fresh fills re-measure.  **Watch:** `XRP:no` (-$1.48, 93.3% win) is
 the next cell approaching the boundary — re-run the cohort split
 weekly or on any new pin-break.
+
+## 2026-11-28 (late) near-miss / unfilled-order replay — pf toxic-mid exemption
+
+**Replay scope:** 52h window (11-26 -> 11-28), `kalshi_order_attempts.db`
+entry attempts: 498 total — 135 FILLED, 113 CANCELED (all
+`expired_market_sweep_no_fill_on_ticker`, ~900s rest to expiry),
+259 REJECTED (route_reason audited).
+
+**Unfilled cohort:** 110/113 pinned_fav, prices 93-96c, qty 5-6, TTE
+median 337s, all 5 assets (XRP 38 / BTC 27 / DOGE 19 / SOL 17 / ETH 12).
+Naive settle-join: **108/113 (95.6%) would have won, +$1057 counterfactual**
+— but NOT capturable at positive EV: side-aware asks ran to 96-99c
+(above the 96c lane band cap by design); taker at >=96c is -EV at our
+~95% win rate; maker fills only on retrace = adverse selection.  The
+chase-requote mechanism verified working (amends acknowledged,
+93->95/96 capped by min(economic_cap, lane_band_hi=96)); recent amend
+success ~79% (56 repriced / 15 failed since 11-27).
+
+**Route-reject audit (259):** kill_switch drawdown 69 (brake working),
+band-floor reprice/slot rejects ~110 (correct — never chase below
+floor), pf_locked_book 26 (fixed by c010d54d), post-only passivity 16,
+duplicate/intent dedup ~20 (correct), CATEGORY_CAP 6, misc singles.
+No unguarded leak found.
+
+**pf_taker shadow validation:** 6 qualifying hits (ask=94, model EV
++0.67..+2.76c/ct) — **all 6 won at settlement, +204c taker CF; 4/6 were
+total maker misses**.  n=6 still underpowered: promotion criteria =
+n>=15 AND >=80% wins AND avg EV>=+1c before any enforce lane.
+
+**Real defect found + fixed — toxic-mid cancel race:**
+`RESTING_ORDER_TOXIC_MID` fired on book mid crossing limit-1c; the
+cancel lost the venue race 27/27 (fills land 1-14s post-detection —
+cancel/fill race decided for the fill).  Cohort join: toxic-flagged
+resting pf orders went **40W/2L (+144c naive settle-CF)** — for 90-96c
+favorites a mid<=limit-1c cross is spread noise / recoverable dip, not
+informed flow; the code's own 4c comment already notes book-mid lags
+CF-RTI by seconds ("fires too late").  The lane's correct adverse
+detector is the leading RTI-fade guard (`MERID_RESTING_PF_FADE_MODE`,
+currently shadow pending calibration).
+
+**Fix:** `MERID_RESTING_TOXIC_MID_PF_EXEMPT=1` (default on) — pf-lane
+orders skip the toxic-mid cancel (emit `[RESTING-TOXIC-MID-PF-EXEMPT]`
+telemetry instead); all other lanes unchanged.  Rollback `=0`.
+Rationale per queue-priority literature (Ayyar; arXiv 1610.00261):
+cancel options should key on signals that LEAD adverse flow (underlying
+imbalance), not lagging book-mid echoes; at ~5% realized toxic fraction
+vs ~2% break-even the book-mid signal has no discriminative value for
+this lane.
+
+**Deliberately NOT changed:** chase cap stays min(econ, band_hi=96) —
+raising it buys -EV prices; pf RTI-fade stays shadow (needs its own
+calibration pass); taker enforce deferred pending n>=15 shadow.
