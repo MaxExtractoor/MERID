@@ -2845,3 +2845,30 @@ reasons (emergency set → EMERGENCY, operational/unknown untouched).
 should drop to ~zero; if an emergency exit now sells materially below
 prior marks, check `MERID_EXIT_EMERGENCY_LIQ_BUFFER_CENTS` before
 rolling back the pricing flag.
+
+## 2026-11-28 pf cell-exclusion (post SOL-1145 NO@95 loss replay)
+
+**Incident:** `KXSOL15M-26NOV281145-45` NO@95 x6 (-$1.90 realized):
+pf maker_bid entry at net_ev -7.39c admitted under the operator-set
+-8.0c floors, SOL rallied, LOSS_CAP no-edge salvage sold ~63c equiv at
+TTE~77s; market settled YES by 0.004 on the strike — salvage saved
+~+380c vs riding to 0.  Exit machinery correct; the loss is the lane's
+bounded-probe cost.
+
+**Cohort audit (129 favorite-band mkts, 11-25 -> 11-28, 121W/8L,
+-$1.73):** losses are cell-concentrated — `DOGE:yes` 12W/3L -$9.22
+(three pin-breaks), `SOL:no` 14W/2L -$4.74 (SOL-0615, SOL-1145),
+`XRP:no` 14W/1L -$1.48; `BTC` 20-0 +$4.13, `ETH` 19-1 +$4.36,
+`DOGE:no` 12-0 +$2.56, `SOL:yes` 7-0 +$1.57, `XRP:yes` 23-1 +$1.09.
+At ~19:1 payoff asymmetry the needed win rate is ~92-95%; DOGE:yes ran
+80%, SOL:no 87.5% — both negative-expectancy cells.
+
+**Fix:** `MERID_PINNED_FAV_EXCLUDE_CELLS=DOGE:yes,SOL:no` (env,
+comma-separated ASSET:SIDE, `_15M` suffix tolerated).  New
+`_pinned_fav_cell_excluded()` + check inside `pinned_fav_block`
+returns `pinned_fav_cell_excluded` — in-band prices can only route
+through the pf lane, so the veto is airtight for the 90-96c domain.
+Sibling cells unaffected.  Rollback: clear the var or drop cells as
+fresh fills re-measure.  **Watch:** `XRP:no` (-$1.48, 93.3% win) is
+the next cell approaching the boundary — re-run the cohort split
+weekly or on any new pin-break.

@@ -2247,6 +2247,12 @@ def pinned_fav_block(
         # Fail closed when armed: a caller that forgot the band pre-check
         # must get a veto, not a pass.
         return "pinned_fav_band"
+    if _pinned_fav_cell_excluded(held_side, asset):
+        # 2026-11-28: settled-fill cohort audit — DOGE yes-favorites
+        # -$9.22 (3 losses) and SOL no-favorites -$4.74 (2 losses) while
+        # sibling cells stayed positive; cell-level exclusion removes
+        # only the measured-losing cohort (MERID_PINNED_FAV_EXCLUDE_CELLS).
+        return "pinned_fav_cell_excluded"
     if (
         pinned_fav_honor_moneyness_caps()
         and side_price_cents is not None
@@ -2281,6 +2287,46 @@ def pinned_fav_block(
     if pinned_fav_cap_remaining() <= 0:
         return "pinned_fav_daily_cap"
     return None
+
+
+def _pinned_fav_excluded_cells() -> frozenset:
+    """``(asset, side)`` cells banned from pinned-fav admission.
+
+    ``MERID_PINNED_FAV_EXCLUDE_CELLS`` — comma-separated ``ASSET:SIDE``
+    pairs (case-insensitive; asset may carry a ``_15M`` suffix).  Added
+    2026-11-28 after the settled-fill cohort split showed the lane's
+    losses concentrated in specific cells while sibling cells stayed
+    positive: DOGE yes-favorites -$9.22 (3 losses, 80% win vs ~94%
+    needed at this payoff asymmetry) and SOL no-favorites -$4.74
+    (2 losses, 87.5% win vs ~92% needed), while BTC/ETH and the
+    opposite-side cells of the same assets ran clean.  A cell exclusion
+    is the surgical version of a floor tighten — it removes only the
+    measured-losing cohort instead of re-vetoing the whole lane.
+    """
+    raw = os.environ.get("MERID_PINNED_FAV_EXCLUDE_CELLS", "")
+    cells = set()
+    for tok in str(raw).split(","):
+        tok = tok.strip().lower()
+        if ":" not in tok:
+            continue
+        a, s = tok.split(":", 1)
+        a = a.strip()
+        if a.endswith("_15m"):
+            a = a[:-4]
+        s = s.strip()
+        if a and s in ("yes", "no"):
+            cells.add((a, s))
+    return frozenset(cells)
+
+
+def _pinned_fav_cell_excluded(held_side: Optional[str], asset: Optional[str]) -> bool:
+    side = (held_side or "").strip().lower()
+    if side not in ("yes", "no") or not asset:
+        return False
+    a = str(asset).strip().upper()
+    if a.endswith("_15M"):
+        a = a[:-4]
+    return (a.lower(), side) in _pinned_fav_excluded_cells()
 
 
 def pinned_fav_daily_max() -> int:
