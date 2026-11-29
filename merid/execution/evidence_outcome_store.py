@@ -285,7 +285,18 @@ class EvidenceOutcomeStore:
         the store.  ``INSERT OR IGNORE`` makes overlapping ranges idempotent.
         Returns the number of newly inserted rows.
         """
-        params = (lo, hi, lo - 3600.0)
+        # decision_ts pad: outcomes are normally recorded within ~1h of
+        # their decision, but after a multi-hour pipeline outage the
+        # settlement sweep stamps settled_at at record-time while the
+        # joined decisions stay hours older (observed 2026-11-29: ~6h
+        # lag).  The pad must cover that lag or the swept cohort is
+        # silently filtered out forever — the live trickle cursor
+        # advances past it and backfill never revisits.  Widening is
+        # ~free: the settled_at index drives the scan and decision_ts
+        # is only a post-join filter.
+        _pad_s = float(os.environ.get(
+            "MERID_EVIDENCE_DECISION_PAD_S", "21600"))
+        params = (lo, hi, lo - _pad_s)
         inserted = 0
         for sql in _QUERIES:
             if "'veto' AS src" in sql and not include_vetoes:
