@@ -1141,6 +1141,18 @@ MERID_MARGINAL_BAND_MIN_CENTS = int(
 MERID_MARGINAL_BAND_MAX_CENTS = int(
     os.environ.get("MERID_MARGINAL_BAND_MAX_CENTS", "89")
 )
+# 2026-11-29 (post-fix near-miss recut): the 1-2c-short cohort below 75c
+# settled +15.8c/tr (n=62, 90.3% wr; 50c +38c, 70c +22c cells) while the
+# same depth at 75-89c ran -2.9c — the profitable near-miss band extends
+# one cent deeper only in the lower half.  Tiered slack: SLACK2 below
+# SLACK2_HI_CENTS, flat SLACK above.  2-3c short is toxic everywhere
+# (-15.6c, n=126) — do not widen past 2c.
+MERID_MARGINAL_BAND_SLACK2_CENTS = float(
+    os.environ.get("MERID_MARGINAL_BAND_SLACK2_CENTS", "0")
+)
+MERID_MARGINAL_BAND_SLACK2_HI_CENTS = float(
+    os.environ.get("MERID_MARGINAL_BAND_SLACK2_HI_CENTS", "75")
+)
 
 # 2026-10-12 (post-reject-counterfactual): cohort restriction on the release
 # band.  The 2026-10-11 window showed EDGE_BELOW_DYNAMIC_THRESHOLD rejects at
@@ -1309,9 +1321,14 @@ def _marginal_band_slack(entry_price_cents: Optional[float]) -> float:
         return 0.0
     # Upper bound is exclusive-ish: executable_entry_price*100 is a float that
     # can carry epsilon above an integer-cent ask, so admit [MIN, MAX+1).
-    if MERID_MARGINAL_BAND_MIN_CENTS <= p < MERID_MARGINAL_BAND_MAX_CENTS + 1.0:
-        return MERID_MARGINAL_BAND_SLACK
-    return 0.0
+    if not (MERID_MARGINAL_BAND_MIN_CENTS <= p < MERID_MARGINAL_BAND_MAX_CENTS + 1.0):
+        return 0.0
+    if (
+        MERID_MARGINAL_BAND_SLACK2_CENTS > 0.0
+        and p < MERID_MARGINAL_BAND_SLACK2_HI_CENTS
+    ):
+        return max(MERID_MARGINAL_BAND_SLACK, MERID_MARGINAL_BAND_SLACK2_CENTS / 100.0)
+    return MERID_MARGINAL_BAND_SLACK
 
 
 # 2026-10-05 (SOL post-mortem): evidence_escape admission narrowing.  The

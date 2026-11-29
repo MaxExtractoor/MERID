@@ -3039,3 +3039,70 @@ own realized tape is decisively negative there under current exits.
 **Watch:** if pf@93c-only starves flow, the next evidence path is NOT
 re-widening bands — it is the pf_taker_enforce pilot (live, 20/day cap)
 and per-asset×side cell expansion only on positive realized cohorts.
+
+## 2026-11-29 sub-90 shadow-cohort + near-miss deep audit -> marginal_band tiered slack
+
+**Trigger:** operator challenged the "no viable sub-90 band" verdict —
+argued losses predate the current stack and recent data should be used
+to find entries still blocked by outdated tail/evidence gates.
+
+**Method:** settlement-joined counterfactuals on the SHADOW cohorts
+(candidates that never traded — entry quality independent of exit
+semantics) + rejected_candidates near-miss split by shortfall depth.
+Realized accounting via kalshi_fills canonical fields (proceeds_dollars
++ canonical_yes_delta_cc + settlement_outcomes).
+
+**Shadow cohort settle-CF (deduped, at ask, since 11/22):**
+- late_taker_shadow 75-89c: +0.45..+1.55c/ct (n~1.2k/band); recent
+  80-84c +5.39c.  SOL/XRP/DOGE positive, BTC/ETH flat.  p_cal 0.70-0.85
+  sweet spot; p~0.90 overpays.
+- late_window_shadow 70-84c TTE<=180s: +2..+5c corroborates.
+- rejected_candidates 60c held-price: +2.89c (n=350) — but bid-basis;
+  ask-basis equivalent (late_taker 60-64c) is -0.32c.  The "edge" there
+  is the spread, not alpha.
+- DEAD confirmed: cheap_no 10-24c (worsening, -4.5c recent), EPC cells
+  50-59c (recent -3..-5c -> stays shadow), LWF lane (11 admits / 138k
+  evals — contract never fires), 55-59c toxic across EVERY cohort
+  (-5.8c 7d, -11.3c recent).
+
+**The real blocker (not outdated gates):** fee_inclusive_edge > 0 in
+only 2/6200 late_taker evals at 60-89c — the model sees NO taker edge
+in sub-90; the positive settle-CF is market base-rate (favorites
+underpriced), invisible to p_model.  Taker fee ~1.1-1.75c/ct consumes
+most of the +1-2c pocket.  EV-probe decomposition of 24,048 NPEE rejects
+(70-89.99c since 11/28): gross_edge>=2c only 6%, net>=-1.5c only 1% —
+the armed probe + marginal_band already cover the model-claimed
+near-miss space and it is nearly empty.
+
+**The actionable finding — marginal_band slack was too tight:**
+EDGE_BELOW_DYNAMIC_THRESHOLD rejects (NO side, 50-89c, TTE>=180,
+taker/emm routes, deduped, settle-CF @ held_price):
+- <=1c short (current lane): n=40, 90.0% wr, +5.55c avg
+- **1-2c short: n=62, 90.3% wr, +15.84c avg (+982c)** — better than
+  the admitted cohort!  Below-75c subset (n=43): taker +38.3c,
+  maker +41.7c, maker_bid +45.2c avg — ~95-100% wr.
+- 2-3c short: n=126, 65.9% wr, **-15.59c — cliff edge, do not widen**
+- >3c: -5.08c
+- Band split: 1-2c short positive at 50c (+38c) and 70c (+22c),
+  NEGATIVE at 80c (-2.9c) — tier boundary ~75c.
+
+**Fix:** `_marginal_band_slack` is now price-tiered —
+`MERID_MARGINAL_BAND_SLACK2_CENTS=2.0` applies below
+`MERID_MARGINAL_BAND_SLACK2_HI_CENTS=75`; flat 1.0c slack kept at
+75-89c.  Env-gated; `SLACK2_CENTS=0` rolls back.  Lane guards
+unchanged: NO side, per-window dedupe, per-asset+lane daily caps,
+2-consec-loss / 75c-daily-loss / 3-coherence-failure self-suspension.
+EMM lane (0.5c slack, TTE 240-600s) deliberately untouched — separate
+controlled experiment.
+
+**Verdict on shadow promotions:** EPC stays shadow (recent cells
+negative); LWF is dead weight (consider disabling its hook — 446MB
+telemetry for 11 candidates); cheap_no_research feed still burning
+383MB for a dead lane.  The 75-89c base-rate pocket is real but
+fee/marginal — harvesting it needs a non-model lane (the drift_fav
+failure mode) or EPC promotion, not threshold tweaks.
+
+**Watch:** `[MBAND-LANE]` admissions at 1-2c shortfall below 75c;
+self-suspension counters in data/marginal_band_lane.json; if the
+widened cohort suspends quickly, the +15.8c was regime luck —
+rollback SLACK2_CENTS=0.
