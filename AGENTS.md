@@ -2988,3 +2988,54 @@ enforce `MERID_PF_TAKER_MAX_ASK` 94->93 for the same reason.
 Rollback: HI back to 96.  Watch: pf emission rate drops (single-price
 band); if 93c-only starves flow, next lever is sub-90 lane evidence,
 not re-widening into 94-96.
+
+## 2026-11-28 (late) sub-90c band evidence audit — ride-to-settlement verdict: NO viable band
+
+**Trigger:** operator asked to build evidence on sub-90c bands after the
+ETH-282330 −570c loss; hypothesis was cheaper entries could fix the
+93c-only pocket's thin flow.
+
+**Method (realized P&L, not settle-CF):** `kalshi_fills` canonical
+accounting — cash = Σ`proceeds_dollars` (fees included), position =
+Σ`canonical_yes_delta_cc`, settlement payout joined from
+`logs/settlement_outcomes.jsonl`.  Band key = held-side entry cost =
+`canonical_leg_price_cents` for buys, `100−leg` for sell-to-open entries
+(sell YES@4c IS a NO@96c pf entry — leg price is the traded contract, not
+the held cost).  Lane attribution via `kalshi_order_attempts.client_order_id`
+→ `decision_lane`/`admitting_lane`.
+
+**All-history realized by held-cost band (n≥3):**
+- Profitable: 65-69c +927c (n=55), 30-34c +84c, 40-44c +142c, 70-74c +158c
+- Negative: 25-29c −447, 35-39c −216, 45-49c −362, 50-54c −357,
+  55-59c −505, 60-64c −738, 75-79c −502, 80-84c −606, 85-89c −629,
+  20-24c −2
+- **Sub-90 total: −3053c**
+
+**Era split is the verdict:** every positive pocket was earned BEFORE
+2026-11-16 (`MERID_DISABLE_LOSS_STOPS=1`) — losers were salvaged at the
+~entry−14c floor instead of riding to 0.  Post-11/14: every band negative
+or noise-n (70-79c +411c on n=9 is the only green, unattributed legacy).
+
+**Lane×band (matched attempts only):**
+- `drift_fav` 65-69c: pre-11/16 +924c (n=10, 70%W) vs post-11/16 all
+  bands −894c (n=10) — confirms the docstring replay exactly; the +924c
+  was loss-stop salvage, not repeatable edge.
+- `cheap_no_settle`: −625c@25-30c, −384c@30-35c — corpses, stays dead.
+- `pinned_fav` 85-89c recent: −118c (n=18) — outside the new 93c band.
+- `fade_gate_state.json` scope-excluded drift cohorts (YES side + BTC):
+  all 5 `state=blocked`, EV −2.76..−17.56 — counterfactual evidence
+  agrees.
+
+**Verdict:** NO sub-90 band clears an EV floor under ride-to-settlement
+semantics.  This completes the settled-fill audit `drift_lane.py`
+required for re-enable — verdict is DO NOT re-enable
+(`MERID_DRIFT_LANE_ENABLED=0`, `MERID_CHEAP_NO_LANE_ENABLED=0` stay).
+The proven pocket remains pf@93c only; sub-90 "cheaper entries" would
+import measured −EV cohorts, not edge.  External FLB literature agrees:
+SimpleFunctions/ContractTax show favorites ≥90c overpriced ~1-6pp but
+longshots 25-89c show no consistent positive edge after costs — and our
+own realized tape is decisively negative there under current exits.
+
+**Watch:** if pf@93c-only starves flow, the next evidence path is NOT
+re-widening bands — it is the pf_taker_enforce pilot (live, 20/day cap)
+and per-asset×side cell expansion only on positive realized cohorts.

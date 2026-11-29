@@ -37,7 +37,15 @@ Lane contracts:
   every downside exit on 2026-11-16, so losers ride to settlement 0.
   Realized replay: -894c/14d (65.5% WR, full-stake losers vs +6-12c lock
   winners).  Re-enable only with a settled-fill audit priced under
-  ride-to-settlement semantics.
+  ride-to-settlement semantics.  2026-11-28 audit COMPLETE (kalshi_fills
+  canonical accounting: proceeds_dollars + canonical_yes_delta_cc +
+  settlement_outcomes, banded by held-side entry cost): all-history
+  sub-90 realized = -3053c; every positive pocket (65-69c +927c, 30-34c,
+  40-44c) was earned pre-2026-11-16 under loss-stop salvage semantics —
+  post-11/14 every band is negative or noise-n.  drift_fav matched fills:
+  pre-11/16 65-69c +924c (n=10) vs post-11/16 all bands -894c.  Verdict:
+  NO sub-90 band clears an EV floor under ride-to-settlement; lane stays
+  disabled.  See AGENTS.md 2026-11-28 sub-90 band evidence audit.
 - ``decision_lane="cheap_no_settle"``: NO-side-only settle sleeve for
   10-40c books on YES-heavy markets (complement >=55c).  Bounded claim
   floor (default -6c, matching the window-quota premium bound), p_no
