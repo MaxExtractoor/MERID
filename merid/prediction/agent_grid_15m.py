@@ -9087,20 +9087,29 @@ class LeanAgent15m:
                     return None
             return None
 
-        model_uncertainty = _numeric_pref(
+        # 2026-11-29: ``or 0.05``/``or base_edge_threshold`` treat a
+        # legitimate resolved 0.0 as missing — MERID_MODEL_UNCERTAINTY=0.0
+        # (operator reserve reset 2026-11-24) was silently discarded and the
+        # LCB reserve priced sigma=0.05 (~8.2c) instead of the intended floor.
+        # Only an unresolved (None) value falls back to the default.
+        _mu_pref = _numeric_pref(
             os.environ.get(f"MERID_MODEL_UNCERTAINTY_{asset.upper()}")
             or os.environ.get("MERID_MODEL_UNCERTAINTY")
             or _numeric_pref(getattr(self.risk_config, "model_uncertainty", None))
-        ) or 0.05
+        )
+        model_uncertainty = 0.05 if _mu_pref is None else _mu_pref
 
         _asset_profile = ASSET_PROFILE.get(asset.upper(), ASSET_PROFILE["BTC"])
-        min_required_edge = _numeric_pref(
+        _mre_pref = _numeric_pref(
             os.environ.get(f"MERID_MIN_NET_EDGE_{asset.upper()}")
             or os.environ.get("MERID_MIN_NET_EDGE")
             or os.environ.get("MERID_TRADE_DECISION_MIN_REQUIRED_EDGE")
             or _numeric_pref(getattr(self.config, "min_net_edge", None))
             or _numeric_pref(getattr(self.risk_config, "strategy_policy_min_edge", None))
-        ) or _asset_profile.base_edge_threshold
+        )
+        min_required_edge = (
+            _asset_profile.base_edge_threshold if _mre_pref is None else _mre_pref
+        )
 
         _rti_age_ms_for_decision = _rti_age_ms(cfb_observation)
         _quote_age_ms_for_decision = _quote_age_ms(market_state)

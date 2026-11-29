@@ -3150,3 +3150,73 @@ rollback SLACK2_CENTS=0.
 - `MERID_MIN_HELD_PRICE_CENTS=50` in `.env` and `_rev_price_lo() = 50.0c` in `directional_regime.py` block toxic <50c longshots.
 - Full audit report updated in `reports/DEEP_EDGE_AND_SCALPING_AUDIT_2026-11-29.md`.
 
+
+## 2026-11-29 (pm) post-ship verification — LCB reserve was silently pricing 8.2c, not 0.8c
+
+**Trigger:** operator asked to verify the 11-29 deep-audit ships were live
+and to get trade count up (zero fills since restart, ~1.5h observed).
+
+**Runtime verified:** PID 9312 booted 12:58 local on deployment_sha
+`5d53921c` (the audit commit), preflight passed, `LIVE_ENTRIES_ENABLED`
+13:02.  Evals flowing (~13.2k rejected_candidates in 1.5h, all 5 assets,
+all routes) — the pipeline was never stalled; every candidate was dying
+on economics.
+
+**ROOT-CAUSE BUG (fixed):** `agent_grid_15m.py` resolved
+`model_uncertainty` as `_numeric_pref(env...) or 0.05`.  Python `0.0` is
+falsy, so `MERID_MODEL_UNCERTAINTY=0.0` — the operator's 2026-11-24
+reserve reset — was silently discarded and the value was **always 0.05**.
+Under `MERID_ENABLE_BAYESIAN_LCB=1` the reserve priced
+`z*sigma = 1.645*0.05 = 8.225c` — measured `risk_reserve_cents=8.225`
+uniformly across all 13.2k post-restart rejects — i.e. the LCB change
+was a *worsening* no-op vs the intended ~0.8c floor.  Same falsy pattern
+fixed on `min_required_edge` (`or base_edge_threshold`).  Fix: resolve
+to `_mu_pref`/`_mre_pref` and fall back only on `None`.
+
+**Measured impact (post-fix projection on live reject tape):**
+`net_edge` shifts ~+7.4c.  In the 50-89c band: ~6% of taker evals flip
+net_edge>0; **191 evals/1.5h have BOTH gross_edge>=4c (model_edge_floor)
+AND net_edge>0** — concentrated TTE 300-600s, matching the audit's
+strongest-edge window.  Median candidate still nets ~-2c (model edge is
+rare, not absent) — expected flow is tens of fills/day, not hundreds;
+the floor and lane brakes stay as fitted.
+
+**Second dead-code bug (fixed):** `check_cf_rti_settlement_lock` could
+never fire — candidates carry no top-level `strike_price` (it lives in
+`probability_inputs.strike_price` / `settlement_input_price`), so
+strike resolved to 0.0 -> early None.  Call site now falls back through
+both fields (+ `time_to_expiry_seconds`).  Also fixed the elapsed-TWAP
+window: it averaged the last 60s of RTI history instead of the true
+elapsed leg `[expiry-60s, now]` (~`t_elapsed` seconds); history now
+queries `max_age_s=t_elapsed+2`.
+
+**Lane-attribution fix:** `momentum_band` stamped before
+`late_edge_probe`/`evidence_cell_escape`/`maker_bid`/`marginal_band`,
+so it could steal lane identity (and the bid-priced post-only contract)
+from bounded lanes.  Moved to stamp LAST — it now labels only residual
+generic formula-path admissions in its domain (50-79c, TTE 180-600s,
+p>=0.52, net_edge>0).  Registered lanes keep caps/cohorts.
+
+**Verified NOT bugs / deliberate:**
+- Dynamic route sniping: promotion sets role=taker then the taker branch
+  recomputes `adjusted_price=taker_cap` (>=ask, <=edge budget) — IOC
+  limit lands marketable.  `_is_exit_order`/`is_buy`/spread/edge-cap
+  guards all present.
+- pf lane stays **93c-only**: sub-90 shadow cohort (85-91c, 123
+  would-qualify evals in 1.5h) is the thrice-falsified pocket
+  (85-89c realized -118c n=18); widening imports measured losers.  The
+  flow path is pf_taker_enforce pilot + cell expansion on positive
+  cohorts, per the 11-28 verdict.
+- `model_edge_floor` 4c raw-edge gate kept for formula lanes incl.
+  momentum_band/marginal_band — fitted evidence (edge<4c realized
+  negative); the BOTH cohort above is the honest admission pool.
+- tail_lcb gate (>=80c) intentionally stricter — deep-tail protection.
+- 55-59c remains toxic across cohorts; marginal_band self-suspension
+  brakes (2-loss/75c-daily/3-coherence) cover it inside the lane.
+
+**Watch after next restart:** `[DYNAMIC-ROUTE-SNIPE]` promotions,
+`[CFRTI-TWAP-LOCK]` fires at TTE<=45s, `decision_lane=momentum_band` /
+`marginal_band` admissions, `risk_reserve_cents` should now read ~0.8-2c
+(not 8.225).  If net_edge>0 admissions still die downstream, the next
+funnel to audit is the decision-level veto set (countertrend/cost_basis/
+moneyness/bookflow) — do NOT relax those without cohort evidence.

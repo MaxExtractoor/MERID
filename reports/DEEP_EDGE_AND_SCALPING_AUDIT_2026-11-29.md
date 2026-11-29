@@ -132,3 +132,21 @@ Joining `logs/rejected_candidates.jsonl` with verified settlement outcomes in `l
 5. **Hard Veto on Longshots (< 50¢):**
    * Updated `MERID_MIN_HELD_PRICE_CENTS=50` in `.env`.
    * Updated `_rev_price_lo()` default to `50.0` in `merid/prediction/directional_regime.py`.
+
+## Post-Ship Verification (2026-11-29 pm) — Critical Reserve Bug Found & Fixed
+
+Live verification on PID 9312 (sha `5d53921c`) found the Bayesian LCB change was a
+**no-op worsening**: `agent_grid_15m.py` resolved `model_uncertainty` via
+`_numeric_pref(env...) or 0.05` — Python falsy `0.0` discarded the operator's
+`MERID_MODEL_UNCERTAINTY=0.0` reset, so sigma was always 0.05 and the LCB reserve
+priced **8.225c** (measured uniformly across 13.2k rejects) instead of the intended
+~0.82c floor. Same falsy pattern fixed on `min_required_edge`.
+
+**Projected impact:** net_edge +~7.4c; 191 evals/1.5h in the 50-89c band have both
+gross>=4c (floor) and net_edge>0 — concentrated TTE 300-600s.
+
+Also fixed: CFRTI settlement-lock dead code (missing `strike_price` top-level key;
+elapsed-TWAP window now queries the true `[expiry-60s, now]` leg), and
+`momentum_band` lane-stamp precedence moved last so bounded lanes keep identity.
+
+pf stays 93c-only — the 85-91c shadow cohort is the thrice-falsified pocket.

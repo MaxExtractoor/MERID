@@ -2322,15 +2322,19 @@ def check_cf_rti_settlement_lock(
         obs = get_live_rti(asset)
         if obs is None or not obs.execution_eligible:
             return None
-        history = get_rti_history(asset, max_age_s=60.0)
+        t_rem = max(1.0, float(seconds_to_expiry))
+        t_elapsed = min(60.0, max(1.0, 60.0 - t_rem))
+        # 2026-11-29: the elapsed leg of the settlement TWAP is the window
+        # [expiry-60s, now] — exactly the last ``t_elapsed`` seconds, not the
+        # last 60s (which reaches t_elapsed seconds too far into the past and
+        # dilutes the average with out-of-window samples).
+        history = get_rti_history(asset, max_age_s=t_elapsed + 2.0)
         if len(history) < 5:
             return None
         values = [float(h.value) for h in history if h.value is not None and h.value > 0]
         if not values:
             return None
         current_spot = values[-1]
-        t_rem = max(1.0, float(seconds_to_expiry))
-        t_elapsed = min(60.0, max(1.0, 60.0 - t_rem))
         twap_elapsed = sum(values) / len(values)
         s_flip = (60.0 * float(strike) - twap_elapsed * t_elapsed) / t_rem
         favored_side = "yes" if current_spot >= strike else "no"
@@ -7144,10 +7148,23 @@ async def _run_loop(self) -> None:
                             # compute_trade_decision.  Execution-mode coercion still
                             # keys off BOUNDED_POST_ONLY_LANES (settlement stays taker).
                             _bounded_lane = candidate.get("decision_lane") in LANE_STAMPED_ECONOMICS_LANES
+                            # 2026-11-29: candidates carry no top-level
+                            # "strike_price" — resolve it from the probability
+                            # inputs / settlement reference or the lock can
+                            # never fire (strike<=0 -> early None).
+                            _cand_strike = candidate.get("strike_price")
+                            if _cand_strike is None:
+                                _cand_strike = (candidate.get("probability_inputs") or {}).get("strike_price")
+                            if _cand_strike is None:
+                                _cand_strike = candidate.get("settlement_input_price")
                             _lock = check_cf_rti_settlement_lock(
                                 asset=asset,
-                                strike=float(candidate.get("strike_price") or 0.0),
-                                seconds_to_expiry=float(candidate.get("seconds_to_expiry") or 999.0),
+                                strike=float(_cand_strike or 0.0),
+                                seconds_to_expiry=float(
+                                    candidate.get("seconds_to_expiry")
+                                    or candidate.get("time_to_expiry_seconds")
+                                    or 999.0
+                                ),
                             )
                             if _lock and _lock.get("locked") and side == _lock.get("locked_side"):
                                 candidate["cfrti_settlement_lock"] = _lock

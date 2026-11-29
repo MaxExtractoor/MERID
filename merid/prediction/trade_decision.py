@@ -9663,22 +9663,6 @@ def _compute_trade_decision_impl(
             indicators["decision_lane"] = "reversal_scalp"
             indicators["entry_lane"] = "reversal_scalp"
 
-        # 2026-11-29 (momentum-band lane): directional entries in the 50-79c sweet spot
-        # during the 180-600s mid-window.  Counterfactual audit showed +1.2c to +3.0c net edge.
-        _sel_px = float(yes_price_cents if selected_outcome == "yes" else no_price_cents or 0.0)
-        _sel_bd = yes_breakdown if selected_outcome == "yes" else no_breakdown
-        _sel_p = float(_sel_bd.p_selected or 0.0)
-        if (
-            not indicators.get("decision_lane")
-            and 50.0 <= _sel_px <= 79.0
-            and 180.0 <= float(seconds_to_expiry) <= 600.0
-            and (_sel_bd.net_edge > 0.0 or float(indicators.get(f"{selected_outcome}_lcb_cents", 0.0)) > 0.0)
-            and _sel_p >= 0.52
-            and MERID_MOMENTUM_BAND_ENABLED
-        ):
-            indicators["decision_lane"] = "momentum_band"
-            indicators["entry_lane"] = "momentum_band"
-
         # 2026-11-13 (late-edge probe): the TTE-floor exception lane stamps
         # after every lane owner — cell/lane identities keep precedence and
         # the probe owns only the residual late-window admission its floor
@@ -9845,6 +9829,30 @@ def _compute_trade_decision_impl(
             indicators[f"midwin_{selected_outcome}_admission_bound_cents"] = (
                 float(selected_threshold) * 100.0
             )
+
+        # 2026-11-29 (momentum-band lane): directional entries in the 50-79c
+        # sweet spot during the 180-600s mid-window.  Counterfactual audit
+        # showed +1.2c to +3.0c net edge.  Stamps LAST — after every lane
+        # owner (cells, drift/cheap/late_taker/reversal, late_edge_probe,
+        # evidence_escape, maker_bid/EMM, marginal_band) — so it labels only
+        # the residual generic formula-path admissions in its domain and
+        # never steals a bounded lane's identity, cap, or post-only contract.
+        _sel_px = float(
+            yes_price_cents if selected_outcome == "yes" else (no_price_cents or 0.0)
+        )
+        _sel_bd = yes_breakdown if selected_outcome == "yes" else no_breakdown
+        _sel_p = float(_sel_bd.p_selected or 0.0) if _sel_bd is not None else 0.0
+        if (
+            _sel_bd is not None
+            and not indicators.get("decision_lane")
+            and 50.0 <= _sel_px <= 79.0
+            and 180.0 <= float(seconds_to_expiry) <= 600.0
+            and (_sel_bd.net_edge > 0.0 or float(indicators.get(f"{selected_outcome}_lcb_cents", 0.0)) > 0.0)
+            and _sel_p >= 0.52
+            and MERID_MOMENTUM_BAND_ENABLED
+        ):
+            indicators["decision_lane"] = "momentum_band"
+            indicators["entry_lane"] = "momentum_band"
 
         # 2026-11-18 (anti-directional hold guard): every selection now
         # carries ``held_side_minority`` — whether the held side's
