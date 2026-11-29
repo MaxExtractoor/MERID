@@ -3220,3 +3220,55 @@ p>=0.52, net_edge>0).  Registered lanes keep caps/cohorts.
 (not 8.225).  If net_edge>0 admissions still die downstream, the next
 funnel to audit is the decision-level veto set (countertrend/cost_basis/
 moneyness/bookflow) — do NOT relax those without cohort evidence.
+
+## 2026-11-29 (eve) first post-fix trade + evidence-store repair (zombie locks, decision_ts pad)
+
+Post-restart (`8fa36476`, PID 10356, LIVE_ENTRIES_ENABLED 19:57Z) the
+reserve fix verified live (`risk_reserve_cents=0.8225` on rejects) and
+the funnel produced its first end-to-end trade ~55min after boot:
+
+- **KXXRP15M-26NOV291600-00**: BUY NO @50c maker (GTC post-only,
+  `current_build_provisional` lane, 6ct) filled 20:50:18Z -> TAKE_PROFIT
+  exit SELL NO IOC @62c limit, filled **66c** 20:51:10Z -> **+72c net**
+  (`prior_pnl=72c` in REENTRY-GUARD).  Reentry guard correctly blocked
+  same-market re-entry.  EXIT-ORDER-PARTIAL/ORDER_NOT_TERMINAL re-arm
+  race observed at 20:51:11 — fill-report lag made the monitor see a
+  non-terminal order; the in-flight lock correctly prevented a
+  duplicate sell.  Cosmetic, handled.
+- 10 order attempts since boot: 2 FILLED, 7 REJECTED (all lane price
+  floors — pf 92-93c<93c, provisional 75-76c — guards working), 1
+  CANCELED (resting maker swept).  21:20Z ETH buy_no@51c
+  `current_build_provisional` ACKNOWLEDGED (mid-band flow arriving).
+
+**Evidence-store incident (root-caused + fixed):**
+
+- `data/live_entry_evidence.refresh.json` showed repeated
+  `query: database is locked` failures.  Traced to **two orphaned
+  `scripts/live_evidence_refresh.py` processes** (PIDs from an earlier
+  manual catch-up, still alive ~40min) holding the companion store
+  `decision_audit_evidence_outcomes.db` write lock; the server's
+  `_ev_sconn` INSERTs timed out (busy_timeout=30s).  Killed the
+  orphans — store writable immediately.  Operational rule: ad-hoc
+  evidence scripts must be run to completion or killed; they hold the
+  store write txn for the whole extract+insert phase.
+- **Deeper hole**: store `max(settled_at)` was ~8.4h stale even though
+  the audit DB had fresh SETTLED outcomes.  Root cause: the ~13:00-18:00Z
+  outage meant the settlement sweep recorded outcomes hours after their
+  decisions (`decision_ts` ~12:15Z vs `settled_at` ~18-20Z), and the
+  extract queries' `d.decision_ts >= lo-3600` pad filtered the entire
+  swept cohort — the live trickle cursor advanced past it and backfill
+  never revisited.  **Fix `aa25d4a2`**: pad now
+  `MERID_EVIDENCE_DECISION_PAD_S` (default 21600s=6h); widening is ~free
+  since `idx_outcomes_settled_at` drives the scan.
+- **Manual repair**: chunked `extract_range` backfill (12:00Z->now,
+  new 6h pad) inserted 20,388 rows (13,533 + 0 gap-confirm + 6,855);
+  store `max_settled_at` back to ~1min fresh.  Refresh collisions during
+  the backfill caused 2 transient `database is locked` refresh failures
+  (fail-open, self-retrying) — benign.
+
+**Not done / watch:** momentum_band/marginal_band still have not
+stamped (`decision_lane`/`admission_owner` null on rejects); flow is
+currently `current_build_provisional` + `pinned_fav` only.  Evidence
+cells rebuild on the next successful refresh post-backfill — watch
+`calibration_evidence_*`/`SOFT_PENALTY` reject rates over the next few
+hours as fresh cells accumulate.
