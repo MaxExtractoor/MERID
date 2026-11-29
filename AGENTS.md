@@ -2962,3 +2962,29 @@ unconditionally; untrusted evals hold (ride to settlement).
 **Rollback:** `MERID_PF_TAKER_ENFORCE=0`; `MERID_CLOSEOUT_MARKET_FLOOR=0`;
 fade modes back to `shadow`.  Watch `[PF-TAKER-ENFORCE]` fills vs
 `pf_taker_shadow.jsonl` EV; watch `[SETTLEMENT-GUARD-HOLD]` bench field.
+
+## 2026-11-28 (late) ETH-282330 YES loss + per-price band audit -> pf 93c-only
+
+**Incident:** `KXETH15M-26NOV282330-30` pf buy_yes bid 93 chased to 95
+(cap_src=lane_band_hi), filled @95 x6, market dumped -> settled NO,
+exit@0 = **-570c** (~wiped the day's ~20 small wins).  Mechanism flaw:
+chase-requote paid up into the measured -EV band.
+
+**Per-price cohort audit (182 settled entries, 11-24 -> 11-28,
+hold-to-settle CF):**
+- 93c: n=66, 97.0%W, **+1201c** — the only profitable pocket
+- 94c: n=46, 93.5%W, -242c | 95c: n=48, 95.8%W, -60c | 96c: n=9, -412c
+- 90-92c: n=4, -484c (thin; 92c row n=3 driven by excluded-cell fills)
+- External confirmation: ContractTax 33k settled mkts — 90-99c resolves
+  94.1% vs 95% implied (favorites overpriced ~1pp); SimpleFunctions —
+  90-100c resolves ~88-89%.  FLB direction: favorites overpriced,
+  longshots underpriced — but our sub-90 bands are nearly untraded
+  (n=8, mixed), so "cheaper" means the 93c pocket, not true longshots.
+
+**Fix:** `MERID_PINNED_FAV_PRICE_HI`/`MAKER_HI` 96->93 — band is now
+exactly 93c (LO was already 93).  Removes the -718c 94-96c bleed AND
+caps chase-requote at 93c (the ETH-282330 fill mechanism).  Taker
+enforce `MERID_PF_TAKER_MAX_ASK` 94->93 for the same reason.
+Rollback: HI back to 96.  Watch: pf emission rate drops (single-price
+band); if 93c-only starves flow, next lever is sub-90 lane evidence,
+not re-widening into 94-96.
