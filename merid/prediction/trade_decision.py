@@ -3441,6 +3441,21 @@ def _compute_model_risk_reserve(
     settlement_lane: bool = False,
 ) -> float:
     """Observable uncertainty reserve used in the edge calculation."""
+    # 2026-11-29: allow explicit operator override via MERID_MODEL_RISK_RESERVE_CENTS
+    # (in cents, e.g. 2.0 = 0.02) or MERID_MODEL_UNCERTAINTY (fractional, e.g. 0.02)
+    _env_cents = os.environ.get("MERID_MODEL_RISK_RESERVE_CENTS")
+    if _env_cents is not None:
+        try:
+            model_uncertainty = max(0.0, float(_env_cents) / 100.0)
+        except ValueError:
+            pass
+    else:
+        _env_frac = os.environ.get("MERID_MODEL_UNCERTAINTY")
+        if _env_frac is not None:
+            try:
+                model_uncertainty = max(0.0, float(_env_frac))
+            except ValueError:
+                pass
     reserve = max(0.0, min(1.0, model_uncertainty))
     if data_quality in ("stale", "bad", "unknown"):
         reserve = min(1.0, reserve + 0.15)

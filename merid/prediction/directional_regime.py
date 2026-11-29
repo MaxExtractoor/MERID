@@ -616,7 +616,7 @@ def _rev_min_bounce_frac() -> float:
 
 
 def _rev_price_lo() -> float:
-    return _env_float("MERID_REVERSAL_PRICE_LO_CENTS", 5.0)
+    return _env_float("MERID_REVERSAL_PRICE_LO_CENTS", 50.0)
 
 
 def _rev_price_hi() -> float:

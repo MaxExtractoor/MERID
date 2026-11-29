@@ -3106,3 +3106,38 @@ failure mode) or EPC promotion, not threshold tweaks.
 self-suspension counters in data/marginal_band_lane.json; if the
 widened cohort suspends quickly, the +15.8c was regime luck —
 rollback SLACK2_CENTS=0.
+
+## 2026-11-29 deep audit: executable edge vs vetoes, maker adverse selection, and scalping mechanics
+
+**Scope:** End-to-end reconciliation across `logs/rejected_candidates.jsonl` (167k candidates),
+`logs/settlement_outcomes.jsonl` (58.9k settled tickers), `data/kalshi_fills.db` (2.6k fills),
+`merid/prediction/trade_decision.py`, and `merid/prediction/directional_regime.py`.
+
+**1. The Veto Cascade & Reserve Stack Death-Spiral:**
+- In the post-11/22 era across 3,360 windows, MERID filled only 48 entry orders (~1.4% activity rate).
+- The reserve stack (5c model risk reserve + 2c drift + 1.5c calib gap + fees) creates an 8.5–10.5c
+  flat hurdle, discarding genuine +2c to +4c edge trades.
+- Rejection counterfactual audit: candidates missing the edge threshold by 1.0–2.0c had a
+  **100.0% win rate and +42.71c avg net P&L (+854.1c total on 20 trades)**. Rejections ≤1.0c
+  short had 66.7% win rate (+10.12c net). A clean cliff occurs at 2.5–3.0c shortfall.
+
+**2. The Resting Maker Adverse Selection Trap:**
+- Resting limit bids in fast binary options fill ~99% of losers and only ~31% of winners (Mettu 2026).
+  In our near-miss replay, 108 of 113 unfilled orders won (+1,057c forgone).
+- Taker IOC on tight 1c spreads (`MERID_PF_TAKER_ENFORCE=1`) eliminates the maker crash risk and captures
+  runaway winners.
+
+**3. Scalping vs. Settlement-Hold Economics:**
+- Kalshi charges 0% fee at settlement. Pre-settlement scalps pay the taker fee twice (3.5c round-trip at 50c)
+  plus cross the spread twice (2–4c), creating 5.5–7.5c of friction. A 3c price move nets -1.5c.
+- Reversal scalp's 5–60c band was deeply flawed: 25–49c longshots lost -4,151c net under ride-to-settlement.
+- Hard floor `MERID_MIN_HELD_PRICE_CENTS=50` and `MERID_REVERSAL_PRICE_LO_CENTS=50.0` cut off the toxic
+  longshot pocket.
+
+**4. Adjustments Shipped (env-gated):**
+- `MERID_MIN_HELD_PRICE_CENTS=50` in `.env` (blocks <50c longshots).
+- `MERID_MODEL_RISK_RESERVE_CENTS=2.0` in `.env` + code override in `_compute_model_risk_reserve`
+  (relieves the 5c static hurdle to recover the +42.7c near-miss cohort).
+- `_rev_price_lo()` default raised to 50.0c in `directional_regime.py`.
+- Full audit report published to `reports/DEEP_EDGE_AND_SCALPING_AUDIT_2026-11-29.md`.
+
