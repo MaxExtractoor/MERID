@@ -11738,6 +11738,34 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
     # that unifies the repricer, the fill-adjusted edge gate, and slippage policy.
     edge_preserve_cap = _max_edge_preserving_buy_price(intent)
 
+    # 2026-11-29 Dynamic Route Sniping: on tight 1c spreads, resting maker bids
+    # suffer severe adverse selection (~99% fill rate on losers, ~31% on winners).
+    # If the edge budget covers the ask (edge_preserve_cap >= side_ask), promote
+    # the entry to a Taker IOC at the ask. This guarantees immediate fill on
+    # runaway winners and eliminates the resting crash risk.
+    if (
+        role == "maker"
+        and is_buy
+        and not _is_exit_order(intent)
+        and side_bid is not None
+        and side_ask is not None
+        and (side_ask - side_bid) <= 1
+        and edge_preserve_cap is not None
+        and edge_preserve_cap >= side_ask
+        and os.environ.get("MERID_DYNAMIC_ROUTE_SNIPING", "1").strip().lower() in ("1", "true", "yes")
+    ):
+        logger.info(
+            "[DYNAMIC-ROUTE-SNIPE] Promoted maker entry to taker IOC: ticker=%s spread=%dc ask=%dc edge_cap=%dc",
+            intent.ticker, side_ask - side_bid, side_ask, edge_preserve_cap,
+        )
+        role = "taker"
+        intent.execution_mode = "taker"
+        intent.liquidity_role = "taker"
+        intent.post_only = False
+        intent.aggressiveness = 1.0
+        intent.time_in_force = "ioc"
+        adjusted_price = side_ask
+
     # For maker orders, gently improve the limit price toward the mid (25% of the
     # distance) so it sits inside the spread and has a better chance of being hit.
     # Taker orders are priced from the current book and slippage budget instead; the

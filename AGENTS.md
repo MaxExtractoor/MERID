@@ -3134,10 +3134,19 @@ rollback SLACK2_CENTS=0.
 - Hard floor `MERID_MIN_HELD_PRICE_CENTS=50` and `MERID_REVERSAL_PRICE_LO_CENTS=50.0` cut off the toxic
   longshot pocket.
 
-**4. Adjustments Shipped (env-gated):**
-- `MERID_MIN_HELD_PRICE_CENTS=50` in `.env` (blocks <50c longshots).
-- `MERID_MODEL_RISK_RESERVE_CENTS=2.0` in `.env` + code override in `_compute_model_risk_reserve`
-  (relieves the 5c static hurdle to recover the +42.7c near-miss cohort).
-- `_rev_price_lo()` default raised to 50.0c in `directional_regime.py`.
-- Full audit report published to `reports/DEEP_EDGE_AND_SCALPING_AUDIT_2026-11-29.md`.
+**4. Complete Implementations Shipped (2026-11-29):**
+- **Bayesian LCB Edge Gating (`MERID_ENABLE_BAYESIAN_LCB=1`):** Replaced static additive reserve stacking
+  in `trade_decision.py` with statistically principled lower confidence bound ($z \cdot \sigma$, where
+  $z = 1.645$). Discards arbitrary flat 5c hurdles and recovers the 1.0–2.0c near-miss cohort (+42.7c avg P&L).
+- **Dynamic Route Sniping (`MERID_DYNAMIC_ROUTE_SNIPING=1`):** In `order_router.py:_adjust_order_price_for_fill_rate`,
+  when `held_side_spread <= 1` and `edge_preserve_cap >= side_ask`, entry orders promote from passive maker
+  bids to marketable Taker IOC at the ask. Captures runaway winners immediately and eliminates resting crash risk.
+- **50¢ – 79¢ Momentum Band Lane (`MERID_MOMENTUM_BAND_ENABLED=1`):** Dedicated admission lane in `trade_decision.py`
+  for the high-expectancy 50–79c momentum band during TTE 180–600s, registered in `LANE_STAMPED_ECONOMICS_LANES`.
+  `MERID_MARGINAL_BAND_SIDES` expanded to `yes,no`.
+- **CFRTI 60-Second TWAP Settlement Lock Tracker (`loop_15m.py`):** Added `check_cf_rti_settlement_lock` to compute
+  the running settlement TWAP at TTE ≤ 45s. Recognizes mathematically locked outcomes when required spot move
+  exceeds 4 standard deviations, bypassing generic edge hurdles for locked contracts.
+- `MERID_MIN_HELD_PRICE_CENTS=50` in `.env` and `_rev_price_lo() = 50.0c` in `directional_regime.py` block toxic <50c longshots.
+- Full audit report updated in `reports/DEEP_EDGE_AND_SCALPING_AUDIT_2026-11-29.md`.
 

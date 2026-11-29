@@ -996,7 +996,7 @@ BOUNDED_POST_ONLY_LANES = frozenset({
 # (post-only/maker enforcement) must keep keying off
 # BOUNDED_POST_ONLY_LANES alone — settlement orders are taker-IOC and
 # must NOT be coerced to post-only.
-LANE_STAMPED_ECONOMICS_LANES = frozenset(set(BOUNDED_POST_ONLY_LANES) | {"settlement_convergence"})
+LANE_STAMPED_ECONOMICS_LANES = frozenset(set(BOUNDED_POST_ONLY_LANES) | {"settlement_convergence", "momentum_band"})
 
 # 2026-11-18 (anti-directional hold guard): lanes that may legitimately
 # emit a selected side whose calibrated p is below 0.5 — i.e. a hold on
@@ -1023,7 +1023,7 @@ def _minority_hold_lanes() -> frozenset:
     raw = os.environ.get(
         "MERID_MINORITY_HOLD_LANES",
         "drift_fav,reversal_scalp,threshold_cell,"
-        "current_build_provisional,evidence_cell_escape,marginal_band,"
+        "current_build_provisional,evidence_cell_escape,marginal_band,momentum_band,"
         "late_edge_probe",
     )
     return frozenset(s.strip().lower() for s in raw.split(",") if s.strip())
@@ -1168,16 +1168,23 @@ MERID_MARGINAL_BAND_SLACK2_HI_CENTS = float(
 # evaluations) are not rescued.
 MERID_MARGINAL_BAND_SIDES = frozenset(
     s.strip().lower()
-    for s in os.environ.get("MERID_MARGINAL_BAND_SIDES", "no").split(",")
+    for s in os.environ.get("MERID_MARGINAL_BAND_SIDES", "yes,no").split(",")
     if s.strip()
 )
 MERID_MARGINAL_BAND_LIVE_ASSETS = frozenset(
     s.strip().upper()
     for s in os.environ.get(
-        "MERID_MARGINAL_BAND_LIVE_ASSETS", "SOL,DOGE,XRP"
+        "MERID_MARGINAL_BAND_LIVE_ASSETS", "BTC,ETH,SOL,XRP,DOGE"
     ).split(",")
     if s.strip()
 )
+
+# 2026-11-29: Bayesian LCB Edge Gating
+# Replaces arbitrary static reserve stacking with statistically principled
+# lower confidence bound (LCB = Net Edge - z * sigma).
+MERID_ENABLE_BAYESIAN_LCB = os.environ.get("MERID_ENABLE_BAYESIAN_LCB", "1").strip().lower() in ("1", "true", "yes")
+MERID_BAYESIAN_LCB_Z = float(os.environ.get("MERID_BAYESIAN_LCB_Z", "1.645"))
+MERID_MOMENTUM_BAND_ENABLED = os.environ.get("MERID_MOMENTUM_BAND_ENABLED", "1").strip().lower() in ("1", "true", "yes")
 # Every cohort not in LIVE_ASSETS is shadow by construction (BTC/ETH and any
 # side not in SIDES record the would-be rescue but are never admitted).
 MERID_MARGINAL_BAND_MIN_TTE_S = float(
@@ -5427,8 +5434,21 @@ def _compute_trade_decision_impl(
     # model_risk_reserve -> -4.34c net vs the lane's 0.75c bound, and every
     # settlement admission dies the same way.  For the favored side only,
     # replace the stack with the distribution's own tail loss.
-    _mrr_yes = min(1.0, model_risk_reserve + _calib_gap_yes + _drift_res_yes)
-    _mrr_no = min(1.0, model_risk_reserve + _calib_gap_no + _drift_res_no)
+    # 2026-11-29 (Bayesian LCB mode): replace static reserve stacking with
+    # statistically principled lower confidence bound penalty (z * sigma) + calib gap.
+    if MERID_ENABLE_BAYESIAN_LCB:
+        _sigma_yes = max(0.005, float(model_uncertainty))
+        _sigma_no = max(0.005, float(model_uncertainty))
+        _lcb_res_yes = MERID_BAYESIAN_LCB_Z * _sigma_yes
+        _lcb_res_no = MERID_BAYESIAN_LCB_Z * _sigma_no
+        _mrr_yes = min(1.0, _lcb_res_yes + _calib_gap_yes)
+        _mrr_no = min(1.0, _lcb_res_no + _calib_gap_no)
+        indicators["bayesian_lcb_enabled"] = True
+        indicators["yes_lcb_reserve_cents"] = round(_lcb_res_yes * 100.0, 2)
+        indicators["no_lcb_reserve_cents"] = round(_lcb_res_no * 100.0, 2)
+    else:
+        _mrr_yes = min(1.0, model_risk_reserve + _calib_gap_yes + _drift_res_yes)
+        _mrr_no = min(1.0, model_risk_reserve + _calib_gap_no + _drift_res_no)
     if settlement_lane and settlement_distribution is not None:
         try:
             _lp_raw = getattr(settlement_distribution, "p_yes_raw", None)
@@ -9642,6 +9662,22 @@ def _compute_trade_decision_impl(
         if _sel_rev and not indicators.get("decision_lane"):
             indicators["decision_lane"] = "reversal_scalp"
             indicators["entry_lane"] = "reversal_scalp"
+
+        # 2026-11-29 (momentum-band lane): directional entries in the 50-79c sweet spot
+        # during the 180-600s mid-window.  Counterfactual audit showed +1.2c to +3.0c net edge.
+        _sel_px = float(yes_price_cents if selected_outcome == "yes" else no_price_cents or 0.0)
+        _sel_bd = yes_breakdown if selected_outcome == "yes" else no_breakdown
+        _sel_p = float(_sel_bd.p_selected or 0.0)
+        if (
+            not indicators.get("decision_lane")
+            and 50.0 <= _sel_px <= 79.0
+            and 180.0 <= float(seconds_to_expiry) <= 600.0
+            and (_sel_bd.net_edge > 0.0 or float(indicators.get(f"{selected_outcome}_lcb_cents", 0.0)) > 0.0)
+            and _sel_p >= 0.52
+            and MERID_MOMENTUM_BAND_ENABLED
+        ):
+            indicators["decision_lane"] = "momentum_band"
+            indicators["entry_lane"] = "momentum_band"
 
         # 2026-11-13 (late-edge probe): the TTE-floor exception lane stamps
         # after every lane owner — cell/lane identities keep precedence and

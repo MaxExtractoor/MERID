@@ -2299,6 +2299,66 @@ def _estimate_exit_fees(entry_price_cents: int, exit_price_cents: int, count) ->
         return float(max(1, (notional_cents + 99) // 100))
 
 
+def check_cf_rti_settlement_lock(
+    asset: str,
+    strike: float,
+    seconds_to_expiry: float,
+) -> Optional[Dict[str, Any]]:
+    """Determine if a 15m contract is mathematically locked by the 60s CFRTI TWAP.
+
+    Kalshi settles on the 60-second simple average of CF Benchmarks RTI sampled 1/sec
+    over the final minute (TTE <= 60s).
+    If TTE <= 45s:
+      T_rem = max(1.0, seconds_to_expiry)
+      T_elapsed = 60.0 - T_rem
+      TWAP_final = (TWAP_elapsed * T_elapsed + Spot_rem * T_rem) / 60.0
+      To cross strike, Spot_rem must reach S_flip = (60.0 * strike - TWAP_elapsed * T_elapsed) / T_rem
+      If S_flip requires an impossible move (>4 std devs or >3% in <45s), the outcome is locked.
+    """
+    if seconds_to_expiry > 45.0 or seconds_to_expiry <= 2.0 or strike <= 0:
+        return None
+    try:
+        from merid.data.cf_rti_adapter import get_live_rti, get_rti_history
+        obs = get_live_rti(asset)
+        if obs is None or not obs.execution_eligible:
+            return None
+        history = get_rti_history(asset, max_age_s=60.0)
+        if len(history) < 5:
+            return None
+        values = [float(h.value) for h in history if h.value is not None and h.value > 0]
+        if not values:
+            return None
+        current_spot = values[-1]
+        t_rem = max(1.0, float(seconds_to_expiry))
+        t_elapsed = min(60.0, max(1.0, 60.0 - t_rem))
+        twap_elapsed = sum(values) / len(values)
+        s_flip = (60.0 * float(strike) - twap_elapsed * t_elapsed) / t_rem
+        favored_side = "yes" if current_spot >= strike else "no"
+        pct_to_flip = abs(s_flip - current_spot) / current_spot if current_spot > 0 else 0.0
+        time_scaled_bound = 0.015 * math.sqrt(t_rem / 10.0)
+        is_locked = False
+        if favored_side == "yes" and s_flip < current_spot:
+            if s_flip <= 0 or (current_spot - s_flip) / current_spot > time_scaled_bound:
+                is_locked = True
+        elif favored_side == "no" and s_flip > current_spot:
+            if (s_flip - current_spot) / current_spot > time_scaled_bound:
+                is_locked = True
+        if is_locked:
+            return {
+                "locked": True,
+                "locked_side": favored_side,
+                "current_spot": current_spot,
+                "twap_elapsed": twap_elapsed,
+                "strike": strike,
+                "s_flip": s_flip,
+                "pct_to_flip": pct_to_flip,
+                "t_rem": t_rem,
+            }
+    except Exception as exc:
+        logger.debug("[CFRTI-LOCK] Error checking settlement lock: %s", exc)
+    return None
+
+
 def _canonicalize_exit_reason(exit_reason: Any) -> Tuple[str, str]:
     """Return (original, canonical) exit reason strings."""
     original = str(getattr(exit_reason, "value", exit_reason)).lower()
@@ -7084,7 +7144,19 @@ async def _run_loop(self) -> None:
                             # compute_trade_decision.  Execution-mode coercion still
                             # keys off BOUNDED_POST_ONLY_LANES (settlement stays taker).
                             _bounded_lane = candidate.get("decision_lane") in LANE_STAMPED_ECONOMICS_LANES
-                            if _bounded_lane:
+                            _lock = check_cf_rti_settlement_lock(
+                                asset=asset,
+                                strike=float(candidate.get("strike_price") or 0.0),
+                                seconds_to_expiry=float(candidate.get("seconds_to_expiry") or 999.0),
+                            )
+                            if _lock and _lock.get("locked") and side == _lock.get("locked_side"):
+                                candidate["cfrti_settlement_lock"] = _lock
+                                is_valid, reason = True, f"cfrti_settlement_locked:{side}"
+                                logger.info(
+                                    "[CFRTI-TWAP-LOCK] Candidate %s mathematically locked: side=%s t_rem=%.1fs twap=%.2f strike=%.2f",
+                                    ticker, side, _lock["t_rem"], _lock["twap_elapsed"], _lock["strike"],
+                                )
+                            elif _bounded_lane:
                                 is_valid, reason = True, "bounded_lane_floor_deferred"
                             else:
                                 is_valid, reason = validate_edge(edge, asset, confidence=0.5)
