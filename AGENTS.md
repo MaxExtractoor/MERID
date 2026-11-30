@@ -3612,4 +3612,15 @@ maker-posture entry lane (cbp, threshold_cell, evidence_escape), not just
 cbp.  Rollback: `MERID_DYNAMIC_ROUTE_SNIPING=0` disables promotion entirely
 (all maker entries rest).
 
+**Amendment (same day, post-deploy verification):** the taker-fee cap fix
+still let *genuinely taker-+EV* cbp orders promote — but cbp's immutable
+contract (`required_post_only=true`, `required_liquidity_role=maker`) forbids
+taker outright, so those promotions resolved `taker/ioc/post_only=False` and
+were rejected downstream on the contract check (wasted attempt + lane breach).
+The sniping gate now also skips any intent where
+`_intent_requires_post_only(intent)` is true — cbp/threshold_cell/
+evidence_escape keep their resting maker bid unconditionally; sniping only
+applies to lanes whose contract permits taker.  `_taker_edge_cap` is not even
+computed for post-only-locked intents.
+
 **Restart required** — running server has the maker-fee-cap bug.

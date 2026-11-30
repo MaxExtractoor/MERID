@@ -11770,11 +11770,20 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
     # on every attempt — 100% cbp taker-reject, zero fills.  Requiring the taker
     # cap to cover the ask means only genuinely taker-+EV orders promote; the
     # rest stay resting maker bids at their evaluated (bid) price.
+    # 2026-11-30 (contract-respect): a lane whose immutable contract mandates
+    # post_only/maker (``_intent_requires_post_only`` — cbp/threshold_cell/
+    # evidence_escape) must NEVER be promoted to taker, even when the taker edge
+    # cap covers the ask.  Promoting them produced ``resolved=taker`` orders that
+    # violated ``required_post_only``/``required_liquidity_role=maker`` and were
+    # rejected downstream — wasted attempts plus a lane-contract breach.  Such
+    # lanes keep their resting maker bid; the maker fill is the intended path.
+    _snipe_post_only_locked = _intent_requires_post_only(intent)
     _taker_edge_cap: Optional[int] = None
     if (
         role == "maker"
         and is_buy
         and not _is_exit_order(intent)
+        and not _snipe_post_only_locked
         and side_bid is not None
         and side_ask is not None
         and (side_ask - side_bid) <= 1
