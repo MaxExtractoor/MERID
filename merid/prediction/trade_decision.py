@@ -7005,6 +7005,21 @@ def _compute_trade_decision_impl(
     )
     _yes_ct_lane_block = _dr.countertrend_lane_block(asset, "yes", _dir_reg, z)
     _no_ct_lane_block = _dr.countertrend_lane_block(asset, "no", _dir_reg, z)
+    # 2026-11-30 (post-loss audit): per-asset momentum countertrend veto for
+    # the normal admission path.  The drift-blind probability cannot see a
+    # single asset dumping inside a NEUTRAL cross-asset tape, so cbp/generic
+    # entries were buying the fade side (YES into dumps) and settling wrong.
+    # Reads the same feature_snapshot RTI returns as the velocity stack.
+    _yes_mom_block = None
+    _no_mom_block = None
+    try:
+        _mom_sl = (feature_snapshot.by_asset or {}).get(str(asset).upper())
+        _mom_rets = getattr(_mom_sl, "rti_returns", None) if _mom_sl is not None else None
+        if _mom_rets:
+            _yes_mom_block = _dr.momentum_countertrend_block("yes", _mom_rets, asset)
+            _no_mom_block = _dr.momentum_countertrend_block("no", _mom_rets, asset)
+    except Exception:
+        _yes_mom_block = _no_mom_block = None
     # 2026-11-08 (reversal-scalp lane): the same confirmed-regime +
     # opposite fast-leg signature that vetoes the exhausted trend side is
     # the momentum-flip signature that admits the countertrend side — the
@@ -7226,6 +7241,8 @@ def _compute_trade_decision_impl(
         "no_throttle_block": _no_throttle_block,
         "yes_ct_lane_block": _yes_ct_lane_block,
         "no_ct_lane_block": _no_ct_lane_block,
+        "yes_momentum_block": _yes_mom_block,
+        "no_momentum_block": _no_mom_block,
         "yes_bookflow_block": _yes_bookflow_block,
         "no_bookflow_block": _no_bookflow_block,
         "yes_coinflip_block": _yes_coinflip_eff,
@@ -7996,6 +8013,7 @@ def _compute_trade_decision_impl(
                 and _yes_regime_ok
                 and _yes_conv_block is None
                 and _yes_ct_lane_block is None
+                and _yes_mom_block is None
                 and _yes_price_cap_block is None
                 # 2026-11-13 (late-edge probe): the probe bar is an extra
                 # veto on the normal path for its TTE-floor domain — it
@@ -8035,6 +8053,7 @@ def _compute_trade_decision_impl(
                 and _no_regime_ok
                 and _no_conv_block is None
                 and _no_ct_lane_block is None
+                and _no_mom_block is None
                 and _no_price_cap_block is None
                 # 2026-11-13 (late-edge probe): same additive veto as YES.
                 and _no_late_block is None

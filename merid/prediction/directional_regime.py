@@ -788,6 +788,69 @@ def countertrend_min_markouts() -> int:
     return _env_int("MERID_ASR_COUNTERTREND_MIN_MARKOUTS", 20)
 
 
+def momentum_countertrend_block(
+    side: str,
+    rti_returns: Optional[Dict[str, Any]],
+    asset: Optional[str] = None,
+) -> Optional[str]:
+    """Veto entries that fade clear short-horizon spot momentum.
+
+    15m crypto binaries are momentum-dominated: a side that bets against a
+    confirmed short-horizon move is the documented losing cohort, and the
+    drift-blind Bachelier probability cannot see it (drift is shrunk to
+    zero).  The cross-asset ``directional_regime`` is breadth-based, so a
+    single asset dumping inside a NEUTRAL tape still produces countertrend
+    fills.  This gate reads the asset's OWN RTI returns and vetoes the
+    fade side on the normal admission path only — lane-qualified paths
+    (pf / drift / cheap / reversal) keep their own momentum contracts.
+
+    Uses the same weighted RTI-return stack as the velocity signal
+    (``MERID_MOMENTUM_WEIGHTS`` order over the 10/30/60s windows).  Requires
+    the weighted momentum to clear ``MERID_CBP_MOMENTUM_VETO_MIN_MOM`` AND
+    at least two of the three windows to agree in sign, so a single-tick
+    spike cannot veto.  ``side='yes'`` is vetoed on a down-move, ``'no'``
+    on an up-move; the trend-aligned side is never blocked by this gate.
+    """
+    if not _env_flag("MERID_CBP_MOMENTUM_VETO_ENABLED", True):
+        return None
+    if not rti_returns:
+        return None
+    side_l = str(side).lower()
+    if side_l not in ("yes", "no"):
+        return None
+
+    def _f(key: str) -> Optional[float]:
+        v = rti_returns.get(key)
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        return f if math.isfinite(f) else None
+
+    r10, r30, r60 = _f("rti_return_10s"), _f("rti_return_30s"), _f("rti_return_60s")
+    vals = [v for v in (r10, r30, r60) if v is not None]
+    if len(vals) < 2:
+        return None
+    wsum = wtot = 0.0
+    for w, v in ((0.2, r10), (0.3, r30), (0.5, r60)):
+        if v is not None:
+            wsum += w * v
+            wtot += w
+    if wtot <= 0:
+        return None
+    mom = wsum / wtot
+    thr = _env_float("MERID_CBP_MOMENTUM_VETO_MIN_MOM", 0.0010)
+    if side_l == "yes" and mom <= -thr:
+        agree = sum(1 for v in (r10, r30, r60) if v is not None and v < 0)
+        if agree >= 2:
+            return f"momentum_countertrend_yes_dump(mom={mom:.5f})"
+    if side_l == "no" and mom >= thr:
+        agree = sum(1 for v in (r10, r30, r60) if v is not None and v > 0)
+        if agree >= 2:
+            return f"momentum_countertrend_no_rip(mom={mom:.5f})"
+    return None
+
+
 def countertrend_lane_block(
     asset: str,
     side: str,

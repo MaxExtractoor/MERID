@@ -3624,3 +3624,41 @@ applies to lanes whose contract permits taker.  `_taker_edge_cap` is not even
 computed for post-only-locked intents.
 
 **Restart required** — running server has the maker-fee-cap bug.
+
+## 2026-11-30 (late) cbp wrong-side loss dissection -> per-asset momentum countertrend veto
+
+Two consecutive `current_build_provisional` (cbp) YES entries settled NO and
+lost the full premium — `KXETH15M-26NOV301830-30` buy YES@53 (regime
+`SELL_OFF_WEAKENING`) and `KXXRP15M-26NOV301830-30` buy YES@52 (regime
+`NEUTRAL`), −$5.78 combined.  Both were resting maker bids in the
+`yes_50_60_t300_600` cell that filled as price broke down, then settled
+worthless (markout_30s −8.5c/−4.0c; both cells auto-SUSPENDED on negative
+markouts after the fact).
+
+**Root cause — drift-blind probability + no momentum gate on cbp.**  The
+live probability is Bachelier-only by config (`MERID_HYBRID_BACHELIER_ONLY=1`,
+`MERID_HYBRID_DISABLE_ALL_DELTAS=1`, `MERID_TRADE_DECISION_ALLOW_HYBRID_P=0`)
+and "drift is shrunk to zero because 15-minute drift estimates are
+unreliable" — so `p_yes` is ~symmetric (~56%) and cannot see a single asset
+dumping inside a NEUTRAL cross-asset tape.  cbp admits whichever side clears
+the cell EV floor, so it buys YES (the fade) at 52-53c.  `regime_entry_block`
+only fires on `*_CONFIRMED` labels (hysteresis releases on `*_WEAKENING`/
+`NEUTRAL`), and the per-asset velocity/momentum stack that DOES exist is not
+consulted by the cbp normal path.  External evidence: 15m crypto binaries are
+momentum-dominated — a 1,085-trade Polymarket study found momentum 86-96% win
+vs mean-reversion 7.9%; fading the move is the documented losing side.
+
+**Fix shipped (`momentum_countertrend_block`, directional_regime.py):** a
+per-asset momentum countertrend veto wired into the NORMAL admission path of
+`compute_trade_decision` only (next to `_ct_lane_block`).  Reads the asset's
+own `feature_snapshot.by_asset[asset].rti_returns` (10/30/60s RTI log
+returns), forms the same weighted velocity the signal stack uses, and vetoes
+the fade side when weighted momentum clears
+`MERID_CBP_MOMENTUM_VETO_MIN_MOM` (default 0.001 = 10bp) with >=2 of 3 windows
+agreeing in sign.  YES is vetoed on a down-move, NO on an up-move; the
+trend-aligned side is never blocked.  Scoped to the normal path so lane-
+qualified entries (pf/drift/cheap/reversal_scalp) keep their own momentum
+contracts.  Telemetry: `yes_momentum_block`/`no_momentum_block` indicators.
+Env: `MERID_CBP_MOMENTUM_VETO_ENABLED=0` disables; `..._MIN_MOM` retunes.
+Verified: dump→YES vetoed/NO allowed, rip→NO vetoed/YES allowed, flat/empty→no
+veto.  **Restart required** — running build predates the gate.
