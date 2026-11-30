@@ -2959,6 +2959,31 @@ def _run_exit_price_guard(
                 except (TypeError, ValueError):
                     _ne_drop = 14
                 _chase_floor = max(1, entry_price - max(0, _ne_drop))
+            else:
+                # 2026-11-30 (XRP NO@78 loss replay): mirror the monitor's
+                # extended chase floor — with mechanical loss stops disabled
+                # a model-edge position has no backstop below entry, so the
+                # salvage floor drops to entry - MERID_HARD_LOCK_LOSS_ZONE_
+                # DROP_CENTS and sub-entry chases price through the EV
+                # arbiter instead of terminalizing on the first sub-entry
+                # tick.  No-edge claims keep their own floor above.
+                try:
+                    _lz_off = os.environ.get(
+                        "MERID_DISABLE_LOSS_STOPS", "0"
+                    ).strip().lower() in ("1", "true", "yes", "on")
+                except Exception:
+                    _lz_off = False
+                if _lz_off:
+                    try:
+                        _lz_drop = int(
+                            os.environ.get(
+                                "MERID_HARD_LOCK_LOSS_ZONE_DROP_CENTS", "12"
+                            )
+                        )
+                    except (TypeError, ValueError):
+                        _lz_drop = 12
+                    if _lz_drop > 0:
+                        _chase_floor = max(1, entry_price - _lz_drop)
             if (
                 best_bid is not None
                 and best_bid < _lock_floor
@@ -2996,9 +3021,32 @@ def _run_exit_price_guard(
                 if os.environ.get(
                     "MERID_HARD_LOCK_PRIMARY_AT_THRESHOLD", "1"
                 ).strip().lower() in ("1", "true", "yes", "on"):
-                    limit_cents = max(
-                        1, min(99, max(_chase_floor, _lock_floor))
+                    # 2026-11-30 (XRP NO@78 loss replay): PRIMARY_AT_THRESHOLD
+                    # was applied globally for the pf fix, but for model-edge
+                    # claims the sweep stays profit-floored (_chase_floor =
+                    # entry+min_profit or the extended loss-zone floor), so
+                    # threshold-sweep pricing converts trigger->submit fades
+                    # instead of missing outright — the 83c-latched IOC that
+                    # canceled unfilled on a whipping book would have filled
+                    # at 80-83c.  No-edge claims keep threshold pricing:
+                    # their sweep reprices to ~entry and the guard's
+                    # worst-case-at-limit math rejects (2026-11-27).
+                    # MERID_HARD_LOCK_EDGE_SWEEP=0 restores global
+                    # threshold pricing.
+                    _edge_sweep = (
+                        not _no_edge_claim
+                        and os.environ.get(
+                            "MERID_HARD_LOCK_EDGE_SWEEP", "1"
+                        ).strip().lower() in ("1", "true", "yes", "on")
                     )
+                    if _edge_sweep:
+                        limit_cents = max(
+                            1, min(99, max(_chase_floor, _lock_floor - _lock_sweep))
+                        )
+                    else:
+                        limit_cents = max(
+                            1, min(99, max(_chase_floor, _lock_floor))
+                        )
                 else:
                     limit_cents = max(
                         1, min(99, max(_chase_floor, _lock_floor - _lock_sweep))

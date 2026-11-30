@@ -1554,7 +1554,31 @@ def _hard_lock_chase_floor_cents(position: "Position") -> int:
         min_profit = int(os.getenv("MERID_HARD_LOCK_MIN_PROFIT_CENTS", "1"))
     except Exception:
         min_profit = 1
-    return max(1, entry + max(0, min_profit))
+    profit_floor = max(1, entry + max(0, min_profit))
+    # 2026-11-30 (XRP NO@78 loss replay): with mechanical loss stops disabled
+    # the "ride doctrine" has no backstop — a chase floor at entry+min_profit
+    # terminalizes the obligation on the first sub-entry tick and leaves the
+    # position binary-exposed to settlement (latched 83c, IOC missed, bid
+    # 83->76->3->0, -390c realized).  When MERID_DISABLE_LOSS_STOPS is on,
+    # extend the floor below entry by MERID_HARD_LOCK_LOSS_ZONE_DROP_CENTS
+    # (default 12c); every sub-entry chase still passes the
+    # _pre_settlement_sell_allowed EV arbiter before dispatch, so only
+    # sells that beat calibrated hold value convert.  Set the drop to 0 to
+    # restore the entry+min_profit floor.
+    try:
+        _loss_stops_off = os.environ.get(
+            "MERID_DISABLE_LOSS_STOPS", "0"
+        ).strip().lower() in ("1", "true", "yes", "on")
+    except Exception:
+        _loss_stops_off = False
+    if _loss_stops_off:
+        try:
+            _lz_drop = int(os.getenv("MERID_HARD_LOCK_LOSS_ZONE_DROP_CENTS", "12"))
+        except Exception:
+            _lz_drop = 12
+        if _lz_drop > 0:
+            return max(1, entry - _lz_drop)
+    return profit_floor
 
 
 # Durable hard-lock lifecycle vocabulary (2026-10-05).  Every witnessed lock

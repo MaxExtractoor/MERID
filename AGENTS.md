@@ -3452,3 +3452,70 @@ guardrail remains the mitigation).
 2. **Gated firewall forced-exit reprice**: `ExecutionRiskFirewall` now checks `MERID_DISABLE_LOSS_STOPS=1`; it will not reprice limits down into collapsing bids when loss stops are disabled by policy.
 3. **Disabled capitulation salvage dump in .env**: `MERID_EXIT_DEEP_TAIL_MAX_BID_CENTS=0`, `MERID_NO_EDGE_LOSS_SALVAGE_ENABLED=0`, `MERID_NO_EDGE_LOSS_SALVAGE_IGNORE_DISABLE=0`.
 4. **Enforced Taker mode on pinned_fav lane**: `MERID_PINNED_FAV_MAKER_MODE=0`, `MERID_PF_TAKER_ENFORCE=1`, `MERID_PF_TAKER_ENFORCE_MAX_CONTRACTS=6`, `MERID_PF_TAKER_ENFORCE_MAX_PER_DAY=120`. Eliminates resting maker adverse selection across BTC/ETH/SOL/XRP/DOGE.
+
+## 2026-11-30 (late) XRP NO@78 hard-lock miss -> settlement-0 loss replay; edge-claim sweep + loss-zone salvage floor
+
+**The trade:** `KXXRP15M-26NOV300730-30`, XRP 15m, `current_build_provisional`
+maker_bid BUY NO@76 limit (filled ~78c), 5ct, SELL_OFF_CONFIRMED regime,
+claimed net EV +2.77c/ct, TTE ~475s at decision.  YES whipped 17c-43c
+through the final 8 minutes (settlement-window volatility).
+
+**Timeline (all UTC):**
+- 12:22:07 entry fill NO@~78c; NO bid path ~76-82c, high_watermark 82c.
+- ~12:24:30-12:25:10 YES crashed to ~17c -> NO bid printed 83c.
+- 12:25:03 `hard_profit_lock` latched at bid=83c (fav-entry threshold
+  entry+5=83), primary IOC sell@83 dispatched.
+- IOC CANCELLED unfilled (ORDER_NOT_TERMINAL): the 83c bid vanished during
+  the ~300ms trigger->submit flight on the whipping book.
+- 12:25:07 `[HARD-LOCK-OPPORTUNITY-LOST] latched=83 current=76
+  threshold=83 chase_floor=79 chase_attempts=0 -> bid_below_chase_floor`:
+  obligation terminalized, `hard_lock_pending=None`, ZERO chase attempts.
+- NO bid kept collapsing 76 -> 3c; position monitor lost the NO bid
+  entirely inside T-60s (`held_no_bid absent`); market settled YES;
+  realized **-390c + fees (~-$3.96)** on a position that was +4c/ct
+  unrealized at its peak.
+
+**Root causes (three stacked defects):**
+1. **Primary lock priced AT threshold globally.** `MERID_HARD_LOCK_
+   PRIMARY_AT_THRESHOLD=1` (2026-11-27 pf fix) removed the bounded sweep
+   for ALL claims.  For model-edge claims the sweep is profit-floored
+   (_chase_floor=entry+min_profit), so threshold-sweep pricing converts
+   trigger->submit fades instead of missing — this IOC would have filled
+   at 80-83c.  No-edge/pf claims genuinely needed threshold pricing
+   (their sweep reprices to ~entry and the guard's worst-case-at-limit
+   math rejects — the 2026-11-27 XRP YES@95 failure).
+2. **Chase floor = entry+min_profit for edge claims.** With
+   `MERID_DISABLE_LOSS_STOPS=1` the "below breakeven the ride doctrine
+   owns it" assumption has no backstop — the first sub-entry tick
+   (76 < 79) killed the obligation permanently while the position stayed
+   binary-exposed.  The `_pre_settlement_sell_allowed` EV arbiter (built
+   for exactly this sell-vs-hold test) was unreachable: the
+   `bid < entry` branch is dead code when floor > entry.
+3. **Trail never armed** (needs +12c min profit; max favorable was +4c)
+   — by design, not a bug; confirms hard_lock was the ONLY exit owner.
+
+**Fixes shipped:**
+- `loop_15m._run_exit_price_guard`: under PRIMARY_AT_THRESHOLD, edge
+  claims (not `_no_edge_claim`) now price the primary IOC at
+  `max(_chase_floor, _lock_floor - _lock_sweep)` — restores the
+  2026-10-21 bounded sweep for edge claims only.  `MERID_HARD_LOCK_
+  EDGE_SWEEP=0` restores global threshold pricing.  No-edge/pf claims
+  keep threshold pricing unchanged.
+- `position_monitor._hard_lock_chase_floor_cents` + matching
+  `loop_15m` guard floor: when `MERID_DISABLE_LOSS_STOPS` is truthy, the
+  model-edge chase floor extends to `entry - MERID_HARD_LOCK_LOSS_ZONE_
+  DROP_CENTS` (default 12c, .env=12).  Bids in [entry-12, entry) now
+  reach the chase eval where `_lock_bid < entry` routes through the
+  `_pre_settlement_sell_allowed` EV arbiter — only sells beating
+  calibrated hold value convert; arbiter-blocked chases keep the
+  obligation latched (HARD-LOCK-CHASE-HOLD) instead of terminalizing.
+  Verified: edge+stops_off floor 78->66, edge+stops_on 79, no-edge 64.
+- `.env`: `MERID_HARD_LOCK_EDGE_SWEEP=1`, `MERID_HARD_LOCK_LOSS_ZONE_
+  DROP_CENTS=12` (documented inline).
+
+**Expected post-restart:** primary lock IOCs price at threshold-3 for
+edge claims (fill range threshold-3..best-bid); sub-entry bids down to
+entry-12c get arbiter-gated salvage chases instead of instant
+terminalize.  Watch `[HARD-LOCK-CHASE]`/`[HARD-LOCK-CHASE-HOLD]` lines
+and `lock_limit_cents` in guard records (should be ~threshold-3, not
+threshold, for edge claims).
