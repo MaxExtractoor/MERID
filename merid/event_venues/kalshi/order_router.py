@@ -11331,7 +11331,9 @@ def _validate_deep_otm_policy(intent: OrderIntent) -> Optional[str]:
     #         return ERR_DEEP_OTM_INSUFFICIENT_EDGE
 
 
-def _max_edge_preserving_buy_price(intent: OrderIntent) -> Optional[int]:
+def _max_edge_preserving_buy_price(
+    intent: OrderIntent, execution_role: Optional[str] = None
+) -> Optional[int]:
     """Return the highest integer buy price that preserves per-contract net edge.
 
     Uses the signal's pre-computed ``ev_net_cents`` and ``selected_outcome_price_cents``
@@ -11359,7 +11361,18 @@ def _max_edge_preserving_buy_price(intent: OrderIntent) -> Optional[int]:
         return None
     from merid.event_venues.kalshi.parabolic_fees import kalshi_fee_cents_exact
 
-    role = "maker" if _resolve_execution_mode(intent) in ("maker", "passive_quote") else "taker"
+    # ``execution_role`` lets a caller evaluate the cap under a specific
+    # liquidity role's fee schedule — e.g. the dynamic-route-sniping gate must
+    # test the TAKER cap before promoting a maker intent to taker IOC, or it
+    # over-promotes orders whose edge only clears under maker fees.
+    if execution_role in ("maker", "taker"):
+        role = execution_role
+    else:
+        role = (
+            "maker"
+            if _resolve_execution_mode(intent) in ("maker", "passive_quote")
+            else "taker"
+        )
     fee_basis = getattr(intent, "fee_cents", None)
     if fee_basis is None or Decimal(str(fee_basis)) <= 0:
         fee_basis = kalshi_fee_cents_exact(basis / 100, quantity, role) / quantity
@@ -11746,9 +11759,18 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
 
     # 2026-11-29 Dynamic Route Sniping: on tight 1c spreads, resting maker bids
     # suffer severe adverse selection (~99% fill rate on losers, ~31% on winners).
-    # If the edge budget covers the ask (edge_preserve_cap >= side_ask), promote
-    # the entry to a Taker IOC at the ask. This guarantees immediate fill on
-    # runaway winners and eliminates the resting crash risk.
+    # If the edge budget covers the ask, promote the entry to a Taker IOC at the
+    # ask. This guarantees immediate fill on runaway winners and eliminates the
+    # resting crash risk.
+    # 2026-11-30 (flow-restoration): the promotion must be gated on the TAKER-fee
+    # edge cap, not the maker-fee ``edge_preserve_cap`` computed above.  The
+    # maker cap is systematically looser (maker fee < taker fee), so gating on it
+    # promoted orders whose edge only cleared under maker economics; they then
+    # paid the ask + taker fee and were rejected by ``_check_fill_adjusted_edge``
+    # on every attempt — 100% cbp taker-reject, zero fills.  Requiring the taker
+    # cap to cover the ask means only genuinely taker-+EV orders promote; the
+    # rest stay resting maker bids at their evaluated (bid) price.
+    _taker_edge_cap: Optional[int] = None
     if (
         role == "maker"
         and is_buy
@@ -11756,13 +11778,23 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
         and side_bid is not None
         and side_ask is not None
         and (side_ask - side_bid) <= 1
-        and edge_preserve_cap is not None
-        and edge_preserve_cap >= side_ask
+        and os.environ.get("MERID_DYNAMIC_ROUTE_SNIPING", "1").strip().lower() in ("1", "true", "yes")
+    ):
+        _taker_edge_cap = _max_edge_preserving_buy_price(intent, execution_role="taker")
+    if (
+        role == "maker"
+        and is_buy
+        and not _is_exit_order(intent)
+        and side_bid is not None
+        and side_ask is not None
+        and (side_ask - side_bid) <= 1
+        and _taker_edge_cap is not None
+        and _taker_edge_cap >= side_ask
         and os.environ.get("MERID_DYNAMIC_ROUTE_SNIPING", "1").strip().lower() in ("1", "true", "yes")
     ):
         logger.info(
-            "[DYNAMIC-ROUTE-SNIPE] Promoted maker entry to taker IOC: ticker=%s spread=%dc ask=%dc edge_cap=%dc",
-            intent.ticker, side_ask - side_bid, side_ask, edge_preserve_cap,
+            "[DYNAMIC-ROUTE-SNIPE] Promoted maker entry to taker IOC: ticker=%s spread=%dc ask=%dc maker_cap=%dc taker_cap=%dc",
+            intent.ticker, side_ask - side_bid, side_ask, edge_preserve_cap, _taker_edge_cap,
         )
         role = "taker"
         intent.execution_mode = "taker"
@@ -14061,12 +14093,23 @@ def _check_fill_adjusted_edge(
     if net_edge_at_fill < threshold_cents - 1e-9:
         latency = (_time.monotonic() - t0) * 1000
         logger.critical(
-            "[FILL-EDGE-REJECT] ticker=%s fill_price=%dc basis=%dc "
-            "pretrade_edge=%.2fc fill_edge=%.2fc threshold=%.2fc - rejecting fill",
+            "[FILL-EDGE-REJECT] ticker=%s side=%s action=%s intent_px=%sc "
+            "selected_basis=%sc fill_price=%sc ev_net=%.3fc "
+            "slip=%.3fc feediff=%.3fc fee_basis=%.3fc fee_fill=%.3fc "
+            "frole=%s basis_src=%s fill_edge=%.2fc threshold=%.2fc - rejecting fill",
             intent.ticker,
+            getattr(intent, "side", None),
+            getattr(intent, "action", None),
+            getattr(intent, "price_cents", None),
+            getattr(intent, "selected_outcome_price_cents", None),
             fill_price,
-            basis,
             float(ev_net_cents),
+            float(fill_price) - float(basis),
+            float(fee_fill) - float(fee_basis),
+            float(fee_basis),
+            float(fee_fill),
+            _frole if "_frole" in dir() else "?",
+            "selected_outcome" if getattr(intent, "selected_outcome_price_cents", None) else "price_fallback",
             net_edge_at_fill,
             threshold_cents,
         )

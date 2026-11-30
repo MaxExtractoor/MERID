@@ -3572,3 +3572,44 @@ Safety preserved: micro-cross books remain non-executable; only the
 circuit-breaker counter + ERROR severity are suppressed.  Rollback: set
 `MERID_CROSSED_BOOK_QUARANTINE_MIN_CROSS_CENTS=0` to restore quarantine on
 every strict cross.
+
+## 2026-11-30 (late) dynamic-route-sniping maker->taker over-promotion fix
+
+End-to-end audit of the post-restart zero-fill drought traced every
+`current_build_provisional` (cbp) order attempt to a self-defeating
+execution-mode contradiction:
+
+- cbp candidates are admitted as **maker_bid** with edge evaluated at the
+  **bid** price (`price_basis=bid`, `required_post_only=true`,
+  `required_liquidity_role=maker`).
+- `_adjust_order_price_for_fill_rate`'s 2026-11-29 **Dynamic Route
+  Sniping** gate promoted them to **taker IOC at the ask** on tight 1c
+  spreads whenever `edge_preserve_cap >= side_ask`.
+- **Bug:** `edge_preserve_cap` is computed by
+  `_max_edge_preserving_buy_price` using the intent's *maker* fee schedule
+  (role resolved before sniping runs).  The promotion therefore fired on
+  orders whose edge cleared under **maker** economics but NOT under
+  **taker** economics (ask + taker fee).  `_check_fill_adjusted_edge` then
+  correctly rejected each one: e.g. `fill_price=64 basis=62 ev_net=2.31
+  feediff~1.2 -> fill_edge=-0.88c`.  Result: 100% cbp taker-reject, zero
+  fills, while the maker edge (+2-3c) was real but never executed.
+
+**Fix (`order_router.py`):**
+- `_max_edge_preserving_buy_price` accepts `execution_role` override so a
+  caller can evaluate the cap under taker fees.
+- The sniping gate now computes `_taker_edge_cap` (taker-fee cap) and only
+  promotes when `_taker_edge_cap >= side_ask` — i.e. only when the order
+  is genuinely +EV *as taker*.  Sub-taker-edge orders stay resting maker
+  bids at their evaluated bid price, where `fill_adjusted_edge` sees
+  `fill_price == basis` and the maker fee -> real edge preserved -> live
+  post-only fill.
+
+Effect: genuinely taker-+EV entries still snipe immediately (anti-adverse-
+selection preserved); maker-edge-only entries rest as bids instead of being
+doomed to a pre-wire taker reject.  This also stops the taker promotion
+from violating the lane's `required_post_only` contract.  Applies to every
+maker-posture entry lane (cbp, threshold_cell, evidence_escape), not just
+cbp.  Rollback: `MERID_DYNAMIC_ROUTE_SNIPING=0` disables promotion entirely
+(all maker entries rest).
+
+**Restart required** — running server has the maker-fee-cap bug.
