@@ -1752,9 +1752,17 @@ calibration_config:
 # Fee-aware edge calculation to prevent unprofitable small-edge trades
 # Based on research: small-edge trades lose money after Kalshi fees
 fee_aware_edge:
-  enabled: true  # ENABLED 2026-08-28: ensures net edge exceeds taker fee drag before entry.
-  # RE-ENABLE RISKS: If re-enabled with momentum_fvg mode, may conflict with velocity-based edge
-  # RE-ENABLE REQUIREMENTS: Verify edge calculation is compatible with momentum_fvg signal mode
+  # 2026-11-30 DISABLED: this gate is deprecated for 15m markets in code
+  # (check_fee_aware_edge raises RuntimeError when is_15m_market=True) and is
+  # redundant with the authoritative _check_fill_adjusted_edge gate, which uses
+  # the same ev_net_cents the admission layer approved.  It computed edge from
+  # intent.edge_pct (= decision.net_edge, already net of entry_fee+exit_reserve)
+  # then subtracted the role fee AGAIN — double-counting the entry fee — while
+  # disagreeing with ev_net_cents by ~6x on identical candidates (live:
+  # BUY_NO@55 ev_net=+1.77c admitted, fee_aware edge=0.27c rejected).  That
+  # admit/reject contradiction was the sole post-snping-fix blocker.  Re-enable
+  # only after unifying it on ev_net_cents; fill_adjusted_edge still guards.
+  enabled: false
   min_edge_cents: 2  # $0.02 minimum edge after fees
   fee_per_contract: 0.07  # Kalshi taker fee per contract (7 cents)
   # Fee formula: 0.07 × P × (1−P) where P is contract price
