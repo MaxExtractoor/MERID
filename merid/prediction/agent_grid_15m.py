@@ -11919,7 +11919,26 @@ class LeanAgent15m:
         strategy_intent = "bullish_event" if side == "yes" else "bearish_event"
 
         # Depth guard: reject if the executable depth cannot absorb one contract.
-        depth_ok = (float(decision.yes_depth_cc) >= 100.0) if side == "yes" else (float(decision.no_depth_cc) >= 100.0)
+        # 2026-11-30: mirror the decision-layer post-only bypass
+        # (trade_decision.py ``_posts_liquidity``, 2026-10-16).  maker /
+        # maker_bid / empirical_marginal_maker routes rest a limit order and
+        # ADD liquidity — gating them on own-side ask depth is a category
+        # error.  Without this, qualified post-only decisions with thin asks
+        # were re-vetoed here as ``insufficient_depth`` after the engine had
+        # already admitted them (44 observed vetoes on qualified decisions).
+        _depth_route = str(
+            (decision.indicators or {}).get("order_route") or ""
+        ).strip().lower()
+        _depth_posts_liquidity = _depth_route in (
+            "maker",
+            "maker_bid",
+            "empirical_marginal_maker",
+        )
+        depth_ok = _depth_posts_liquidity or (
+            (float(decision.yes_depth_cc) >= 100.0)
+            if side == "yes"
+            else (float(decision.no_depth_cc) >= 100.0)
+        )
         if not depth_ok:
             depth_cc = decision.yes_depth_cc if side == "yes" else decision.no_depth_cc
             logger.info(

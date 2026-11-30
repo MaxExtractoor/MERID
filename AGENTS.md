@@ -3381,3 +3381,55 @@ attempts, median net_edge -1.9c in a dead session; counter-regime
 `no_rally` rejects confirmed gone, pf band confirmed evaluating at
 90-96c, `risk_reserve_cents=0.82` (LCB fix live).  Downstream never
 reached — not a router issue.
+
+## 2026-11-30 (late) insufficient_depth emission-guard bypass defect — post-only candidates re-vetoed after admission
+
+**Defect:** `agent_grid_15m.py` post-decision depth guard (the
+`reason=insufficient_depth` TRADE-DECISION/SIGNAL-GENERATION-REJECT
+path) re-checked raw `decision.{yes,no}_depth_cc >= 100.0` on the
+selected side with **no post-only exemption**.  The 2026-10-16 fix added
+`_posts_liquidity` (route in maker/maker_bid/empirical_marginal_maker)
+to the decision-layer gate in `trade_decision.py` — post-only routes
+rest a limit order and ADD liquidity, so own-side ask depth is a
+category error for them — but the emission guard was never updated.
+Result: qualified post-only decisions with thin asks (depth_cc < 100,
+including literal 0.0 on pinned-favorite YES asks where nobody is
+offering the winner) were admitted by the engine then killed at
+emission.  44 `insufficient_depth` (emission) vs 18
+`insufficient_depth_{yes,no}` (decision-layer taker vetoes) observed in
+the session log — the stale guard was the larger leak and plausibly a
+primary pf-lane starvation mechanism (90-96c favorites have
+notoriously one-sided books).
+
+**Fix:** the guard now reads `decision.indicators["order_route"]` and
+skips the depth check for the same post-only route set as the
+decision layer; taker/unknown routes keep the raw >=100cc check
+(fail-safe default when `order_route` is absent).  Book non-emptiness
+remains enforced upstream by the confidence floor; the router's
+`depth_10c` whole-book liquidity check still applies downstream.
+
+**Audit of sibling vetoes (same pass, all honest):**
+- `insufficient_depth_{yes,no}` decision-layer (18): taker-route evals
+  on genuinely empty ask side — correct; the route waterfall still
+  tries maker_bid/EMM on the same candidate.
+- `no_positive_executable_edge` (934) / `edge_below_threshold` (187):
+  economics, dominant and honest.
+- `price_band_both_sides_disabled` (127): regime classifier chop zones
+  across TTE 33-247s — designed no-entry behavior, not a bug.
+- `counter_model_below_p_floor_no` (8): anti-tail sanity gate.
+- `entry_trap_veto` (3): microstructure guards.
+- `market_open`/`market_discovered` (~110): window-boundary book
+  warmup/staleness transients, self-healing.
+- Router `liquidity_check:insufficient_depth`: never fires
+  (depth_10c ±10c window always > $10 threshold).
+- Depth wiring verified correct: `yes_depth_cc = min_depth_no` (YES-ask
+  side via NO-bid ladder) and `no_depth_cc = min_depth_yes` — the
+  2026-10-05 swap fix holds; the 13330 site is shadow-log telemetry
+  only, not a decision input.
+
+**Watch post-restart:** `reason=insufficient_depth` (no suffix)
+TRADE-DECISION lines should drop to ~0 for post-only routes; pf lane
+should finally emit maker candidates at 90-96c; watch for resting-bid
+fills on thin-ask favorites and their settlement outcomes (the
+thrice-falsified <94c pocket evidence still stands — the pf taker-enforce
+guardrail remains the mitigation).
