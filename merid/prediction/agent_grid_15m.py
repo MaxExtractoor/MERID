@@ -9859,14 +9859,46 @@ class LeanAgent15m:
             _wq_hist_key = str(
                 getattr(decision, "ticker", "") or ticker or ""
             )
+            # 2026-11-30 (trap-guard feed coherence): ``best_*_cents`` flaps
+            # between the lagged WS delta book and fresh REST snapshots whenever
+            # the two diverge >_REST_BBO_MIN_DIV_CENTS (routine on fast 15m
+            # books).  Recording that oscillating value makes the
+            # own_side_ask_falling / book-drop veto read feed-source switching as
+            # a phantom multi-tick "ask collapse" and over-fire on cbp ENTERs.
+            # Prefer the coherent fresh-REST BBO (venue ground truth, stable
+            # between ~2s polls) for the guard series; fall back to best_* only
+            # when no usable REST snapshot exists.  A real dump still prints in
+            # REST, so genuine ask-falling vetoes are preserved.
+            _tg_yb, _tg_ya, _tg_nb, _tg_na = yes_bid, yes_ask, no_bid, no_ask
+            try:
+                _rest_ts = float(getattr(market_state, "last_rest_quote_update_ts", 0.0) or 0.0)
+                _rest_age_s = (
+                    (time.monotonic() - _rest_ts) if _rest_ts > 0 else float("inf")
+                )
+                _rest_yb = getattr(market_state, "last_rest_bid_cents", None)
+                _rest_ya = getattr(market_state, "last_rest_ask_cents", None)
+                _rest_max_age = float(
+                    os.environ.get("MERID_TRAP_GUARD_REST_MAX_AGE_S", "15.0")
+                )
+                if (
+                    _rest_age_s <= _rest_max_age
+                    and _rest_yb is not None
+                    and _rest_ya is not None
+                ):
+                    _tg_yb = float(_rest_yb)
+                    _tg_ya = float(_rest_ya)
+                    _tg_nb = 100.0 - _tg_ya
+                    _tg_na = 100.0 - _tg_yb
+            except Exception:
+                pass
             _etg_rec.record_sample(
                 _wq_hist,
                 _wq_hist_key,
                 time.time(),
-                float(yes_bid),
-                float(yes_ask),
-                float(no_bid),
-                float(no_ask),
+                float(_tg_yb),
+                float(_tg_ya),
+                float(_tg_nb),
+                float(_tg_na),
                 (
                     float(decision.p_yes_calibrated)
                     if getattr(decision, "p_yes_calibrated", None) is not None
