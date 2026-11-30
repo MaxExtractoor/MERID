@@ -250,8 +250,24 @@ def challenge_min_recent_n() -> int:
     return _env_int("MERID_EVIDENCE_CHALLENGE_MIN_RECENT_N", 3)
 
 
-def soft_penalty_extra_c() -> float:
-    """Extra model-edge margin (cents) for SOFT_PENALTY admission."""
+def soft_penalty_extra_c(side: Optional[str] = None) -> float:
+    """Extra model-edge margin (cents) for SOFT_PENALTY admission.
+
+    2026-11-30: per-side override ``MERID_EVIDENCE_SOFT_PENALTY_C_{YES,NO}``.
+    The insufficient-evidence cohort is strongly asymmetric — over the
+    2026-11-29/30 window, econ-PASS candidates blocked here settled
+    NO-side +10.28c/ct (n=56) vs YES-side -10.43c/ct (n=46).  The NO bound
+    can be relaxed independently (bounded escape-lane probes still apply);
+    YES keeps the shared floor.  Unset side falls back to the shared env.
+    """
+    _sl = str(side or "").strip().lower()
+    if _sl in ("yes", "no"):
+        _v = os.environ.get(f"MERID_EVIDENCE_SOFT_PENALTY_C_{_sl.upper()}")
+        if _v is not None:
+            try:
+                return float(_v)
+            except (TypeError, ValueError):
+                pass
     return _env_float("MERID_EVIDENCE_SOFT_PENALTY_C", 4.0)
 
 
@@ -1691,7 +1707,7 @@ def evaluate(
             )
         if not _pf:
             soft_req = (
-                margin_frac * 100.0 + uplift + soft_penalty_extra_c()
+                margin_frac * 100.0 + uplift + soft_penalty_extra_c(side_l)
             )
             soft_ok = (
                 net_edge_cents is not None

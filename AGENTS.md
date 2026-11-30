@@ -3353,3 +3353,31 @@ independent audits measured +EV — were dying at stacked gates.
   rejects — near-miss telemetry for the armed lane.
 - Evidence cells re-forming post-epoch; `calibration_evidence_*` /
   `SOFT_PENALTY` rates over next hours.
+
+## 2026-11-30 (pm) evidence soft-penalty per-side override — NO-side insufficient-evidence leak
+
+**Counterfactual that motivated it:** joined econ-PASS candidates blocked
+at `SOFT_PENALTY_INSUFFICIENT`/`CHALLENGE_INSUFFICIENT` to settlements
+(Nov-29/30 window, deduped n=102): **NO-side +10.28c/ct (n=56, +575c)
+vs YES-side -10.43c/ct (n=46, -480c)** — the same down-drift asymmetry
+as the counter-regime veto.  Sparse-cell evidence could not confirm the
+NO cohort, so the elevated soft-penalty reserve (margin+uplift+2c ~4.5c)
+rejected candidates whose model edge was +0.2..+4c — forfeiting a
+measured +EV cohort.  YES-side blocks are correct (measured -EV) and
+stay at the shared floor.
+
+**Change:** `soft_penalty_extra_c(side)` in `evidence_policy.py` now
+reads `MERID_EVIDENCE_SOFT_PENALTY_C_{YES,NO}` per-side overrides
+(falling back to shared `MERID_EVIDENCE_SOFT_PENALTY_C=2.0`).  `.env`
+sets `MERID_EVIDENCE_SOFT_PENALTY_C_NO=-2.5` → NO soft_req ~0c →
+positive-edge NO candidates route through the bounded escape lane
+(post-only, `ESCAPE_DAILY_MAX=480`, microstructure vetoes) instead of
+`INSUFFICIENT`.  Binds next restart.  **Rollback:** delete the _NO line.
+
+**End-to-end audit status (post-00:59Z restart):** upstream healthy
+(preflight pass, LIVE_ENTRIES_ENABLED, WS_FRESH_VERIFIED quotes ~458ms,
+heartbeats clean); midstream was the blocker — 7k rejects, 0 order
+attempts, median net_edge -1.9c in a dead session; counter-regime
+`no_rally` rejects confirmed gone, pf band confirmed evaluating at
+90-96c, `risk_reserve_cents=0.82` (LCB fix live).  Downstream never
+reached — not a router issue.
