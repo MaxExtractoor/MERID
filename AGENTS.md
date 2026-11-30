@@ -3519,3 +3519,30 @@ entry-12c get arbiter-gated salvage chases instead of instant
 terminalize.  Watch `[HARD-LOCK-CHASE]`/`[HARD-LOCK-CHASE-HOLD]` lines
 and `lock_limit_cents` in guard records (should be ~threshold-3, not
 threshold, for edge claims).
+
+## 2026-11-30 (late) pinned_fav taker-posture contract repair + EV floor
+
+Post-restart audit found the pf lane 100% dead: `MERID_PINNED_FAV_MAKER_MODE=0`
+makes the decision layer emit taker/IOC intents (price_basis=ask), but
+`resolve_bounded_lane_execution_policy` stamped an **unconditional maker
+contract** on `pinned_fav` — every candidate self-rejected
+`PRE_WIRE_POST_ONLY_UNAVAILABLE` pre-wire (`submission_attempted=false`),
+never reaching the router's `_pf_taker_enforce` path.
+
+**Fix:** `order_router.py` — the pf maker contract now applies only when
+`post_only=True`; taker-posture pf intents fall through to the generic taker
+contract (same as other bounded lanes). The 2026-10-29 protection is
+preserved: maker-posture pf intents still carry the immutable maker contract
+and cannot downgrade to taker below the band floor. Verified:
+`r('pinned_fav', False)` → taker/0-reprice; `r('pinned_fav', True)` →
+maker/1-reprice.
+
+**EV floor:** `MERID_PINNED_FAV_MIN_EV_CENTS` -3.0 → **+0.5** (matches
+`MERID_PF_TAKER_MIN_EDGE_CENTS`). In taker mode a negative-EV entry pays
+ask+fee for a below-fair contract — a certain-ish loss with no resting-bid
+optionality, unlike the bounded maker probe it replaced. Candidates below
++0.5c net EV are now blocked at admission (no order emitted) rather than
+rejected post-route. This is the honest filter: pf taker fires only when
+the model sees the ask genuinely underpriced.
+
+**Restart required** — running server has the old contract + floor.

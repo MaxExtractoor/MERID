@@ -3599,15 +3599,21 @@ def resolve_bounded_lane_execution_policy(
         "pinned_fav",
     ):
         return None
-    # 2026-10-29: pinned_fav is an immutable maker lane — the contract is
-    # unconditional, not posture-mirroring.  The lane's audited edge is the
-    # resting bid inside MAKER_LO..MAKER_HI; letting a crossed post-only
-    # downgrade to taker buys the falling ask below the band floor (live
-    # 2026-10-29: ETH-YES post-only@92 -> IOC sweep filled 91.5/91.6c under
-    # the 92c MAKER_LO floor, settled NO, -552c).  A non-post-only
-    # pinned_fav intent therefore still carries the maker contract and
-    # fails closed at the PRE_WIRE_POST_ONLY_UNAVAILABLE gate.
-    if decision_lane == "pinned_fav":
+    # 2026-10-29: pinned_fav maker-posture intents carry an immutable maker
+    # contract — the lane's audited edge is the resting bid inside
+    # MAKER_LO..MAKER_HI; letting a crossed post-only downgrade to taker
+    # buys the falling ask below the band floor (live 2026-10-29: ETH-YES
+    # post-only@92 -> IOC sweep filled 91.5/91.6c under the 92c MAKER_LO
+    # floor, settled NO, -552c).
+    # 2026-11-30: the contract must mirror the emitted posture.  Under
+    # MERID_PINNED_FAV_MAKER_MODE=0 the decision layer emits taker/IOC pf
+    # intents (price_basis=ask, band-checked on the ask side) — the
+    # unconditional maker contract self-rejected every one pre-wire
+    # (PRE_WIRE_POST_ONLY_UNAVAILABLE, submission_attempted=false), so the
+    # lane produced zero orders.  Taker-posture pf intents now fall through
+    # to the generic taker contract below; maker-posture pf intents keep
+    # the immutable maker contract above.
+    if decision_lane == "pinned_fav" and post_only:
         # max_order_lifetime_s feeds the fill-quality tracker's record TTL
         # (+30s) — pinned_fav bids may legitimately rest through the maker
         # TTE window, so keep coverage across the plausible rest horizon.
