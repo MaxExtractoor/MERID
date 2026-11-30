@@ -3546,3 +3546,29 @@ rejected post-route. This is the honest filter: pf taker fires only when
 the model sees the ask genuinely underpriced.
 
 **Restart required** — running server has the old contract + floor.
+
+## 2026-11-30 (late) terminal-phase crossed-book quarantine suppression
+
+Post-restart log audit found decided 15m markets flooding `crossed_book`
+invariant violations (500+/ticker) -> 300s quarantines -> thousands of
+ERROR lines as the tail collapses to sub-cent/locked inversions
+(`bid=1.9c ask=1.4c` displays as `bid=1c ask=1c` under `%d`).  These markets
+expire seconds later — the quarantine is pure waste and the ERROR spam
+drowns real signals.
+
+**Fix (`market_state.py` `_sync_book_fields`):** the book is still marked
+`executable=False`/`SUSPECT`/`INVERTED`/`RESYNC_REQUIRED` for ANY strict
+cross (never trade a crossed book).  Only the quarantine escalation +
+ERROR log is gated on cross magnitude:
+- `MERID_CROSSED_BOOK_QUARANTINE_MIN_CROSS_CENTS` (default 1.0): crosses
+  below this are "micro-crosses" — WARNING (rate-limited 1/30s/ticker via
+  `_last_crossed_micro_log_ts`), no invariant violation counted.
+- Inside `MERID_CROSSED_BOOK_TERMINAL_TTE_S` (default 120s to close) the
+  tolerance widens to `MERID_CROSSED_BOOK_TERMINAL_MIN_CROSS_CENTS`
+  (default 3.0) since terminal books are noisier.
+- A meaningful multi-cent cross still quarantines exactly as before.
+
+Safety preserved: micro-cross books remain non-executable; only the
+circuit-breaker counter + ERROR severity are suppressed.  Rollback: set
+`MERID_CROSSED_BOOK_QUARANTINE_MIN_CROSS_CENTS=0` to restore quarantine on
+every strict cross.

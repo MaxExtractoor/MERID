@@ -280,6 +280,25 @@ _MAX_WS_AGE_SECONDS = float(os.getenv("KALSHI_MAX_WS_AGE_SECONDS", "30.0"))  # 3
 # P0-2 UPSTREAM: Duality violation threshold (YES + NO should be ~100c)
 _DUALITY_EPSILON_CENTS = float(os.getenv("KALSHI_DUALITY_EPSILON_CENTS", "1.0"))  # 1c tolerance
 
+# 2026-11-30: terminal-phase crossed-book quarantine suppression.
+# Near expiry a decided market's book legitimately prints sub-cent/locked
+# inversions (bid 1.9c vs ask 1.4c) as the tail collapses — thousands of
+# crossed_book invariant violations -> 300s quarantines -> log flood on
+# markets that are about to expire anyway.  Still mark the book
+# non-executable (never trade a crossed book); only the quarantine
+# escalation + ERROR spam is suppressed for micro-crosses, with a wider
+# tolerance inside the final TTE window.  A meaningful multi-cent cross
+# still quarantines exactly as before.
+_CROSSED_BOOK_QUARANTINE_MIN_CROSS_CENTS = float(
+    os.getenv("MERID_CROSSED_BOOK_QUARANTINE_MIN_CROSS_CENTS", "1.0")
+)
+_CROSSED_BOOK_TERMINAL_TTE_S = float(
+    os.getenv("MERID_CROSSED_BOOK_TERMINAL_TTE_S", "120.0")
+)
+_CROSSED_BOOK_TERMINAL_MIN_CROSS_CENTS = float(
+    os.getenv("MERID_CROSSED_BOOK_TERMINAL_MIN_CROSS_CENTS", "3.0")
+)
+
 # ── State recovery attestation constants (2026-08-22) ──────────────────────
 # Only these sources are allowed to lift an INVALID or CIRCUIT_BREAKER state
 # and mark a market executable again.  Catalog metadata / REST market feeds,
@@ -821,6 +840,11 @@ class KalshiMarketStateStore:
         self._last_seq_gap_log_ts: Dict[str, float] = {}
         self._last_untrusted_log_ts: Dict[str, float] = {}
         self._untrusted_log_suppressed: Dict[str, int] = {}
+        # 2026-11-30: per-ticker throttle for the terminal-phase
+        # crossed-book micro-cross WARNING (quarantine is suppressed for
+        # these, but the log line itself is still rate-limited).
+        self._last_crossed_micro_log_ts: Dict[str, float] = {}
+        self._crossed_micro_log_suppressed: Dict[str, int] = {}
         # 2026-10-30: session-wide degradation ladder.  monotonic timestamp of
         # each ticker's first (continuous) untrusted mark; cleared when the
         # book re-attests a live WS sequence.  Feeds
@@ -8250,35 +8274,89 @@ class KalshiMarketStateStore:
         ):
             book_inverted = True
             cross_cents = state.best_bid_cents - state.best_ask_cents
-            logger.error(
-                "[MARKET-STATE-QUOTE-INVALID] ticker=%s bid=%dc ask=%dc cross=%dc - "
-                "crossed book. Marking non-executable, data_quality=SUSPECT, "
-                "transition=RESYNC_REQUIRED and scheduling REST/WS resync.",
-                ticker,
-                state.best_bid_cents,
-                state.best_ask_cents,
-                cross_cents,
-            )
-            state.executable = False
-            state.data_quality = "SUSPECT"
-            state.book_consistency = "INVERTED"
-            state.transition = "RESYNC_REQUIRED"
 
-            quarantined = self._record_invariant_violation(ticker, "crossed_book")
-            if quarantined:
-                state.book_initialized = False
-                state.data_quality = "INVALID"
-                state.transition = "CIRCUIT_BREAKER"
-                state.invalidation_cause = "CIRCUIT_BREAKER"
-                state.recovery_required_source = "FULL_SNAPSHOT"
+            # 2026-11-30: terminal-phase micro-cross suppression.  A decided
+            # market's tail legitimately prints sub-cent/locked inversions as
+            # it collapses; counting each as a book-integrity violation floods
+            # the log and quarantines tickers that expire seconds later.  The
+            # book is still marked non-executable below (never trade a crossed
+            # book) — only the quarantine escalation + ERROR spam is gated on
+            # a meaningful cross, wider inside the final TTE window.
+            _tte = getattr(state, "seconds_to_expiry", None)
+            try:
+                _tte_f = float(_tte) if _tte is not None else None
+            except (TypeError, ValueError):
+                _tte_f = None
+            _near_terminal = (
+                _tte_f is not None
+                and 0.0 <= _tte_f <= _CROSSED_BOOK_TERMINAL_TTE_S
+            )
+            _quarantine_cross = (
+                _CROSSED_BOOK_TERMINAL_MIN_CROSS_CENTS
+                if _near_terminal
+                else _CROSSED_BOOK_QUARANTINE_MIN_CROSS_CENTS
+            )
+            _micro_cross = cross_cents < _quarantine_cross
+
+            if _micro_cross:
                 state.executable = False
-                self._set_snapshot_complete(ticker, False, "crossed_book_quarantine")
-                logger.critical(
-                    "[MARKET-STATE-QUOTE-SUSPEND] ticker=%s quarantined - "
-                    "circuit-breaker. A clean snapshot or contiguous clean delta "
-                    "sequence is required before resuming.",
+                state.data_quality = "SUSPECT"
+                state.book_consistency = "INVERTED"
+                state.transition = "RESYNC_REQUIRED"
+                # Rate-limit the WARNING: terminal books can print a micro-cross
+                # on every delta, so emit at most once per 30s per ticker and
+                # carry the suppressed count on the next emitted line.
+                _now_mono = time.monotonic()
+                _last_micro = self._last_crossed_micro_log_ts.get(ticker, 0.0)
+                if _now_mono - _last_micro >= 30.0:
+                    _supp = self._crossed_micro_log_suppressed.pop(ticker, 0)
+                    self._last_crossed_micro_log_ts[ticker] = _now_mono
+                    logger.warning(
+                        "[MARKET-STATE-QUOTE-CROSSED-MICRO] ticker=%s bid=%.2fc "
+                        "ask=%.2fc cross=%.2fc tte=%s suppressed=%d - "
+                        "degenerate-book micro-cross; non-executable, "
+                        "quarantine suppressed.",
+                        ticker,
+                        state.best_bid_cents,
+                        state.best_ask_cents,
+                        cross_cents,
+                        f"{_tte_f:.0f}s" if _tte_f is not None else "unknown",
+                        _supp,
+                    )
+                else:
+                    self._crossed_micro_log_suppressed[ticker] = (
+                        self._crossed_micro_log_suppressed.get(ticker, 0) + 1
+                    )
+            else:
+                logger.error(
+                    "[MARKET-STATE-QUOTE-INVALID] ticker=%s bid=%dc ask=%dc cross=%dc - "
+                    "crossed book. Marking non-executable, data_quality=SUSPECT, "
+                    "transition=RESYNC_REQUIRED and scheduling REST/WS resync.",
                     ticker,
+                    state.best_bid_cents,
+                    state.best_ask_cents,
+                    cross_cents,
                 )
+                state.executable = False
+                state.data_quality = "SUSPECT"
+                state.book_consistency = "INVERTED"
+                state.transition = "RESYNC_REQUIRED"
+
+                quarantined = self._record_invariant_violation(ticker, "crossed_book")
+                if quarantined:
+                    state.book_initialized = False
+                    state.data_quality = "INVALID"
+                    state.transition = "CIRCUIT_BREAKER"
+                    state.invalidation_cause = "CIRCUIT_BREAKER"
+                    state.recovery_required_source = "FULL_SNAPSHOT"
+                    state.executable = False
+                    self._set_snapshot_complete(ticker, False, "crossed_book_quarantine")
+                    logger.critical(
+                        "[MARKET-STATE-QUOTE-SUSPEND] ticker=%s quarantined - "
+                        "circuit-breaker. A clean snapshot or contiguous clean delta "
+                        "sequence is required before resuming.",
+                        ticker,
+                    )
 
             self._schedule_duality_resync(ticker)
 
