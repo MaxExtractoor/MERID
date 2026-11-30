@@ -64,6 +64,8 @@ PRE_SETTLEMENT_ENTRY_BUFFER_SECONDS = 30
 
 
 def pre_settlement_closeout_due(seconds_to_expiry: Any) -> bool:
+    if os.environ.get("MERID_DISABLE_PRE_SETTLEMENT_CLOSEOUT", "0").strip().lower() in ("1", "true", "yes", "on"):
+        return False
     try:
         remaining = Decimal(str(seconds_to_expiry))
         return remaining.is_finite() and 0 < remaining <= PRE_SETTLEMENT_CLOSEOUT_SECONDS

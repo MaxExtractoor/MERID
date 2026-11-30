@@ -351,8 +351,10 @@ class ExecutionRiskFirewall:
             # enforced independently of the limit, so this cannot widen the
             # loss budget — it only stops a *rejection* from bleeding the
             # position further while the book falls.
+            _loss_stops_disabled = os.environ.get("MERID_DISABLE_LOSS_STOPS", "0").strip().lower() in ("1", "true", "yes", "on")
             if (
                 _env_bool("MERID_FIREWALL_FORCED_EXIT_REPRICE", True)
+                and not _loss_stops_disabled
                 and self._is_forced_exit(original_intent, canonical, pos)
                 and book.marginal_price_cents is not None
             ):

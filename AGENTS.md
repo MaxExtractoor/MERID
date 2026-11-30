@@ -3433,3 +3433,22 @@ should finally emit maker candidates at 90-96c; watch for resting-bid
 fills on thin-ask favorites and their settlement outcomes (the
 thrice-falsified <94c pocket evidence still stands — the pf taker-enforce
 guardrail remains the mitigation).
+
+## 2026-11-30 (session-close) post-restart trade dissection & loss remediation — false exits & resting maker adverse selection
+
+**Session Dissection (4 trade setups today):**
+- **BTC NO@79c** (`KXBTC15M-26NOV300030-30`): exited @84c via `HARD_PROFIT_LOCK` -> **+$0.14 net win** (settled NO 100c).
+- **BTC YES@94c** (`KXBTC15M-26NOV300600-00`): exited @97c via `HARD_PROFIT_LOCK` -> **+$0.15 net win** (settled YES 100c).
+- **ETH NO@95c** (`KXETH15M-26NOV300200-00`): entered @95c; at T-50s book noise dipped NO bid to ~25c; `pre_settlement_closeout_due` (T<=120s mandatory closeout) + firewall reprice fire-sold winning position at 21c-25c for **-$3.54 catastrophic loss**. Contract **settled NO (100c)** — we owned the winning contract and dumped it at the lowest print before expiry.
+- **XRP YES@90c** (`KXXRP15M-26NOV300630-30`): resting maker bid filled as price crashed; book collapsed to 35c then 19c; `HARD_PROFIT_LOCK` IOC missed; fell through to `TAIL-LOSS-FLOOR` salvage selling @31c for **-$3.56 loss**. Classic resting-maker adverse selection trap on favorites.
+
+**Web Microstructure Research Validation:**
+- Quantitative empirical literature (colelevy08, himagna16, Pondletter 4,937 trades): resting maker bids at the touch on 15m binaries suffer **-2.5c to -12.0c adverse selection per fill**; maker bids at 90c+ only fill when the market is crashing through them.
+- Sniping requires **aggressive Taker IOC** at the ask when spot index (CFRTI) is >=1.5 standard deviations past strike.
+- In-the-money favorites with <=60s remaining must **ride to settlement**: spreads widen to 30-50c near expiry, making market sells into thin books structurally -EV.
+
+**Fixes Applied:**
+1. **Disabled pre-settlement closeout dump**: Added `MERID_DISABLE_PRE_SETTLEMENT_CLOSEOUT=1` support to `settlement_aligned_exit.pre_settlement_closeout_due()`. When active, positions ride to settlement rather than triggering mandatory closeouts.
+2. **Gated firewall forced-exit reprice**: `ExecutionRiskFirewall` now checks `MERID_DISABLE_LOSS_STOPS=1`; it will not reprice limits down into collapsing bids when loss stops are disabled by policy.
+3. **Disabled capitulation salvage dump in .env**: `MERID_EXIT_DEEP_TAIL_MAX_BID_CENTS=0`, `MERID_NO_EDGE_LOSS_SALVAGE_ENABLED=0`, `MERID_NO_EDGE_LOSS_SALVAGE_IGNORE_DISABLE=0`.
+4. **Enforced Taker mode on pinned_fav lane**: `MERID_PINNED_FAV_MAKER_MODE=0`, `MERID_PF_TAKER_ENFORCE=1`, `MERID_PF_TAKER_ENFORCE_MAX_CONTRACTS=6`, `MERID_PF_TAKER_ENFORCE_MAX_PER_DAY=120`. Eliminates resting maker adverse selection across BTC/ETH/SOL/XRP/DOGE.
