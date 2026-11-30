@@ -3272,3 +3272,84 @@ currently `current_build_provisional` + `pinned_fav` only.  Evidence
 cells rebuild on the next successful refresh post-backfill — watch
 `calibration_evidence_*`/`SOFT_PENALTY` reject rates over the next few
 hours as fresh cells accumulate.
+
+## 2026-11-30 flow-restoration pass (operator-directed; counterfactual + literature-backed)
+
+**Trigger:** ~28h with a single tick pf band (93c-only) produced zero
+pf fills; countertrend-NO-into-rally candidates — the cohort two
+independent audits measured +EV — were dying at stacked gates.
+
+### Changes (.env only; binds next restart)
+
+- **pinned_fav re-widened 93c-only -> 90-96c** (`PRICE_LO/HI`,
+  `MAKER_LO/HI`, `PF_TAKER_MAX_ASK` 93->96).  Re-opens the 11-28 audit's
+  measured-losing 94-96c pocket UNDER NEW GUARDRAILS that did not exist
+  then: `PF_TAKER_ENFORCE=1` routes qualifying pf entries to taker IOC
+  at the ask (ask<=96, taker EV>=0.5c/ct, <=20/day, <=3ct, DOGE excluded)
+  instead of resting maker bids that fill ~99% of losers (Mettu 2026
+  adverse-selection asymmetry).  Restored documented floors that had
+  drifted permissive: `MAKER_MIN_P` 0.85->0.90, `MAKER_MIN_EV_CENTS`
+  -8.0->-3.0, `MID_MIN_EV_CENTS` -8.0->0.0 (mid-window favorites must
+  show non-negative model EV; the -8 floor was admitting parity-priced
+  losers).  **Measurement plan:** settled-fill + counterfactual audit of
+  the 90-93.99 cohort vs falsification baselines (-705c/37mkts @92-93,
+  -1405c/82ct <=91 realized maker).  **Rollback:** LO=HI=93.
+- **`MERID_COUNTER_REGIME_MIN_EDGE_NO_CENTS` 2.0 -> 0.0.**  Decisive
+  counterfactual: joined recent `countertrend_no_rally_regime` rejects
+  to settlements — 24 deduped markets @50-69c ran **62.5%W / +12.79c/ct
+  (+307c)**, every one blocked SOLELY by this gate with eff_edge
+  +0.3..+1.1c while economics threshold was already 0.0/PASS.  Replicates
+  the Oct-14 n=2775 +5.48c/tr forfeited measurement.  Floor 0.0 defers
+  to the ordinary economics bound; all other gates unchanged.  YES side
+  stays `MODE_YES=veto` (-3.32c/tr evidence stands).  **Rollback:** 2.0.
+- **`MERID_ASR_COUNTERTREND_MIN_MARKOUTS` 3 -> 0.**  Cold-start
+  deadlock: `regime_markout_sample_count` only accrues from orders the
+  lane admits, and upstream vetoes kept n=0 forever — a self-fulfilling
+  veto (the code comment flags the same for deep-ITM).  0 disables the
+  precondition; only NO-side is affected (YES countertrend is veto-mode).
+  **Rollback:** 3.
+- **`MERID_REVERSAL_SCALP_ENABLED` 0 -> 1** + `PRICE_HI_CENTS` 60->70 +
+  `MIN_EV_CENTS` 1.0->0.0.  Arms the designed countertrend monetization
+  lane: confirmed regime + countertrend side + fast RTI leg (10s/30s)
+  reversed >=15bp — the whipsaw confirmed in progress, not hoped for.
+  Bypasses only regime-penalty + cold-start gates; depth/evidence/
+  throttle/bookflow/coinflip/trendside still apply.  Bounds widened to
+  cover the measured 50-69c cohort.  **Watch:** YES-side flips (bounce
+  into selloff) also qualify — symmetric mean-reversion, unmeasured
+  cohort; rollback = ENABLED=0.
+- **`MERID_EVIDENCE_EPOCH_TS` -> 1795982240 (~2026-11-29T19:53Z).**
+  Bumped to the post-fix live window: pre-epoch outcomes can no longer
+  sustain toxic-cell hard blocks — cells re-prove on current-code
+  counterfactuals (LCB falsy-zero fix, CFRTI lock, route sniping,
+  momentum lane).  Cell audit: all toxic posteriors are sub-50c buckets
+  already banned by `MIN_HELD_PRICE=50`; 50+cent cells are clean.
+  `HARD_BLOCK_MODE=challenge` + `REHAB_PROBE` continue to let strong
+  model edge out-edge any re-forming block.
+
+### Web research validation (15m crypto binaries)
+
+- PM Academy (Limitless) Module 22: "in a 15-minute window there isn't
+  enough time for new information to arrive... **mean reversion is the
+  dominant regime**; momentum is the rare exception" — supports
+  countertrend fades as the base-rate trade.
+- PredictEngine momentum-fade backtest: fade >15pp moves = 61.2%W,
+  +8.4%/trade, Sharpe 1.87.
+- botforkalshi 6,298-window KXBTC15M study + crypto-contract-backtesting-
+  system (38 hypotheses): taker entries net-negative after ~2.5c round
+  cost at every horizon; market-implied is best-calibrated — confirms
+  keeping economics gates strict while opening the regime lane.
+- Mettu 2026 maker adverse-selection asymmetry underpins the pf
+  taker-enforce guardrail on the widened band.
+
+### Watch items post-restart
+
+- `decision_lane`/`admission_owner` = `pinned_fav` at 90-96c prices;
+  `[PF-TAKER-ENFORCE]` log lines (expect taker IOCs, not resting bids);
+  pf daily enforce count <=20.
+- `countertrend_no_rally_regime` rejects should drop to ~0 for
+  eff_edge>=0 candidates; watch for actual countertrend NO fills and
+  their settlement outcomes vs the +12.79c/ct counterfactual.
+- `reversal_scalp_*` indicators (`yes/no_reversal_scalp_match`) on
+  rejects — near-miss telemetry for the armed lane.
+- Evidence cells re-forming post-epoch; `calibration_evidence_*` /
+  `SOFT_PENALTY` rates over next hours.
