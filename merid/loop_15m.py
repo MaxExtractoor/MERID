@@ -12935,14 +12935,25 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
                     _resolved_max_rest_s = None
             if _resolved_max_rest_s is None:
                 _resolved_max_rest_s = _entry_max_rest_seconds()
-                # 2026-10-27: chase-capable entries rest long enough for the
-                # monitor's bounded amend to keep the quote live through the
-                # fill-or-miss horizon instead of expiring into a ~3min
-                # re-quote gap.  Unpriceable intents keep the audited TTL.
-                if _entry_requote_rest_eligible(candidate):
-                    _resolved_max_rest_s = max(
-                        _resolved_max_rest_s, _entry_requote_rest_seconds()
-                    )
+            # 2026-10-27: chase-capable entries rest long enough for the
+            # monitor's bounded amend to keep the quote live through the
+            # fill-or-miss horizon instead of expiring into a ~3min
+            # re-quote gap.  Unpriceable intents keep the audited TTL.
+            # 2026-12-01: applies to cbp too — its orders carry
+            # selected_outcome_price + ev_net_cents, so the admission
+            # economic_cap bounds every chase tick.  The lane branch above
+            # previously short-circuited this extension, leaving cbp on the
+            # flat 15s provisional TTL: with ~7s eval->submit latency the
+            # order had ~8s of book time and expired before the monitor's
+            # chase could engage (observed: KXBTC15M-26NOV301930-30 NO@81
+            # rested 15s, market ran to 88, zero fills).
+            if _entry_requote_rest_eligible(candidate):
+                _resolved_max_rest_s = max(
+                    _resolved_max_rest_s
+                    if _resolved_max_rest_s is not None
+                    else _entry_max_rest_seconds(),
+                    _entry_requote_rest_seconds(),
+                )
 
         intent = OrderIntent(
             ticker=ticker,
