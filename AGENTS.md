@@ -3761,8 +3761,12 @@ OVERRIDES the prior falsification disables on a fill-count rationale.
   (was -$9.08 + -$5.75/~23 fills; model overstates longshot p).
 - `MERID_TREND_YES_HI_ENABLED=1` — 91-94c YES deep-ITM (was -$5.20/14 fills
   at 43% WR; needs >93% WR at 92c).
-- `MERID_CHEAP_TAIL_CANARY_ENABLED=1`, `MERID_CANARY_4C_LCB=1` — exploration
-  canaries (non-core overlays, not loss-falsified).
+- `MERID_CHEAP_TAIL_CANARY_ENABLED=1` — cheap-tail canary lane (20-34c).
+  `MERID_CANARY_4C_LCB` stays **0**: it is NOT a lane but a restrictive
+  no-trade overlay, and `live_config.py` hard-blocks it in production
+  ("core Bachelier/TWAP path is the only authorized lane") — enabling it
+  crashed startup.  Re-enabling it would need an invariant change, which is
+  a policy decision, not a lane toggle.
 - `MERID_MINORITY_HOLD_LANES` now also lists `cheap_tail_canary` (it is a
   BOUNDED_POST_ONLY minority-hold lane; absent from code default but required
   for the re-enabled canary to hold cheap tails).
@@ -3774,3 +3778,37 @@ Expected outcome is MORE fills AND MORE losses, not free edge.  Loss stops and
 loss brakes remain OFF (separate operator policy, unchanged).  Each lane keeps
 its own price/TTE/EV/daily/per-ticker caps.  Re-audit on settled fills; roll
 back any lane that re-falsifies.
+
+## 2026-12-01 (pm) — tail-calibration selection-bias audit -> evidence refit deployed
+
+Deep audit of the drought's "calibration crush" (model p cut up to ~29pts,
+e.g. p_yes 0.765 -> p_yes_for_yes 0.518) traced it to a STALE THIN artifact,
+not the dedup logic originally suspected.
+
+**Root cause.**  The live `data/probability_tail_calibration.json` had been
+fit by `scripts/refit_tail_calibration.py` (thin path) on rotated
+`logs/rejected_candidates.jsonl` + `data/kalshi_fills.db` -> only n_yes=3636,
+n_no=3797, 210 markets.  That small recent-window sample learned "favorites
+lose" (YES@0.76 -> 0.65 WR) and capped model p far below the unbiased
+population.  `scripts/refit_tail_calibration_evidence.py` (dense
+`evidence_outcome_rows`, ~158k deduped obs / 3143 markets) existed precisely
+to fix this but had never been deployed to the live path.
+
+**Dedup hypothesis FALSIFIED.**  `_SRC_RANK fill>veto>ebias` in the evidence
+script looked like it preferred adversely-selected fills, but it cannot bias
+the isotonic fit: the win label is identical for every row sharing
+(ticker, side) because `settled_yes` is a market property, and the chosen
+price differs by <2c inside the dedup bucket.  Verified: evidence-refit curve
+matches the raw veto-only cohort almost exactly (YES 0.74->0.72 vs veto
+0.75->0.73).  `src=ebias` rows carry `settled_yes IS NULL` and never enter
+the fit; fills are <7% of deduped obs.
+
+**Deployed artifact** (`e55996cf`): evidence refit, market-calibrated
+(price ~= win rate, mild FLB only in tails: YES 0.90->0.887, 0.93->0.935;
+NO symmetric).  Per-asset curves ~32k obs each (was ~1.5k).  Removes the
+pessimistic tail distortion while leaving the real edge gates (reserves,
+bounds, lane floors) untouched — those still guard adverse selection.
+
+**Canonical refit going forward:** `refit_tail_calibration_evidence.py`
+(deprecated thin path noted in its docstring).  Re-fit on a cadence inside
+the evidence store's ~5d retention; the thin script is diagnostics-only.
