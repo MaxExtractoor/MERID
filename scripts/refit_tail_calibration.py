@@ -3,6 +3,18 @@
 (ticker, side, held_price) -> settlement pairs, deduplicated to market
 granularity.
 
+.. warning::
+    CANONICAL LIVE REFIT: ``scripts/refit_tail_calibration_evidence.py``.
+    This script sources ``logs/rejected_candidates.jsonl`` (rotated, thin,
+    regime-windowed) unioned with entry fills — it produced the biased
+    2026-12-01 artifact (n_yes=3636) that learned "favorites lose" and
+    crushed model probabilities by up to ~29pts, suppressing settlement /
+    pinned-fav edge.  The evidence script sources the dense
+    ``evidence_outcome_rows`` store (~158k deduped obs, veto-dominated
+    counterfactuals) and yields a market-calibrated curve (price ~= win
+    rate).  Prefer the evidence script for the live artifact; this script
+    is retained for quick thin-window diagnostics only.
+
 Data sources (union):
   * logs/rejected_candidates.jsonl — gate-rejected candidates carry
     (ticker, side, held_price_cents); deduped to (ticker, side, 2c bucket).
