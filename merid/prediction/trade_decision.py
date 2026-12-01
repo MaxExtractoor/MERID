@@ -4558,6 +4558,7 @@ def _compute_trade_decision_impl(
             "settlement_phase": settlement_distribution.phase,
             "settlement_forecast_method": settlement_distribution.forecast_method,
             "settlement_model_version": settlement_distribution.model_version,
+            "settlement_used_fast_spot": bool(getattr(settlement_distribution, "used_fast_spot", False)),
             # sigma rel->abs conversion provenance (reporting-only):
             # sigma_abs = sigma_rel * latest_rti, reference = decision-time spot.
             "sigma_conversion_expression": "sigma_abs=sigma_rel*latest_rti",

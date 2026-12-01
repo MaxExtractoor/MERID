@@ -67,6 +67,17 @@ class SettlementState:
     # When populated and window-aligned they supersede the reconstructed
     # ``observed_samples`` inside ``compute_settlement_distribution``.
     authoritative_window: Optional[AuthoritativeSettlementWindow] = None
+    # Optional fast-spot-adjusted forecast level for the *un-banked* settlement
+    # samples (``merid.data.binance_spot_ws.settlement_forecast_level``).
+    # BRTI prints ~1/second and lags spot; when a fresher public spot feed is
+    # available this carries ``latest_rti + (spot_now - spot_at_rti_time)`` so
+    # the remaining-sample forecast anticipates the next index prints instead
+    # of repeating the last (up-to-~1s stale) BRTI value.  ``None`` (the
+    # default, and the result whenever the fast feed is disabled/stale) leaves
+    # behaviour identical to before.  It affects ONLY the forecast mean of
+    # future samples — never the banked observed average, the vol reference,
+    # or the settlement oracle itself.
+    fast_spot_forecast_level: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -87,6 +98,9 @@ class SettlementDistribution:
     # True when Kalshi's own last_60s_windowed_average_15min accumulator
     # supplied the banked observed average+count (vs rti_history slots).
     used_authoritative_window: bool = False
+    # True when the un-banked-sample forecast level came from the fast public
+    # spot feed (Binance) rather than the last BRTI print.  Reporting-only.
+    used_fast_spot: bool = False
 
 
 @dataclass(frozen=True)
@@ -246,6 +260,7 @@ def build_settlement_state(
     source: str = "cf_rti",
     settlement_reference: str = "cfb_rti_live",
     authoritative_window: Optional[AuthoritativeSettlementWindow] = None,
+    fast_spot_forecast_level: Optional[float] = None,
 ) -> SettlementState:
     """Build a SettlementState from the current CF RTI state and history.
 
@@ -253,6 +268,9 @@ def build_settlement_state(
     accumulator when the feed provides it (final minute only); it is retained
     on the state for ``compute_settlement_distribution`` to prefer over the
     reconstructed per-second slots.
+
+    ``fast_spot_forecast_level`` is an optional fast-spot-adjusted level for
+    forecasting the un-banked samples; see ``SettlementState`` field docs.
     """
 
     expiry_dt = _to_utc_datetime(expiry_ts)
@@ -280,6 +298,7 @@ def build_settlement_state(
             source=source,
             settlement_reference=settlement_reference,
             authoritative_window=authoritative_window,
+            fast_spot_forecast_level=fast_spot_forecast_level,
         )
 
     window_start_dt = expiry_dt - timedelta(seconds=int(_SETTLEMENT_WINDOW_SECONDS))
@@ -333,6 +352,7 @@ def build_settlement_state(
         source=source,
         settlement_reference=settlement_reference,
         authoritative_window=authoritative_window,
+        fast_spot_forecast_level=fast_spot_forecast_level,
     )
 
 
@@ -395,6 +415,26 @@ def compute_settlement_distribution(
     tte = float(state.seconds_to_expiry)
     window_s = _SETTLEMENT_WINDOW_SECONDS
     price_vol = _price_volatility(annualized_vol, latest)
+
+    # Fast-spot-adjusted forecast level for the *un-banked* samples.  BRTI
+    # prints ~1/second; when a fresher public spot feed supplied a validated
+    # level we forecast the remaining prints from it instead of repeating the
+    # last (up-to-~1s stale) BRTI value.  Falls back to ``latest`` whenever the
+    # feed is disabled/stale or the level is non-finite/non-positive —
+    # byte-identical to prior behaviour.  Only the forecast MEAN uses this;
+    # the vol reference stays on ``latest`` and the banked observed average is
+    # untouched.
+    _fsl = getattr(state, "fast_spot_forecast_level", None)
+    try:
+        forecast_level = (
+            float(_fsl)
+            if _fsl is not None and math.isfinite(float(_fsl)) and float(_fsl) > 0
+            else latest
+        )
+    except (TypeError, ValueError):
+        forecast_level = latest
+    # True only when a validated fast-spot level actually overrode ``latest``.
+    used_fast_spot = forecast_level != latest
 
     if state.phase not in {"pre_window", "in_window", "expired"}:
         raise ValueError("Invalid settlement phase")
@@ -511,7 +551,7 @@ def compute_settlement_distribution(
     if state.phase == "pre_window":
         # T >= W: no samples fixed yet, forecast mean is the current latent level.
         effective_t_years = variance_seconds / _SECONDS_PER_YEAR
-        mean = latest
+        mean = forecast_level
         std = price_vol * math.sqrt(effective_t_years)
         z = _z_score(mean, std, strike)
         p_yes = _probability_yes(mean, std, strike)
@@ -525,6 +565,7 @@ def compute_settlement_distribution(
             seconds_to_expiry=tte,
             phase="pre_window",
             forecast_method="zero_drift_forward_average",
+            used_fast_spot=used_fast_spot,
         )
 
     # Phase: in_window.  Some samples are realized, the rest are forecast from latest.
@@ -540,11 +581,14 @@ def compute_settlement_distribution(
     if n_obs > 0:
         observed_avg = float(observed_sum / n_obs)
 
-    # Conditional mean: (n_o * A_o + n_r * S_t) / 60
+    # Conditional mean: (n_o * A_o + n_r * forecast_level) / 60.  The un-banked
+    # samples are forecast at ``forecast_level`` (fast-spot-adjusted when
+    # available, else the last BRTI print) — see the field docs on
+    # ``SettlementState.fast_spot_forecast_level``.
     if n_obs + n_rem > 0:
-        mean = (n_obs * observed_avg + n_rem * latest) / (n_obs + n_rem)
+        mean = (n_obs * observed_avg + n_rem * forecast_level) / (n_obs + n_rem)
     else:
-        mean = latest
+        mean = forecast_level
 
     # Variance of a 60-second average with R seconds of residual Brownian motion.
     # Var(A_e | F_t) = sigma_price^2 * R^3 / (3 * W^2)  with R,W in years.
@@ -570,6 +614,7 @@ def compute_settlement_distribution(
         forecast_method="partial_realization_forward_average",
         filled_count=filled_count,
         used_authoritative_window=_auth is not None,
+        used_fast_spot=used_fast_spot,
     )
 
 

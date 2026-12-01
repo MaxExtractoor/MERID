@@ -8927,6 +8927,31 @@ class LeanAgent15m:
                     except Exception:
                         _auth_window = None
 
+                # Fast-spot-adjusted forecast level for the un-banked settlement
+                # samples (opt-in via MERID_SETTLEMENT_FAST_SPOT).  BRTI prints
+                # ~1/second and lags spot; a public Binance spot feed (~200ms)
+                # lets us forecast the remaining prints ~1s ahead of the index.
+                # Returns None on any doubt -> caller keeps the last BRTI print
+                # (zero regression).  Never touches the banked observed average.
+                _fast_spot_level = None
+                try:
+                    from merid.data.binance_spot_ws import (
+                        settlement_forecast_level as _settlement_forecast_level,
+                    )
+
+                    _rti_obs_ms = (
+                        getattr(cfb_observation, "observed_ts_ms", None)
+                        if cfb_observation is not None
+                        else None
+                    )
+                    _fast_spot_level = _settlement_forecast_level(
+                        asset,
+                        float(bachelier_spot_price),
+                        _rti_obs_ms,
+                    )
+                except Exception:
+                    _fast_spot_level = None
+
                 sd_state = build_settlement_state(
                     ticker=ticker,
                     asset=asset,
@@ -8940,6 +8965,7 @@ class LeanAgent15m:
                     source="cf_rti",
                     settlement_reference=settlement_reference,
                     authoritative_window=_auth_window,
+                    fast_spot_forecast_level=_fast_spot_level,
                 )
                 # Resolve volatility once so the distribution and the decision
                 # engine consume the same final vol (env override, realized, or
