@@ -3812,3 +3812,43 @@ bounds, lane floors) untouched — those still guard adverse selection.
 **Canonical refit going forward:** `refit_tail_calibration_evidence.py`
 (deprecated thin path noted in its docstring).  Re-fit on a cadence inside
 the evidence store's ~5d retention; the thin script is diagnostics-only.
+
+## 2026-12-01 (eve) — fast public spot feed -> settlement-distribution forecast sharpening
+
+BRTI (the CF Benchmarks settlement index) prints ~1/second and therefore
+*lags* the fastest public spot feed by up to ~1s.  Inside the final
+60-second settlement window the banked samples are fixed but the
+*un-banked* samples were forecast from the last (up-to-~1s stale) BRTI
+print.  Added `merid/data/binance_spot_ws.py` — a public Binance
+`bookTicker` mid feed (~200ms, no auth, `data-stream.binance.vision`)
+mirroring `kalshi_cf_rti_ws.py` lifecycle (daemon thread + asyncio loop,
+exponential-backoff reconnect, silence watchdog, lazy start on first use).
+
+**Mechanism (basis-safe, fail-closed):** `settlement_forecast_level()`
+returns `latest_rti + (spot_now - spot_at_rti_receive)` — it transfers only
+the incremental fast-spot move onto the on-basis BRTI level, never assumes
+BRTI==Binance, and returns `None` on any staleness/doubt so the caller
+keeps the last BRTI print (byte-identical prior behaviour).  Wired through
+`SettlementState.fast_spot_forecast_level` ->
+`compute_settlement_distribution`, which uses it ONLY for the forecast
+mean of un-banked samples (pre_window mean + in_window `n_rem` term); the
+banked observed average, the vol reference (`latest`), and the BRTI
+settlement oracle are untouched.  Because `settlement_distribution.p_yes_raw`
+is the authoritative probability for ALL lanes when V2 builds, this
+sharpens every lane's edge detection — which is why it is gated behind TWO
+env flags (`MERID_BINANCE_SPOT_ENABLED` + `MERID_SETTLEMENT_FAST_SPOT`, both
+default off) plus freshness (spot < `MERID_BINANCE_SPOT_MAX_AGE_MS`=2500),
+lookup-tolerance (3000ms), and a delta sanity bound
+(`MERID_BINANCE_SPOT_MAX_DELTA_PCT`=0.005).  Audit field:
+`SettlementDistribution.used_fast_spot` -> `settlement_used_fast_spot`
+decision indicator.
+
+**Deployed `dd86de3b`** — `LIVE_ENTRIES_ENABLED` on that sha; feed
+connected ~22:24:05Z, single socket, zero reconnects.  It submits no
+orders and never overrides the settlement oracle.  Rollback = set either
+flag to 0 (feed + forecast level both disable; distribution reverts to
+last-BRTI forecast).  Watch `settlement_used_fast_spot` in decision
+indicators + settlement-lane fill/PnL over the next sessions; the edge is
+a forecast-accuracy improvement (~1s anticipation of the next index
+prints), expected to matter most in_window where banked arithmetic
+dominates.
