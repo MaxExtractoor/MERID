@@ -3662,3 +3662,40 @@ contracts.  Telemetry: `yes_momentum_block`/`no_momentum_block` indicators.
 Env: `MERID_CBP_MOMENTUM_VETO_ENABLED=0` disables; `..._MIN_MOM` retunes.
 Verified: dump→YES vetoed/NO allowed, rip→NO vetoed/YES allowed, flat/empty→no
 veto.  **Restart required** — running build predates the gate.
+
+## 2026-11-30 (late) sub-threshold fills -> measured-loss reserves re-armed + settlement-feed starvation fix
+
+**Sub-threshold / negative-EV cbp fills (the 1830-window losses).**  The
+2026-11-24 "operator-directed reserve reset" disabled ALL measured-loss cost
+charges (`ADV_SEL`, `IMPL_SHORTFALL`, `POLICY_GIVEBACK`, `CALIBRATION_GAP`,
+`EDGE_BIAS`) so `net_edge` reflected raw executable edge only — but that
+admitted fills whose true pick-off cost was never charged.  Independent
+Kalshi-15m studies put resting-fill adverse selection at ~3c/contract; cbp's
+claimed edge is ~2-3c, so uncharged fills were structurally negative.  Re-armed
+the two dominant real costs and left the smaller/uncertain ones off:
+`MERID_ADV_SEL_RESERVE_ENABLED=1`, `MERID_IMPL_SHORTFALL_RESERVE=1`,
+`MERID_ADV_SEL_FLOOR_CENTS=2.0` (research-backed floor; cell Q75 pushes toxic
+cells to their measured 7-18c).  cbp `MERID_PROVISIONAL_MIN_EV_C_*` restored
+0.0 -> +1.0c residual margin so a fill must clear honest costs AND leave real
+edge.  Verified `adverse_selection_reserve_cents` now returns 2-4c (was 0).
+
+**Settlement-fill ingestion gap (bookkeeping only — money settled fine).**
+`/portfolio/settlements` returns the data (verified XRP-1645 settled YES,
+ETH/XRP-1830 settled NO) and the poller runs, but ZERO `[SETTLEMENT]` grading
+lines and no `settlement:*` fills since 02:15Z.  Root cause: `_poll_once` ran
+`_sweep_orphaned_decision_outcomes` FIRST — it issues up to ~90 sequential
+`/markets/{ticker}` REST lookups per 60s cycle, starving
+`_fetch_all_settlements` so held-to-settlement proceeds never booked.
+Reordered: settlement feed fetch+grade+process now runs FIRST every cycle;
+the orphan sweep runs AFTER (wrapped in try/except so it cannot break the
+settlement path).  First-boot 24h-lookback grading is a one-time drain;
+subsequent cycles dedupe-skip cheaply.
+
+**429 rate-limit relief.**  Same sweep was a top aggregate-load contributor.
+Halved its per-cycle REST budget: `MERID_SETTLEMENT_SWEEP_LIMIT` 40->25,
+`MERID_SETTLEMENT_DEEP_SWEEP_LIMIT` 30->15, `MERID_SETTLEMENT_RECHECK_LIMIT`
+20->10.  Outcome resolution still drains over more cycles.  Bankroll balance
+refresh already backs off (60s interval + circuit breaker + cached equity);
+the remaining 429s are aggregate-load telemetry, non-blocking.
+
+**Restart required** — running build predates all of the above.

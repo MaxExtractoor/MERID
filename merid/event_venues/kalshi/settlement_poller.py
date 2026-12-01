@@ -1021,11 +1021,16 @@ class KalshiSettlementPoller:
         """
         self._poll_count += 1
 
-        # Sweep orphaned decision outcomes FIRST: after a restart the
-        # ``_graded_settlements`` cache is empty, so the account settlement
-        # feed re-grades its entire lookback window below and can take many
-        # minutes to drain — orphan outcomes must not queue behind it.
-        await self._sweep_orphaned_decision_outcomes()
+        # 2026-11-30 (settlement-fill starvation fix): fetch + grade the
+        # account settlement feed BEFORE the orphan-outcome sweep.  The sweep
+        # issues up to ~90 sequential /markets/{ticker} REST lookups per cycle;
+        # run first it could consume the whole poll interval so
+        # ``_fetch_all_settlements`` was never reached and held-to-settlement
+        # positions booked no ``settlement:*`` proceeds row (XRP-1645 et al.
+        # settled on-exchange but never hit the ledger).  Settlement fills are
+        # money-critical bookkeeping and now run first; the orphan sweep still
+        # executes every cycle afterwards.  First-boot lookback grading is a
+        # one-time drain — subsequent cycles dedupe-skip graded rows cheaply.
 
         # 2026-11-07: calibration-artifact maintenance — freshness telemetry
         # plus detached refits for stale artifacts (tail calibrator went
@@ -1191,6 +1196,15 @@ class KalshiSettlementPoller:
                 f"(total cached: {len(self._settlement_cache)}, "
                 f"ungraded backlog: {len(self._ungraded_backlog)})"
             )
+
+        # Orphan-outcome sweep runs AFTER the settlement feed so held-position
+        # proceeds are never starved by its per-ticker REST lookups (see the
+        # ordering note at the top of this method).
+        try:
+            await self._sweep_orphaned_decision_outcomes()
+        except Exception as exc:
+            logger.debug("[SETTLEMENT-POLLER] orphan sweep failed: %s", exc)
+
         if failed_callbacks:
             raise RuntimeError(
                 f"Settlement callbacks failed for {len(failed_callbacks)} settlement(s)"
