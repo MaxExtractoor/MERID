@@ -7986,9 +7986,15 @@ def _compute_trade_decision_impl(
         # in a fresh/extending rally is precisely what this gate exists for.
         and _yes_trendside_block is None
         and (
-            _yes_pf_qualifies
-            or _yes_trend_hi_qualifies
-            or _yes_drift_qualifies
+            # 2026-12-01: momentum countertrend veto extended to the
+            # non-countertrend lane paths (pf/trend_hi/drift).  Buying the
+            # fade side into confirmed spot momentum is adverse for every
+            # lane except reversal_scalp, whose whipsaw-fade IS the thesis —
+            # it stays exempt.  The contract-price momentum veto in
+            # entry_book_veto remains the universal downstream backstop.
+            (_yes_pf_qualifies and _yes_mom_block is None)
+            or (_yes_trend_hi_qualifies and _yes_mom_block is None)
+            or (_yes_drift_qualifies and _yes_mom_block is None)
             or _yes_rev_qualifies
             or (
                 # 2026-11-17 rescue-lane: suppress the normal path only
@@ -8032,9 +8038,12 @@ def _compute_trade_decision_impl(
         and _no_coinflip_eff is None
         and _no_trendside_block is None
         and (
-            _no_pf_qualifies
-            or _no_drift_qualifies
-            or _no_cheap_qualifies
+            # 2026-12-01: momentum countertrend veto extended to the
+            # non-countertrend lane paths (pf/drift/cheap); reversal_scalp
+            # stays exempt (fade is its thesis).  See YES branch above.
+            (_no_pf_qualifies and _no_mom_block is None)
+            or (_no_drift_qualifies and _no_mom_block is None)
+            or (_no_cheap_qualifies and _no_mom_block is None)
             or _no_rev_qualifies
             or (
                 # 2026-11-17 rescue-lane: same qualify-keyed suppression

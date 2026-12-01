@@ -129,6 +129,38 @@ def basket_same_side_max() -> int:
     return int(_env_float("MERID_BASKET_SAME_SIDE_MAX", 2.0))
 
 
+def price_momentum_enabled() -> bool:
+    """Gradual-drift momentum veto (2026-12-01, post XRP NO@79 loss).
+
+    The sharp ``own_side_ask_falling`` veto needs a >=``DROP_C`` collapse
+    inside ``LOOKBACK_S``; a favorite bleeding ~2-3c/min into a reversal
+    never reaches it — the 2026-12-01 KXXRP15M-...0045 BUY_NO@79 maker fill
+    rode NO 84->70c over ~10min while the model's drift-blind p stayed ~83%.
+    This veto measures the side's own mid drift over a longer window and only
+    fires while the decline is still live at the window's end.
+    """
+    return _env_flag("MERID_ENTRY_TRAP_PRICE_MOM_ENABLED", True)
+
+
+def price_momentum_lookback_s() -> float:
+    return _env_float("MERID_ENTRY_TRAP_PRICE_MOM_LOOKBACK_S", 120.0)
+
+
+def price_momentum_drop_c() -> float:
+    return _env_float("MERID_ENTRY_TRAP_PRICE_MOM_DROP_C", 2.5)
+
+
+def price_momentum_recent_s() -> float:
+    """Confirmation horizon: the decline must still be live over this tail."""
+    return _env_float("MERID_ENTRY_TRAP_PRICE_MOM_RECENT_S", 25.0)
+
+
+def price_momentum_min_consistency() -> float:
+    """Min fraction of consecutive down-steps required — filters a single
+    jump that happens to sit lower at the window's end (noise, not trend)."""
+    return _env_float("MERID_ENTRY_TRAP_PRICE_MOM_MIN_CONSISTENCY", 0.55)
+
+
 # ---------------------------------------------------------------------------
 # Sample layout + accessors
 # ---------------------------------------------------------------------------
@@ -254,6 +286,15 @@ def entry_book_veto(
                     f"stale_model_divergence:ask_drop={drop:.0f}c "
                     f"dp={abs(ps[-1] - ps[0]):.3f}"
                 )
+    # 2026-12-01: gradual-drift momentum veto.  A favorite bleeding ~2-3c/min
+    # into a reversal never trips the >=5c/45s sharp-collapse branch above —
+    # the KXXRP15M-...0045 BUY_NO@79 maker fill is the canonical miss.  Uses
+    # the side's own mid over a longer window and only fires while the decline
+    # is still live (recent segment falling and price still near the low).
+    if price_momentum_enabled():
+        _mom_reason = _price_momentum_block(history, side, now=now)
+        if _mom_reason is not None:
+            return _mom_reason
     if flat_trap_enabled() and str(lane or "") not in flat_exempt_lanes():
         # Flat-exempt lanes profit from settlement arithmetic or the pin
         # itself, not book movement — a flat 95-99c book is their normal
@@ -280,6 +321,81 @@ def entry_book_veto(
                     "[ENTRY-TRAP-GUARD] flat/trap check failed: %s", exc
                 )
     return None
+
+
+def _price_momentum_block(
+    history, side: str, now: Optional[float] = None
+) -> Optional[str]:
+    """Return a veto reason when the side's own mid is in a live downtrend.
+
+    Complements the sharp ``own_side_ask_falling`` collapse veto: that branch
+    needs a >=``book_drop_veto_c`` drop inside ``book_lookback_s`` and so
+    misses gradual adverse drift (a favorite bleeding a few cents per minute
+    into a reversal — the 2026-12-01 XRP NO@79 countertrend fill).  Here the
+    side's own mid is measured over ``price_momentum_lookback_s``; the veto
+    fires only when the net drop clears ``price_momentum_drop_c`` AND the
+    decline is still live — the price ``price_momentum_recent_s`` ago is
+    above the newest print (still falling) and the newest print sits near the
+    window low (not a completed V-recovery).  Sparse history fails open —
+    this is an added guard, never a new hard dependency.
+    """
+    try:
+        if not price_momentum_enabled() or side not in ("yes", "no"):
+            return None
+        now = time.time() if now is None else float(now)
+        lookback = price_momentum_lookback_s()
+        samples = _window_samples(history, now, lookback)
+        pts = []
+        for s in samples:
+            m = side_mid_cents(s, side)
+            if m is None:
+                continue
+            try:
+                pts.append((float(s[0]), float(m)))
+            except Exception:
+                continue
+        if len(pts) < 4:
+            return None
+        pts.sort(key=lambda p: p[0])
+        # Require the window to actually span most of the lookback so a burst
+        # of same-second samples cannot fake a long drift.
+        if pts[-1][0] - pts[0][0] < lookback * 0.5:
+            return None
+        # Drawdown from the window peak to the newest print — robust to the
+        # window opening mid-decline (first-to-last would understate it).
+        peak = max(m for _, m in pts)
+        newest = pts[-1][1]
+        drop = peak - newest
+        if drop < price_momentum_drop_c():
+            return None
+        # Consistency: a real downtrend is a majority of down-steps, not one
+        # jump that happens to end lower.  Guards against spread/noise ticks.
+        diffs = [pts[i + 1][1] - pts[i][1] for i in range(len(pts) - 1)]
+        if not diffs:
+            return None
+        down_frac = sum(1 for d in diffs if d < 0) / len(diffs)
+        if down_frac < price_momentum_min_consistency():
+            return None
+        # Live-decline confirmation: the print ~recent_s ago must be above the
+        # newest (still falling), and the newest must sit near the window low.
+        recent_s = price_momentum_recent_s()
+        ref = None
+        for ts, m in pts:
+            if ts <= now - recent_s:
+                ref = m
+            else:
+                break
+        win_low = min(m for _, m in pts)
+        if ref is not None and newest >= ref:
+            return None  # recovered above the recent reference — dip over
+        if newest > win_low + 1.0:
+            return None  # bounced off the low — not an active downtrend
+        return (
+            f"price_momentum_adverse:{drop:.1f}c/{int(lookback)}s"
+            f"_low={win_low:.0f}c"
+        )
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------------

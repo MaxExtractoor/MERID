@@ -496,3 +496,86 @@ class TestToxicityKillSwitchFailClosed:
         monkeypatch.setattr(or_, "get_entropy_kill_switch", lambda: _KS())
         reason = or_._check_toxicity_kill_switch(self._intent())
         assert reason is not None and reason.startswith("kill_switch_active")
+
+
+class TestPriceMomentumVeto:
+    """2026-12-01: gradual-drift contract-price momentum veto.
+
+    The sharp own_side_ask_falling veto needs a >=5c collapse inside 45s; a
+    favorite bleeding ~2-3c/min into a reversal (the KXXRP15M-...0045
+    BUY_NO@79 countertrend fill) never reaches it.  _price_momentum_block
+    measures the side's own mid over a longer window and only fires while the
+    decline is still live.
+    """
+
+    def _rows_falling_no(self, now, n=14, span=125.0, lo=70.0, hi=85.0):
+        # NO mid drifts hi->lo linearly; YES is the complement.
+        rows = []
+        for i in range(n):
+            ts = now - span + i * (span / (n - 1))
+            frac = i / (n - 1)
+            na = hi - (hi - lo) * frac
+            nb = na - 1.0
+            ya = 100.0 - nb
+            yb = 100.0 - na
+            rows.append(_s(ts, yb, ya, nb, na, 0.20, 0.80))
+        return rows
+
+    def test_vetoes_live_downtrend(self):
+        now = 10000.0
+        rows = self._rows_falling_no(now)
+        reason = etg._price_momentum_block(rows, "no", now=now)
+        assert reason is not None
+        assert reason.startswith("price_momentum_adverse")
+
+    def test_no_veto_on_flat_book(self):
+        now = 10000.0
+        rows = [
+            _s(now - 120 + i * 9, 80, 81, 19, 20, 0.5, 0.5)
+            for i in range(14)
+        ]
+        assert etg._price_momentum_block(rows, "no", now=now) is None
+
+    def test_no_veto_on_rising_side(self):
+        # NO rising = favorable for a NO buy; the veto only blocks the fade.
+        now = 10000.0
+        rows = []
+        for i in range(14):
+            ts = now - 125 + i * (125 / 13)
+            na = 70 + (15 * i / 13)
+            nb = na - 1.0
+            rows.append(
+                _s(ts, 100 - na, 100 - nb, nb, na, 0.2, 0.8)
+            )
+        assert etg._price_momentum_block(rows, "no", now=now) is None
+
+    def test_no_veto_on_recovered_dip(self):
+        # NO dips then recovers — newest is back near the peak, not the low.
+        now = 10000.0
+        rows = []
+        for i in range(14):
+            ts = now - 125 + i * (125 / 13)
+            frac = i / 13
+            if frac < 0.5:
+                na = 85 - 14 * (frac / 0.5)      # 85 -> 71
+            else:
+                na = 71 + 13 * ((frac - 0.5) / 0.5)  # 71 -> 84
+            nb = na - 1.0
+            rows.append(_s(ts, 100 - na, 100 - nb, nb, na, 0.2, 0.8))
+        assert etg._price_momentum_block(rows, "no", now=now) is None
+
+    def test_no_veto_on_sparse_history(self):
+        now = 10000.0
+        rows = self._rows_falling_no(now, n=3)
+        assert etg._price_momentum_block(rows, "no", now=now) is None
+
+    def test_entry_book_veto_surfaces_momentum_reason(self):
+        # End-to-end: a gradual drift that stays under the 5c/45s sharp-drop
+        # threshold still vetoes via the momentum branch.
+        now = 10000.0
+        rows = self._rows_falling_no(now, n=14, span=125.0, lo=82.0, hi=85.0)
+        # 3c drift over 125s: under book_drop_veto (5c) and lookback (45s),
+        # but over the momentum window it must surface.
+        reason = etg.entry_book_veto(rows, "no", lane="cbp", now=now)
+        assert reason is not None
+        assert reason.startswith("price_momentum_adverse")

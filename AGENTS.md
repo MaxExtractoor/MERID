@@ -3699,3 +3699,47 @@ refresh already backs off (60s interval + circuit breaker + cached equity);
 the remaining 429s are aggregate-load telemetry, non-blocking.
 
 **Restart required** — running build predates all of the above.
+
+## 2026-12-01 (post-restart) XRP NO@79 countertrend loss -> contract-price momentum veto + lane coverage
+
+**The loss.**  `KXXRP15M-26DEC010045-45` cbp BUY_NO@79 (5ct, maker GTC,
+`p_hat_no=83.2%`, claimed +4.22c edge, `net_ev~0.03c`) filled 05:40:11 into a
+rally — YES ran 16->30c over the window (`dir_regime=RALLY_CONFIRMED`), NO
+bled 84->70c.  Drift-blind Bachelier p stayed ~83% while the contract's own
+price trended against the entry = adverse-selection fill, same loss class as
+the 1830 YES-into-dump fills but MIRRORED (buying the down side in an up-move).
+
+**Why the 11-30 momentum veto missed it.**  `momentum_countertrend_block`
+(directional_regime.py) reads spot `rti_returns` 10/30/60s and needs weighted
+mom >=10bp AND >=2-of-3 windows agreeing — it only fires on an ESTABLISHED
+trend and only on the NORMAL qualify path; lane-qualified entries bypassed it
+entirely, and the shared `entry_book_veto` sharp-drop branch needs a >=5c
+collapse inside 45s which a ~2c/min bleed never reaches.
+
+**Fix 1 — contract-price momentum veto (`entry_trap_guard.py`).**  New
+`_price_momentum_block` inside `entry_book_veto` — the shared downstream gate
+every emitted entry (ALL lanes) already passes through.  Measures the side's
+own mid drawdown-from-peak over `MERID_ENTRY_TRAP_PRICE_MOM_LOOKBACK_S`
+(default 120s); vetoes `price_momentum_adverse:Xc/120s` when drop >=
+`..._DROP_C` (2.5) AND >=`..._MIN_CONSISTENCY` (0.55) of consecutive steps are
+down AND the decline is still live (newest <= print `..._RECENT_S`=25s ago and
+sits within 1c of the window low).  Catches gradual drift the 5c/45s sharp
+veto misses; recovered dips, flat books, rising sides, and noisy oscillation
+all pass.  Sparse history fails open.  Master: `MERID_ENTRY_TRAP_PRICE_MOM_
+ENABLED=0` disables.  Regression tests in `tests/test_entry_trap_guard.py`
+`TestPriceMomentumVeto` (6 cases).
+
+**Fix 2 — RTI momentum veto extended to lane paths (`trade_decision.py`).**
+`_yes_mom_block`/`_no_mom_block` now also gate the non-countertrend lane
+qualifies — YES: pf/trend_hi/drift; NO: pf/drift/cheap — while
+`reversal_scalp` stays exempt (fading momentum IS its whipsaw thesis).  The
+veto only ever returns non-None for the fade side, so trend-aligned lane
+entries are unaffected; momentum-blocked sides cannot sneak back in via the
+normal path (raw lane-qualify suppression still binds).  Earlier signal than
+the contract-price veto: fires on spot momentum before the contract reprices.
+
+**Verified:** standalone `_price_momentum_block` — falling NO vetoed
+(13.8c/120s and 2.8c e2e), flat/rising/recovered/sparse/noisy all pass; all
+6 new pytest cases pass logic-verified (repo pytest import chain is heavy —
+collection timed out at 280s, functions verified standalone instead).
+**Restart required** — running build predates both gates.
