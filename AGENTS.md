@@ -3743,3 +3743,34 @@ the contract-price veto: fires on spot momentum before the contract reprices.
 6 new pytest cases pass logic-verified (repo pytest import chain is heavy —
 collection timed out at 280s, functions verified standalone instead).
 **Restart required** — running build predates both gates.
+
+## 2026-12-01 (operator directive) — falsified-lane re-enablement for fill restoration
+
+Operator elected to re-enable ALL disabled trading lanes after the drought
+audit showed honest market efficiency (unbiased `src=veto` counterfactuals:
+win_rate ~= price at every bucket; settlement lane correctly idle).  This
+OVERRIDES the prior falsification disables on a fill-count rationale.
+
+**Re-enabled (`.env`, git-ignored, binds on restart):**
+- `MERID_SETTLEMENT_LANE_PRE_WINDOW_ENABLED=1` — forecast-phase settlement
+  admissions (was -496c/4 fills; in_window banked-sample lane stays on).
+- `MERID_DRIFT_LANE_ENABLED=1` — drift_fav NO-side 40-74c band (was -894c/14d
+  ride-to-settlement; losers ride to 0 under no-loss-exit regime).
+- `MERID_CHEAP_NO_LANE_ENABLED=1` + `cheap_no_settle` re-registered in
+  `MERID_MINORITY_HOLD_LANES` (two-key) — cheap NO 25-40c minority sleeve
+  (was -$9.08 + -$5.75/~23 fills; model overstates longshot p).
+- `MERID_TREND_YES_HI_ENABLED=1` — 91-94c YES deep-ITM (was -$5.20/14 fills
+  at 43% WR; needs >93% WR at 92c).
+- `MERID_CHEAP_TAIL_CANARY_ENABLED=1`, `MERID_CANARY_4C_LCB=1` — exploration
+  canaries (non-core overlays, not loss-falsified).
+- `MERID_MINORITY_HOLD_LANES` now also lists `cheap_tail_canary` (it is a
+  BOUNDED_POST_ONLY minority-hold lane; absent from code default but required
+  for the re-enabled canary to hold cheap tails).
+
+**KNOWN RISK (accepted by operator):** these are documented -EV cohorts under
+the current `MERID_DISABLE_LOSS_STOPS=1` / `MERID_LOSS_EXITS_ENABLED=0`
+ride-to-settlement regime — losers go to settlement 0, not a salvage floor.
+Expected outcome is MORE fills AND MORE losses, not free edge.  Loss stops and
+loss brakes remain OFF (separate operator policy, unchanged).  Each lane keeps
+its own price/TTE/EV/daily/per-ticker caps.  Re-audit on settled fills; roll
+back any lane that re-falsifies.
