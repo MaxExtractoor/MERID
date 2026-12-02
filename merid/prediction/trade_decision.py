@@ -3038,6 +3038,13 @@ class EdgeBreakdown:
     # negative = measured under-claim (bounded rebate into net edge so the
     # argmax stops ranking it below over-claiming siblings).
     edge_bias_correction: float = 0.0
+    # 2026-12-02: mid-window dead-zone reserve.  The settled round-trip
+    # cohort (Nov28-Dec2) shows entries at TTE ~120-600s are net-negative
+    # while <120s (settlement-bank tailwind) and >600s are positive.  The
+    # charge is market-level reversal risk applied to both sides so thin-
+    # edge mid-window candidates fail their lane floors, not only the
+    # generic edge bound.
+    tte_deadzone_reserve: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -3346,6 +3353,7 @@ def compute_edge(
     policy_giveback_reserve: float = 0.0,
     implementation_shortfall_reserve: float = 0.0,
     edge_bias_correction: float = 0.0,
+    tte_deadzone_reserve: float = 0.0,
 ) -> EdgeBreakdown:
     """Compute a fully explained net edge for one side.
 
@@ -3377,6 +3385,7 @@ def compute_edge(
         - policy_giveback_reserve
         - implementation_shortfall_reserve
         - edge_bias_correction
+        - tte_deadzone_reserve
     )
 
     return EdgeBreakdown(
@@ -3395,6 +3404,7 @@ def compute_edge(
         policy_giveback_reserve=policy_giveback_reserve,
         implementation_shortfall_reserve=implementation_shortfall_reserve,
         edge_bias_correction=edge_bias_correction,
+        tte_deadzone_reserve=tte_deadzone_reserve,
     )
 
 
@@ -5498,6 +5508,32 @@ def _compute_trade_decision_impl(
         except Exception:
             pass
 
+    # 2026-12-02: mid-window dead-zone reserve — settled round-trip cohort
+    # (Nov28-Dec2) shows TTE ~120-600s entries are net-negative while <120s
+    # and >600s are positive.  Charged as a net_edge reserve on BOTH sides
+    # so thin-edge mid-window candidates fail every lane floor, not only
+    # the generic bound (lane-rescue admissions bypass that bound).  Applies
+    # to both sides symmetrically so argmax side-selection is unchanged.
+    # Rollback: MERID_EDGE_TTE_DEADZONE_PREMIUM_CENTS=0.
+    _tte_deadzone_reserve = 0.0
+    if seconds_to_expiry is not None and not settlement_lane:
+        try:
+            _tte_s = float(seconds_to_expiry)
+            if (
+                _env_float("MERID_EDGE_TTE_DEADZONE_LO_S", 120.0)
+                <= _tte_s
+                <= _env_float("MERID_EDGE_TTE_DEADZONE_HI_S", 600.0)
+            ):
+                _tte_deadzone_reserve = (
+                    _env_float("MERID_EDGE_TTE_DEADZONE_PREMIUM_CENTS", 2.0)
+                    / 100.0
+                )
+        except (TypeError, ValueError):
+            _tte_deadzone_reserve = 0.0
+    indicators["tte_deadzone_reserve_cents"] = round(
+        _tte_deadzone_reserve * 100.0, 2
+    )
+
     yes_breakdown = compute_edge(
         p_yes=p_yes_for_yes,
         selected_side="yes",
@@ -5509,6 +5545,7 @@ def _compute_trade_decision_impl(
         policy_giveback_reserve=_policy_gb_yes,
         implementation_shortfall_reserve=_impl_sf_yes,
         edge_bias_correction=_bias_yes,
+        tte_deadzone_reserve=_tte_deadzone_reserve,
     )
     no_breakdown = compute_edge(
         p_yes=p_yes_for_no,
@@ -5521,6 +5558,7 @@ def _compute_trade_decision_impl(
         policy_giveback_reserve=_policy_gb_no,
         implementation_shortfall_reserve=_impl_sf_no,
         edge_bias_correction=_bias_no,
+        tte_deadzone_reserve=_tte_deadzone_reserve,
     )
 
     # 2026-08-30: Fee-aware, asset-tiered, spread-aware edge threshold.
