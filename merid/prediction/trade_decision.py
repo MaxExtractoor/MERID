@@ -4502,6 +4502,13 @@ def _compute_trade_decision_impl(
         return _no_trade("bachelier_vol_resolution_failed")
     log_moneyness = components["log_moneyness"]
     z = components["z_score"]
+    # Spot-displacement z (Bachelier, current spot vs strike) preserved before
+    # the settlement-distribution override below.  The coin-flip/moneyness
+    # veto must gate on *current market structure* — a settlement forecast can
+    # be confidently wrong on a strike-pinned market and would otherwise
+    # self-exempt the veto via |z|>=floor (observed 2026-12-02: SOL NO@62c
+    # coin-flip entry, dist~2.5bp, settled YES, -$3.72).
+    _coinflip_spot_z = float(z)
     p_yes_raw = components["p_yes_raw"]
     indicators.update({
         "annualized_vol": resolved_vol,
@@ -7086,7 +7093,7 @@ def _compute_trade_decision_impl(
             _dist_frac = (float(spot_price) - float(strike_price)) / float(strike_price)
     except Exception:
         _dist_frac = None
-    _coinflip_block = _dr.coin_flip_block_reason(_dist_frac, z)
+    _coinflip_block = _dr.coin_flip_block_reason(_dist_frac, _coinflip_spot_z)
     # 2026-10-12 (operator directive): provisional-owned sides are exempt
     # from the coinflip veto — the cbp lanes exist to buy settlement data
     # in unqualified regions, pinned-to-strike cells included.  Formula
