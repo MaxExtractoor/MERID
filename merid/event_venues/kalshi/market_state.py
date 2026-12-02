@@ -2036,7 +2036,6 @@ class KalshiMarketStateStore:
         if now - self._last_degradation_eval_ts < _BOOK_UNTRUSTED_EVAL_S:
             return
         self._last_degradation_eval_ts = now
-        horizon = now - _BOOK_UNTRUSTED_HALT_S
         sustained = {}
         for ticker, since in list(self._untrusted_since.items()):
             state = self._states.get(ticker)
@@ -2066,8 +2065,27 @@ class KalshiMarketStateStore:
                 # and halts entries at every rollover.
                 self._untrusted_since[ticker] = now
                 continue
-            if since <= horizon:
-                sustained[ticker] = round(now - since, 1)
+            # Count only untrusted time accrued while the book was tradable.
+            # ``since`` can predate window-open: books subscribe ~15m early and
+            # an idle pre-window book may go unmarked for minutes, so the lazy
+            # refresh above never runs and ``since`` carries a >_HALT_S head
+            # start into the window (observed 2026-12-02: ~356s marks halted
+            # entries at :00/:45 rollover).  A book cannot have been untrusted
+            # *in-window* for longer than the time since its window opened —
+            # ``PREWINDOW_S - tte`` for a contract whose window is the final
+            # PREWINDOW_S seconds before expiry.  Cap the counted age at that;
+            # a mark made after window-open is unaffected (now-since < cap).
+            age = now - since
+            if (
+                _BOOK_UNTRUSTED_PREWINDOW_S > 0
+                and tte is not None
+                and tte <= _BOOK_UNTRUSTED_PREWINDOW_S
+            ):
+                window_opened_ago = _BOOK_UNTRUSTED_PREWINDOW_S - tte
+                if window_opened_ago < age:
+                    age = window_opened_ago
+            if age >= _BOOK_UNTRUSTED_HALT_S:
+                sustained[ticker] = round(age, 1)
         if len(sustained) < _BOOK_UNTRUSTED_HALT_MIN_TICKERS:
             # Dead entries may have just emptied the tracker; if a prior
             # sustained-halt is latched, every remaining book is resolved.
