@@ -2117,7 +2117,17 @@ def _evaluate_suspension(cell_id: str) -> None:
         return
 
     # Post-only contract breach: the order filled as taker.
-    if any(o.get("kind") == "post_only_breach" for o in outs):
+    # 2026-12-02: consume-once — breach rows persist in the rolling outcome
+    # window until pruned, so an unadjudicated ``any()`` re-convicts on the
+    # same immutable row after every probation cycle.
+    _breach_new = [
+        o for o in outs
+        if o.get("kind") == "post_only_breach" and not o.get("cbp_adj_breach")
+    ]
+    if _breach_new:
+        for _b in _breach_new:
+            _b["cbp_adj_breach"] = True
+        _save_state()
         _suspend_with_probation("post_only_order_became_taker")
         _notify_side_catastrophe(cell_id, "post_only_order_became_taker")
         return
@@ -2125,6 +2135,36 @@ def _evaluate_suspension(cell_id: str) -> None:
     fills = [o for o in outs if o.get("kind") in ("fill", "settled")]
     if fills:
         first = fills[0]
+        # 2026-12-02 (suspension-loop fix): the first-fill rules below key on
+        # ``fills[0]`` — the OLDEST fill/settled outcome in the rolling
+        # window — whose markout/EV/PnL fields are immutable once written.
+        # Re-evaluating them after each probation cycle re-convicted on stale
+        # evidence forever: cbp_btc_no_70_80_t300_600 looped
+        # SUSPEND->probation->OBSERVATION->SUSPEND all day on ONE settled
+        # +30c winner's transient -13.5c 30s markout, and every cycle
+        # re-fired a fresh 15min ``btc:no`` side catastrophe (43
+        # counterfactually-winning BTC NO candidates blocked).  Each
+        # evidence class is now adjudicated at most once per outcome VALUE —
+        # a later-arriving or refined value (30s markout superseding 5s,
+        # settlement-join PnL refinement) still re-adjudicates, but the same
+        # number can never fire twice.
+        _adj = first.get("cbp_first_adj")
+        if not isinstance(_adj, dict):
+            _adj = {}
+            first["cbp_first_adj"] = _adj
+        _adj_dirty = False
+
+        def _adj_needs(key: str, val: Any) -> bool:
+            nonlocal _adj_dirty
+            if val is None:
+                return False
+            prev = _adj.get(key)
+            if prev is None or abs(float(val) - float(prev)) > 0.005:
+                _adj[key] = float(val)
+                _adj_dirty = True
+                return True
+            return False
+
         # 2026-10-14 (suspension audit): the informed-flow signature is a
         # markout that PERSISTS, not the first print — a single 5s markout on
         # a thin 15m book is microstructure noise (DOGE 2026-10-14: -15c@5s
@@ -2143,18 +2183,9 @@ def _evaluate_suspension(cell_id: str) -> None:
             "MERID_CBP_FIRST_FILL_M5_HARD_CENTS", -20.0
         ):
             m_eval, m_hz = float(m5), 5
-        if m_eval is not None and m_eval <= -3.0:
-            _suspend_with_probation(
-                f"first_fill_markout_{m_hz}s={m_eval:+.2f}c <= -3.00c",
-            )
-            # Side-level escalation only at the catastrophic depth — a -3c
-            # persistent markout suspends the cell, a deeper one is a
-            # structural adverse-selection signature for the whole side.
-            if m_eval <= _env_float("MERID_SIDE_CATASTROPHE_M5_CENTS", -5.0):
-                _notify_side_catastrophe(
-                    cell_id, f"first_fill_markout_{m_hz}s={m_eval:+.2f}c"
-                )
-            return
+        _mo_new = _adj_needs("mo", m_eval)
+        _mo_fire = bool(_mo_new and m_eval <= -3.0)
+
         fev = first.get("fill_ev_cents")
         # 2026-10-14 (coherence fix): a negative-floor lane admits
         # negative-EV fills BY DESIGN — paying bounded EV for settlement
@@ -2166,32 +2197,66 @@ def _evaluate_suspension(cell_id: str) -> None:
         _cell = provisional_cell_for_id(cell_id)
         _floor = cell_min_ev_cents(_cell) if _cell is not None else 0.0
         _fev_breach = min(0.0, _floor)
-        if fev is not None and float(fev) <= _fev_breach:
+        _fev_new = _adj_needs("fev", fev)
+        _fev_fire = bool(_fev_new and float(fev) <= _fev_breach)
+
+        pnl = first.get("net_pnl_cents")
+        cand = first.get("candidate_ev_cents")
+        _pnl_fire = False
+        _m_persist = None
+        if pnl is not None and cand is not None and _adj_needs("pnl", pnl):
+            # 2026-10-14 (suspension audit): a settled binary loss is
+            # always -premium, which always breaches -(edge+2c) — the
+            # unmodified rule meant "first trade must win", a ~40%
+            # coin-flip death on every new cell (8/33 parked cells were
+            # exactly this).  A settled loss is only damning when
+            # corroborated: a persistent adverse markout shows the fill
+            # was toxic, not unlucky.  Variance losses fall through to
+            # the rolling 3-fill mean-PnL rule — 3 bounded fills is the
+            # experiment budget working as designed.
+            bound = -(float(cand) + 2.0)
+            if float(pnl) < bound:
+                _m_persist = _markout_value(first)
+                if _m_persist is not None and float(_m_persist) < 0.0:
+                    _pnl_fire = True
+
+        if _adj_dirty:
+            _save_state()
+
+        if _mo_fire:
+            _suspend_with_probation(
+                f"first_fill_markout_{m_hz}s={m_eval:+.2f}c <= -3.00c",
+            )
+            # Side-level escalation only at the catastrophic depth — a -3c
+            # persistent markout suspends the cell, a deeper one is a
+            # structural adverse-selection signature for the whole side.
+            # 2026-12-02: withhold the side escalation when the outcome has
+            # ALREADY settled as a winner — a reverted markout dip on a
+            # +PnL fill is variance, not structural toxicity (the observed
+            # btc:no catastrophe fired on a +30c winner and blocked 43
+            # counterfactually-winning candidates).  The cell suspension
+            # still stands; only the asset:side nuke is withheld.
+            _fpnl = first.get("net_pnl_cents")
+            _settled_win = _fpnl is not None and float(_fpnl) > 0.0
+            if (
+                m_eval <= _env_float("MERID_SIDE_CATASTROPHE_M5_CENTS", -5.0)
+                and not _settled_win
+            ):
+                _notify_side_catastrophe(
+                    cell_id, f"first_fill_markout_{m_hz}s={m_eval:+.2f}c"
+                )
+            return
+        if _fev_fire:
             _suspend_with_probation(f"fill_ev_below_floor={float(fev):+.2f}c <= {_fev_breach:+.2f}c")
             _notify_side_catastrophe(
                 cell_id, f"fill_ev_below_floor={float(fev):+.2f}c"
             )
             return
-        pnl = first.get("net_pnl_cents")
-        cand = first.get("candidate_ev_cents")
-        if pnl is not None and cand is not None:
-            bound = -(float(cand) + 2.0)
-            if float(pnl) < bound:
-                # 2026-10-14 (suspension audit): a settled binary loss is
-                # always -premium, which always breaches -(edge+2c) — the
-                # unmodified rule meant "first trade must win", a ~40%
-                # coin-flip death on every new cell (8/33 parked cells were
-                # exactly this).  A settled loss is only damning when
-                # corroborated: a persistent adverse markout shows the fill
-                # was toxic, not unlucky.  Variance losses fall through to
-                # the rolling 3-fill mean-PnL rule — 3 bounded fills is the
-                # experiment budget working as designed.
-                _m_persist = _markout_value(first)
-                if _m_persist is not None and float(_m_persist) < 0.0:
-                    _suspend_with_probation(
-                        f"first_trade_pnl={float(pnl):+.2f}c + persistent_markout={float(_m_persist):+.2f}c",
-                    )
-                    return
+        if _pnl_fire:
+            _suspend_with_probation(
+                f"first_trade_pnl={float(pnl):+.2f}c + persistent_markout={float(_m_persist):+.2f}c",
+            )
+            return
     _cell_all = provisional_cell_for_id(cell_id)
     _floor_all = cell_min_ev_cents(_cell_all) if _cell_all is not None else 0.0
     _fev_breach_all = min(0.0, _floor_all)
