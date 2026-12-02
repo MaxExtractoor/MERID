@@ -16679,6 +16679,42 @@ class LeanAgent15m:
                     reason="both sides in disabled regime",
                     market_id=getattr(market, 'market_id', None),
                 )
+            # 2026-12-02 shadow probe (shadow-only, never affects admission):
+            # capture late-window momentum candidates dying in the 81-89.99c
+            # coverage gap (no owner lane) so their outcomes can validate whether
+            # buying the favored side at 81-89.99c with TTE 60-180s is profitable.
+            # Disable: MERID_SHADOW_LATEWINDOW_PROBE_ENABLED=0.
+            try:
+                if os.environ.get(
+                    "MERID_SHADOW_LATEWINDOW_PROBE_ENABLED", "1"
+                ).strip().lower() in ("1", "true", "yes", "on"):
+                    _tte_probe = float(seconds_to_expiry or 0.0)
+                    if 60.0 <= _tte_probe <= 180.0:
+                        if (no_price_cents or 0) >= (yes_price_cents or 0):
+                            _fav_side, _fav_px = "no", float(no_price_cents or 0)
+                        else:
+                            _fav_side, _fav_px = "yes", float(yes_price_cents or 0)
+                        if 81.0 <= _fav_px <= 89.99:
+                            import json as _json
+                            import time as _time
+                            _rec = {
+                                "ts": _time.time(),
+                                "asset": asset,
+                                "ticker": getattr(market, "market_id", None),
+                                "side": _fav_side,
+                                "price_cents": _fav_px,
+                                "tte_s": round(_tte_probe, 1),
+                                "spot_price": float(spot_price or 0.0),
+                                "yes_price_cents": yes_price_cents,
+                                "no_price_cents": no_price_cents,
+                            }
+                            with open(
+                                os.path.join("data", "shadow_latewindow_probe.jsonl"),
+                                "a", encoding="utf-8",
+                            ) as _fh:
+                                _fh.write(_json.dumps(_rec) + "\n")
+            except Exception:
+                pass
             # Distinguish tail-price exclusion from the regime TTE floor:
             # reclassify without the time bound — a side that still resolves
             # to a regime was rejected on time, not on price band.
