@@ -17303,8 +17303,14 @@ async def _route_live(
         # ASSERTION LAYER: Validate post_only vs price crossing logic
         # This ensures orders match Kalshi's resting vs aggressive order semantics
         if intent.post_only:
-            # post_only=True: order should NOT cross the spread (maker-only)
-            # Fetch current best bid/ask to validate
+            # post_only=True: order should NOT cross the spread (maker-only).
+            # Validate against the *side-aware* book — market_state stores the
+            # YES-centric BBO, so a BUY_NO/SELL_NO price must be compared to the
+            # NO bid/ask (complements), not the raw YES bid/ask.  Prior code
+            # compared the order price to the YES best_bid/best_ask regardless
+            # of side and used the non-crossing inequality, producing false
+            # ASSERTION-FAILs (e.g. BUY_NO@79 vs YES bid 19 flagged as
+            # "crossing" when the real NO ask was ~81 -> passive).
             best_bid_cents = None
             best_ask_cents = None
             try:
@@ -17312,30 +17318,48 @@ async def _route_live(
                 market_state_store = get_kalshi_market_state_store()
                 base_state = market_state_store.get(intent.ticker) if market_state_store else None
                 if base_state:
-                    best_bid_cents = getattr(base_state, 'best_bid_cents', None)
-                    best_ask_cents = getattr(base_state, 'best_ask_cents', None)
+                    _yb = getattr(base_state, 'best_bid_cents', None)
+                    _ya = getattr(base_state, 'best_ask_cents', None)
+                    if _yb is not None and _ya is not None:
+                        best_bid_cents = int(round(_yb))
+                        best_ask_cents = int(round(_ya))
             except Exception as _state_err:
                 logger.debug("[ASSERTION] Failed to fetch market state for post_only validation: %s", _state_err)
-            
-            if best_bid_cents and best_ask_cents:
-                # For buy orders: price must be <= best_bid (maker)
-                # For sell orders: price must be >= best_ask (maker)
-                if intent.action == "buy":
-                    if intent.price_cents > best_bid_cents:
-                        logger.warning(
-                            "[ASSERTION-FAIL] post_only=True but price crosses spread: "
-                            "buy @ %dc > best_bid %dc | ticker=%s | "
-                            "This order may execute as taker despite post_only flag",
-                            intent.price_cents, best_bid_cents, intent.ticker
+
+            if best_bid_cents is not None and best_ask_cents is not None:
+                _yes_book = {
+                    "yes_bid_cents": best_bid_cents,
+                    "yes_ask_cents": best_ask_cents,
+                    "no_bid_cents": 100 - best_ask_cents,
+                    "no_ask_cents": 100 - best_bid_cents,
+                }
+                try:
+                    _side_book = _side_aware_book_for_intent(_yes_book, getattr(intent, "side", None))
+                    _sbid = _side_book.get("bid_cents")
+                    _sask = _side_book.get("ask_cents")
+                except Exception:
+                    _sbid = _sask = None
+                _px = getattr(intent, "price_cents", None)
+                if _px is not None and _sbid is not None and _sask is not None:
+                    try:
+                        _px_i = int(_px)
+                    except Exception:
+                        _px_i = None
+                    if _px_i is not None:
+                        # A resting (post-only) order crosses when a BUY reaches
+                        # the ask or a SELL reaches the bid (equality crosses on
+                        # Kalshi — see _post_only_strict_passivity).
+                        _crossed = (
+                            (_px_i >= _sask and (getattr(intent, "action", "") or "").lower() == "buy")
+                            or (_px_i <= _sbid and (getattr(intent, "action", "") or "").lower() == "sell")
                         )
-                elif intent.action == "sell":
-                    if intent.price_cents < best_ask_cents:
-                        logger.warning(
-                            "[ASSERTION-FAIL] post_only=True but price crosses spread: "
-                            "sell @ %dc < best_ask %dc | ticker=%s | "
-                            "This order may execute as taker despite post_only flag",
-                            intent.price_cents, best_ask_cents, intent.ticker
-                        )
+                        if _crossed:
+                            logger.warning(
+                                "[ASSERTION-FAIL] post_only=True but price crosses spread: "
+                                "%s @ %dc vs side-aware bid/ask %d/%dc | ticker=%s | "
+                                "This order may execute as taker despite post_only flag",
+                                getattr(intent, "action", ""), _px_i, _sbid, _sask, intent.ticker
+                            )
         
         # RISK GATE: Check if trading is currently allowed (cooldown, drawdown limits)
         try:
