@@ -1377,7 +1377,14 @@ def _lock_threshold_for(position) -> int:
         try:
             fav_gain = int(os.getenv("MERID_FAV_LOCK_GAIN_CENTS", "5"))
             if fav_gain > 0:
-                return max(2, min(98, int(entry) + fav_gain))
+                # 2026-12-02: never let the clamp push the threshold AT/BELOW
+                # entry — min(98, entry+gain) hits 98c for a >=98c entry, so a
+                # "profit" lock would fire in the loss zone (KXBTC15M-…1515:
+                # 99c entry, lock clamped to 98c, sold at -1c).  Force the
+                # threshold strictly above entry; for a >=98c entry that means
+                # 99-100c, which rarely trades, so deep favorites ride instead
+                # of locking a loss.
+                return max(int(entry) + 1, min(98, int(entry) + fav_gain))
         except Exception:
             pass
     return _hard_profit_lock_threshold_cents()
@@ -9255,6 +9262,16 @@ class PositionMonitor:
             if _pending is not None and _pending.get("intent_submitted"):
                 return
             if self._is_exit_intent_in_flight(position.position_id):
+                return
+            # 2026-12-02: settle-hold lanes (settlement_convergence) are entered
+            # in the final minutes specifically to collect the settlement payoff
+            # and must never be dumped before settlement.  The periodic eval
+            # path already gates the lock behind ``not _settle_hold_pos`` (line
+            # ~5805), but this fast path latched via market_state_event without
+            # that check — live incident KXBTC15M-26DEC021515-15: a NO@99c
+            # settlement_convergence fill (p=0.9966) was hard-locked at 98c
+            # (-1c) 13s after entry while the contract settled NO (+1.4c).
+            if _settle_hold(position):
                 return
             # 2026-10-21: lane-keyed threshold (drift_fav: entry+gain).
             threshold = _lock_threshold_for(position)
