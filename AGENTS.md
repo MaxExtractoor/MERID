@@ -3852,3 +3852,39 @@ indicators + settlement-lane fill/PnL over the next sessions; the edge is
 a forecast-accuracy improvement (~1s anticipation of the next index
 prints), expected to matter most in_window where banked arithmetic
 dominates.
+
+## 2026-12-02 (operator directive) - per-order contract pin to 1 until further notice
+
+**Change:** every per-order contract cap in `.env` set to 1.  Live fills
+had been uniformly 6ct - the binding ceiling was the window-plan
+`profile_cap_cc` from `execution_profile_settings()`
+(`MERID_SCALP_EXECUTION_PROFILE` default `mixed` -> `order_contracts: 6`),
+with lane/global caps at 11 non-binding.  Pins applied:
+`MERID_MAX_CONTRACTS_PER_ORDER=1` (resolved cap -> `approved_size_cc`=100cc
+ceiling for every lane), `MERID_BOUNDED_LANE_MAX_CONTRACTS=1`,
+`MERID_CANARY_LANE_MAX_CONTRACTS=1` (new explicit pin; default was already
+1), `MERID_PROBE_LANE_MAX_CONTRACTS=1`,
+`MERID_EVIDENCE_DEGRADED_MAX_CONTRACTS=1`, `MERID_WINDOW_QUOTA_MAX_CONTRACTS=1`,
+`MERID_DRIFT_MAX_CONTRACTS=1`, `MERID_CHEAP_NO_MAX_CONTRACTS=1.0`,
+`MERID_LATE_TAKER_MAX_CONTRACTS=1.0`, `MERID_PINNED_FAV_MAX_CONTRACTS=1`,
+`MERID_PF_TAKER_ENFORCE_MAX_CONTRACTS=1`, and
+`MERID_WINDOW_PLAN_MAX_QTY_CC=100` (per-order plan ceiling = 1 contract;
+with MIN_QTY_CC=100 fits must be exactly 100cc).  Binds on next process
+start (`.env` is loaded by `start_15m.ps1` at boot; the running process
+keeps prior values).
+
+**Deliberately unchanged:** `MERID_WINDOW_PLAN_MAX_CONTRACTS=11` and
+`MAX_SUBMISSIONS=11` (per-WINDOW aggregate, not per-order - up to ~11
+1-contract orders/window remains possible),
+`MERID_FIXED_EXPOSURE_CAP_USD=11.00`, `MERID_WINDOW_PLAN_BUDGET_USD=11.00`,
+`MERID_PER_TRADE_LOSS_BUDGET_CENTS=1100`, `MERID_RISK_SCALED_SIZING_ENABLED=1`
+(upstream sizing inputs - every downstream clamp now binds at 1ct),
+`KALSHI_TRADER_MAX_POSITION=11` (position axis, not order size).  Exits
+bypass all caps by design (`is_exit_order`) - positions opened before the
+pin still close out full size.  Submit-resize only shrinks qty, never
+grows it.
+
+**Rollback:** restore the per-line prior values noted in `.env`
+(11/6/11.0/1100 as applicable).  If the intent was a hard 1-contract
+per-WINDOW (not per-order) posture, also set
+`MERID_WINDOW_PLAN_MAX_CONTRACTS=1` - flagged to operator.
