@@ -1486,6 +1486,12 @@ class DecisionAuditLedger:
         _add_column(conn, "strategy_decision_snapshots", "ws_parity_healthy", "INTEGER")
         _add_column(conn, "strategy_decision_snapshots", "rest_age_ms", "INTEGER")
 
+        # Settlement fast-spot observability: whether the un-banked settlement
+        # sample forecast was driven by the Binance fast feed (vs last BRTI
+        # print) and the absolute forecast level used.  Reporting-only.
+        _add_column(conn, "strategy_decision_snapshots", "settlement_used_fast_spot", "INTEGER")
+        _add_column(conn, "strategy_decision_snapshots", "settlement_forecast_level", "REAL")
+
         # ── Lifecycle event attribution (append-only) ────────────────────
         # The decision row records the *first* decision-stage outcome; every
         # later state transition (allocator/risk/cooldown/router rejection,
@@ -5455,6 +5461,12 @@ class DecisionAuditLedger:
         confidence = _to_float(getattr(decision, "confidence", None))
         confidence_reasons = list(getattr(decision, "confidence_reasons", None) or [])
 
+        # Settlement fast-spot provenance (reporting-only): whether the
+        # un-banked settlement-sample forecast used the Binance fast feed and
+        # the absolute forecast level applied.
+        settlement_used_fast_spot = indicators.get("settlement_used_fast_spot")
+        settlement_forecast_level = _to_float(indicators.get("settlement_forecast_level"))
+
         if velocity is None:
             velocity = _to_float(indicators.get("velocity"))
         if velocity_source is None:
@@ -5563,8 +5575,9 @@ class DecisionAuditLedger:
                     velocity_age_ms, confidence, confidence_reasons,
                     quote_owner, degraded_mode, ws_last_seq, ws_last_event_age_ms,
                     ws_last_queue_wait_ms, ws_rest_bid_diff_ticks,
-                    ws_rest_ask_diff_ticks, ws_parity_healthy, rest_age_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ws_rest_ask_diff_ticks, ws_parity_healthy, rest_age_ms,
+                    settlement_used_fast_spot, settlement_forecast_level
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     decision_id,
@@ -5616,6 +5629,10 @@ class DecisionAuditLedger:
                     ws_rest_ask_diff_ticks,
                     ws_parity_healthy,
                     rest_age_ms,
+                    (1 if settlement_used_fast_spot else 0)
+                    if settlement_used_fast_spot is not None
+                    else None,
+                    settlement_forecast_level,
                 ),
             )
 

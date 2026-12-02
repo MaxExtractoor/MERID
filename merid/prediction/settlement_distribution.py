@@ -101,6 +101,10 @@ class SettlementDistribution:
     # True when the un-banked-sample forecast level came from the fast public
     # spot feed (Binance) rather than the last BRTI print.  Reporting-only.
     used_fast_spot: bool = False
+    # The absolute forecast level used for un-banked samples — fast-spot
+    # adjusted when ``used_fast_spot`` else the last BRTI print.  Persisted
+    # for audit so fast-spot firing rate and magnitude are measurable.
+    forecast_level: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -566,6 +570,7 @@ def compute_settlement_distribution(
             phase="pre_window",
             forecast_method="zero_drift_forward_average",
             used_fast_spot=used_fast_spot,
+            forecast_level=forecast_level,
         )
 
     # Phase: in_window.  Some samples are realized, the rest are forecast from latest.
@@ -615,6 +620,7 @@ def compute_settlement_distribution(
         filled_count=filled_count,
         used_authoritative_window=_auth is not None,
         used_fast_spot=used_fast_spot,
+        forecast_level=forecast_level,
     )
 
 
