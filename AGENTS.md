@@ -3888,3 +3888,42 @@ grows it.
 (11/6/11.0/1100 as applicable).  If the intent was a hard 1-contract
 per-WINDOW (not per-order) posture, also set
 `MERID_WINDOW_PLAN_MAX_CONTRACTS=1` - flagged to operator.
+
+## 2026-12-03 (operator directive) - fractional-Kelly sizing replaces 1ct pin
+
+Operator reversed the 2026-12-02 per-order 1-contract pin: "capture max
+profit per trade - with just 1ct its not worth it".  Implemented
+fractional-Kelly sizing as a contract-count CEILING in
+merid/prediction/unified_sizing.py::compute_order_size:
+
+- MERID_KELLY_SIZING_ENABLED=1 (default 0 = legacy cap sizing, fail-closed)
+- MERID_KELLY_SIZING_FRACTION=0.25 (quarter-Kelly; research sweet spot)
+- MERID_KELLY_SIZING_MAX_CONTRACTS=6 (hard ceiling; lane/resolved caps bind lower)
+- Semantics: kelly_fraction (fraction of spendable cash = min(bankroll,
+  trading-shard cash)) -> contracts = spend / contract_cost, applied as an
+  additional min() alongside target/max_contracts_cap/exposure/bankroll/
+  cash/stake_cap.  Kelly can only shrink vs caps, never exceed them.
+- Stamped-economics lanes (LANE_STAMPED_ECONOMICS_LANES - every bounded
+  lane incl. current_build_provisional, pinned_fav, window_quota, drift,
+  cheap_no, canaries, settlement_convergence, momentum_band): loop_15m now
+  passes model_prob when sizing is enabled, with
+  kelly_reject_on_no_edge=False + kelly_no_edge_floor_contracts=1.0.
+  Positive Kelly edge -> sizes down to Kelly (bounded by lane cap);
+  non-positive edge -> floors at 1ct so deliberate weak-EV probes keep
+  bounded-probe economics instead of being rejected or oversized.
+- .env caps restored as ceilings (were pinned to 1 on 2026-12-02):
+  MAX_CONTRACTS_PER_ORDER=6, WINDOW_PLAN_MAX_QTY_CC=600,
+  BOUNDED_LANE=3, PINNED_FAV=3, PF_TAKER_ENFORCE=3, DRIFT=3,
+  WINDOW_QUOTA=2, PROBE=2, EVIDENCE_DEGRADED=2, LATE_TAKER=2.0;
+  CANARY stays 1, CHEAP_NO stays 1.0 (falsified cohort).
+  WINDOW_PLAN_MAX_CONTRACTS=11 / MAX_SUBMISSIONS=11 unchanged (window
+  aggregate, not per-order).  Window/dollar budgets unchanged ($11).
+- Caveats: sizing binds on next process start (.env loaded at boot).
+  Lanes whose candidate lacks model_prob fall back to cap-sized orders
+  (bounded by lane cap).  WINDOW_PLAN_LIFT_SIZING can still lift
+  non-stamped lanes to budget fit; stamped lanes have allow_lift=False so
+  all real flow stays Kelly-sized.  Kelly ceiling fails conservative on
+  bad prob input: wrong/missing edge shrinks or floors size, never
+  inflates beyond caps.
+- Rollback: MERID_KELLY_SIZING_ENABLED=0 restores legacy cap sizing
+  (caps remain at restored values; re-pin caps to 1 to fully revert).

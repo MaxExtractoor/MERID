@@ -846,6 +846,44 @@ def _shadow_kelly_enabled() -> bool:
     )
 
 
+def _kelly_sizing_enabled() -> bool:
+    """2026-12-03 (operator directive): fractional-Kelly order sizing.
+
+    ``MERID_KELLY_SIZING_ENABLED`` (default 0 — fail-closed legacy sizing).
+    When enabled, the Kelly fraction computed in ``compute_order_size``
+    becomes an additional contract-count ceiling: spend = fraction *
+    spendable cash, contracts = spend / contract_cost.  Every existing cap
+    (lane cap, resolved per-order cap, exposure, bankroll, cash) still binds.
+    """
+    return os.environ.get("MERID_KELLY_SIZING_ENABLED", "0").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def _kelly_sizing_fraction() -> float:
+    """Fractional-Kelly multiplier for live sizing.
+
+    ``MERID_KELLY_SIZING_FRACTION`` (default 0.25 = quarter-Kelly, the
+    research-backed sweet spot for noisy calibrated edges).
+    """
+    try:
+        return float(os.environ.get("MERID_KELLY_SIZING_FRACTION", "0.25"))
+    except (TypeError, ValueError):
+        return 0.25
+
+
+def _kelly_sizing_max_contracts() -> float:
+    """Hard ceiling on Kelly-sized contract count.
+
+    ``MERID_KELLY_SIZING_MAX_CONTRACTS`` (default 100 — effectively uncapped;
+    the lane/resolved/exposure caps remain the real bound).
+    """
+    try:
+        return float(os.environ.get("MERID_KELLY_SIZING_MAX_CONTRACTS", "100"))
+    except (TypeError, ValueError):
+        return 100.0
+
+
 def _shadow_kelly_metadata(
     *,
     model_prob: float,
@@ -971,6 +1009,8 @@ def compute_order_size(
     metadata: Optional[dict] = None,  # 2026-07-31: Metadata for sweet spot price adjustment tracking
     flb_position_multiplier: float = 1.0,  # 2026-08-01: FLB-aware position sizing multiplier
     stake_cap_usd: Optional[Decimal] = None,
+    kelly_reject_on_no_edge: bool = True,
+    kelly_no_edge_floor_contracts: Optional[float] = None,
 ) -> Tuple[float, Decimal, dict]:
     """Compute order size under the fixed-exposure-cap model with Kelly filtering.
 
@@ -1024,6 +1064,7 @@ def compute_order_size(
     # price. Previously SWEET-SPOT-EXECUTION set a flag that bypassed Kelly, letting
     # mispriced orders through. Now that repricing is explicit and side-aware, the
     # edge/sizing must be recalculated at the submitted price.
+    _kelly_frac: Optional[float] = None
     if model_prob is not None:
         confidence_float = float(confidence) if confidence is not None else 0.5
 
@@ -1045,34 +1086,44 @@ def compute_order_size(
             model_prob=model_prob,
             price_cents=price_cents,
             confidence=confidence_float,
-            fractional_kelly=0.50,  # Half-Kelly (2026-08-28)
+            fractional_kelly=(
+                _kelly_sizing_fraction() if _kelly_sizing_enabled() else 0.50
+            ),  # Half-Kelly (2026-08-28); env-tunable when sizing enabled
             side=side,
             consider_fee_impact=consider_fee_impact or estimated_fee_cents is not None,
             fee_cents=_fee_cents,
             slippage_cents=_slippage_cents,
         )
+        _kelly_frac = kelly_fraction
 
-        # If Kelly fraction is 0, reject (no edge)
+        # If Kelly fraction is 0, reject (no edge) — unless the caller runs
+        # Kelly sizing-only (stamped-economics lanes): a non-positive fraction
+        # then floors size downstream instead of rejecting the probe.
         if kelly_fraction <= 0:
+            if kelly_reject_on_no_edge:
+                logger.info(
+                    "[UNIFIED-SIZING] Kelly filter: asset=%s model_prob=%.2f price=%dc kelly=%.4f - NO EDGE, rejecting",
+                    asset, model_prob, price_cents, kelly_fraction
+                )
+                return 0.0, Decimal("0"), {
+                    "bankroll_usd": float(bankroll_usd),
+                    "price_cents": price_cents,
+                    "asset": asset,
+                    "reason": "kelly_no_edge",
+                    "model_prob": model_prob,
+                    "kelly_fraction": kelly_fraction,
+                    "all_in_cost_cents": _all_in_cost_cents,
+                    "ev_net_cents": _ev_net,
+                }
             logger.info(
-                "[UNIFIED-SIZING] Kelly filter: asset=%s model_prob=%.2f price=%dc kelly=%.4f - NO EDGE, rejecting",
+                "[UNIFIED-SIZING] Kelly non-positive edge (sizing-only): asset=%s model_prob=%.2f price=%dc kelly=%.4f - floor sizing applies",
                 asset, model_prob, price_cents, kelly_fraction
             )
-            return 0.0, Decimal("0"), {
-                "bankroll_usd": float(bankroll_usd),
-                "price_cents": price_cents,
-                "asset": asset,
-                "reason": "kelly_no_edge",
-                "model_prob": model_prob,
-                "kelly_fraction": kelly_fraction,
-                "all_in_cost_cents": _all_in_cost_cents,
-                "ev_net_cents": _ev_net,
-            }
-
-        logger.info(
-            "[UNIFIED-SIZING] Kelly filter passed: asset=%s model_prob=%.2f price=%dc kelly=%.4f",
-            asset, model_prob, price_cents, kelly_fraction
-        )
+        else:
+            logger.info(
+                "[UNIFIED-SIZING] Kelly filter passed: asset=%s model_prob=%.2f price=%dc kelly=%.4f",
+                asset, model_prob, price_cents, kelly_fraction
+            )
     
     # 2026-10-06 UPDATE: Fixed $11 total exposure model - slot-based position management
     # All percentage-based sizing has been removed
@@ -1238,6 +1289,34 @@ def compute_order_size(
     contract_count = min(target_contracts, max_contracts_cap, max_by_exposure, max_by_bankroll, max_by_cash_cost)
     if max_by_notional is not None:
         contract_count = min(contract_count, max_by_notional)
+    # 2026-12-03 (operator directive): fractional-Kelly sizing ceiling.
+    # kelly_fraction is a fraction of deployable cash (spendable_usd =
+    # min(bankroll, trading-shard cash)); contracts = spend / contract_cost.
+    # Applies strictly as an additional ceiling — lane caps, the resolved
+    # per-order cap, exposure, bankroll and cash fits all still bind.
+    # Stamped-economics lanes run this sizing-only (kelly_reject_on_no_edge
+    # False): positive edge sizes down to Kelly, non-positive edge floors at
+    # kelly_no_edge_floor_contracts so deliberate weak probes stay 1-contract.
+    kelly_sizing_applied = False
+    kelly_contracts_sized: Optional[float] = None
+    if _kelly_sizing_enabled() and _kelly_frac is not None:
+        if _kelly_frac > 0:
+            kelly_spend_usd = Decimal(str(_kelly_frac)) * spendable_usd
+            kelly_contracts = kelly_spend_usd / contract_cost_usd
+            _kelly_max_ct = Decimal(str(_kelly_sizing_max_contracts()))
+            if _kelly_max_ct > 0:
+                kelly_contracts = min(kelly_contracts, _kelly_max_ct)
+            kelly_contracts_sized = float(kelly_contracts)
+            if kelly_contracts < contract_count:
+                contract_count = kelly_contracts
+                kelly_sizing_applied = True
+        elif kelly_no_edge_floor_contracts is not None:
+            _kf = Decimal(str(kelly_no_edge_floor_contracts))
+            kelly_contracts_sized = float(_kf)
+            if _kf < contract_count:
+                contract_count = _kf
+                kelly_sizing_applied = True
+
     stake_cap_applied = False
     if stake_cap_usd is not None:
         stake_cap = Decimal(str(stake_cap_usd))
@@ -1427,6 +1506,10 @@ def compute_order_size(
         "estimated_fee_cents": float(estimated_fee_cents) if estimated_fee_cents is not None else None,
         "stake_cap_applied": stake_cap_applied,
         "stake_cap_usd": str(stake_cap_usd) if stake_cap_usd is not None else None,
+        "kelly_sizing_enabled": _kelly_sizing_enabled(),
+        "kelly_sizing_applied": bool(kelly_sizing_applied),
+        "kelly_contracts_sized": kelly_contracts_sized,
+        "kelly_fraction_sizing": (float(_kelly_frac) if _kelly_frac is not None else None),
     }
     
     # Add Kelly information if model_prob was provided

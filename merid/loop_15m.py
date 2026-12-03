@@ -7955,6 +7955,15 @@ async def _run_loop(self) -> None:
                                             )
                                 except (ValueError, TypeError, ArithmeticError) as _stake_err:
                                     logger.warning("[15M-LOOP] stake sizing unavailable for %s: %s", ticker, _stake_err)
+                                # 2026-12-03: when fractional-Kelly sizing is
+                                # enabled, stamped-economics lanes also pass
+                                # model_prob — Kelly then acts as a sizing
+                                # ceiling (positive edge) or 1ct floor
+                                # (non-positive edge) instead of the old
+                                # withhold-forever behavior.
+                                _kelly_sizing_on = os.environ.get(
+                                    "MERID_KELLY_SIZING_ENABLED", "0"
+                                ).strip().lower() in ("1", "true", "yes", "on")
                                 count, notional, metadata = compute_order_size(
                                     bankroll_usd=Decimal(str(bankroll_usd)),
                                     price_cents=int(price_cents),
@@ -7982,10 +7991,23 @@ async def _run_loop(self) -> None:
                                     # generic positive-edge sizing would zero it.
                                     model_prob=(
                                         model_prob
-                                        if candidate.get("decision_lane")
-                                        not in LANE_STAMPED_ECONOMICS_LANES
+                                        if (
+                                            candidate.get("decision_lane")
+                                            not in LANE_STAMPED_ECONOMICS_LANES
+                                            or _kelly_sizing_on
+                                        )
                                         else None
                                     ),  # 2026-07-12: Kelly Criterion
+                                    # 2026-12-03: stamped lanes run Kelly
+                                    # sizing-only — non-positive edge floors
+                                    # at 1ct rather than rejecting the probe.
+                                    kelly_reject_on_no_edge=(
+                                        candidate.get("decision_lane")
+                                        not in LANE_STAMPED_ECONOMICS_LANES
+                                    ),
+                                    kelly_no_edge_floor_contracts=(
+                                        1.0 if _kelly_sizing_on else None
+                                    ),
                                     side=candidate_side  # 2026-07-13: Pass side for Kelly
                                 )
                                 
