@@ -705,6 +705,21 @@ MERID_SETTLEMENT_LANE_MIN_P = float(os.environ.get("MERID_SETTLEMENT_LANE_MIN_P"
 MERID_SETTLEMENT_LANE_MIN_OBSERVED = int(os.environ.get("MERID_SETTLEMENT_LANE_MIN_OBSERVED", "10"))
 MERID_SETTLEMENT_LANE_MIN_TTE_S = float(os.environ.get("MERID_SETTLEMENT_LANE_MIN_TTE_S", "30"))
 MERID_SETTLEMENT_LANE_MAX_PRICE_CENTS = float(os.environ.get("MERID_SETTLEMENT_LANE_MAX_PRICE_CENTS", "97"))
+# 2026-12-03 (post DOGE YES@84 -84c replay): settlement-lane price floor.
+# The lane's economic premise is the convergence sweep — settlement already
+# locked, collecting the last few cents.  Below the floor there IS no
+# convergence cushion: at 84c the contract risks 84 to make 16 and needs an
+# 84%+ true win rate just to break even.  External settled-tape calibration
+# (Kalshi BTC 15m favorites, defirate Nov-2026): 85c favorites at TTE~60s
+# win only ~88% — roughly breakeven for the MOST efficient asset before
+# fees, worse for jumpier alts — and 1.6% of >=85c favorites at 1 minute
+# still lose outright.  When the market prices 84c inside the settlement
+# window it is reporting genuine unresolved uncertainty; the lane trusting
+# its own distribution claim against that is a model-vs-market fight the
+# realized evidence says the model loses.  90c aligns with the pinned_fav
+# band bottom: sub-90 entries are not tail-convergence trades under any
+# lane (the ev_probe owns the sub-90 experimental space on its own assets).
+MERID_SETTLEMENT_LANE_MIN_PRICE_CENTS = float(os.environ.get("MERID_SETTLEMENT_LANE_MIN_PRICE_CENTS", "90"))
 # 2026-10-12: the lane's probability claim is banked-sample arithmetic, not a
 # live-price forecast, so the generic [0.05, 0.95] venue clamp must not crush
 # it — a 0.9999 settlement probability at a 96c ask is exactly the edge the
@@ -9458,6 +9473,28 @@ def _compute_trade_decision_impl(
         net_edge = None
         edge_breakdown = None
         no_trade_reason = "settlement_lane_price_cap"
+
+    # 2026-12-03: settlement-lane price floor — symmetric counterpart to the
+    # cap.  Sub-floor entries lack the convergence cushion the lane's edge
+    # premise requires; see the constant's comment for the calibration
+    # evidence.  Applies to the selected side's executable price regardless
+    # of YES/NO (an 84c NO is the same broken economics mirrored).
+    if (
+        settlement_lane
+        and selected_outcome is not None
+        and selected_outcome_price is not None
+        and float(selected_outcome_price) * 100.0 < MERID_SETTLEMENT_LANE_MIN_PRICE_CENTS
+    ):
+        selected_outcome = None
+        selected_action = None
+        approved_size_cc = Decimal("0")
+        p_selected = None
+        p_opposite = None
+        selected_outcome_price = None
+        gross_edge = None
+        net_edge = None
+        edge_breakdown = None
+        no_trade_reason = "settlement_lane_price_floor"
 
     # 2026-08-29: Executable-cost EV gate.  This is the final entry authority.
     # It is evaluated with the executable price, not the midpoint, and it
