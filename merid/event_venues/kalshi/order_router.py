@@ -13081,6 +13081,26 @@ def _apply_risk_based_order_sizing(
         # 2026-07-31: Pass metadata for sweet spot price adjustment tracking
         # 2026-08-01: Pass FLB position multiplier for FLB-aware position sizing
         flb_position_multiplier = getattr(intent, 'flb_position_multiplier', 1.0)
+        # 2026-12-03 (Kelly end-to-end wiring audit): mirror the loop_15m
+        # lane-aware Kelly flags so the router's sizing computation agrees
+        # with the upstream one.  Previously the loop passed
+        # kelly_reject_on_no_edge=False + a 1ct floor for stamped-economics
+        # lanes (settlement_convergence, momentum_band, bounded lanes) while
+        # the router recomputed with reject-on-no-edge defaulting True and a
+        # bypass that only knew BOUNDED_POST_ONLY_LANES — the two sizing
+        # verdicts could disagree for exactly the lanes the loop sized
+        # deliberately.  Same lane set, same flags, one cost stack.
+        try:
+            from merid.prediction.trade_decision import (
+                LANE_STAMPED_ECONOMICS_LANES as _STAMPED_LANES,
+            )
+            _intent_lane = getattr(intent, "decision_lane", None)
+            _is_stamped_lane = _intent_lane in _STAMPED_LANES
+        except Exception:
+            _is_stamped_lane = False
+        _kelly_router_on = os.environ.get(
+            "MERID_KELLY_SIZING_ENABLED", "0"
+        ).strip().lower() in ("1", "true", "yes", "on")
         count, notional_usd, metadata = compute_order_size(
             bankroll_usd=bankroll_usd,
             price_cents=price_cents,
@@ -13091,6 +13111,10 @@ def _apply_risk_based_order_sizing(
             flb_position_multiplier=flb_position_multiplier,  # 2026-08-01: FLB position sizing
             consider_fee_impact=True,
             estimated_fee_cents=_estimated_fee_cents,
+            kelly_reject_on_no_edge=not _is_stamped_lane,
+            kelly_no_edge_floor_contracts=(
+                1.0 if (_kelly_router_on and _is_stamped_lane) else None
+            ),
         )
         
         # If unified_sizing returns a non-positive (or sub-centi-contract) count,

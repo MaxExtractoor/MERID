@@ -806,8 +806,18 @@ def calculate_kelly_fraction(
     # Apply fractional Kelly (quarter-Kelly by default for production)
     fractional = kelly * fractional_kelly
 
-    # Apply confidence weighting (0.5 to 2.0 multiplier)
-    confidence_multiplier = 0.5 + (confidence * 1.5)
+    # 2026-12-03 (Kelly wiring audit): confidence weighting is now
+    # shrink-only.  The legacy multiplier (0.5 + 1.5*confidence) ranged up to
+    # 2.0x and sat at 1.25x even at the neutral 0.5 default — silently
+    # converting the operator-selected quarter-Kelly into up-to-half-Kelly.
+    # Kelly theory: the probability input already embodies the estimate, and
+    # the fractional multiplier IS the shrinkage for estimation error.
+    # Confidence may only shrink size when the estimate is less trusted,
+    # never amplify past the chosen fraction — at deep-tail prices (96-99c)
+    # the Kelly fraction is hyper-sensitive to the third decimal of p, so
+    # amplification here is leverage on top of the noisiest input in the
+    # system.
+    confidence_multiplier = min(1.0, 0.5 + (confidence * 1.5))
     weighted_kelly = fractional * confidence_multiplier
 
     # Cap at 1.0 (cannot bet more than 100% of available capital)
