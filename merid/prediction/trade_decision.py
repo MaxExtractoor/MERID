@@ -1237,6 +1237,21 @@ MERID_EV_PROBE_MIN_TTE_S = float(
     os.environ.get("MERID_EV_PROBE_MIN_TTE_S", "180")
 )
 
+# 2026-12-03 (operator-directed live experiment): signed probe floor.  The
+# legacy behavior is a negative floor (-NEG_FLOOR_CENTS) — a measurement
+# probe that admits slightly-negative-net-edge candidates.  The live
+# positive-edge experiment needs a positive floor instead: entries only when
+# net edge clears a small positive buffer.  MERID_EV_PROBE_FLOOR_CENTS, when
+# set, overrides the legacy negative default with a signed value in cents
+# (e.g. +0.5 = require net edge >= +0.5c).  Exactly 0.0 is unavailable (0.0
+# is the not-armed sentinel); use 0.01 for practical-zero.
+_ev_probe_floor_env = os.environ.get("MERID_EV_PROBE_FLOOR_CENTS", "").strip()
+MERID_EV_PROBE_FLOOR_CENTS = float(
+    _ev_probe_floor_env
+    if _ev_probe_floor_env
+    else -MERID_EV_PROBE_NEG_FLOOR_CENTS
+)
+
 
 def _ev_probe_neg_floor_prob(
     side: str,
@@ -1245,8 +1260,8 @@ def _ev_probe_neg_floor_prob(
     seconds_to_expiry: float,
     gross_edge_cents: float,
 ) -> float:
-    """Negative min-edge floor (prob units) inside the armed
-    counterfactual probe window; 0.0 elsewhere."""
+    """Signed min-edge floor (prob units) inside the armed probe window;
+    0.0 elsewhere (not-armed sentinel)."""
     if not MERID_EV_PROBE_ENABLED:
         return 0.0
     if side not in MERID_EV_PROBE_SIDES:
@@ -1263,7 +1278,7 @@ def _ev_probe_neg_floor_prob(
         return 0.0
     if float(gross_edge_cents) < MERID_EV_PROBE_MIN_GROSS_CENTS:
         return 0.0
-    return -MERID_EV_PROBE_NEG_FLOOR_CENTS / 100.0
+    return MERID_EV_PROBE_FLOOR_CENTS / 100.0
 
 
 # 2026-10-14 (veto counterfactual, TTE×miss-depth split): the dynamic bound
@@ -2657,7 +2672,24 @@ def apply_bounded_live_domain_gate(
             )
         except Exception:
             required_cents = 200.0
-    if _is_settlement_lane or _is_pinned_fav:
+    # 2026-12-03: ev_probe lane — same single-charge rule.  Probe candidates
+    # are admitted against the probe's own signed floor with reserves already
+    # inside net_edge; the generic path was subtracting model_risk_reserve a
+    # second time (driving lcb negative on admitted candidates) while the
+    # required floor fell through to a zero default because no lane
+    # substitution existed — the gate was both mis-floored and double-charging
+    # for exactly the probe cohort.  The stamped probe floor is the honest
+    # bound; detection via the floor stamp the admission override writes.
+    _probe_floor_c = (decision.indicators or {}).get(
+        f"{sel}_ev_probe_floor_cents"
+    )
+    _is_ev_probe = _probe_floor_c is not None
+    if _is_ev_probe:
+        try:
+            required_cents = float(_probe_floor_c)
+        except (TypeError, ValueError):
+            pass
+    if _is_settlement_lane or _is_pinned_fav or _is_ev_probe:
         # 2026-10-12: in-lane the probability claim is the banked-sample
         # settlement distribution — its remaining-window variance is already
         # priced into p_sel, and model_risk_reserve was already charged once
@@ -5631,10 +5663,10 @@ def _compute_trade_decision_impl(
             (float(no_breakdown.p_selected)
              - float(no_breakdown.executable_entry_price)) * 100.0,
         )
-        if _yes_ev_probe < 0.0 and yes_min_edge >= 0.0:
+        if _yes_ev_probe != 0.0 and yes_min_edge > _yes_ev_probe:
             yes_min_edge = _yes_ev_probe
             indicators["yes_ev_probe_floor_cents"] = _yes_ev_probe * 100.0
-        if _no_ev_probe < 0.0 and no_min_edge >= 0.0:
+        if _no_ev_probe != 0.0 and no_min_edge > _no_ev_probe:
             no_min_edge = _no_ev_probe
             indicators["no_ev_probe_floor_cents"] = _no_ev_probe * 100.0
     indicators["yes_min_edge"] = yes_min_edge
