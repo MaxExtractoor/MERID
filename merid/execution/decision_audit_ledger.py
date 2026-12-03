@@ -4141,6 +4141,26 @@ class DecisionAuditLedger:
             len(rows), time.time() - t0,
         )
 
+        # 2026-12-03: run the streaming-calibration fold IMMEDIATELY after the
+        # rows land, before the heavy aggregation sections below.  The refresh
+        # shares one deadline across extraction catch-up, read_since, and the
+        # cell/shortfall/edge-bias aggregations; with 9k+ rows in the store the
+        # downstream stages consumed the entire budget and the refresh died
+        # before ever reaching the calibration update at the bottom — the
+        # watermark froze even though extraction was healthy.  The fold is
+        # cheap (pure-python over in-memory rows + one JSON write) and
+        # watermark-deduped, so running it here is ordering-safe.
+        try:
+            from merid.prediction import streaming_calibration as _sc
+            _sc.update_from_rows(
+                [{k: r[k] for k in r.keys()} for r in rows], now=time.time()
+            )
+        except Exception as exc:
+            logger.warning(
+                "[DECISION-AUDIT-LEDGER] streaming calibration update failed: %s",
+                exc,
+            )
+
         # The coarse asset rollup is a *fills tripwire*: its consumers
         # hard-block an asset x side cohort when the EXECUTED entry cohort's
         # win rate no longer covers its cost basis.  Vetoed candidates must
@@ -4358,20 +4378,10 @@ class DecisionAuditLedger:
             s = sorted(vals)
             return s[min(len(s) - 1, max(0, int(round(0.75 * (len(s) - 1)))))]
 
-        # 2026-10-15 (FIX 14): fold this settled cohort (fills AND vetoed
-        # candidates — same rows the cells/monitor just consumed) into the
-        # streaming calibration overlay.  One observation per market-side,
-        # watermark-deduped so repeated window scans don't re-apply rows.
-        try:
-            from merid.prediction import streaming_calibration as _sc
-            _sc.update_from_rows(
-                [{k: r[k] for k in r.keys()} for r in rows], now=now
-            )
-        except Exception as exc:
-            logger.warning(
-                "[DECISION-AUDIT-LEDGER] streaming calibration update failed: %s",
-                exc,
-            )
+        # 2026-10-15 (FIX 14): the streaming-calibration fold now runs
+        # immediately after the rows land (see above, 2026-12-03) so a
+        # deadline kill in the heavy aggregations below can no longer starve
+        # it; the watermark-dedup makes the single early application sufficient.
 
         implementation_shortfall: Dict[str, Any] = {
             "definition": "actual_fill_price_cents - executable_entry_price_cents; positive = overpaid vs decision price",
