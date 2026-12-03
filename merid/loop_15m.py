@@ -7851,6 +7851,13 @@ async def _run_loop(self) -> None:
                                     )
                                     continue
                                 
+                                # 2026-12-03: silent-death instrumentation — bracket the sizing
+                                # block (which contains network awaits) so a candidate that
+                                # enters but never exits leaves a visible trail.
+                                logger.info(
+                                    "[15m-LOOP] SIZING-ENTER ticker=%s cid=%s tte=%s",
+                                    ticker, candidate_id, candidate.get("time_to_expiry_seconds"),
+                                )
                                 # Get edge, confidence, and model_prob from candidate
                                 edge_pct = Decimal(str(candidate.get("edge_pct", 0.0)))
                                 confidence = Decimal(str(candidate.get("confidence", 0.5)))
@@ -7984,6 +7991,10 @@ async def _run_loop(self) -> None:
                                 
                                 candidate["count"] = count
                                 candidate["_stake_cap_applied"] = bool(metadata.get("stake_cap_applied"))
+                                logger.info(
+                                    "[15m-LOOP] SIZING-DONE ticker=%s cid=%s count=%s",
+                                    ticker, candidate_id, count,
+                                )
 
                                 # FVG-influenced trades are scaled by MERID_FVG_SIZE_SCALE (default 0.5)
                                 # to reduce live exposure while the placebo matrix is being collected.
