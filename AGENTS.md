@@ -3927,3 +3927,77 @@ merid/prediction/unified_sizing.py::compute_order_size:
   inflates beyond caps.
 - Rollback: MERID_KELLY_SIZING_ENABLED=0 restores legacy cap sizing
   (caps remain at restored values; re-pin caps to 1 to fully revert).
+
+## 2026-12-03 (late) — crash-regime session: settlement floor, vol caps, Kelly wiring audit
+
+Quantum-scare crash day (BTC -13%/6h, implied vol 47->80%, $2B liquidations).
+Post-mortem + research-driven fixes, all deployed:
+
+1. **settlement_convergence min price floor = 90c** (`MERID_SETTLEMENT_LANE_MIN_PRICE_CENTS`).
+   The lane admitted DOGE YES@84c (settled 0, -84c) and YES@55c — its p-claim
+   gate (MIN_P=0.84) keyed on the model distribution with no price floor, so
+   model-vs-market divergences became entries.  External tape (defirate,
+   settled Kalshi BTC 15m): 85c favorites at TTE~60s win only ~88% —
+   breakeven for the most efficient asset before fees.  Sub-90 entries are
+   not convergence trades; the ev_probe owns that space on its own assets.
+
+2. **Vol sanity caps raised** (BTC 1.60, ETH 1.75, SOL/XRP 1.85, DOGE 2.00,
+   global max 2.00).  The 0.9-1.2 caps were normal-regime fits; documented
+   crash realized vol is 117-315% (Mar-2020).  The EWMA tracker (120s
+   half-life) adapts fast — the caps were the sole bottleneck, forcing sigma
+   to half of reality and making convergence math overconfident exactly when
+   tail entries are most dangerous.  Costless in quiet tape (normal EWMA
+   0.4-0.8 sits far below both old and new caps).
+
+3. **Kelly sizing wiring audit** (post fractional-Kelly deploy `776c5a6f`):
+   - confidence multiplier now SHRINK-ONLY (was 0.5+1.5*conf up to 2.0x —
+     silently turned quarter-Kelly into half-Kelly at the noisiest input)
+   - router now mirrors loop_15m lane flags (LANE_STAMPED_ECONOMICS_LANES
+     for kelly_reject_on_no_edge + 1ct floor); previously the router's bypass
+     only knew BOUNDED_POST_ONLY_LANES and the two compute_order_size calls
+     could disagree on settlement_convergence/momentum_band sizing.
+   - verified correct: binary formula f*=(p-c)/(1-c), fees in cost basis
+     (consider_fee_impact=True at all live call sites).
+   - KNOWN STRUCTURAL GAP (unfixed): per-order Kelly ceilings do not account
+     for cross-asset correlation — simultaneous same-direction entries in 5
+     crypto assets are one correlated bet.  The $11 exposure cap is the sole
+     aggregate protection.  Deep-tail Kelly is hyper-sensitive to the third
+     decimal of p (0.4% error swings ceiling ~2x at 99c) — sizing trust
+     depends entirely on calibration quality.
+
+4. **Canonical collar objective ownership extended**: settlement zone
+   (TTE<=150s any price) + pinned_fav zone (90-96c, TTE 45-840s).  Unstamped
+   positive-edge candidates no longer die pre-assignment (81x at 96-99c
+   100%-winners cohort; 57x/3h at 93c).
+
+5. **ev_probe live experiment** (ETH/SOL, 65-89.99c, TTE>=60s,
+   MERID_EV_PROBE_FLOOR_CENTS=+0.5 signed positive floor, tail-LCB gate
+   single-charge exemption).  Thin so far: 1 fill in first ~10h — partly
+   crash-regime suppression (correct).  Scorecard: ~30 fills or 5-7 days.
+
+6. **cf_rti_ticks.db capture dead since Nov 30** — tick persistence was a
+   separate sidecar process, not the trading server; live trading consumes
+   RTI/Binance spot in memory and never depended on it.  Research tape has a
+   Dec 1-3 gap.  Regime-labeling alternative: reconstruct the tape from
+   audit rows (settlement_reference at 2-3 evals/sec) or relaunch capture.
+
+7. **Exit-guard hedge-locks observed**: buying cheap YES (0-40c) to pair
+   against NO positions — rational insurance at 0-5c (locks guaranteed $1
+   payout vs tail reversal risk), questionable at 40c (EC031330).  Not yet
+   audited in code — flag for next session.
+
+Open investigation queue: exit-guard 40c lock economics; probe scorecard;
+regime-conditional audit harness (scripts/regime_conditional_audit.py —
+tick loader written, needs audit-DB tape reconstruction rewire); verify
+vol-cap behavior change in crash regime post-restart.
+
+## 2026-12-03 (operator directive) - strip same-side concurrency 3 -> 5
+
+MERID_STRIP_CONC_MAX_OPEN_SAME_SIDE raised 3 -> 5 so all five 15m series
+may hold concurrent same-side entries per window.  Rationale: with
+fractional-Kelly sizing (same date) each order is ~$1-3, so 5x same-side
+is ~$5-15 bounded by the unchanged $11 window budget — less concentrated
+than the old 3x6ct ~= $18.  The cap is per-side (YES and NO each get 5
+open slots); the EV-ladder re-entry rule (beat best prior +3c after all
+prior same-side entries close) is unchanged.  Opposite-side stacking was
+never limited by this cap.  Binds on next process start (.env at boot).
