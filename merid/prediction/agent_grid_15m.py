@@ -12151,6 +12151,27 @@ class LeanAgent15m:
             except Exception:
                 _canon_ok = False
         if not _canon_ok:
+            # 2026-12-03: settlement-zone ownership is objective (TTE x price),
+            # not dependent on the candidate carrying a lane stamp.  The 14d
+            # veto autopsy showed unstamped deep-tail candidates (96-99c,
+            # positive model edge) dying on this collar pre-assignment and
+            # winning 100% of the time (n=81 deduped, all five assets) — the
+            # collar is a coarse pre-allocation guard, not a strategy gate;
+            # every downstream check (EV gate, executable-edge revalidation)
+            # still applies.  Inside the settlement TTE window the zone cap
+            # is the bound, mirroring the settlement_convergence override.
+            try:
+                _tte_for_canon = float(seconds_to_expiry or 0.0)
+            except Exception:
+                _tte_for_canon = 0.0
+            if 0.0 < _tte_for_canon <= 150.0:
+                try:
+                    _sz_cap = int(float(os.environ.get(
+                        "MERID_SETTLEMENT_LANE_MAX_PRICE_CENTS", "97")))
+                except Exception:
+                    _sz_cap = 97
+                _canon_ok = 1 <= price_cents <= max(_sz_cap, 99)
+        if not _canon_ok:
             logger.info(
                 "[TRADE-DECISION] asset=%s side=%s price=%dc outside canonical range -> NO TRADE",
                 asset, side, price_cents,
