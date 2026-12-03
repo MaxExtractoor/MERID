@@ -12171,6 +12171,24 @@ class LeanAgent15m:
                 except Exception:
                     _sz_cap = 97
                 _canon_ok = 1 <= price_cents <= max(_sz_cap, 99)
+            if not _canon_ok:
+                # 2026-12-03: pinned_fav zone ownership is objective too —
+                # the lane's validated band is 90-96c at TTE 45-840s, but
+                # positive-edge candidates there were still dying on the
+                # legacy collar pre-assignment (57 vetoed in 3h at ~93c in
+                # the post-restart scan).  Same reasoning as the settlement
+                # zone above: the collar is a coarse guard, and the lane's
+                # own gates (maker-only, p>=0.90, EV floor, evidence caps)
+                # all still bind downstream — passing the collar only earns
+                # the evaluation, never the entry.
+                if 45.0 <= _tte_for_canon <= 840.0:
+                    try:
+                        _pf_lo = float(os.environ.get("MERID_PINNED_FAV_PRICE_LO", "90"))
+                        _pf_hi = float(os.environ.get("MERID_PINNED_FAV_PRICE_HI", "96"))
+                    except Exception:
+                        _pf_lo, _pf_hi = 90.0, 96.0
+                    if _pf_lo <= float(price_cents) <= _pf_hi:
+                        _canon_ok = True
         if not _canon_ok:
             logger.info(
                 "[TRADE-DECISION] asset=%s side=%s price=%dc outside canonical range -> NO TRADE",
