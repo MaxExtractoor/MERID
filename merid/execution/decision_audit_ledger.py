@@ -4008,16 +4008,57 @@ class DecisionAuditLedger:
                 # Live trickle: settlements since the last mark, with a
                 # small overlap so same-timestamp rows are never skipped
                 # (row_key dedup makes the overlap idempotent).
-                _ev_store.extract_range(
-                    conn, _ev_sconn,
-                    max(0.0, _ev_live_mark - 5.0), now,
-                    include_vetoes=_ev_include_vetoes,
-                )
-                _ev_store.state_set(_ev_sconn, "live_ts", repr(now))
-                # Persist the live cursor before backfill work: a backfill
-                # timeout must not force the (expensive) live seed to
-                # re-scan on every retry.
-                _ev_sconn.commit()
+                # 2026-12-03 (durable-progress fix): when the cursor falls
+                # far behind — observed live after the 2026-12-02 audit-DB
+                # cutover, live_ts frozen ~52h back — the unbounded
+                # live_mark->now scan grows without bound.  If it cannot
+                # finish inside the query deadline the refresh aborts
+                # BEFORE the cursor commit, so live_ts never advances and
+                # every retry re-scans the same ever-widening window: the
+                # same all-or-nothing starvation the bounded backfill was
+                # built to avoid, and streaming_calibration stayed frozen
+                # even though extraction rows were landing in the store.
+                # Advance the cursor in bounded catch-up chunks instead,
+                # committing durably after each chunk and stopping when the
+                # refresh's query budget runs out — partial progress is
+                # never lost, empty historical chunks are cheap, and the
+                # steady-state trickle (cursor near now) degenerates to the
+                # original single small scan.
+                _live_chunk_cap_s = float(os.environ.get(
+                    "MERID_EVIDENCE_LIVE_CHUNK_CAP_S", "21600"))
+                _live_min_budget_s = float(os.environ.get(
+                    "MERID_EVIDENCE_LIVE_MIN_BUDGET_S", "20"))
+                _scan_lo = max(0.0, _ev_live_mark - 5.0)
+                _live_iterations = 0
+                while _scan_lo < now and _live_iterations < 400:
+                    _scan_hi = min(now, _scan_lo + _live_chunk_cap_s)
+                    _ev_store.extract_range(
+                        conn, _ev_sconn,
+                        _scan_lo, _scan_hi,
+                        include_vetoes=_ev_include_vetoes,
+                    )
+                    _ev_store.state_set(_ev_sconn, "live_ts", repr(_scan_hi))
+                    # Persist the live cursor after EVERY chunk: a later
+                    # chunk's timeout must not force re-scanning the chunks
+                    # that already succeeded.
+                    _ev_sconn.commit()
+                    _live_iterations += 1
+                    _scan_lo = _scan_hi
+                    if _scan_hi >= now:
+                        break
+                    if (q_deadline - time.monotonic()) < _live_min_budget_s:
+                        logger.warning(
+                            "[DECISION-AUDIT-LEDGER] live evidence catch-up "
+                            "paused at live_ts=%.0f (%.1fh behind); resumes "
+                            "next refresh", _scan_lo, (now - _scan_lo) / 3600.0,
+                        )
+                        break
+                if _live_iterations > 1 or _scan_lo < now:
+                    logger.info(
+                        "[DECISION-AUDIT-LEDGER] live evidence catch-up: "
+                        "%d chunk(s), live_ts now %.0f (%.2fh behind)",
+                        _live_iterations, _scan_lo, max(0.0, now - _scan_lo) / 3600.0,
+                    )
                 # One bounded backfill chunk per refresh, newest-first.
                 # 2026-11-18: the chunk shares this refresh's query deadline
                 # (q_deadline covers every statement on ``conn``).  On the
