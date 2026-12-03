@@ -850,17 +850,33 @@ MERID_ORDER_DECISION_LEDGER_ENABLED = os.environ.get("MERID_ORDER_DECISION_LEDGE
 # 0.30).  The calibration-evidence gate remains the empirical backstop for
 # cells whose observed win rate never cleared cost; the vol floor only
 # guards against genuinely pathological estimator readings.
+# 2026-12-03 (crash-regime cap refit, post quantum-scare selloff): the cap
+# side of the bands was calibrated on normal-regime samples where realized
+# vol rarely exceeds 0.7-0.8 — the comment below about values being
+# "economically implausible" is empirically false in genuine crash regimes.
+# Documented realized measurements: BTC 1-month realized hit 117-187% in
+# Mar-2020 (10-day measure 315%), ETH 142%; short-maturity implied exceeded
+# 200%; the 2026-12-03 session printed BTC -13% in 6h with implied spiking
+# 47->80% in a day.  In those regimes the old caps (0.9-1.2) clamp sigma to
+# HALF or a third of reality — and since Bachelier reversal probability near
+# the strike is exponential in sigma, the convergence math becomes
+# systematically overconfident exactly when tail entries are most dangerous
+# (the DOGE YES@84c full loss happened inside this mismatch).  Raising the
+# caps costs nothing in quiet tape — normal-regime EWMA readings of 0.4-0.8
+# sit far below both old and new caps — while in violent regimes the wider
+# sigma correctly suppresses marginal convergence entries.  Floor side
+# unchanged: the 2026-09-27 Brier-refit analysis remains valid.
 _ANNUALIZED_VOL_BANDS = {
-    "BTC": (0.18, 0.90),
-    "ETH": (0.20, 1.00),
-    "SOL": (0.25, 1.10),
-    "XRP": (0.30, 1.10),
-    "DOGE": (0.30, 1.20),
+    "BTC": (0.18, 1.60),
+    "ETH": (0.20, 1.75),
+    "SOL": (0.25, 1.85),
+    "XRP": (0.30, 1.85),
+    "DOGE": (0.30, 2.00),
 }
 # Global min must sit below the lowest asset floor or it re-binds them
 # (applied as max(asset_floor, GLOBAL_MIN)).
 _ANNUALIZED_VOL_GLOBAL_MIN = float(os.environ.get("MERID_MIN_ANNUALIZED_VOL", "0.15"))
-_ANNUALIZED_VOL_GLOBAL_MAX = float(os.environ.get("MERID_MAX_ANNUALIZED_VOL", "1.20"))
+_ANNUALIZED_VOL_GLOBAL_MAX = float(os.environ.get("MERID_MAX_ANNUALIZED_VOL", "2.00"))
 # 365-day year used by the vol estimator, endpoint model, and settlement
 # distribution alike (realized_vol.SECONDS_PER_YEAR).  One audit exception:
 # the evidence_escape knife-edge veto uses a 365.25-day year (31557600).
