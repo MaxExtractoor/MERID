@@ -2570,7 +2570,7 @@ class KalshiMarketStateStore:
             )
             _ob = self._ob.get_book(ticker)
             _gate_key = (ticker, old or "UNINITIALIZED", new)
-            if _now_mono - self._transition_log_gate.get(_gate_key, 0.0) < 1.0:
+            if _now_mono - self._transition_log_gate.get(_gate_key, 0.0) < float(os.environ.get("MERID_BOOK_TRANSITION_LOG_GATE_S", "20")):
                 self._transition_log_suppressed[_gate_key] = (
                     self._transition_log_suppressed.get(_gate_key, 0) + 1
                 )

@@ -6660,7 +6660,31 @@ def _compute_allow_new_entries(self, cycle_bankroll: Optional[float]) -> bool:
                 entries_allowed=ticker_entries_allowed,
                 blocker=rec["blocker"],
             )
-            logger.info(readiness.to_log_message(), extra=readiness.__dict__)
+            # 2026-12-04: this record is fully structured in ``extra`` and
+            # repeats every cycle (~1.3KB x 5 assets x 12/min dominated the
+            # log stream).  Emit on meaningful state change plus a 30s
+            # heartbeat; steady-state cycles no longer pay per-cycle
+            # formatting/queue/drain cost.
+            global _entry_readiness_log_state
+            try:
+                _entry_readiness_log_state
+            except NameError:
+                _entry_readiness_log_state = {}
+            _sig = (
+                readiness.entries_allowed,
+                readiness.blocker,
+                readiness.quote_owner,
+                readiness.degraded_mode,
+                readiness.catalog_ready,
+                readiness.selected,
+            )
+            _st = _entry_readiness_log_state.get(readiness.ticker)
+            _now = time.monotonic()
+            _heartbeat_s = float(os.environ.get(
+                "MERID_ENTRY_READINESS_HEARTBEAT_S", "30"))
+            if _st is None or _st[0] != _sig or (_now - _st[1]) >= _heartbeat_s:
+                _entry_readiness_log_state[readiness.ticker] = (_sig, _now)
+                logger.info(readiness.to_log_message(), extra=readiness.__dict__)
     except Exception as e:
         logger.warning("[15M-LOOP] ENTRY-READINESS check failed: %s", e)
         allow_new_entries = False
