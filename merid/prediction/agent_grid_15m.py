@@ -9334,14 +9334,25 @@ class LeanAgent15m:
                     selected_outcome_price=None,
                     no_trade_reason="ask_priced_route_unemittable",
                 )
-            _record_decision_audit(
-                _audit_decision,
-                market_state,
-                settlement_input_price,
-                settlement_reference,
-                cfb_observation,
-                cycle_id=str(tick),
-            )
+            # The ask-priced ``route="maker"`` pass is unemittable by
+            # construction (a post-only order cannot rest at the ask).  Its
+            # forced-NO_TRADE rows were pure phantom telemetry: one full
+            # decision+snapshot+two-side-EV bundle per asset per cycle with no
+            # counterfactual execution meaning.  Keep the eval in-process for
+            # route/lane logic, but do not pay the audit-write cost unless
+            # explicitly re-enabled for a focused investigation.
+            _audit_unemittable_maker = os.environ.get(
+                "MERID_AUDIT_ASK_PRICED_MAKER_EVAL", "0"
+            ).strip().lower() in ("1", "true", "yes")
+            if route != "maker" or _audit_unemittable_maker:
+                _record_decision_audit(
+                    _audit_decision,
+                    market_state,
+                    settlement_input_price,
+                    settlement_reference,
+                    cfb_observation,
+                    cycle_id=str(tick),
+                )
             _ctx = getattr(self, "_pdr_ctx", None)
             if isinstance(_ctx, dict):
                 _ctx["decision_recorded"] = True

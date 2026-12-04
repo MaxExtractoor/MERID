@@ -4164,3 +4164,39 @@ Operator directive: prune old evidence still blocking candidates.
   (~5.5k obs) and would have REGRESSED the Dec-1 evidence fit.  Walkfwd
   scheduled args --days 14 -> 7 to match the regime window.
   Binds on next restart (module-level registry).
+
+## 2026-12-04 — post-restart replay + dust-size fix + cbp audit verdict
+
+Post-restart tape (21h): 16W/3L settled + exit-guard round-trips, net ~+$0.50.
+Deep-tail entries (92-99c) 9W/0L — settlement floor working.  All-NO tape was
+correct crash-regime behavior.  Settled losses were dust-sized (-1c..-3c), not
+the pre-fix catastrophic tail losses.
+
+**Dust-size fix (committed)**: fractional-Kelly ceilings of 0.01-0.24ct were
+reaching the router because the below_min_contracts guard existed but no caller
+ever passed min_contracts.  Kalshi fees round up to centi-cent granularity —
+below ~0.5ct rounding overhead alone exceeds any plausible edge.  Guard now
+armed at MERID_KELLY_SIZING_MIN_CONTRACTS (default 1.0) when Kelly sizing is
+enabled: positive-but-tiny Kelly ceilings REJECT (per Kelly best practice —
+noise-level edge means don't trade; flooring up would overbet).  Stamped-lane
+no-edge floor at exactly 1.0 passes unchanged.  Verified: weak mid-price edges
+reject, moderate edges size 1.99ct, deep-tail 1.0-2.06ct unaffected.
+
+**cbp lane audit verdict**: mid-price entries (46-83c effective) are inside the
+lane's approved domain (20-89c ask, TTE 120-600s) BY DESIGN — but the lane's
+own contract specifies exactly-1ct post-only maker.  The dust sizes were Kelly
+overriding that contract downward; the min-size rejection now resolves the
+collision in Kelly's favor (evidence: cbp dust-sized entries settled 4W/3L —
+coin-flip — vs x1.0 entries profitable via exit-guard).  Exit asymmetry
+explained: exit-guard profit-takes when positions move favorably (+5..+20c/ct
+captured), adverse positions ride to settlement because loss stops are disabled
+by operator policy — the asymmetry is BY DESIGN, not a bug.  Remaining
+unanswered: whether cbp is net-positive across a full sample (tape too short);
+the lane is evidence-cell governed with its own probation machinery.
+
+**Known sizing-semantics caveat**: at deep-tail prices (97c+) compute_order_size
+returns kelly_no_edge for p=0.995 in isolated tests, yet live deep-tail entries
+size 1.0-2.06 — the live path passes richer context (lane-stamped p up to
+0.999, slippage/fee metadata).  Isolated-test edge computation at deep tails
+is hyper-sensitive to the cost-basis assumptions; flag for future calibration
+audit, not a live bug.

@@ -5388,8 +5388,30 @@ class DecisionAuditLedger:
                 decision, market_state=market_state
             )
             if _gate_eval is not None:
+                _gate_results_dict = _gate_eval.gate_results_dict()
+                # Storage compaction: passing, non-blocking gates carry their
+                # pass bit but not the repeated observed/threshold detail.
+                # Failed or live-blocking gates remain complete so veto and
+                # counterfactual analysis is unchanged.  Measured on the live
+                # shape this halves gate_results_json bytes; full pass detail
+                # can be restored for focused debugging with
+                # MERID_AUDIT_GATE_PASS_DETAIL=1.
+                if os.environ.get(
+                    "MERID_AUDIT_GATE_PASS_DETAIL", "0"
+                ).strip().lower() not in ("1", "true", "yes"):
+                    _gate_results_dict = {
+                        _gate_name: (
+                            _gate_row
+                            if (
+                                _gate_row.get("passed") is not True
+                                or _gate_row.get("blocking_in_live_path")
+                            )
+                            else {"passed": True}
+                        )
+                        for _gate_name, _gate_row in _gate_results_dict.items()
+                    }
                 gate_results_json = json.dumps(
-                    _gate_eval.gate_results_dict(), default=str
+                    _gate_results_dict, default=str, separators=(",", ":")
                 )
                 all_failed_gates_json = json.dumps(
                     list(_gate_eval.all_failed_gates)
