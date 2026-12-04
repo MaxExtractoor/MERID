@@ -4001,3 +4001,25 @@ than the old 3x6ct ~= $18.  The cap is per-side (YES and NO each get 5
 open slots); the EV-ladder re-entry rule (beat best prior +3c after all
 prior same-side entries close) is unchanged.  Opposite-side stacking was
 never limited by this cap.  Binds on next process start (.env at boot).
+
+## 2026-12-03 (operator directive) - settlement deep tier widened 98c -> 90c
+
+MERID_SETTLEMENT_LANE_DEEP_MIN_PRICE_CENTS 98 -> 90: the deep-tier terms
+(0.30c net-edge floor via settlement_lane_min_edge, full market-anchor
+release in-window + pre-window, empirical 0.5% tail-loss reserve cap)
+now apply to the entire 90-99c settlement_convergence band, not just
+>=98c.  Operator rationale: positive-EV favorites at 90-97c should get
+the same execution opportunity as the proven 98-99c cohort; historical
+negative-EV evidence should price trades, not blanket-veto them.
+
+CONTRARY EVIDENCE retained for next audit (rollback = restore 98):
+- The 0.30c floor, anchor release, and 0.5% tail cap were validated ONLY
+  on the >=98c cohort (n~231, ~3.5d, ~99.6% wins, +1.0-1.14c/ct).
+- The same settled-eval counterfactual measured 94-97c bands NEGATIVE;
+  <94c is thrice-falsified on pinned_fav (-705c/37mkts at 92-93,
+  -1405c/<=91).  The 0.5% empirical break rate may not hold at 90-97c
+  where true break rates are higher — the tail cap could under-reserve
+  exactly where losses concentrate.
+- All other lane gates unchanged: MIN_PRICE=90/MAX_PRICE=99, MIN_P=0.84,
+  PRE_WINDOW_MIN_P=0.90, TTE 15-150s, MIN_OBSERVED=8, depth/parity.
+- Module-level constant: binds on next process start (.env at boot).
