@@ -1191,8 +1191,10 @@ class KalshiMarketCatalog:
                             ):
                                 if raw_m.get(_fk) is None and _fee_meta.get(_fk) is not None:
                                     raw_m[_fk] = _fee_meta[_fk]
-                        # CRITICAL DIAGNOSTIC: Log raw market data before conversion
-                        logger.info("[CATALOG-RAW-MARKET] market_id=%s raw_data=%s", raw_m.get('market_id', 'unknown'), raw_m)
+                        # Full venue payloads are multi-KB and repeat every refresh;
+                        # keep them available at DEBUG without paying INFO formatting
+                        # and queue cost in production.
+                        logger.debug("[CATALOG-RAW-MARKET] market_id=%s raw_data=%s", raw_m.get('market_id', 'unknown'), raw_m)
                         
                         # Parse raw dict to KalshiMarket, then convert to EventMarket
                         kalshi_market = self._client._parse_market(raw_m)
@@ -2439,7 +2441,7 @@ class KalshiMarketCatalog:
         
         # DEBUG: Log raw_data keys for 15m crypto markets to understand status field
         if timeframe == "15m" and asset in ["BTC", "ETH", "SOL", "XRP", "DOGE"]:
-            logger.info("[RAW-DATA-DEBUG] market_id=%s raw_data_keys=%s api_status=%s close_ts=%s close_time_utc=%s", mkt.market_id, list(raw_data.keys())[:30], api_status, close_ts, close_time_utc)
+            logger.debug("[RAW-DATA-DEBUG] market_id=%s raw_data_keys=%s api_status=%s close_ts=%s close_time_utc=%s", mkt.market_id, list(raw_data.keys())[:30], api_status, close_ts, close_time_utc)
         
         if timeframe == "15m" and asset in ("BTC", "ETH", "SOL", "XRP", "DOGE"):
             # CRITICAL FIX 2026-07-11: For 15m contracts, ticker-based inference is PRIMARY
@@ -2511,7 +2513,7 @@ class KalshiMarketCatalog:
                 )
             
             # Log normalization result with explicit source tracking
-            logger.info(
+            logger.debug(
                 "[CATALOG-NORMALIZE] ticker=%s asset=%s api_status=%s health_status=%s seconds_to_expiry=%.1f minutes_to_expiry=%.1f reason=%s source=%s close_ts_used=%s",
                 mkt.market_id, asset, api_status, normalized.status, normalized.seconds_to_expiry, normalized.minutes_to_expiry, normalized.status_reason, expiry_source, str(close_ts is not None)
             )

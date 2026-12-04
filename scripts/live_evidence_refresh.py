@@ -25,11 +25,22 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"))
+except Exception:
+    pass
+
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--hours", type=float, default=48.0,
-                    help="trailing window of settled outcomes to aggregate")
+    ap.add_argument(
+        "--hours",
+        type=float,
+        default=float(os.environ.get("MERID_LIVE_EVIDENCE_WINDOW_HOURS", "48.0")),
+        help="trailing window of settled outcomes to aggregate",
+    )
     ap.add_argument("--db", default="data/decision_audit.db")
     ap.add_argument("--path", default="data/live_entry_evidence.json")
     args = ap.parse_args()

@@ -225,10 +225,16 @@ def log_late_taker_shadow(
                 }
             )
         path = os.environ.get("MERID_LATE_TAKER_SHADOW_LOG", _DEFAULT_PATH)
-        with _lock:
-            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            with open(path, "a", encoding="utf-8") as f:
-                for record in records:
-                    f.write(json.dumps(record, default=str) + "\n")
+        from utils.async_jsonl_writer import get_async_jsonl_writer
+
+        writer = get_async_jsonl_writer(
+            path,
+            max_bytes=int(os.environ.get(
+                "MERID_LATE_TAKER_SHADOW_MAX_BYTES", str(100 * 1024 * 1024)
+            )),
+            backup_count=int(os.environ.get("MERID_LATE_TAKER_SHADOW_BACKUPS", "3")),
+        )
+        for record in records:
+            writer.append(record)
     except Exception as e:  # pragma: no cover - telemetry must never break trading
         logger.debug("[LATE-TAKER-SHADOW] failed to write record: %s", e)

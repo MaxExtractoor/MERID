@@ -242,10 +242,14 @@ def log_cheap_no_research(
             "research_exclusions": verdict["exclusions"],
         }
         path = os.environ.get("MERID_CHEAP_NO_RESEARCH_LOG", _DEFAULT_PATH)
-        line = json.dumps(record, default=str)
-        with _lock:
-            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(line + "\n")
+        from utils.async_jsonl_writer import get_async_jsonl_writer
+
+        get_async_jsonl_writer(
+            path,
+            max_bytes=int(os.environ.get(
+                "MERID_CHEAP_NO_RESEARCH_MAX_BYTES", str(100 * 1024 * 1024)
+            )),
+            backup_count=int(os.environ.get("MERID_CHEAP_NO_RESEARCH_BACKUPS", "3")),
+        ).append(record)
     except Exception as e:  # pragma: no cover - telemetry must never break trading
         logger.debug("[CHEAP-NO-RESEARCH] failed to write record: %s", e)

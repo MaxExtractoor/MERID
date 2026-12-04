@@ -8,7 +8,8 @@ without touching router, ledger, exit, or allocator behavior.
 Guardrails:
 - Pure instrumentation: no awaits, no network, no trading-state mutation.
 - Every failure is non-fatal: one warning (rate-limited) and a counter.
-- Sink is the shared utils.jsonl_writer.JsonlWriter (append-only, rotating).
+- Sink is the shared utils.async_jsonl_writer.AsyncJsonlWriter (append-only,
+  rotating, drained off the decision hot path).
 - No credentials, auth headers, or raw API payloads are ever written here.
 """
 
@@ -50,10 +51,12 @@ def _get_writer():
     if _writer is None:
         with _writer_lock:
             if _writer is None:
-                from utils.jsonl_writer import JsonlWriter
+                from utils.async_jsonl_writer import get_async_jsonl_writer
 
                 path = os.environ.get("MERID_DECISION_TELEMETRY_PATH", _DEFAULT_PATH)
-                _writer = JsonlWriter(path, max_bytes=20_000_000, backup_count=5)
+                _writer = get_async_jsonl_writer(
+                    path, max_bytes=20_000_000, backup_count=5
+                )
     return _writer
 
 

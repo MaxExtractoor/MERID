@@ -682,12 +682,19 @@ def log_lwf_shadow(
         return
     try:
         path = os.environ.get("MERID_LWF_SHADOW_LOG", _DEFAULT_PATH)
-        with _lock:
-            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            with open(path, "a", encoding="utf-8") as f:
-                for record in kept:
-                    f.write(json.dumps(record, default=str) + "\n")
-        _stats["records_written"] += len(kept)
+        from utils.async_jsonl_writer import get_async_jsonl_writer
+
+        writer = get_async_jsonl_writer(
+            path,
+            max_bytes=int(os.environ.get(
+                "MERID_LWF_SHADOW_MAX_BYTES", str(100 * 1024 * 1024)
+            )),
+            backup_count=int(os.environ.get("MERID_LWF_SHADOW_BACKUPS", "3")),
+        )
+        accepted = sum(1 for record in kept if writer.append(record))
+        _stats["records_written"] += accepted
+        if accepted < len(kept):
+            _stats["write_errors"] += len(kept) - accepted
     except Exception as e:
         _stats["write_errors"] += 1
         logger.debug("[LWF-SHADOW] write failed: %s", e)
@@ -711,9 +718,14 @@ def _write_meta(now: datetime, ts_now: float, asset: str,
             "last_ticker": ticker,
             "last_tte_seconds": tte,
         }
-        with _lock:
-            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(rec, default=str) + "\n")
+        from utils.async_jsonl_writer import get_async_jsonl_writer
+
+        get_async_jsonl_writer(
+            path,
+            max_bytes=int(os.environ.get(
+                "MERID_LWF_SHADOW_MAX_BYTES", str(100 * 1024 * 1024)
+            )),
+            backup_count=int(os.environ.get("MERID_LWF_SHADOW_BACKUPS", "3")),
+        ).append(rec)
     except Exception:
         pass

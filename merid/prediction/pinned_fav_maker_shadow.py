@@ -153,13 +153,16 @@ def _eval_side_gates(
 
 def _append(record: Dict[str, Any]) -> None:
     try:
-        line = json.dumps(record, default=str)
-    except Exception:
-        return
-    try:
-        with _lock:
-            with open(_DEFAULT_PATH, "a", encoding="utf-8") as fh:
-                fh.write(line + "\n")
+        path = os.environ.get("MERID_PINNED_FAV_MAKER_SHADOW_LOG", _DEFAULT_PATH)
+        from utils.async_jsonl_writer import get_async_jsonl_writer
+
+        get_async_jsonl_writer(
+            path,
+            max_bytes=int(os.environ.get(
+                "MERID_PINNED_FAV_SHADOW_MAX_BYTES", str(100 * 1024 * 1024)
+            )),
+            backup_count=int(os.environ.get("MERID_PINNED_FAV_SHADOW_BACKUPS", "3")),
+        ).append(record)
     except Exception as exc:
         logger.debug("[PINNED-FAV-SHADOW] write failed (non-critical): %s", exc)
 
