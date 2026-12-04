@@ -4134,3 +4134,33 @@ Post-change funnel audit (~3h, 23.9k decisions -> 22 entries):
   accumulate.  in_window sigma is below raw binomial sqrt(p(1-p)/n)~0.025
   deliberately - settlement p uncertainty is the unsettled tail already
   priced by the lane tail reserve.
+
+## 2026-12-04 (pm) - stale-evidence prune: calibration refits + retention/epoch
+
+Operator directive: prune old evidence still blocking candidates.
+
+- Tail calibrator REFIT LIVE: scripts/refit_tail_calibration_evidence.py
+  --days 3 -> data/probability_tail_calibration.json (fit_time
+  2026-12-04T05:01Z, 26,035 deduped obs / 493 markets, crash-regime only).
+  Hot-loads via mtime cache - already live, no restart needed.  Fresh
+  curves show crash-regime asymmetry the Dec-1 fit could not: NO-side
+  50-80c observed wr now clears price+fee+margin (gate PASSES), YES-side
+  same band reads ~5-8% adverse (gate correctly BLOCKS).  Deep-tail
+  85-97c still fails calibration_evidence - structural (fee+margin floor
+  exceeds achievable wr), not staleness; settlement lane bypasses by design.
+- Walkforward p_yes corrector refit running (--days 7 vs prior Nov-24
+  14d artifact); hot-loads on completion via mtime cache.
+- .env: MERID_EVIDENCE_STORE_RETENTION_DAYS 14->7 (drops Nov-20..28
+  calm-regime rows on next refresh prune; manual bulk-delete avoided -
+  2.6M-row DELETE would churn WAL on the production spindle).
+- .env: MERID_EVIDENCE_EPOCH_TS -> 1796256000 (2026-12-03T00:00Z
+  crash-regime boundary; admission fixes 90->85 floor + NO cap-exception
+  changed the decision path, satisfying the epoch-bump contract).
+- .env: MERID_TAIL_CALIBRATION_MAX_AGE_S=259200 (3d),
+  MERID_WALKFWD_CAL_MAX_AGE_S=604800 (7d) - was riding to 7d/14d cliffs.
+- calibration_health.py registry: tail refit now points at the
+  evidence-store script (--days 7) - the scheduled path previously
+  invoked refit_tail_calibration.py whose rotated-jsonl source starves
+  (~5.5k obs) and would have REGRESSED the Dec-1 evidence fit.  Walkfwd
+  scheduled args --days 14 -> 7 to match the regime window.
+  Binds on next restart (module-level registry).

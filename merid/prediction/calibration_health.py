@@ -47,8 +47,13 @@ _ARTIFACTS: List[Dict[str, Any]] = [
         "max_age_env": "MERID_TAIL_CALIBRATION_MAX_AGE_S",
         "max_age_default_s": 7 * 86400.0,
         "refit": {
-            "script": "scripts/refit_tail_calibration.py",
-            "args": [],  # temp output path appended by the scheduler
+            # 2026-12-04: evidence-store source, not rejected_candidates.jsonl
+            # — the rotated jsonl starves the fit (~5.5k obs); the store
+            # carries every settled side-eval (~700k rows/2d).  --days 7
+            # matches MERID_EVIDENCE_STORE_RETENTION_DAYS so refits only
+            # see regime-retained rows.
+            "script": "scripts/refit_tail_calibration_evidence.py",
+            "args": ["--days", "7"],  # temp output path appended by the scheduler
         },
     },
     {
@@ -57,8 +62,11 @@ _ARTIFACTS: List[Dict[str, Any]] = [
         "max_age_env": "MERID_WALKFWD_CAL_MAX_AGE_S",
         "max_age_default_s": 14 * 86400.0,
         "refit": {
+            # 2026-12-04: --days 14 -> 7.  A 14d fit blends pre-regime-change
+            # outcomes into the p_yes corrector; 7d keeps the map on the
+            # current tape.  Cells under n=100 fall back to identity (safe).
             "script": "scripts/build_walkforward_calibrator.py",
-            "args": ["--days", "14"],
+            "args": ["--days", "7"],
         },
     },
     {
