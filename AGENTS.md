@@ -4060,3 +4060,30 @@ loop_15m candidate decision_lane and order_router intent decision_lane (the
 router clamp min(requested,cap) would otherwise re-clamp to global Kelly).
 Env: MERID_KELLY_SIZING_FRACTION_SETTLEMENT_CONVERGENCE=0.5.  Rollback:
 delete the env line.  Binds on next server start.
+
+## 2026-12-04 (leverage audit) - settlement half-Kelly phase-split
+
+Deep audit of bounded/stamped lanes found one high-leverage flaw in the
+just-shipped settlement half-Kelly: settlement_convergence covers TWO
+phases - in_window (TTE<=60s, banked-sample arithmetic p, the calibrated
++EV cohort) and pre_window (TTE 60-150s, Bachelier forecast p, the
+documented -496c/4-fill overconfidence cohort).  The lane fraction 0.5
+was applying to both, i.e. half-Kelly leverage on the least-calibrated
+p in the system (f*=(p-c)/(1-c) explodes when forecast p diverges from
+market, exactly the DOGE p=0.9943-vs-0.93 loss shape).
+
+Fix: _kelly_sizing_fraction_for_lane(lane, tte_seconds) - settlement_
+convergence with TTE>60s resolves
+MERID_KELLY_SIZING_FRACTION_SETTLEMENT_CONVERGENCE_PRE_WINDOW (=0.25)
+first, then GLOBAL fraction; never the lane 0.5.  in_window keeps 0.5.
+tte_seconds=None (router callers without TTE) treated as in_window -
+loop sized smaller wins the router clamp anyway.  Router now passes
+intent.time_to_expiry_seconds.  Verified: tte=30->0.5, tte=120->0.25.
+
+Audit also verified clean: lane precedence (settlement stamps first,
+momentum_band last-residual), decision_lane->intent->router propagation,
+window-plan centi-contract grid (fractional sizes truncate conservative),
+side-specific model_prob source, Kelly sizing-only floor is shrink-only,
+strip cap counts positions (budget is the real $ bound).  Known
+divergence retained: _settle_hold protects only settlement_convergence -
+mid-band lanes stay profit-lock eligible (DOGE -7.2c forfeiture class).

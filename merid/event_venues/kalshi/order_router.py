@@ -13119,7 +13119,11 @@ def _apply_risk_based_order_sizing(
             # the same lane-scoped fraction as the loop (e.g. settlement_
             # convergence half-Kelly) — otherwise min(requested, cap)
             # would silently clamp lane-sized orders back to global Kelly.
+            # tte_seconds lets settlement_convergence resolve the
+            # pre_window (forecast-p) fraction instead of the in_window
+            # (banked-p) one.
             decision_lane=_intent_lane,
+            tte_seconds=getattr(intent, "time_to_expiry_seconds", None),
         )
         
         # If unified_sizing returns a non-positive (or sub-centi-contract) count,

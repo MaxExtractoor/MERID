@@ -882,29 +882,57 @@ def _kelly_sizing_fraction() -> float:
         return 0.25
 
 
-def _kelly_sizing_fraction_for_lane(lane: Optional[str]) -> float:
+def _kelly_sizing_fraction_for_lane(
+    lane: Optional[str], tte_seconds: Optional[float] = None
+) -> float:
     """Lane-scoped Kelly fraction override.
 
     ``MERID_KELLY_SIZING_FRACTION_{LANE}`` (lane uppercased, non-alnum ->
     ``_``; e.g. settlement_convergence ->
     ``MERID_KELLY_SIZING_FRACTION_SETTLEMENT_CONVERGENCE``) takes precedence
     over the global ``MERID_KELLY_SIZING_FRACTION``.  Rationale: lanes whose
-    probability input is banked-sample arithmetic (settlement_convergence)
-    are far better calibrated than model-forecast lanes, so they can carry
-    a larger Kelly fraction without the edge-misestimate leverage that
-    quarter-Kelly exists to absorb.  Fail-closed: unset/invalid falls back
-    to the global fraction.
+    probability input is banked-sample arithmetic (settlement_convergence
+    in_window) are far better calibrated than model-forecast lanes, so they
+    can carry a larger Kelly fraction without the edge-misestimate leverage
+    that quarter-Kelly exists to absorb.  Fail-closed: unset/invalid falls
+    back to the global fraction.
+
+    2026-12-04 (leverage audit): settlement_convergence pre_window
+    admissions (TTE > 60s = outside the banked settlement window) claim a
+    Bachelier *forecast*, not banked arithmetic — the documented -496c/4-fill
+    overconfidence cohort.  They must NOT inherit the lane's calibrated
+    fraction: pre_window resolves
+    ``MERID_KELLY_SIZING_FRACTION_{LANE}_PRE_WINDOW`` first, then falls back
+    to the GLOBAL fraction (never the lane value).  ``tte_seconds=None``
+    is treated as in_window (router callers that cannot supply TTE get the
+    lane fraction; the loop's smaller size still wins the router clamp).
     """
-    if lane:
-        _key = "MERID_KELLY_SIZING_FRACTION_" + "".join(
-            c if c.isalnum() else "_" for c in str(lane)
-        ).upper()
-        _raw = os.environ.get(_key)
-        if _raw not in (None, ""):
-            try:
-                return float(_raw)
-            except (TypeError, ValueError):
-                pass
+    if not lane:
+        return _kelly_sizing_fraction()
+    _lane_norm = "".join(c if c.isalnum() else "_" for c in str(lane)).upper()
+    _lane_low = str(lane).strip().lower()
+    _key = f"MERID_KELLY_SIZING_FRACTION_{_lane_norm}"
+    if _lane_low == "settlement_convergence":
+        try:
+            _tte = float(tte_seconds) if tte_seconds is not None else None
+        except (TypeError, ValueError):
+            _tte = None
+        # settlement_distribution._SETTLEMENT_WINDOW_SECONDS = 60 — the
+        # in_window phase is exactly TTE <= 60s.
+        if _tte is not None and _tte > 60.0:
+            _raw_pw = os.environ.get(f"{_key}_PRE_WINDOW")
+            if _raw_pw not in (None, ""):
+                try:
+                    return float(_raw_pw)
+                except (TypeError, ValueError):
+                    pass
+            return _kelly_sizing_fraction()
+    _raw = os.environ.get(_key)
+    if _raw not in (None, ""):
+        try:
+            return float(_raw)
+        except (TypeError, ValueError):
+            pass
     return _kelly_sizing_fraction()
 
 
@@ -1124,7 +1152,7 @@ def compute_order_size(
             price_cents=price_cents,
             confidence=confidence_float,
             fractional_kelly=(
-                _kelly_sizing_fraction_for_lane(decision_lane)
+                _kelly_sizing_fraction_for_lane(decision_lane, tte_seconds)
                 if _kelly_sizing_enabled()
                 else 0.50
             ),  # Lane-scoped when sizing enabled; env-tunable
