@@ -4023,3 +4023,26 @@ CONTRARY EVIDENCE retained for next audit (rollback = restore 98):
 - All other lane gates unchanged: MIN_PRICE=90/MAX_PRICE=99, MIN_P=0.84,
   PRE_WINDOW_MIN_P=0.90, TTE 15-150s, MIN_OBSERVED=8, depth/parity.
 - Module-level constant: binds on next process start (.env at boot).
+
+## 2026-12-03 (operator directive) - settlement floor 85 + NO cap-exception 90-97c
+
+Candidate-death forensics (decision_audit.db side_ev, ~3h window) found two
+missed-positive-EV pockets upstream of sizing; operator approved both fixes:
+
+- MERID_SETTLEMENT_LANE_MIN_PRICE_CENTS 90 -> 85.  The fattest miss was BTC
+  NO@85-89c (+7..+11c net EV, p~0.975-0.984, TTE~130-147s) killed solely by
+  settlement_lane_price_floor.  85-89c runs BASE lane terms (0.75c edge
+  floor, pessimistic tail reserve); deep tier (0.30c floor, 0.5% tail cap)
+  stays at DEEP_MIN_PRICE_CENTS=90.  Sub-85c still floored.  RISK: admits
+  more pre_window forecast-phase trades - that phase carries the documented
+  -496c/4-fill overconfidence record.  Rollback: =90.
+- MERID_PRICE_CAP_EXCEPT_HI_CENTS_NO=97 + MIN_EV_CENTS_NO=0.3: extends the
+  existing cap-exception probe through the 90-97c favorite band for armed
+  NO assets (BTC/DOGE/SOL; XRP stays hard-vetoed =0 falsified cohort, ETH
+  unarmed).  Captures the XRP/BTC NO@90-93c +0.3..+1.35c kills that fell to
+  the generic path (admission_owner=None, failed settlement TTE/p gates).
+  Side effect: same tunables loosen the 75-89.99c NO probes to +0.3c.
+  Exception still requires flag + px in (75,97] + net_edge>=0.3c + no
+  throttle/band veto.  Rollback: delete the two lines.
+
+All .env changes bind on next server start.
