@@ -948,6 +948,58 @@ def _kelly_sizing_max_contracts() -> float:
         return 100.0
 
 
+def _kelly_dr_kelly_enabled() -> bool:
+    """2026-12-04: distributionally-robust Kelly (Sun & Boyd 2018).
+
+    ``MERID_KELLY_DR_KELLY_ENABLED`` (default 0 — fail-closed).  When on,
+    the Kelly fraction is computed on a pessimistic probability bound
+    ``p_eff = p - z*sigma`` instead of the point estimate — near-optimal
+    growth with materially lower drawdown under estimation uncertainty,
+    converging to plain Kelly as sigma -> 0.  Sigma is lane/phases-aware:
+    banked-sample settlement p gets a small sigma (its uncertainty is
+    already priced by MIN_OBSERVED + the tail reserve), forecast/model
+    lanes get the larger default.
+    """
+    return os.environ.get("MERID_KELLY_DR_KELLY_ENABLED", "0").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def _kelly_dr_z() -> float:
+    """Pessimism multiplier in standard errors.  ``MERID_KELLY_DR_Z``
+    (default 1.0 — one-sigma lower bound)."""
+    try:
+        return float(os.environ.get("MERID_KELLY_DR_Z", "1.0"))
+    except (TypeError, ValueError):
+        return 1.0
+
+
+def _kelly_dr_sigma(lane: Optional[str], tte_seconds: Optional[float]) -> float:
+    """Probability standard-error estimate for DR-Kelly.
+
+    ``MERID_KELLY_DR_SIGMA_SETTLEMENT_IN_WINDOW`` (default 0.01) applies to
+    settlement_convergence in_window admissions (TTE <= 60s — banked
+    settlement arithmetic; residual uncertainty is the unsettled tail the
+    lane's reserve already prices).  Everything else — settlement
+    pre_window forecasts and all model-prob lanes — uses
+    ``MERID_KELLY_DR_SIGMA`` (default 0.03).
+    """
+    _lane_low = str(lane or "").strip().lower()
+    try:
+        _tte = float(tte_seconds) if tte_seconds is not None else None
+    except (TypeError, ValueError):
+        _tte = None
+    if _lane_low == "settlement_convergence" and _tte is not None and _tte <= 60.0:
+        try:
+            return float(os.environ.get("MERID_KELLY_DR_SIGMA_SETTLEMENT_IN_WINDOW", "0.01"))
+        except (TypeError, ValueError):
+            return 0.01
+    try:
+        return float(os.environ.get("MERID_KELLY_DR_SIGMA", "0.03"))
+    except (TypeError, ValueError):
+        return 0.03
+
+
 def _shadow_kelly_metadata(
     *,
     model_prob: float,
@@ -1130,6 +1182,8 @@ def compute_order_size(
     # mispriced orders through. Now that repricing is explicit and side-aware, the
     # edge/sizing must be recalculated at the submitted price.
     _kelly_frac: Optional[float] = None
+    _kelly_dr_sigma_applied: Optional[float] = None
+    _kelly_p_eff: Optional[float] = None
     if model_prob is not None:
         confidence_float = float(confidence) if confidence is not None else 0.5
 
@@ -1147,8 +1201,22 @@ def compute_order_size(
             _all_in_cost_cents = compute_all_in_cost_cents(price_cents, _fee_cents, _slippage_cents)
             _ev_net = (model_prob * 100.0) - _all_in_cost_cents
 
+        # 2026-12-04 (DR-Kelly): size on the pessimistic probability bound
+        # p_eff = p - z*sigma(lane, tte) instead of the point estimate when
+        # MERID_KELLY_DR_KELLY_ENABLED.  Banked-sample settlement p gets the
+        # small in-window sigma; forecast/model lanes the larger default.
+        # Only active under Kelly sizing — the legacy reject-filter path is
+        # unchanged.  model_prob itself is untouched for telemetry.
+        _kelly_model_prob = model_prob
+        if _kelly_sizing_enabled() and _kelly_dr_kelly_enabled():
+            _dr_sig = _kelly_dr_sigma(decision_lane, tte_seconds)
+            if _dr_sig > 0:
+                _kelly_p_eff = max(0.0, float(model_prob) - _kelly_dr_z() * _dr_sig)
+                _kelly_dr_sigma_applied = _dr_sig
+                _kelly_model_prob = _kelly_p_eff
+
         kelly_fraction = calculate_kelly_fraction(
-            model_prob=model_prob,
+            model_prob=_kelly_model_prob,
             price_cents=price_cents,
             confidence=confidence_float,
             fractional_kelly=(
@@ -1577,6 +1645,8 @@ def compute_order_size(
         "kelly_sizing_applied": bool(kelly_sizing_applied),
         "kelly_contracts_sized": kelly_contracts_sized,
         "kelly_fraction_sizing": (float(_kelly_frac) if _kelly_frac is not None else None),
+        "kelly_dr_sigma": _kelly_dr_sigma_applied,
+        "kelly_p_eff": _kelly_p_eff,
     }
     
     # Add Kelly information if model_prob was provided

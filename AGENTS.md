@@ -4087,3 +4087,20 @@ side-specific model_prob source, Kelly sizing-only floor is shrink-only,
 strip cap counts positions (budget is the real $ bound).  Known
 divergence retained: _settle_hold protects only settlement_convergence -
 mid-band lanes stay profit-lock eligible (DOGE -7.2c forfeiture class).
+
+## 2026-12-04 (operator directive) - DR-Kelly pessimistic-p sizing
+
+Distributionally-robust Kelly (Sun & Boyd 2018; Phelps & Poor parameter-
+uncertainty shrinkage) implemented in unified_sizing: when
+MERID_KELLY_DR_KELLY_ENABLED=1 the Kelly fraction computes on
+p_eff = p - z*sigma(lane,tte) instead of point p.  Sigma classes:
+settlement_convergence in_window (TTE<=60s, banked arithmetic) =
+MERID_KELLY_DR_SIGMA_SETTLEMENT_IN_WINDOW=0.01 (uncertainty already
+priced by MIN_OBSERVED + tail reserve); everything else =
+MERID_KELLY_DR_SIGMA=0.03.  z=MERID_KELLY_DR_Z=1.0.  Only active under
+KELLY_SIZING_ENABLED; legacy reject-filter path unchanged.  Metadata
+records kelly_dr_sigma + kelly_p_eff.  Measured effect: settle p=0.975
+@95c fraction 0.25->0.15; momentum p=0.65@62c edge(~3c)~=sigma ->
+kelly 0 (noise-floor edges stop sizing up; stamped lanes still floor
+at 1ct, normal lanes reject).  Rollback: DR_KELLY_ENABLED=0 or
+SIGMA=0.  Binds on next server start.
