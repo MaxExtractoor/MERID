@@ -4046,3 +4046,17 @@ missed-positive-EV pockets upstream of sizing; operator approved both fixes:
   throttle/band veto.  Rollback: delete the two lines.
 
 All .env changes bind on next server start.
+
+## 2026-12-04 (operator directive) - lane-scoped Kelly fraction (settlement half-Kelly)
+
+Kelly sizing audit: day PnL +$2.06 (43W/2L), Kelly-era fills 0.24-2.07ct,
+equity $7.56 is the binding constraint not the fraction.  compute_order_size
+now accepts decision_lane; _kelly_sizing_fraction_for_lane resolves
+MERID_KELLY_SIZING_FRACTION_{LANE} > global MERID_KELLY_SIZING_FRACTION.
+settlement_convergence carries half-Kelly (0.5) because its p is banked-
+sample arithmetic (most calibrated input; produced the day profit); all
+other lanes keep quarter-Kelly 0.25.  Both sizing call sites pass the lane:
+loop_15m candidate decision_lane and order_router intent decision_lane (the
+router clamp min(requested,cap) would otherwise re-clamp to global Kelly).
+Env: MERID_KELLY_SIZING_FRACTION_SETTLEMENT_CONVERGENCE=0.5.  Rollback:
+delete the env line.  Binds on next server start.

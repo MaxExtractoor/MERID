@@ -13115,6 +13115,11 @@ def _apply_risk_based_order_sizing(
             kelly_no_edge_floor_contracts=(
                 1.0 if (_kelly_router_on and _is_stamped_lane) else None
             ),
+            # 2026-12-04: pass the lane so the router's Kelly ceiling uses
+            # the same lane-scoped fraction as the loop (e.g. settlement_
+            # convergence half-Kelly) — otherwise min(requested, cap)
+            # would silently clamp lane-sized orders back to global Kelly.
+            decision_lane=_intent_lane,
         )
         
         # If unified_sizing returns a non-positive (or sub-centi-contract) count,

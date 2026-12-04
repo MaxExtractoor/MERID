@@ -882,6 +882,32 @@ def _kelly_sizing_fraction() -> float:
         return 0.25
 
 
+def _kelly_sizing_fraction_for_lane(lane: Optional[str]) -> float:
+    """Lane-scoped Kelly fraction override.
+
+    ``MERID_KELLY_SIZING_FRACTION_{LANE}`` (lane uppercased, non-alnum ->
+    ``_``; e.g. settlement_convergence ->
+    ``MERID_KELLY_SIZING_FRACTION_SETTLEMENT_CONVERGENCE``) takes precedence
+    over the global ``MERID_KELLY_SIZING_FRACTION``.  Rationale: lanes whose
+    probability input is banked-sample arithmetic (settlement_convergence)
+    are far better calibrated than model-forecast lanes, so they can carry
+    a larger Kelly fraction without the edge-misestimate leverage that
+    quarter-Kelly exists to absorb.  Fail-closed: unset/invalid falls back
+    to the global fraction.
+    """
+    if lane:
+        _key = "MERID_KELLY_SIZING_FRACTION_" + "".join(
+            c if c.isalnum() else "_" for c in str(lane)
+        ).upper()
+        _raw = os.environ.get(_key)
+        if _raw not in (None, ""):
+            try:
+                return float(_raw)
+            except (TypeError, ValueError):
+                pass
+    return _kelly_sizing_fraction()
+
+
 def _kelly_sizing_max_contracts() -> float:
     """Hard ceiling on Kelly-sized contract count.
 
@@ -1021,6 +1047,7 @@ def compute_order_size(
     stake_cap_usd: Optional[Decimal] = None,
     kelly_reject_on_no_edge: bool = True,
     kelly_no_edge_floor_contracts: Optional[float] = None,
+    decision_lane: Optional[str] = None,  # 2026-12-04: lane-scoped Kelly fraction
 ) -> Tuple[float, Decimal, dict]:
     """Compute order size under the fixed-exposure-cap model with Kelly filtering.
 
@@ -1097,8 +1124,10 @@ def compute_order_size(
             price_cents=price_cents,
             confidence=confidence_float,
             fractional_kelly=(
-                _kelly_sizing_fraction() if _kelly_sizing_enabled() else 0.50
-            ),  # Half-Kelly (2026-08-28); env-tunable when sizing enabled
+                _kelly_sizing_fraction_for_lane(decision_lane)
+                if _kelly_sizing_enabled()
+                else 0.50
+            ),  # Lane-scoped when sizing enabled; env-tunable
             side=side,
             consider_fee_impact=consider_fee_impact or estimated_fee_cents is not None,
             fee_cents=_fee_cents,

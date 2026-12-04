@@ -8008,6 +8008,11 @@ async def _run_loop(self) -> None:
                                     kelly_no_edge_floor_contracts=(
                                         1.0 if _kelly_sizing_on else None
                                     ),
+                                    # 2026-12-04: lane-scoped Kelly fraction
+                                    # (e.g. MERID_KELLY_SIZING_FRACTION_
+                                    # SETTLEMENT_CONVERGENCE=0.5) — calibrated
+                                    # banked-sample lanes may size larger.
+                                    decision_lane=candidate.get("decision_lane"),
                                     side=candidate_side  # 2026-07-13: Pass side for Kelly
                                 )
                                 
