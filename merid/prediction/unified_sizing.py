@@ -1593,6 +1593,28 @@ def compute_order_size(
     )
     
     # Step 8: Validate min_notional and min_contracts if provided
+    #
+    # 2026-12-04 (dust-size fix, operator directive + literature-backed):
+    # the guard below existed but was never armed — no caller passed
+    # min_contracts — so fractional-Kelly ceilings of 0.01-0.24 contracts
+    # reached the router and filled.  That is mathematically non-viable on
+    # Kalshi: fees round UP so that fee+positionCost lands on a centi-cent,
+    # and below ~0.5 contracts the rounding overhead alone exceeds any
+    # plausible edge (at 0.02 contracts the position value is ~1c and the
+    # rounding distortion approaches 100%).  Kelly best practice is
+    # unambiguous: when the optimal size falls below the viable minimum,
+    # the correct action is to NOT TRADE — flooring up would overbet a
+    # noise-level edge estimate.  When Kelly sizing is enabled and the
+    # caller did not specify a floor, arm the guard at
+    # MERID_KELLY_SIZING_MIN_CONTRACTS (default 1.0; the stamped-lane
+    # sizing-only floor is exactly 1.0 so it passes, while positive-but-
+    # tiny ceilings are correctly rejected).
+    if min_contracts is None and _kelly_sizing_enabled():
+        try:
+            min_contracts = float(os.environ.get(
+                "MERID_KELLY_SIZING_MIN_CONTRACTS", "1.0"))
+        except Exception:
+            min_contracts = 1.0
     if min_notional_usd is not None and order_notional_usd < min_notional_usd:
         logger.info(
             "[UNIFIED-SIZING] Undersized trade: notional=%.2f < min_notional=%.2f. Rejecting.",
