@@ -4104,3 +4104,33 @@ records kelly_dr_sigma + kelly_p_eff.  Measured effect: settle p=0.975
 kelly 0 (noise-floor edges stop sizing up; stamped lanes still floor
 at 1ct, normal lanes reject).  Rollback: DR_KELLY_ENABLED=0 or
 SIGMA=0.  Binds on next server start.
+
+## 2026-12-04 (audit) - lane-identity route split + settlement-cohort death map
+
+Post-change funnel audit (~3h, 23.9k decisions -> 22 entries):
+
+- admission_owner=settlement_convergence + decision_lane=maker_bid on
+  16 selected trades is BY DESIGN, not a bug: trade_decision.py:9900
+  strips settlement_convergence identity on bid-priced evaluations
+  because the lane contract is taker-IOC in-window; a resting maker fill
+  is economically a maker_bid trade (adverse selection - fills coincide
+  with adverse price moves per DeLise 2024/arXiv:2407.16527).  Maker-
+  stamped positions correctly get quarter-Kelly + profit-lock, not
+  settle-hold + half-Kelly.  decision_id suffix :maker_bid/:taker
+  records the route split.
+- Settlement-owned +EV cohort (184 evals, avg +1.5-2.6c) dies on DIVERSE
+  downstream vetoes after settlement_lane=False: edge_below_threshold
+  121 (deep-tail 96-99c on generic path), insufficient_depth 14,
+  counter_model_below_p_floor 10, trend_regime_fresh ~13, coinflip 6,
+  bookflow 4, route 5.  NOT one gate - defense-in-depth working.
+- DECISION: do NOT relax settlement conviction gates (MIN_P 0.84/0.90,
+  MIN_OBSERVED 8, TTE 15-150s).  They are the protection against the
+  documented forecast-overconfidence losses; the +1.5-2c deep-tail edge
+  is marginal after fees and DR-Kelly sizes it small anyway.  Agresti/
+  Wilson guidance (min 15 of each outcome for reliable binomial CI)
+  supports keeping observed-floor evidence requirements.
+- DR-Kelly sigmas (in_window 0.01 / forecast 0.03, z=1.0) are starting
+  points; tune from kelly_dr_sigma + kelly_p_eff metadata as fills
+  accumulate.  in_window sigma is below raw binomial sqrt(p(1-p)/n)~0.025
+  deliberately - settlement p uncertainty is the unsettled tail already
+  priced by the lane tail reserve.
