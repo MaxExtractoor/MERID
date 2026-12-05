@@ -4345,3 +4345,47 @@ truncated through int():
 (26k obs, crash-regime); walkforward_calibrator.json refit
 2026-12-04T18:14Z (7d, 15 cells, gitignored hot-load artifact);
 EVIDENCE_EPOCH_TS bumped to Dec-3 crash boundary; store retention 14->7d.
+
+## 2026-12-05 (late) — settlement-lane silence investigation + validation audit
+
+**Context**: zero entries for a full session despite the convergence-blindness
+fix working (regimes now survive convergence: tail_high alive at 96-99c).
+Deep audit of the market-validation chain and the settlement lane.
+
+**Fixes landed this session**:
+- Convergence-blindness: price derivation falls back to explicit NO-side
+  ladder when YES book empties (`97479fb5`); verified live (tail regimes
+  survive convergence).
+- Vacuous executable-ask validation (`4b462888`): `0.0 <= x <= 1.0` passed
+  zeroed prices as valid (phantom free-contract edge).  Unquotable side now
+  charged 100% entry — fails edge naturally without vetoing the other side.
+- Lane-health observability (`f64a6522`): throttled `[SETTLEMENT-LANE-HB]`
+  heartbeat inside TTE<=150s exposes phase/p_side/z/sep/std/obs/vol.
+
+**Open investigation — why the lane never stamps (evidence so far)**:
+- Builds do NOT fail (zero `V2 build failed` warnings) and early-return
+  guards (`cf_rti_latest_tick_invalid`, TRADE-SNAPSHOT-REJECT) never fire.
+- Yet ZERO lane heartbeats in the first post-instrumentation window — the
+  build block appears unreached in final minutes despite evaluations
+  running.  Discriminating evidence accumulates automatically at every
+  window close: `grep SETTLEMENT-LANE-HB logs/full.log`.
+- Decision tree when heartbeats appear: (a) large sep + large std -> vol
+  inflation (crash-regime caps vs terminal-horizon reality — lit says
+  deadline-resolution Wright-Fisher dynamics dominate terminal variance,
+  NOT scaled annualized vol: arXiv 2607.08199, 2510.15205); (b) small sep
+  with market at 95+ -> mean lagging (banked dilution or stale forecast);
+  (c) high p_side but no stamp -> stamping logic bug downstream.
+- If heartbeats NEVER appear even in converged final minutes -> evaluation
+  does not reach the build block in TTE<=150; audit what short-circuits
+  `_generate_trade_decision_signal` before line ~8900 in final minutes.
+
+**Confirmed structural economics**: taker entries at 97-99c are
+mathematically dead (fee rounding eats the entire gross ceiling — at 98c
+max edge is zero even at 99% win rate).  The viable zone is 85-96c inside
+TTE<=150s with liquidity present.  Weekend thin tape often jumps past that
+zone in seconds or arrives with empty books — part of the silence is
+correct behavior on untradeable tape.
+
+**is_book_degenerate >=98c quarantine** (confirmed flaw, fix designed, not
+yet applied): treats deep-convergence asks as degenerate books; needs
+TTE-awareness (final-minute 98-99 asks are legitimate convergence).
