@@ -12017,7 +12017,10 @@ class LeanAgent15m:
                 "tail_calibration_yes_configured=%s tail_calibration_yes_applied=%s "
                 "tail_calibration_no_configured=%s tail_calibration_no_applied=%s "
                 "tail_deviation_yes=%.3f tail_deviation_no=%.3f "
-                "confidence_valid=%s confidence_reasons=%s",
+                "confidence_valid=%s confidence_reasons=%s "
+                "sel_side=%s exec_px=%.3f gross_edge=%.4f fee=%.4f "
+                "exit_rsv=%.4f model_rsk=%.4f adv_sel=%.4f pol_gb=%.4f "
+                "impl_sf=%.4f bias_corr=%.4f tte_dz=%.4f",
                 asset, decision.no_trade_reason, float(decision.p_yes_calibrated),
                 float(decision.p_no_calibrated), float(decision.yes_net_edge),
                 float(decision.no_net_edge), float(decision.edge_threshold),
@@ -12041,6 +12044,17 @@ class LeanAgent15m:
                 float(_ind.get("tail_deviation_no", 0.0)),
                 decision.confidence_valid,
                 ",".join(decision.confidence_reasons),
+                getattr(bd, "selected_side", "na") if bd else "na",
+                float(getattr(bd, "executable_entry_price", 0.0)) if bd else 0.0,
+                float(getattr(bd, "gross_edge", 0.0)) if bd else 0.0,
+                float(getattr(bd, "entry_fee", 0.0)) if bd else 0.0,
+                float(getattr(bd, "exit_cost_reserve", 0.0)) if bd else 0.0,
+                float(getattr(bd, "model_risk_reserve", 0.0)) if bd else 0.0,
+                float(getattr(bd, "adverse_selection_reserve", 0.0)) if bd else 0.0,
+                float(getattr(bd, "policy_giveback_reserve", 0.0)) if bd else 0.0,
+                float(getattr(bd, "implementation_shortfall_reserve", 0.0)) if bd else 0.0,
+                float(getattr(bd, "edge_bias_correction", 0.0)) if bd else 0.0,
+                float(getattr(bd, "tte_deadzone_reserve", 0.0)) if bd else 0.0,
             )
             self._record_signal_rejection(
                 decision.no_trade_reason or "no_trade",
