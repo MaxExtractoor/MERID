@@ -6582,6 +6582,18 @@ class LeanAgent15m:
                 # NO price is the NO ask = 100 - best YES bid (only valid if YES bid is in [1, 99])
                 no_price_cents = (100 - best_bid) if (1 <= best_bid <= 99) else 0
 
+                # 2026-12-05 (convergence-blindness fix, momentum path): same
+                # one-sided-book fallback as the main path — explicit NO-side
+                # ladder before declaring either side priceless.
+                if not yes_price_cents:
+                    _no_bid_fb = int(round(getattr(market_state, 'best_no_bid_cents', 0) or 0))
+                    if 1 <= _no_bid_fb <= 99:
+                        yes_price_cents = 100 - _no_bid_fb
+                if not no_price_cents:
+                    _no_ask_fb = int(round(getattr(market_state, 'best_no_ask_cents', 0) or 0))
+                    if 1 <= _no_ask_fb <= 99:
+                        no_price_cents = _no_ask_fb
+
         except Exception as e:
 
             logger.warning("[MOMENTUM-FVG] asset=%s failed to get market price: %s", asset, e)
@@ -16264,13 +16276,37 @@ class LeanAgent15m:
                 # In binary markets, YES + NO = 100 cents. If there is no valid YES bid in [1, 99], there is no valid NO ask.
                 no_price_cents = int(round(100.0 - float(best_bid))) if (best_bid and 1.0 <= float(best_bid) <= 99.0) else 0
 
+                # 2026-12-05 (convergence-blindness fix): the comment above is
+                # wrong — an explicit NO-side ladder exists independently of
+                # YES-side conversion.  At deep convergence the losing side's
+                # YES book empties (best_bid/best_ask -> 0) and BOTH prices
+                # zeroed exactly when final-minute edge is maximal (observed
+                # live 2026-12-05: yes=0c/no=0c at TTE~60s with NO converged
+                # at 97-98c, entries impossible in the system's best zone).
+                # Binary equivalence is exact: a NO bid at X is a YES ask at
+                # 100-X; an explicit NO ask IS the NO executable price.  Fall
+                # back to the explicit NO-side ladder before declaring either
+                # side priceless.
+                _yes_src = "yes_ask"
+                _no_src = "100-yes_bid"
+                if not yes_price_cents:
+                    _no_bid_fb = getattr(market_state, 'best_no_bid_cents', 0) or 0
+                    if _no_bid_fb and 1.0 <= float(_no_bid_fb) <= 99.0:
+                        yes_price_cents = int(round(100.0 - float(_no_bid_fb)))
+                        _yes_src = "100-no_bid"
+                if not no_price_cents:
+                    _no_ask_fb = getattr(market_state, 'best_no_ask_cents', 0) or 0
+                    if _no_ask_fb and 1.0 <= float(_no_ask_fb) <= 99.0:
+                        no_price_cents = int(round(float(_no_ask_fb)))
+                        _no_src = "no_ask"
+
 
 
                 logger.info(
 
-                    "[DUAL-SIDE-PRICE] asset=%s ticker=%s yes_price=%dc no_price=%dc (derived from bid=%dc ask=%dc)",
+                    "[DUAL-SIDE-PRICE] asset=%s ticker=%s yes_price=%dc no_price=%dc (derived from bid=%dc ask=%dc src=%s/%s)",
 
-                    asset, ticker, yes_price_cents, no_price_cents, best_bid, best_ask
+                    asset, ticker, yes_price_cents, no_price_cents, best_bid, best_ask, _yes_src, _no_src
 
                 )
 
