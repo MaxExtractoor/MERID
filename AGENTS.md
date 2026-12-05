@@ -4229,3 +4229,25 @@ for vetoed candidates — including what suspended cells would have traded
    schedule as hot cells.  Rollout: shadow-only shadowing first (verify
    data quality), then wire into graduation, then measure time-to-
    graduation before/after.
+
+## 2026-12-04 (late) — mid-window deep-tail (97-99c, TTE>150s) coverage verdict
+
+Investigated the coverage hole: mid-window deep-tail has no lane ownership.
+Findings:
+1. **Measurement infrastructure ALREADY covers it**: mid-window 97-99c
+   positive-edge candidates die on the canonical collar (exemptions only
+   cover TTE<=150s or the 90-96 pinned zone), and collar deaths are
+   shadow-logged via _log_tail_band_shadow -> write_tail_band_shadow_record
+   (merid/prediction/shadow_side_telemetry).  Counterfactual rows for this
+   exact zone accumulate continuously — the data exists, waiting to be scored.
+2. **External evidence says the zone is likely negative-edge**: defirate
+   settled-tape study — 90-100c favorites at TTE~5min win only ~97%, so a
+   97-98c entry is breakeven-to-negative after fees.  The deep-tail edge
+   materializes in the final 60-150s (win rate ~99%) — which the settlement
+   lane already owns.  Opening mid-window deep-tail live now would contradict
+   the best available evidence.
+3. **The correct completion is the shadow-graduation build** (spec above):
+   score the accumulating collar-shadow rows per-zone after settlement; if
+   mid-window 97-99c proves positive against the external-tape prior, promote
+   it to a bounded lane then — evidence-first, zero capital at risk meanwhile.
+   Do NOT open live entries in this zone on speculation.
