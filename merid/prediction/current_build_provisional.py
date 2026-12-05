@@ -1349,6 +1349,59 @@ def probation_reset_cooldown_s(suspension_class: str) -> float:
     return _env_float("MERID_CBP_PROBATION_MECH_PAUSE_S", 1.0 * 3600.0)
 
 
+# 2026-12-05 — shadow-evidence graduation (piece 4 of the spec in AGENTS.md).
+# The scoring job ``scripts/cbp_shadow_graduation_scoring.py`` mines settled
+# counterfactual evaluations per suspended cell and writes
+# ``data/cbp_shadow_scores.json``; an economic-class cell whose weighted
+# shadow score clears the configured bar may release at the exec-quality
+# minimum instead of the (longer) economic minimum — evidence substituting
+# for wall-clock, at zero capital risk.  Integrity/contract never waive.
+# Disabled by default until shadow-data quality is verified.
+_SHADOW_SCORES_PATH = os.path.join("data", "cbp_shadow_scores.json")
+_shadow_scores_cache: Dict[str, Any] = {"mtime": 0.0, "rows": {}}
+
+
+def _shadow_scores() -> Dict[str, Any]:
+    """mtime-cached read of the shadow scores file; missing/stale -> empty."""
+    try:
+        mtime = os.path.getmtime(_SHADOW_SCORES_PATH)
+    except OSError:
+        return {}
+    if mtime != _shadow_scores_cache.get("mtime"):
+        try:
+            import json as _json
+            payload = _json.loads(open(_SHADOW_SCORES_PATH).read())
+            _shadow_scores_cache["rows"] = payload.get("cells") or {}
+            _shadow_scores_cache["mtime"] = mtime
+        except Exception:
+            _shadow_scores_cache["rows"] = {}
+            _shadow_scores_cache["mtime"] = mtime
+    return _shadow_scores_cache.get("rows") or {}
+
+
+def shadow_graduation_min_suspend_s(cell_id: str, suspension_class: str, default_required: float) -> float:
+    """Evidence-accelerated release floor for economic-class suspensions.
+
+    Returns the exec-quality minimum when the cell's weighted shadow score
+    clears ``MERID_CBP_SHADOW_GRAD_MIN_SCORE`` (default 1.0 — e.g. two clean
+    shadow outcomes at 0.5 weight with no adverse).  Otherwise the caller's
+    unmodified floor.  Only the economic class is eligible: mechanical/EQ
+    minimums are route-health facts, not statistical claims, and
+    integrity/contract never waive.  No-op unless
+    ``MERID_CBP_SHADOW_GRADUATION_ENABLED=1``.
+    """
+    if not _env_flag("MERID_CBP_SHADOW_GRADUATION_ENABLED", False):
+        return default_required
+    if suspension_class != SUSPENSION_CLASS_ECONOMIC:
+        return default_required
+    score = float((_shadow_scores().get(cell_id) or {}).get("score") or 0.0)
+    min_score = _env_float("MERID_CBP_SHADOW_GRAD_MIN_SCORE", 1.0)
+    if score >= min_score:
+        eq_floor = _env_float("MERID_CBP_RECOVERY_EQ_MIN_S", 24.0 * 3600.0)
+        return min(default_required, eq_floor)
+    return default_required
+
+
 def probation_max_submissions_per_cell() -> int:
     return _env_int("MERID_CBP_PROBATION_MAX_SUBMISSIONS", 1)
 
@@ -1430,6 +1483,13 @@ def maybe_recover_cell(
             if rec.get("probation_triggered")
             else probation_min_suspend_s(cls, asset=_cell_asset)
         )
+        # 2026-12-05: shadow-evidence graduation — economic-class suspensions
+        # may release at the exec-quality floor when counterfactual evidence
+        # accumulated during the suspension shows the edge returned.  Applies
+        # only to the initial suspension minimum (not post-probation strikes,
+        # where fresh adverse live evidence exists).  No-op unless enabled.
+        if not rec.get("probation_triggered"):
+            required = shadow_graduation_min_suspend_s(cell_id, cls, required)
         if cls == SUSPENSION_CLASS_INTEGRITY or age_s < required or required == math.inf:
             return False
         if cls == SUSPENSION_CLASS_CONTRACT and not _env_flag(
