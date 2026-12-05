@@ -586,8 +586,30 @@ def _get_settlement_input_price(
                 spot_decimal = parse_price(spot_price) or Decimal("0")
                 basis_decimal = spot_decimal - settlement_decimal
                 cf_rti_basis = float(basis_decimal)
+                # 2026-12-05: the feed-health basis gate must compare
+                # like-for-like INSTANTANEOUS prices.  ``settlement_decimal``
+                # is the trailing 60-second average — correct as the settlement
+                # reference, wrong as a feed-health operand: in moving tape it
+                # mechanically lags spot by velocity x half-window, so the
+                # gate fired in proportion to market speed, exactly
+                # anti-correlated with opportunity (observed live: BTC 91bps,
+                # ETH 67bps vetoes on otherwise perfectly healthy feeds).
+                # Gate on the instantaneous RTI tick vs the fast public spot;
+                # the average-vs-spot basis is retained above as telemetry.
+                # Falls back to the average comparison when the tick is absent
+                # (conservative — a tick-less observation is already degraded).
+                _tick_decimal = getattr(obs, "value_decimal", None)
+                if (
+                    _tick_decimal is not None
+                    and getattr(_tick_decimal, "is_finite", lambda: False)()
+                    and _tick_decimal > 0
+                ):
+                    _gate_ref_decimal = _tick_decimal
+                else:
+                    _gate_ref_decimal = settlement_decimal
+                _gate_basis_decimal = spot_decimal - _gate_ref_decimal
                 if settlement_decimal > 0:
-                    basis_bps = float(abs(basis_decimal) * Decimal("10000") / settlement_decimal)
+                    basis_bps = float(abs(_gate_basis_decimal) * Decimal("10000") / _gate_ref_decimal)
                     max_basis_bps = float(
                         os.environ.get(
                             f"MERID_MAX_CFB_RTI_BASIS_BPS_{asset.upper()}",
@@ -597,10 +619,11 @@ def _get_settlement_input_price(
                     if basis_bps > max_basis_bps:
                         logger.warning(
                             "[CF-RTI-BASIS] asset=%s basis=%.2fbps exceeds max=%.2fbps "
-                            "settlement=%s public_spot=%s; downgrading settlement reference",
+                            "rti_tick=%s public_spot=%s settlement_avg=%s; downgrading settlement reference",
                             asset, basis_bps, max_basis_bps,
-                            _canonical_format_price(asset, settlement_decimal),
+                            _canonical_format_price(asset, _gate_ref_decimal),
                             _canonical_format_price(asset, spot_decimal),
+                            _canonical_format_price(asset, settlement_decimal),
                         )
                         return (
                             settlement_price,
@@ -686,7 +709,10 @@ def validate_trade_snapshot(
     failures: list[str] = []
 
     if settlement_reference != "cfb_rti_live":
-        failures.append("SETTLEMENT_SOURCE_NOT_CFB_RTI_LIVE")
+        # 2026-12-05: include the precise underlying label — the bare code
+        # erased the actual cause (basis breach vs precision vs availability)
+        # and made a whole veto class undiagnosable for a full session.
+        failures.append(f"SETTLEMENT_SOURCE_NOT_CFB_RTI_LIVE:{settlement_reference}")
 
     if cfb_observation is None:
         failures.append("RTI_OBSERVATION_MISSING")
