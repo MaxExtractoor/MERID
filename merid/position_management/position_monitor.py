@@ -14,7 +14,7 @@ import threading
 import time
 import traceback
 import uuid
-from decimal import Decimal, ROUND_HALF_UP, ROUND_CEILING
+from decimal import Decimal, ROUND_HALF_UP, ROUND_CEILING, ROUND_DOWN
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Dict, Optional, List, Any, Union, Tuple, TYPE_CHECKING
@@ -4723,7 +4723,12 @@ class PositionMonitor:
                             ticker=payload.get("market_id", ""),
                             reason=payload.get("exit_reason") or "unknown",
                             client_order_id=coid,
-                            requested_quantity=int(payload.get("count", 0) * 100),
+                            # 2026-12-05: float*100 then int() truncates
+                            # (0.29*100=28.999...->28cc).  Decimal math is
+                            # exact on the centi-contract grid.
+                            requested_quantity=int(
+                                Decimal(str(payload.get("count", 0))) * 100
+                            ),
                             requested_limit_cents=payload.get("price_cents"),
                             payload={
                                 "migrated_from_order_attempt_id": order_record.order_attempt_id,
@@ -6422,7 +6427,15 @@ class PositionMonitor:
                             if current_price_cents >= trim_threshold:
                                 # position.ratchet_trimmed will be set if this candidate wins.
                                 # Emit trim intent (partial close)
-                                contracts_to_close = int(position.size - trim_to_contracts)
+                                # 2026-12-05: position.size is fractional
+                                # (Decimal contracts); int() truncated e.g.
+                                # 2.07-1 -> 1ct closed leaving 1.07ct, and
+                                # 1.07-1 -> 0 (a zero-count exit candidate).
+                                # Preserve centi-contract precision.
+                                contracts_to_close = float(
+                                    (position.size - Decimal(str(trim_to_contracts)))
+                                    .quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+                                )
                                 logger.info(
                                     "[POSITION-MONITOR] RATCHET-TRIM triggered: position=%s side=%s price=%dc size=%s -> trim to %d contracts (close %d)",
                                     position.position_id[:8],

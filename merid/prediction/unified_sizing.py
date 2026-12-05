@@ -1480,6 +1480,66 @@ def compute_order_size(
     except Exception as exc:
         logger.warning("[UNIFIED-SIZING] fee-aware cash fit skipped: %s", exc)
 
+    # 2026-12-05 (correlation fix): aggregate same-side strip dollar cap.
+    # The strip count cap bounds *positions*; with fractional-Kelly sizing
+    # each same-side entry can carry an independent Kelly stake, so the
+    # cluster silently holds ~N x Kelly on one correlated crypto factor.
+    # Cap this order's notional so open_same_side_cost + this_cost stays
+    # within MERID_STRIP_CONC_MAX_SAME_SIDE_USD x spendable — the cluster
+    # counts as ~one Kelly unit.  Applies to the final count (post Kelly,
+    # stake-cap and fee fit) so floors cannot bypass it.  Fails open on
+    # state errors: the count cap still bounds positions.
+    try:
+        from merid.prediction import directional_regime as _dr_ss
+
+        _ss_frac = _dr_ss.strip_same_side_cap_frac()
+        if _ss_frac > 0 and side in ("yes", "no") and contract_count > 0:
+            _ss_open = _dr_ss.open_same_side_cost_usd(side)
+            _ss_cap_usd = Decimal(str(_ss_frac)) * spendable_usd
+            _ss_room_usd = _ss_cap_usd - Decimal(str(_ss_open))
+            _ss_max_count = _ss_room_usd / contract_cost_usd
+            if _ss_max_count < contract_count:
+                if _ss_max_count < CONTRACT_COUNT_QUANTUM:
+                    logger.info(
+                        "[UNIFIED-SIZING] strip_same_side_cap: asset=%s side=%s "
+                        "open_cost=%.2f cap=%.2f room=%.2f -> reject",
+                        asset, side, _ss_open, float(_ss_cap_usd),
+                        float(_ss_room_usd),
+                    )
+                    return 0.0, Decimal("0"), {
+                        "bankroll_usd": float(bankroll_usd),
+                        "price_cents": price_cents,
+                        "asset": asset,
+                        "side": side,
+                        "reason": "strip_same_side_cap",
+                        "open_same_side_cost_usd": _ss_open,
+                        "same_side_cap_usd": float(_ss_cap_usd),
+                    }
+                # Snap the clamped count down to the orderable grid —
+                # _ss_max_count is a raw dollar/price quotient that can
+                # carry sub-quantum precision the router cannot express.
+                contract_count = _ss_max_count.quantize(
+                    CONTRACT_COUNT_QUANTUM, rounding=ROUND_DOWN
+                )
+                if contract_count < CONTRACT_COUNT_QUANTUM:
+                    return 0.0, Decimal("0"), {
+                        "bankroll_usd": float(bankroll_usd),
+                        "price_cents": price_cents,
+                        "asset": asset,
+                        "side": side,
+                        "reason": "strip_same_side_cap",
+                        "open_same_side_cost_usd": _ss_open,
+                        "same_side_cap_usd": float(_ss_cap_usd),
+                    }
+                logger.info(
+                    "[UNIFIED-SIZING] strip_same_side_cap clamped: asset=%s "
+                    "side=%s open_cost=%.2f cap=%.2f -> count=%.2f",
+                    asset, side, _ss_open, float(_ss_cap_usd),
+                    float(contract_count),
+                )
+    except Exception as _ss_exc:
+        logger.warning("[UNIFIED-SIZING] same-side strip cap skipped: %s", _ss_exc)
+
     # 2026-08-28: Half-Kelly / daily-weekly cap sizing.  The UnifiedRiskManager
     # tracks realized PnL and throttles or blocks new size when the daily or
     # weekly loss cap is approached.  This is a fail-closed companion to the

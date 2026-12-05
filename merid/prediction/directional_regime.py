@@ -1559,11 +1559,57 @@ def strip_concentration_block(
     return None
 
 
+def open_same_side_cost_usd(
+    side: str,
+    ts: Optional[float] = None,
+) -> float:
+    """Sum the submitted notional (price x contracts) of still-open
+    same-side entries in the current 15-minute strip.
+
+    2026-12-05 (correlation fix): the count cap bounds *positions*, not
+    dollars — with fractional-Kelly sizing, N same-side entries can each
+    carry an independent Kelly stake, so the strip silently holds ~N x
+    Kelly on one correlated crypto factor (BTC/DOGE/SOL/ETH/XRP share
+    ~0.7-0.9 beta).  Sizing reads this total and caps the aggregate at
+    ``MERID_STRIP_CONC_MAX_SAME_SIDE_USD`` x spendable so the cluster
+    counts as ~one Kelly unit.  Entries recorded before cost tracking
+    carry ``cost_usd=None`` and contribute 0 — the count cap still bounds
+    them and they age out within one strip.
+    """
+    if not throttle_enabled() or side not in ("yes", "no"):
+        return 0.0
+    ts = float(ts or time.time())
+    try:
+        st = _load_throttle_state()
+        entries = (st.get("strip_entries") or {}).get(_strip_key(ts)) or []
+        total = 0.0
+        for e in entries:
+            if e.get("side") == side and e.get("open", True):
+                c = e.get("cost_usd")
+                if c is not None:
+                    total += float(c)
+        return total
+    except Exception:
+        return 0.0
+
+
+def strip_same_side_cap_frac() -> float:
+    """Aggregate same-side notional cap as a fraction of spendable cash.
+
+    ``MERID_STRIP_CONC_MAX_SAME_SIDE_USD`` <= 0 disables the dollar cap
+    (count cap still applies).  Default 0.25 — roughly 1.5-2.5 Kelly
+    units at current lane fractions, matching the ~1.3-1.6 effective-bet
+    count of a 5-asset correlated cluster at rho~0.7-0.8.
+    """
+    return _env_float("MERID_STRIP_CONC_MAX_SAME_SIDE_USD", 0.25)
+
+
 def record_strip_entry(
     side: Optional[str],
     ev_cents: Optional[float],
     ts: Optional[float] = None,
     decision_id: Optional[str] = None,
+    cost_usd: Optional[float] = None,
 ) -> None:
     """Record a submitted entry's strip for the concentration cap."""
     if not throttle_enabled() or side not in ("yes", "no"):
@@ -1578,6 +1624,7 @@ def record_strip_entry(
                 "side": side,
                 "ev": float(ev_cents) if ev_cents is not None else None,
                 "decision_id": decision_id,
+                "cost_usd": float(cost_usd) if cost_usd is not None else None,
                 "open": True,
             }
         )

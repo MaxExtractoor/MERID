@@ -4286,3 +4286,62 @@ Implementation notes for next session:
   clean_shadow_obs >= 2 (weighted) may release at the EQ minimum instead
   of the economic minimum.  MERID_CBP_SHADOW_GRADUATION_ENABLED=0 default
   until shadow-data quality is verified.
+
+## 2026-12-05 — end-to-end high-leverage audit (upstream/midstream/downstream)
+
+Correlation fix + fractional-contract audit across the full order path.
+
+**Same-side aggregate dollar cap (midstream, sizing layer).**  The strip
+count cap (MERID_STRIP_CONC_MAX_OPEN_SAME_SIDE=5) bounds *positions*, not
+dollars — with fractional-Kelly sizing each same-side entry carries an
+independent Kelly stake, so 5 same-side fills = ~5x Kelly on one
+correlated crypto factor (BTC/DOGE/SOL/ETH/XRP pairwise rho~0.7-0.9 in
+stressed tape, ~1.4 effective bets).  New:
+
+- directional_regime.record_strip_entry gains cost_usd (submitted
+  notional); open_same_side_cost_usd(side) sums open same-side notional
+  in the current strip; strip_same_side_cap_frac() reads
+  MERID_STRIP_CONC_MAX_SAME_SIDE_USD (default 0.25 of spendable).
+- unified_sizing.compute_order_size enforces it post-Kelly/post-fee-fit:
+  open_same_side_cost + this_cost <= frac x spendable; clamps to the
+  CONTRACT_COUNT_QUANTUM grid (raw dollar/price quotient carries
+  sub-quantum precision the router cannot express) and rejects below
+  quantum.  Fails open on state errors — count cap still bounds
+  positions.  loop_15m passes price_cents*count/100 as cost_usd at
+  record_strip_entry.
+- Entries recorded before cost tracking carry cost_usd=None (contribute
+  0) and age out within one strip; release_strip_entry still clears
+  terminal-zero-fill slots; record_side_settlement clears filled ones.
+
+**Fractional-contract downstream fixes (position_monitor).**
+position.size is Decimal contracts (fractional OK) but two sites
+truncated through int():
+
+- RATCHET_TRIM contracts_to_close=int(size - trim_to) truncated
+  (2.07-1 -> closed 1ct leaving 1.07ct; 1.07-1 -> 0-count exit
+  candidate).  Now quantizes the Decimal difference to 0.01 ROUND_DOWN.
+- Legacy exit-attempt migration requested_quantity=int(count*100)
+  truncated float products (0.29*100=28.999...->28cc).  Now Decimal
+  math on the centi-contract grid.
+
+**Downstream exit-policy verification (no changes needed).**
+- _position_decision_lane has a 3-level fallback: position.decision_lane
+  -> entry_admission_lane -> order-attempt payload.  settle-hold and
+  per-lane lock thresholds degrade correctly on None (legacy positions).
+- _settle_hold keys on decision_lane=="settlement_convergence" only;
+  maker_bid-stamped settlement candidates correctly get profit-lock +
+  quarter-Kelly (deliberate lane strip for resting-bid fills —
+  trade_decision.py:9883).
+- _SETTLE_HOLD_SUPPRESSED covers the full profit family incl.
+  RATCHET_TRIM/RATCHET_FLOOR/SCALE_OUT — settle-hold positions cannot
+  be partially dumped before settlement.
+- Per-lane lock thresholds verified: drift_fav entry+12c, pinned_fav
+  entry+3c (max 98), fav>=75c entry+5c clamped strictly above entry,
+  global 90c.
+- Settlement guard at T<=120s is EV-gated (sell only if market_price
+  beats hold-to-settlement EV); loss stops remain disabled per policy.
+
+**Evidence layer state at audit close.**  Tail calibrator refit live
+(26k obs, crash-regime); walkforward_calibrator.json refit
+2026-12-04T18:14Z (7d, 15 cells, gitignored hot-load artifact);
+EVIDENCE_EPOCH_TS bumped to Dec-3 crash boundary; store retention 14->7d.

@@ -14198,6 +14198,14 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
                         candidate.get("ev_net_cents"),
                         ts=time.time(),
                         decision_id=intent.decision_id,
+                        # 2026-12-05: submitted notional feeds the
+                        # same-side aggregate dollar cap in sizing —
+                        # count cap bounds positions, this bounds the
+                        # correlated cluster's total Kelly stake.
+                        cost_usd=(
+                            float(price_cents) / 100.0 * float(count)
+                            if price_cents and count else None
+                        ),
                     )
             except Exception:
                 pass
