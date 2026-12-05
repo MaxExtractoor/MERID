@@ -1340,6 +1340,15 @@ def classify_tail_band_shadow_state(price_cents: int, side: str) -> str:
     """
     if is_price_in_longshot_exclusion_band(price_cents, side):
         return "excluded_longshot"
+    # 2026-12-04: deep-tail measurement zone (96-99c, both sides).  Mid-window
+    # candidates here die on the canonical collar and previously classified
+    # out_of_band — silently dropped, never measured.  The zone is evidence-
+    # contested (external tape: mid-window deep-tail is breakeven-to-negative;
+    # the final-150s edge the settlement lane owns implies real structure), so
+    # it earns shadow measurement before any lane consideration.  TTE at
+    # evaluation is derivable from record timestamp vs ticker expiry.
+    if 96 <= int(price_cents) <= 99:
+        return "deep_tail_yes" if side == "yes" else "deep_tail_no"
     if is_price_in_tail_experiment_band(price_cents, side):
         if side == "yes":
             return "favorite_yes"
