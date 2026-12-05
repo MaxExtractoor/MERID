@@ -4421,3 +4421,19 @@ activity starvation costlier than the falsification risk; financial brakes
 backstop.  Lane heartbeats (`[SETTLEMENT-LANE-HB]`) now expose p_side/z/sep
 live — re-audit on settled fills.
 Rollback: `PRE_WINDOW_MAX_TTE_S` delete/150, `PRE_WINDOW_MIN_P=0.90`.
+
+## 2026-12-05 (queued) — counter_model_below_p_floor counterfactual audit
+
+**Status: QUEUED measurement task, low priority, do not loosen before measuring.**
+`counter_model_below_p_floor_{yes,no}` blocks positive-edge longshot candidates
+that clear every economic gate (example: SOL 18:55:47 NO@~9c, p_no=0.15, net
+edge +4.3c vs +4.0c threshold — vetoed). Design intent: implements the
+favorite-longshot-bias literature (apparent longshot edge is systematically
+model error). Does NOT intersect the favorite lanes (p 0.85-0.99) by
+construction. Open question: the categorical floor double-counts uncertainty
+already charged in model-risk/bias reserves. Resolution path: settled-reject
+counterfactual audit of this cohort specifically (n=24 firings on 2026-12-05,
+small — needs accumulation), same harness as the 22.3k no_edge_below study.
+Decision rule: if blocked candidates settled negative, floor is proven correct;
+if positive, loosening becomes evidence-backed. Requires the audit-DB tape
+reconstruction harness (tick DB dead since Nov 30).
