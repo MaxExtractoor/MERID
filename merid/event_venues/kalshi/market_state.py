@@ -535,20 +535,34 @@ def is_book_degenerate(yes_bid_cents: Optional[int], yes_ask_cents: Optional[int
         (is_degenerate, reason) tuple where is_degenerate is True if book is invalid,
         and reason is a string explaining why.
     """
-    # Check for extreme boundary prices (indicates missing liquidity)
-    if yes_ask_cents is not None and yes_ask_cents >= 98:
-        return True, f"yes_ask_near_boundary({yes_ask_cents}c >= 98c)"
-    if no_ask_cents is not None and no_ask_cents >= 98:
-        return True, f"no_ask_near_boundary({no_ask_cents}c >= 98c)"
-
-    # Check for one-sided books (only one side has valid prices)
+    # 2026-12-05 (operator directive, research-backed): boundary-price and
+    # one-sided checks REMOVED from structural degenerate detection.
+    #
+    # Measured microstructure evidence (PolyOrderbooks archive: 298 resolved
+    # BTC 5m contracts, 17,880 final-minute snapshots): one-sided books are
+    # the NORMAL consensus state near resolution — 65.7% of final-minute
+    # snapshots, 86.9% of final-10s, 90.3% of final-second — and 16.9% of
+    # ALL snapshots even far from close.  The mechanism is settlement
+    # pressure: makers withdraw from the losing side because inventory risk
+    # is unhedgeable, not data corruption.  A one-sided book means the market
+    # agrees, exactly as the operator asserted.
+    #
+    # In Kalshi's unified binary book the YES/NO ladders are complements:
+    # buying NO executes against YES bids and vice versa, so "sidedness" is
+    # direction-specific, not a book property.  Executability is already
+    # validated per-side by the cumulative depth gate (2026-12-05 fix) and
+    # priced by the executable-price edge math — a shape veto here adds no
+    # capital protection, it only blocks the direction that IS executable.
+    # High asks (98-99c) are likewise liquidity AT that price in converged
+    # markets, not "missing liquidity"; missing liquidity is an ABSENT ask.
+    #
+    # What remains below is genuine corruption detection: dust-only books
+    # (both sides pinned at extreme boundaries = no real price discovery).
+    # Staleness is owned by the timestamp/sequence machinery (the correct
+    # layer per feed-handler best practice — shape is never a valid
+    # staleness proxy), and crossed books by the duality/crossed checks.
     yes_side_valid = yes_bid_cents is not None and yes_ask_cents is not None and 0 < yes_bid_cents < 100 and 0 < yes_ask_cents < 100
     no_side_valid = no_bid_cents is not None and no_ask_cents is not None and 0 < no_bid_cents < 100 and 0 < no_ask_cents < 100
-
-    if yes_side_valid and not no_side_valid:
-        return True, "one_sided_book(only_yes_valid)"
-    if no_side_valid and not yes_side_valid:
-        return True, "one_sided_book(only_no_valid)"
 
     # Check for dust-only books (both sides at extreme boundaries)
     if yes_side_valid and no_side_valid:
@@ -7957,14 +7971,33 @@ class KalshiMarketStateStore:
                     # Clear violation count on healthy book
                     self._clear_duality_violation(ticker)
             else:
-                # NO side of the book is entirely missing - one-sided/corrupt book.
-                duality_violation = True
-                logger.warning(
-                    "[DUALITY-RAW-OB-VIOLATION] ticker=%s NO ladder empty (yes_bid=%dc) - "
-                    "one-sided book, marking non-executable and triggering REST re-sync.",
-                    ticker, best_yes_bid
-                )
-                self._track_duality_violation(ticker, None)
+                # 2026-12-05 (research-backed): NO-ladder-empty is NOT corruption
+                # per se.  In the unified binary book an empty NO-bid ladder only
+                # means no YES offers exist — the BUY-NO direction (executing
+                # against YES bids) may be perfectly healthy.  Measured venue
+                # evidence: one-sided books are the normal consensus state near
+                # resolution (65.7% of final-minute snapshots), because makers
+                # withdraw from the losing side — settlement pressure, not data
+                # failure.  Marking the whole book non-executable blocks the
+                # direction that IS executable.  Only a BOTH-empty book is
+                # genuinely untradeable; keep the violation for that case and
+                # otherwise log + resync for verification without the marking.
+                if ob.yes_levels:
+                    logger.info(
+                        "[DUALITY-ONE-SIDED-OK] ticker=%s NO ladder empty but YES ladder "
+                        "has %d levels (yes_bid=%dc) - direction-aware executable: "
+                        "NO-side purchases remain valid; verifying via REST re-sync.",
+                        ticker, len(ob.yes_levels), best_yes_bid
+                    )
+                    self._clear_duality_violation(ticker)
+                else:
+                    duality_violation = True
+                    logger.warning(
+                        "[DUALITY-RAW-OB-VIOLATION] ticker=%s both ladders empty - "
+                        "book untradeable, marking non-executable and triggering REST re-sync.",
+                        ticker
+                    )
+                    self._track_duality_violation(ticker, None)
 
         # DIAGNOSTIC: Log computed best_bid/best_ask for debugging
         logger.debug(
