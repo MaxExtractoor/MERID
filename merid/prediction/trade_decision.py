@@ -4542,6 +4542,20 @@ def _compute_trade_decision_impl(
             yes_entry = (100.0 - no_bid_cents) / 100.0
         if no_ask_cents <= 0 and (1.0 <= yes_bid_cents <= 99.0):
             no_entry = (100.0 - yes_bid_cents) / 100.0
+        # 2026-12-05 (vacuous-validation fix): when neither the explicit ask
+        # nor the complement derivation yields a price, the raw expression
+        # leaves entry at exactly 0.0 — and the validation below
+        # (0.0 <= x <= 1.0) PASSES it, because zero is inside the interval.
+        # The guard was therefore vacuous: it could never fire, and zeroed
+        # prices flowed into the edge math as free contracts (phantom edge)
+        # whenever a book emptied at convergence.  Mirror the bid-basis
+        # contract documented above: an unquotable side is charged 100%
+        # entry so it fails the edge gate naturally, WITHOUT vetoing the
+        # other side — one-sided books must still trade their liquid side.
+        if yes_ask_cents <= 0 and not (1.0 <= no_bid_cents <= 99.0):
+            yes_entry = 1.0
+        if no_ask_cents <= 0 and not (1.0 <= yes_bid_cents <= 99.0):
+            no_entry = 1.0
     indicators["entry_price_basis"] = entry_price_basis
     indicators["adverse_selection_reserve_cents"] = (
         float(adverse_selection_reserve) * 100.0
