@@ -4389,3 +4389,35 @@ correct behavior on untradeable tape.
 **is_book_degenerate >=98c quarantine** (confirmed flaw, fix designed, not
 yet applied): treats deep-convergence asks as degenerate books; needs
 TTE-awareness (final-minute 98-99 asks are legitimate convergence).
+
+## 2026-12-05 (operator directive) — settlement lane mid-window expansion, shadow phase skipped
+
+Operator-directed activity expansion, explicit override of the shadow-first
+recommendation.  Trigger: ~8h zero-trade drought on Saturday tape; scan of the
+final 36 min showed executable 85-89c NO-side depth mid-window (TTE 360-720s)
+across ETH/SOL/XRP/DOGE while books go fully empty at convergence (verified
+against Kalshi's own public API: yes_levels=0 no_levels=0 across BTC/ETH/SOL
+10 min before close — market orders cannot fill empty books regardless of
+order type; the drought was primarily liquidity absence, not system flaws).
+
+Changes (.env, binds on restart):
+- `MERID_SETTLEMENT_LANE_PRE_WINDOW_MAX_TTE_S=900` (was unset -> default 150)
+- `MERID_SETTLEMENT_LANE_PRE_WINDOW_MIN_P=0.84` (was 0.90; in-window parity)
+
+Effect: pre-window settlement-lane stamping now covers the full 15-minute
+window wherever the Bachelier forecast reaches p_side>=0.84 — at wide TTE
+that requires strong spot/strike separation, so frequency is tape-dependent
+(trending sessions only), not one-per-window.  The anchor-release logic at
+trade_decision.py:4745 scales with the same cap, so lane-claimed mid-window
+candidates get model-driven economics (no book-mid collapse).  Edge floors
+unchanged (0.75c standard / 0.30c deep>=90c); Kelly fraction for the lane
+already exists (`MERID_KELLY_SIZING_FRACTION_SETTLEMENT_CONVERGENCE_PRE_WINDOW=0.25`).
+
+KNOWN RISK (carried forward, documented in .env 2026-12-01): pre-window
+forecast admissions previously lost -496c/4 fills on model overconfidence;
+external tape shows TTE>60s favorites ~-EV after fees.  Operator judged the
+activity starvation costlier than the falsification risk; financial brakes
+(trailing-equity halt 0.40, consecutive-loss halt 12) remain armed as the
+backstop.  Lane heartbeats (`[SETTLEMENT-LANE-HB]`) now expose p_side/z/sep
+live — re-audit on settled fills.
+Rollback: `PRE_WINDOW_MAX_TTE_S` delete/150, `PRE_WINDOW_MIN_P=0.90`.
