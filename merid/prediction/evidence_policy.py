@@ -1044,16 +1044,46 @@ class EvidenceDecision:
 
 
 def _posterior(
-    agg: CellAgg, parent: Optional[CellAgg]
+    agg: CellAgg,
+    parent: Optional[CellAgg],
+    ref_cost_frac: Optional[float] = None,
 ) -> Tuple[float, float, float, float]:
     """Beta(alpha, beta) posterior for a level, given its parent's prior.
 
     Prior = parent posterior mean held with strength min(parent_n_eff, KAPPA),
     i.e. partial pooling: a dense parent pins a sparse cell to the cohort,
     a dense cell can still pull away from a small parent.
+
+    Cost-basis correction (2026-12-05): the parent's raw pooled win rate is
+    *not* transferable across price buckets — a 30c contract wins ~30% of the
+    time and an 85c contract ~85% in a calibrated market, so pooling raw win
+    rates mixes cost bases the scored-level matching explicitly forbids.
+    The transferable information is the cohort's *excess* win rate over its
+    own cost basis (calibration edge); the prior mean handed to a cell at a
+    different cost basis is therefore::
+
+        m = clamp(ref_cost + (parent_wr - parent_cost), eps, 1 - eps)
+
+    where ``ref_cost_frac`` is the cost basis (fractional price) the posterior
+    will be evaluated against — the candidate entry price for the scored
+    level, or the cohort's own average entry for hard-block evaluation.
+    Without a valid reference or parent cost basis the legacy raw-pool mean
+    is retained.
     """
     if parent is not None and parent.n > 0:
-        m = parent.w / parent.n if parent.n > 0 else 0.5
+        m_raw = parent.w / parent.n if parent.n > 0 else 0.5
+        parent_cost = (
+            parent.avg_entry_cents / 100.0 if parent.entry_wsum > 0 else 0.0
+        )
+        if (
+            ref_cost_frac is not None
+            and 0.0 < parent_cost < 1.0
+            and parent.n_eff > 0
+        ):
+            excess = m_raw - parent_cost
+            m = min(max(float(ref_cost_frac) + excess, 0.02), 0.98)
+        else:
+            m = m_raw
         kappa = min(parent.n_eff, kappa_cap())
         a0 = max(m * kappa, 0.0)
         b0 = max((1.0 - m) * kappa, 0.0)
@@ -1336,7 +1366,17 @@ def evaluate(
             )
             if hb_parent is None and global_agg.n > 0:
                 hb_parent = global_agg.minus(hb_agg)
-            ha, hb_, hm, hlcb = _posterior(hb_obs, hb_parent)
+            _hb_cost_basis = (
+                hb_agg.avg_entry_cents_post
+                if _epoch > 0.0
+                else hb_agg.avg_entry_cents
+            )
+            ha, hb_, hm, hlcb = _posterior(
+                hb_obs, hb_parent,
+                ref_cost_frac=(
+                    _hb_cost_basis / 100.0 if _hb_cost_basis > 0 else None
+                ),
+            )
             # Toxicity measured at the prices the cohort actually traded:
             # LCB win prob must stay meaningfully below its own cost basis.
             hb_cost = (
@@ -1555,7 +1595,14 @@ def evaluate(
         chain, used_idx, used_dims, used_agg
     )
 
-    alpha, bet, mean, lcb = _posterior(used_agg, parent_agg)
+    alpha, bet, mean, lcb = _posterior(
+        used_agg, parent_agg,
+        ref_cost_frac=(
+            float(entry_price_cents) / 100.0
+            if entry_price_cents is not None
+            else None
+        ),
+    )
     std = _beta_std(alpha, bet)
 
     # Sparse-uncertainty uplift: keyed off the *exact* cell's effective n —
@@ -1910,7 +1957,14 @@ def decayed_evidence_report(
         broad = aggregate_at_level(
             sub, asset, side, pb, tb, ("asset", "side")
         ).minus(agg)
-        alpha, bet, mean, lcb = _posterior(agg, broad)
+        alpha, bet, mean, lcb = _posterior(
+            agg, broad,
+            ref_cost_frac=(
+                float(entry_price_cents) / 100.0
+                if entry_price_cents is not None
+                else None
+            ),
+        )
         out[f"h{hkey}_n_eff"] = round(agg.n_eff, 3)
         out[f"h{hkey}_n_raw"] = agg.n_raw
         out[f"h{hkey}_wr"] = round(mean, 4)
