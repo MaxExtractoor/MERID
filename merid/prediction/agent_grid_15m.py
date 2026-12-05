@@ -9013,12 +9013,18 @@ class LeanAgent15m:
                 # were visible: builds succeeded (zero failure warnings) yet
                 # p_side never reached the 0.84/0.90 stamping thresholds.
                 # Emit a throttled per-asset heartbeat inside the lane-relevant
-                # window (TTE<=150s) exposing exactly the quantities that gate
-                # stamping: phase, p_side, z, mean/strike separation in dollars,
+                # window exposing exactly the quantities that gate stamping:
+                # phase, p_side, z, mean/strike separation in dollars,
                 # std, observed count, resolved vol.  15s per asset throttle —
-                # a handful of lines per window per asset.
+                # a handful of lines per window per asset.  The window tracks
+                # the configured pre-window lane cap (widened to the full 900s
+                # window 2026-12-05; previously hardcoded 150s which blinded
+                # the heartbeat exactly where the expanded lane operates).
                 try:
-                    if float(seconds_to_expiry) <= 150.0:
+                    _sd_hb_tte_cap = float(os.environ.get(
+                        "MERID_SETTLEMENT_LANE_PRE_WINDOW_MAX_TTE_S",
+                        os.environ.get("MERID_SETTLEMENT_LANE_MAX_TTE_S", "150")))
+                    if float(seconds_to_expiry) <= _sd_hb_tte_cap:
                         _sd_hb_now = time.monotonic()
                         _sd_hb_key = f"sd_lane_hb_{asset}"
                         _sd_hb_last = getattr(self, _sd_hb_key, 0.0)
