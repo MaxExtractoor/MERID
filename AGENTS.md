@@ -4251,3 +4251,38 @@ Findings:
    mid-window 97-99c proves positive against the external-tape prior, promote
    it to a bounded lane then — evidence-first, zero capital at risk meanwhile.
    Do NOT open live entries in this zone on speculation.
+
+## 2026-12-04 (late) — shadow-graduation build progress + DESIGN REFINEMENT
+
+Build pieces landed (b696ec7f + eval-script commit):
+1. deep_tail_yes/deep_tail_no shadow buckets — 96-99c canonical-rejections
+   now measured instead of silently dropped.  Verified end-to-end: the
+   collar-death path DOES fire for this zone (the 81-cohort 96-99c 100%-
+   winners autopsy and the 57x/3h 90-93c vetoes were both collar deaths at
+   the same code point), so shadow rows will accumulate on restart.
+2. eval script: deep_tail bands + TTE split (midwindow >150s vs final150)
+   — the decisive evidence slice, since external tape says mid-window is
+   breakeven-to-negative while final-150s carries real edge.
+
+**DESIGN REFINEMENT from the probation-machinery trace**: PROBATION episodes
+already auto-complete via MERID_CBP_PROBATION_TIMEOUT_S=1800 (30min TTL ->
+OBSERVATION even with zero fills).  Probation itself is NOT the long pole.
+The real bottleneck is the SUSPENDED-phase wall-clock minimums BEFORE
+probation starts (mech 15min/EQ 1h/econ 2h env — pure time, zero evidence
+input).  Therefore piece 4's correct implementation target shifts:
+shadow evidence should accelerate SUSPENDED->PROBATION release for the
+economic class specifically — if counterfactual outcomes during the
+suspension window show the cell's edge returned (e.g. 3+ clean shadow
+observations at 0.5 weight), the economic minimum age can be waived down
+to the exec-quality floor.  Integrity/contract classes never waive.
+Implementation notes for next session:
+- cell-keyed shadow rows: candidates matching a suspended cell's
+  asset/side/price-band/TTE-band already flow through compute_trade_decision
+  and die at various gates — they need a cbp_cell_shadow record keyed by
+  cell_id (extend tail_band_shadow pattern or reuse decision-audit rows)
+- scoring job: offline script joins shadow rows to settlements per cell,
+  writes clean_shadow_obs count into cell state file
+- release gate: in the probation-release check, economic-class cells with
+  clean_shadow_obs >= 2 (weighted) may release at the EQ minimum instead
+  of the economic minimum.  MERID_CBP_SHADOW_GRADUATION_ENABLED=0 default
+  until shadow-data quality is verified.

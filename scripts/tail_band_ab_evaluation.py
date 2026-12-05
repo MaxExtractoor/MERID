@@ -246,8 +246,44 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     # Only the favorite bands and the excluded longshot bucket are evaluated.
     band_evaluations: Dict[str, Any] = {}
-    for band in ("favorite_yes", "favorite_no", "excluded_longshot"):
+    for band in ("favorite_yes", "favorite_no", "excluded_longshot",
+                 "deep_tail_yes", "deep_tail_no"):
         band_evaluations[band] = _evaluate_band(band, by_band.get(band, []), settlements)
+
+    # 2026-12-04 (shadow-graduation build): the decisive evidence question for
+    # the deep-tail zone is the TTE split — external tape says mid-window
+    # deep-tail is breakeven-to-negative while the final-150s carries the edge.
+    # TTE is derived from record timestamp vs ticker expiry; split deep-tail
+    # records into midwindow/final150 pseudo-bands and score each.
+    def _tte_seconds(rec):
+        try:
+            import re as _re
+            from datetime import datetime as _dt, timezone as _tz
+            tk = rec.get("ticker") or ""
+            m = _re.search(r"(\d{2})([A-Z]{3})(\d{2})(\d{4})-(\d{2})", tk)
+            if not m:
+                return None
+            _months = {"JAN":1,"FEB":2,"MAR":3,"APR":4,"MAY":5,"JUN":6,
+                       "JUL":7,"AUG":8,"SEP":9,"OCT":10,"NOV":11,"DEC":12}
+            yr = 2000 + int(m.group(1)); mo = _months[m.group(2).upper()]
+            dy = int(m.group(3)); hh = int(m.group(4)[:2]); mm = int(m.group(4)[2:])
+            expiry = _dt(yr, mo, dy, hh, mm, tzinfo=_tz.utc)
+            ts_raw = rec.get("timestamp_utc") or ""
+            ts = _dt.fromisoformat(str(ts_raw).replace("Z", "+00:00"))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=_tz.utc)
+            return (expiry - ts).total_seconds()
+        except Exception:
+            return None
+
+    for base in ("deep_tail_yes", "deep_tail_no"):
+        recs = by_band.get(base, [])
+        mid = [r for r in recs if (_tte_seconds(r) or 0.0) > 150.0]
+        fin = [r for r in recs if 0.0 < (_tte_seconds(r) or 0.0) <= 150.0]
+        band_evaluations[base + "_midwindow"] = _evaluate_band(
+            base + "_midwindow", mid, settlements)
+        band_evaluations[base + "_final150"] = _evaluate_band(
+            base + "_final150", fin, settlements)
 
     all_favorite = (by_band.get("favorite_yes", []) + by_band.get("favorite_no", []))
     brier = _brier_score(all_favorite, settlements)
