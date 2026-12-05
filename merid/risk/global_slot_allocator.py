@@ -107,8 +107,18 @@ def _lane_entry_band_cents(decision_lane: Optional[str]) -> Optional[Tuple[int, 
             from merid.prediction.trade_decision import (
                 MERID_SETTLEMENT_LANE_MAX_PRICE_CENTS,
             )
+            # 2026-12-04: floor the band at the lane's own minimum price
+            # (MERID_SETTLEMENT_LANE_MIN_PRICE_CENTS, 90) instead of the
+            # global 25c floor — defense-in-depth mirroring the admission
+            # gate; a sub-90 "settlement" intent reaching the allocator is
+            # already evidence of an upstream leak and should die here too.
+            try:
+                _sz_lo = int(float(os.environ.get(
+                    "MERID_SETTLEMENT_LANE_MIN_PRICE_CENTS", "90")))
+            except Exception:
+                _sz_lo = 90
             return (
-                GlobalSlotAllocator.MIN_ENTRY_CENTS,
+                max(GlobalSlotAllocator.MIN_ENTRY_CENTS, _sz_lo),
                 int(MERID_SETTLEMENT_LANE_MAX_PRICE_CENTS),
             )
         if decision_lane == "current_build_provisional":
