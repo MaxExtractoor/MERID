@@ -9007,6 +9007,42 @@ class LeanAgent15m:
                     if getattr(settlement_distribution, "used_authoritative_window", False)
                     else "built"
                 )
+                # 2026-12-05: lane-health observability.  The settlement lane
+                # never stamped once in a full session (2026-12-05) and the
+                # silence was undiagnosable because NONE of the lane's inputs
+                # were visible: builds succeeded (zero failure warnings) yet
+                # p_side never reached the 0.84/0.90 stamping thresholds.
+                # Emit a throttled per-asset heartbeat inside the lane-relevant
+                # window (TTE<=150s) exposing exactly the quantities that gate
+                # stamping: phase, p_side, z, mean/strike separation in dollars,
+                # std, observed count, resolved vol.  15s per asset throttle —
+                # a handful of lines per window per asset.
+                try:
+                    if float(seconds_to_expiry) <= 150.0:
+                        _sd_hb_now = time.monotonic()
+                        _sd_hb_key = f"sd_lane_hb_{asset}"
+                        _sd_hb_last = getattr(self, _sd_hb_key, 0.0)
+                        if _sd_hb_now - _sd_hb_last >= 15.0:
+                            setattr(self, _sd_hb_key, _sd_hb_now)
+                            _sd_p = float(getattr(settlement_distribution, "p_yes_raw", 0.0) or 0.0)
+                            _sd_mean = float(getattr(settlement_distribution, "mean", 0.0) or 0.0)
+                            _sd_std = float(getattr(settlement_distribution, "std", 0.0) or 0.0)
+                            _sd_sep = _sd_mean - float(strike)
+                            logger.info(
+                                "[SETTLEMENT-LANE-HB] asset=%s tte=%.0fs phase=%s p_yes=%.3f p_side=%.3f "
+                                "z=%.2f sep=$%.1f std=$%.1f obs=%s rem=%s vol=%.2f mean=%.1f strike=%.1f",
+                                asset, float(seconds_to_expiry),
+                                getattr(settlement_distribution, "phase", "?"),
+                                _sd_p, max(_sd_p, 1.0 - _sd_p),
+                                float(getattr(settlement_distribution, "z_score", 0.0) or 0.0),
+                                _sd_sep, _sd_std,
+                                getattr(settlement_distribution, "observed_count", "?"),
+                                getattr(settlement_distribution, "remaining_count", "?"),
+                                float(resolved_dist_vol or 0.0),
+                                _sd_mean, float(strike),
+                            )
+                except Exception:
+                    pass
                 # Publish the settlement-distribution probability so exit-side
                 # evaluators consume the same final-60-second RTI-average fair
                 # value that authorized the entry, not the point-expiry
