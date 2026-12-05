@@ -1297,11 +1297,32 @@ def _suspend_cell(
 # health pause, not a reset; a contract/integrity breach stops immediately;
 # a realized loss consumes the experiment-loss budget.
 
-def probation_min_suspend_s(suspension_class: str) -> float:
+def _asset_probation_time_multiplier(asset: Optional[str]) -> float:
+    """2026-12-04 (probation audit): per-asset time scaling for mechanical/
+    execution-health pauses.  Evidence accumulates faster and cleaner on
+    liquid efficient assets (BTC/ETH) — a shorter pause re-verifies the same
+    route health sooner; XRP/DOGE show the worst adverse selection in every
+    fill autopsy, so their health pauses lengthen rather than shorten.
+    Asset-agnostic classes (economic/contract/integrity) deliberately do NOT
+    scale — economic evidence requirements are statistical, not temporal.
+    """
+    a = str(asset or "").upper()
+    try:
+        if a in ("BTC", "ETH"):
+            return float(os.environ.get("MERID_CBP_PROB_TIME_MULT_LIQUID", "0.33"))
+        if a in ("XRP", "DOGE"):
+            return float(os.environ.get("MERID_CBP_PROB_TIME_MULT_THIN", "2.0"))
+    except Exception:
+        pass
+    return 1.0
+
+
+def probation_min_suspend_s(suspension_class: str, asset: Optional[str] = None) -> float:
     if suspension_class in (
         SUSPENSION_CLASS_MECHANICAL, SUSPENSION_CLASS_EXECUTION,
     ):
-        return _env_float("MERID_CBP_RECOVERY_MECH_MIN_S", 6.0 * 3600.0)
+        return (_env_float("MERID_CBP_RECOVERY_MECH_MIN_S", 6.0 * 3600.0)
+                * _asset_probation_time_multiplier(asset))
     if suspension_class == SUSPENSION_CLASS_EXEC_QUALITY:
         return _env_float("MERID_CBP_RECOVERY_EQ_MIN_S", 24.0 * 3600.0)
     if suspension_class == SUSPENSION_CLASS_ECONOMIC:
@@ -1398,10 +1419,16 @@ def maybe_recover_cell(
         rec["suspension_class"] = cls
         since = float(rec.get("since_ts") or 0.0)
         age_s = max(0.0, now - since)
+        _cell_asset = str(rec.get("asset") or "")
+        if not _cell_asset:
+            for _tok in str(cell_id).replace(":", "_").split("_"):
+                if _tok.upper() in ("BTC", "ETH", "SOL", "XRP", "DOGE"):
+                    _cell_asset = _tok.upper()
+                    break
         required = (
             probation_reset_cooldown_s(cls)
             if rec.get("probation_triggered")
-            else probation_min_suspend_s(cls)
+            else probation_min_suspend_s(cls, asset=_cell_asset)
         )
         if cls == SUSPENSION_CLASS_INTEGRITY or age_s < required or required == math.inf:
             return False
