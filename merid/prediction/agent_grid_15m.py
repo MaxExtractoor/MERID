@@ -8728,12 +8728,34 @@ class LeanAgent15m:
 
         # Entry depth is the size the buy order consumes: the side's ASK.
         # In the binary book the YES ask shares the NO-bid ladder
-        # (min_depth_no) and the NO ask shares the YES-bid ladder
-        # (min_depth_yes) — see KalshiMarketState.yes_ask_size/no_ask_size.
+        # and the NO ask shares the YES-bid ladder.
         # 2026-10-05: these were swapped (bid-side sizes), so the depth gate
         # judged each entry on the half of the book it never trades against.
-        yes_depth_cc = float(getattr(market_state, "min_depth_no", 0) or 0) * 100.0
-        no_depth_cc = float(getattr(market_state, "min_depth_yes", 0) or 0) * 100.0
+        # 2026-12-05 (operator directive): measure CUMULATIVE walkable depth,
+        # not the single touch level.  ``min_depth_*`` is the size at the one
+        # best-price level; market-microstructure evidence (Polymarket book
+        # studies) puts median touch share at ~13.6% of visible depth, so an
+        # L1-only gate vetoed candidates on noise whenever the touch flickered
+        # empty even with tens of contracts resting 1-3 levels back — the
+        # dominant ``insufficient_depth``/``side_not_liquid`` blocker on
+        # settlement-lane candidates.  ``depth_10c_*`` is the cumulative
+        # per-side ladder within +/-10c of mid already computed in
+        # market_state (the same measure the order router's $10 fillability
+        # floor consumes downstream).  Fillability, not cost, is what this
+        # gate owns — slippage cost stays priced through the executable-price
+        # edge math and the fill-prob/ASR terms.  Complement mapping
+        # preserved: a YES buyer consumes NO-side bids (depth_10c_no),
+        # a NO buyer consumes YES-side bids (depth_10c_yes).  Fall back to
+        # the touch-level fields when the cumulative fields are absent
+        # (legacy snapshots) so the gate never silently opens.
+        _yes_ladder_depth = getattr(market_state, "depth_10c_no", None)
+        _no_ladder_depth = getattr(market_state, "depth_10c_yes", None)
+        if _yes_ladder_depth is None:
+            _yes_ladder_depth = getattr(market_state, "min_depth_no", 0)
+        if _no_ladder_depth is None:
+            _no_ladder_depth = getattr(market_state, "min_depth_yes", 0)
+        yes_depth_cc = float(_yes_ladder_depth or 0) * 100.0
+        no_depth_cc = float(_no_ladder_depth or 0) * 100.0
 
         # Approximate annualized volatility by asset.  A realized-vol estimator
         # can replace these constants when external spot history is available.
