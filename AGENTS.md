@@ -4200,3 +4200,32 @@ size 1.0-2.06 — the live path passes richer context (lane-stamped p up to
 0.999, slippage/fee metadata).  Isolated-test edge computation at deep tails
 is hyper-sensitive to the cost-basis assumptions; flag for future calibration
 audit, not a live bug.
+
+## 2026-12-04 (late) — probation audit verdict + per-asset scaling + SHADOW-GRADUATION SPEC
+
+Audit verdict: cbp probation machinery is well-architected (evidence-count
+graduation: 2 clean observations; class-tiered strikes; bounded probe
+budget).  Time floors already short (mech 15min/EQ 1h/econ 2h env).
+Uniform shortening REJECTED — n~50 trades to separate 55% from 45% winrate
+means weeks per cell regardless of wall-clock; shorter floors buy noise-
+trading not truth.  Per-asset scaling applied to mechanical pauses only
+(committed): BTC/ETH x0.33, XRP/DOGE x2.0, econ/contract/integrity unscaled.
+
+**NEXT BUILD ITEM — shadow-evidence graduation (the high-leverage fix)**:
+probation cells currently graduate on live probe fills (max 4 submissions/
+day/cell), but the audit pipeline ALREADY records counterfactual outcomes
+for vetoed candidates — including what suspended cells would have traded
+(tail-band shadow A/B logging is the existing machinery).  Spec:
+1. For each SUSPENDED/PROBATION cell, continue evaluating its candidates
+   read-only and logging shadow decisions+outcomes (extend
+   _log_tail_band_shadow pattern to cell-keyed shadow rows).
+2. Wire shadow outcomes into the cell evidence store with a discount
+   factor vs live fills (suggest 0.5 weight — shadow has no adverse-
+   selection/fill-quality component, only directional truth).
+3. Graduation criterion becomes: clean-observation count where
+   obs = live_fills + discount*shadow_fills; loss budget likewise.
+4. Effect: evidence accumulation 10-50x faster, zero capital at risk
+   during re-verification, sparse cells graduate on same statistical
+   schedule as hot cells.  Rollout: shadow-only shadowing first (verify
+   data quality), then wire into graduation, then measure time-to-
+   graduation before/after.
