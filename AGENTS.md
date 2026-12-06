@@ -4437,3 +4437,15 @@ small — needs accumulation), same harness as the 22.3k no_edge_below study.
 Decision rule: if blocked candidates settled negative, floor is proven correct;
 if positive, loosening becomes evidence-backed. Requires the audit-DB tape
 reconstruction harness (tick DB dead since Nov 30).
+
+## 2026-12-06 — profit-per-trade deep audit & mid-band escape quarantine
+
+**Forensic fills breakdown (Dec 5–6, 91 markets, 93.4% win rate overall):**
+- **88–93c Sweet Spot (Settlement Convergence):** 40 trades, 39 wins, 1 loss (**97.5% WR**), **+$1.8999 net PnL**.  Winning trades netted **+7.0c to +11.3c per contract** (4x–6x more profit than 97–99c entries due to payoff asymmetry).
+- **97–99c Deep Tail:** 18 trades, all wins, +$0.3392 net PnL, averaging **+1.88c per trade** (small profit due to 1–2c gross payout).
+- **The Toxic Leak (evidence_cell_escape in 40–70c mid-band):** 3 maker fills (KXXRP@42c, KXDOGE@45c, KXXRP@43c — buying NO@55–58c) **lost 100% (-$1.70 total)**.  Resting maker bids at mid-band coinflip prices suffer severe mechanical adverse selection (fills occur almost exclusively during momentum collapses against the position).  This leak alone wiped out the bot's entire multi-day profit.
+
+**Shipped Fixes:**
+1. `merid/prediction/trade_decision.py` (`_evidence_escape_veto_reason`): floor escape admissions at `MERID_ESCAPE_MIN_PRICE_CENTS` (default 75c).  Candidates below 75c are immediately vetoed with `evidence_escape_price_below_floor`.  Unproven/sparse cells may no longer post maker canaries into the 40–70c coinflip zone.
+2. `.env`: armed `MERID_ESCAPE_MIN_PRICE_CENTS=75` and reduced `MERID_EVIDENCE_ESCAPE_DAILY_MAX` from 480 -> 24 submissions/day.
+3. Candidate flow in 88–93c verified clean: `settlement_convergence` floor (85c) and deep tier (90c) successfully admit high-EV favorites; non-selected candidates during this window were appropriately held during the 60s `trend_regime_fresh` stabilization cooldown.

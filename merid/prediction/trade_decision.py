@@ -1468,6 +1468,14 @@ def _evidence_escape_veto_reason(
     ):
         return "evidence_escape_late_window"
     _px = float(price_cents or 0.0)
+    # 2026-12-06 (quarantine mid-band coinflips): evidence_escape admits
+    # unproven/sparse cells as canary probes. In the mid-band (<75c), resting
+    # maker canaries suffer severe mechanical adverse selection (fills only
+    # on momentum crashes), producing 100% loss fills (-$1.70 across DOGE/XRP
+    # in Dec 5-6). Floor escape admissions at MERID_ESCAPE_MIN_PRICE_CENTS (default 75c).
+    min_escape_px = float(os.environ.get("MERID_ESCAPE_MIN_PRICE_CENTS", "75.0"))
+    if _px < min_escape_px:
+        return "evidence_escape_price_below_floor"
     if MERID_ESCAPE_KNIFE_LO_C <= _px <= MERID_ESCAPE_KNIFE_HI_C:
         # Mid-band extra margin: knife-edge prices carry the most model risk.
         if net_ev_cents < required_edge_cents + MERID_ESCAPE_MID_EXTRA_C:
