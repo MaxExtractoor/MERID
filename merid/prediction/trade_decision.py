@@ -7233,6 +7233,47 @@ def _compute_trade_decision_impl(
         if _no_cheap_qualifies:
             _no_coinflip_eff = None
             indicators["no_coinflip_cheap_exempt"] = _coinflip_block
+    # 2026-12-06 (24h loss replay): mid-price dead-zone guard.  Entries
+    # whose effective cost sits in [LO, HI) are the thrice-falsified
+    # disagreement cohort — coin-flip-zone prices where no lane owns a
+    # structural edge and the market, not the model, is usually right.
+    # Replay evidence: the only two entries in the zone across the last
+    # 24h (NO@55c/57c effective, TTE ~600-720s, maker fills) both lost;
+    # all 73 deep-tail in-band entries produced the session's net profit.
+    # Binds EVERY admission path — a lane that wants mid-price entries
+    # must be explicitly exempted and bring counterfactual evidence.
+    _dz_lo = float(os.environ.get("MERID_DEAD_ZONE_LO_CENTS", "30"))
+    _dz_hi = float(os.environ.get("MERID_DEAD_ZONE_HI_CENTS", "80"))
+    _dz_on = os.environ.get("MERID_DEAD_ZONE_ENABLED", "1").strip().lower() in (
+        "1", "true", "yes", "on"
+    )
+    _dz_exempt_rev = "reversal_scalp" in os.environ.get(
+        "MERID_DEAD_ZONE_EXEMPT_LANES", ""
+    ).lower()
+
+    def _deadzone_block(px_cents, side):
+        if not _dz_on or px_cents is None:
+            return None
+        try:
+            p = float(px_cents)
+        except (TypeError, ValueError):
+            return None
+        if _dz_lo <= p < _dz_hi:
+            return f"mid_price_dead_zone_{side}"
+        return None
+
+    _yes_deadzone_block = _deadzone_block(yes_price_cents, "yes")
+    _no_deadzone_block = _deadzone_block(no_price_cents, "no")
+    if _dz_exempt_rev:
+        if _yes_rev_qualifies:
+            _yes_deadzone_block = None
+        if _no_rev_qualifies:
+            _no_deadzone_block = None
+    if _yes_deadzone_block is not None:
+        indicators["yes_deadzone_block"] = _yes_deadzone_block
+    if _no_deadzone_block is not None:
+        indicators["no_deadzone_block"] = _no_deadzone_block
+
     # Price cap applies to NO unconditionally; YES applies it only on the
     # normal path — the trend_yes_hi lane (91-94c) is separately gated.
     _yes_price_cap_block = _dr.entry_price_cap_block_reason(
@@ -8103,6 +8144,7 @@ def _compute_trade_decision_impl(
 
     yes_qualifies = (
         yes_depth_ok
+        and _yes_deadzone_block is None
         and _yes_dir_veto is None
         and not tail_guard_violation_yes
         and yes_evidence_ok
@@ -8158,6 +8200,7 @@ def _compute_trade_decision_impl(
     )
     no_qualifies = (
         no_depth_ok
+        and _no_deadzone_block is None
         and _no_dir_veto is None
         and not tail_guard_violation_no
         and no_evidence_ok
@@ -8847,6 +8890,9 @@ def _compute_trade_decision_impl(
         if best_side is None:
             no_trade_reason = "directional_tie"
         else:
+            _best_dz = (
+                _yes_deadzone_block if best_side == "yes" else _no_deadzone_block
+            )
             best_threshold = yes_min_edge if best_side == "yes" else no_min_edge
             best_min_p = yes_min_p if best_side == "yes" else no_min_p
             best_evidence_ok = yes_evidence_ok if best_side == "yes" else no_evidence_ok
@@ -8875,7 +8921,9 @@ def _compute_trade_decision_impl(
             )
             if _cb_epc_overrides and _lane_admitted_best:
                 indicators[f"cost_basis_lane_overridden_{best_side}"] = True
-            if _best_gate_ev <= 0 and best_threshold >= 0:
+            if _best_dz is not None:
+                no_trade_reason = _best_dz
+            elif _best_gate_ev <= 0 and best_threshold >= 0:
                 # 2026-09-30: both legs uneconomic is an EV rejection, not an
                 # evidence-policy veto.  Label it honestly so the funnel can
                 # separate "no edge right now" from "historically censored".
