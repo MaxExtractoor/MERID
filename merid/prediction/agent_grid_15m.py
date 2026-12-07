@@ -9726,6 +9726,37 @@ class LeanAgent15m:
                                     )
                             except Exception:
                                 pass
+                        # 2026-12-07 (settlement-tail kill): settlement_convergence
+                        # loses its decision_lane stamp on this bid-priced route
+                        # (trade_decision keeps lane identity taker-IOC-only), so
+                        # ownership is detected via entry_lane / {side}_admission_
+                        # owner instead.  In pinned settlement books the spread
+                        # compresses below the generic 1-4c floor exactly when the
+                        # lane is reachable (observed 2026-12-07 17:59Z: XRP NO
+                        # settlement selection blocked at spread=0.4c < 1.0c and
+                        # settled +5.9c counterfactual).  The lane's claim is
+                        # banked-sample arithmetic, not queue position, and a
+                        # post-only bid at the touch cannot cross — the floor
+                        # drops to MERID_SETTLEMENT_MAKER_MIN_SPREAD_CENTS.
+                        if (
+                            _mb_spread_floor > 0
+                            and (
+                                (decision_maker_bid.indicators or {}).get(
+                                    "entry_lane"
+                                )
+                                == "settlement_convergence"
+                                or (decision_maker_bid.indicators or {}).get(
+                                    f"{_mb_side}_admission_owner"
+                                )
+                                == "settlement_convergence"
+                            )
+                        ):
+                            _mb_spread_floor = float(
+                                os.environ.get(
+                                    "MERID_SETTLEMENT_MAKER_MIN_SPREAD_CENTS",
+                                    "0.0",
+                                )
+                            )
                         if _mb_spread >= _mb_spread_floor and not _mb_toxic_bf:
                             # 2026-10-21: lane-owned candidates (pinned_fav,
                             # drift_fav, cheap_no_settle, threshold cells)

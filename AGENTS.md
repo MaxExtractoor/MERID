@@ -4526,3 +4526,65 @@ disabled — falsified twice now (-496c/4 fills 2026-11-23 TTE 80-147s;
 -1807c/2 fills 2026-12-07 TTE ~470s).  Re-enabling requires the bounded
 guards (TTE<=150s, moneyness>=1.5%, p>=0.90) AND accepting generic-path
 suppression rules — no lane-bypass privilege.
+
+## 2026-12-07 (eve) — settlement-lane zero-trade forensics: two execution-path kills + bounded pre_window re-enable
+
+Post-`75f8ffed` restart produced ~2 ENTERs in hours while settlement heartbeats
+showed live lane candidates.  `decision_audit.db` forensics located two
+execution-path kill points that suppressed candidates AFTER `MODEL_SELECTED`:
+
+**Kill point A — YES-only depth probe zeroed `ready_assets_count`
+(`loop_15m.py::_compute_allow_new_entries` ~6153).**  Asset readiness required
+`can_fill_order_safely(..., side="yes")` — a hardcoded YES-side depth check.
+15m books go one-sided inside the settlement tail (the losing side's ladder
+empties), so YES depth can be zero while NO depth is live — exactly when
+`settlement_convergence` candidates appear (in_window TTE<=60s / bounded
+pre_window TTE<=150s).  Result: `ready_assets_count=0` + `md_fresh>=1` +
+`spot_fresh>=1` → `execution_mode=NO_NEW_ENTRIES`, `allow_new_entries=False`,
+`entries_block_reason="loop_state:ACTIVE/NO_NEW_ENTRIES"`.  Proof:
+`cand_73234fad4d57bb4fd71525f2` (XRP NO settlement_convergence taker,
+19:44:25Z) shows `RISK_REJECTED/ENTRIES_DISABLED` ~1s after MODEL_SELECTED;
+both ENTERs settled `settled_no` with +5.9c/+5.4c counterfactual NO pnl —
+the suppressed trades would have won.
+
+**Fix A:** readiness now probes BOTH sides (`_liq_yes`/`_liq_no`); an asset is
+entry-ready when EITHER direction returns FULL/REDUCED.  Per-side liquidity is
+still enforced per-candidate downstream (executable_quotes / side depth gates /
+router revalidation).  Verified: one-sided-NO book → FULL (was SKIP→False);
+empty book → still False; YES-only → unchanged True.
+
+**Kill point B — generic maker_bid spread floor blocked settlement-owned bids
+(`agent_grid_15m.py` ~9717).**  The maker_bid pass applies
+`MERID_MAKER_BID_MIN_SPREAD_CENTS` (env=1.0).  `settlement_convergence` loses
+its `decision_lane` stamp on bid-priced routes (trade_decision keeps lane
+identity taker-IOC-only), so settlement candidates fell through to the generic
+1.0c floor.  Observed 17:59Z: XRP NO settlement selection blocked at
+spread=0.4c < 1.0c — no order_attempt, no RISK_REJECTED (died silently in
+agent_grid emission).
+
+**Fix B:** settlement-owned maker_bid selections (detected via
+`entry_lane=="settlement_convergence"` or `{side}_admission_owner==
+"settlement_convergence"`, since `decision_lane` is stripped on this route)
+now use `MERID_SETTLEMENT_MAKER_MIN_SPREAD_CENTS` (default `"0.0"` — a
+post-only bid at the touch cannot cross, and the lane's claim is banked-sample
+arithmetic, not queue position).
+
+**`.env` — bounded pre_window re-enabled** (`PRE_WINDOW_ENABLED=1`,
+`MAX_TTE_S=150`, `MIN_P=0.90`, `ANCHOR_KEEP=0.10`).  Rationale: the 12-07
+disable targeted TTE~470s fills from the retired 900s expansion — outside this
+lane's 150s bound.  The <=150s cohort ran +535c counterfactual / 60 resolved
+(96.7% win) through 12-07; its catastrophic losses predate the MIN_P=0.90 +
+1.5% moneyness floor + `_settle_converged` semantics (pre_window earns no
+lane-ownership bypass).  Rollback: `PRE_WINDOW_ENABLED=0`.
+
+**Decision-spine context (unchanged):** ~26,294 decisions since restart —
+26,275 NO_EDGE, 15 POLICY_EXCLUDED, 2 DATA_QUALITY_VETO; top generic killers
+`mid_price_dead_zone_no` (2023), `no_positive_executable_edge` (1946),
+`mid_price_dead_zone_yes` (1146), `price_band_both_sides_disabled` (1145).
+Dead zone (`MERID_DEAD_ZONE_LO/HI=30/80`, only `reversal_scalp` exempt) remains
+the #1 generic suppressor — settlement lane operates above it by design.
+
+**Verification:** AST + import smoke on both edited modules; `can_fill_order_safely`
+dual-side simulation (3 cases); `test_settlement_pre_window_regression.py` 4/4.
+Live confirmation = first post-restart settlement ENTER reaching
+`order_attempts` (table was zero-row since 16:20Z restart).

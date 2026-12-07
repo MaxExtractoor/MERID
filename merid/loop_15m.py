@@ -6150,8 +6150,21 @@ def _compute_allow_new_entries(self, cycle_bankroll: Optional[float]) -> bool:
                 target_qty = 1
                 max_slippage_cents = 3
 
-            liquidity_result = can_fill_order_safely(state, target_qty, max_slippage_cents, side="yes")
-            _depth_ok = liquidity_result.decision in (LiquidityDecision.FULL, LiquidityDecision.REDUCED)
+            # 2026-12-07 (settlement-tail kill): check BOTH book sides.  15m
+            # books go one-sided inside the settlement tail — the losing
+            # side's ladder empties — so a hardcoded side="yes" depth probe
+            # zeroed ready_assets_count and forced NO_NEW_ENTRIES exactly
+            # when settlement_convergence candidates appear (observed
+            # 2026-12-07 19:44Z: XRP NO settlement ENTER suppressed
+            # ENTRIES_DISABLED while its NO-side book was live).  An asset
+            # is entry-ready when EITHER direction has fillable depth;
+            # per-side liquidity is still enforced per-candidate downstream
+            # (executable_quotes / side depth gates / router revalidation).
+            _full_red = (LiquidityDecision.FULL, LiquidityDecision.REDUCED)
+            _liq_yes = can_fill_order_safely(state, target_qty, max_slippage_cents, side="yes")
+            _liq_no = can_fill_order_safely(state, target_qty, max_slippage_cents, side="no")
+            liquidity_result = _liq_yes if _liq_yes.decision in _full_red else _liq_no
+            _depth_ok = liquidity_result.decision in _full_red
             _rr_missing: List[str] = []
             if not asset_md_fresh:
                 _rr_missing.append(f"md:{md_reason}")
