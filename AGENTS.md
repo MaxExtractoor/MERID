@@ -4473,3 +4473,22 @@ End-to-end audit and repair of fractional Kelly sizing stack (`unified_sizing.py
 **5. Order Router Sizing Alignment (`order_router.py:13105`)**
 - Flaw: Router's `compute_order_size` clamp omitted `confidence` and `stake_cap_usd` from `intent`, defaulting confidence to 0.70 and diverging from the loop's sizing calculation.  Also mislabeled sizing rejections as "exceeds fixed exposure cap".
 - Fix: Passes `confidence=getattr(intent, "confidence", None)` and `stake_cap_usd=getattr(intent, "stake_cap_usd", None)`.  Logs the exact `metadata["reason"]`.
+
+## 2026-12-07 — SOL YES + XRP YES loss dissection: pre-window settlement falsification & macro veto bypass
+
+Forensic replay of two consecutive 100% losses in the 12:30–12:45 UTC window (settled 0.00 NO):
+- `KXSOL15M-26DEC070745-45` YES buy @ 90.4c (-$0.9101, TTE 465.9s, spot 61.93 vs strike 61.6822)
+- `KXXRP15M-26DEC070745-45` YES buy @ 89.0c (-$0.8969, TTE 483.3s, spot 0.7965 vs strike 0.7931)
+
+**Root Causes Identified:**
+1. **Pre-Window Settlement Over-Expansion:** On 2026-12-05 (`fab80519`), `MERID_SETTLEMENT_LANE_PRE_WINDOW_MAX_TTE_S=900` expanded `settlement_convergence` across the full 15m window.  At TTE ~470s (Minute 7.5), 0 banked samples existed (`observed_count=0`).  Yet `settlement_lane=True` triggered, slashing required edge from 4–7c to 0.3c, releasing 90% of the market anchor, and bypassing cost-basis checks.
+2. **Bachelier / Gaussian Model Overconfidence:** With 8 minutes left and high vol (61–76%), a tiny +0.40% moneyness cushion was mapped by Bachelier to 92.5%–97.1% probability.  In reality, crypto 15m returns exhibit excess kurtosis (8–15x), jump clustering, and spillover from BTC.  In the final 7 minutes, SOL fell -0.53% and XRP fell -0.68%, breaching the strike.
+3. **Macro BTC Downtrend Veto Bypassed:** XRP's telemetry explicitly triggered `trend_yes_hi_btc_r120` (BTC 120s return was negative).  However, line 8185 allowed `(settlement_lane or not _yes_trend_hi_qualifies)` to fall through into entry qualification because `_yes_trend_hi_qualifies=False`.
+4. **Intra-Candle Multi-Leg Correlation Bleed:** Both high-beta altcoin YES positions were entered 13s apart while Bitcoin was breaking downward.
+
+**Shipped Remediation:**
+1. `.env`: Disabled pre-window settlement convergence (`MERID_SETTLEMENT_LANE_PRE_WINDOW_ENABLED=0`, `MAX_TTE_S=150`, `MIN_P=0.90`).  Raised `MIN_OBSERVED` from 8 -> 15 banked samples and restored `MIN_PRICE_CENTS=90`.
+2. `trade_decision.py`:
+   - Enforced that `_yes_trend_hi_block` cannot be bypassed into the generic path or pre-window settlement lane (`(settlement_lane and not indicators.get("settlement_lane_pre_window")) or (not _yes_trend_hi_qualifies and _yes_trend_hi_block is None)`).
+   - Hardened `pre_window` admission guard: hard-capped TTE at <= 150s and required at least 1.5% moneyness distance ($|S - K| / K \ge 0.015$), preventing micro-moneyness entries with minutes remaining from claiming settlement convergence.
+3. Regression coverage: added `tests/test_settlement_pre_window_regression.py`.

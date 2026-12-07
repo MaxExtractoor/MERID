@@ -4419,8 +4419,12 @@ def _compute_trade_decision_impl(
         elif (
             MERID_SETTLEMENT_LANE_PRE_WINDOW_ENABLED
             and _sd_phase == "pre_window"
-            and float(seconds_to_expiry) <= MERID_SETTLEMENT_LANE_PRE_WINDOW_MAX_TTE_S
+            and float(seconds_to_expiry) <= min(150.0, MERID_SETTLEMENT_LANE_PRE_WINDOW_MAX_TTE_S)
             and _sd_p_side >= MERID_SETTLEMENT_LANE_PRE_WINDOW_MIN_P
+            and (
+                float(strike_price) > 0
+                and abs(float(spot_price) - float(strike_price)) / float(strike_price) >= 0.015
+            )
         ):
             # Forecast-phase admission: no banked samples exist yet (the
             # 60s settlement window has not started), so MIN_OBSERVED does
@@ -8182,7 +8186,10 @@ def _compute_trade_decision_impl(
                 # trade here on pure positive edge; a disabled lane no
                 # longer dead-zones its window.
                 (settlement_lane or not _yes_pf_qualifies)
-                and (settlement_lane or not _yes_trend_hi_qualifies)
+                and (
+                    (settlement_lane and not indicators.get("settlement_lane_pre_window"))
+                    or (not _yes_trend_hi_qualifies and _yes_trend_hi_block is None)
+                )
                 and _yes_eff_edge >= _yes_edge_eff_bound
                 and (
                     _yes_cbp_neg_floor
