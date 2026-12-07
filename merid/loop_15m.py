@@ -6107,11 +6107,68 @@ def _compute_allow_new_entries(self, cycle_bankroll: Optional[float]) -> bool:
             # decision agrees with the order-router stale-data gate under one clock domain
             # and prevents new signals from pricing off unconfirmed WS bootstrap snapshots.
             asset_md_fresh = False
+            _md_tail_relaxed = False
             if self.market_state_store is not None:
                 if hasattr(self.market_state_store, "is_market_entry_ready"):
                     asset_md_fresh, md_reason = self.market_state_store.is_market_entry_ready(market_id)
                 else:
                     asset_md_fresh, md_reason = self.market_state_store.is_market_execution_ready(market_id)
+                if not asset_md_fresh:
+                    # 2026-12-07 (settlement-tail kill C): inside
+                    # TTE <= MERID_ENTRY_QUOTE_RELAX_TTE_S the venue book
+                    # flaps one-sided/untrusted under the closing update
+                    # burst — is_market_entry_ready dead-letters every
+                    # ~5s sample (observed 21:59Z: md_fresh=0 for all 5
+                    # assets through the entire in_window phase ->
+                    # NO_NEW_ENTRIES while SETTLEMENT-LANE-HB showed live
+                    # candidates).  The per-ticker gate already relaxes
+                    # quote *trust* in this window (~6542) and the router
+                    # keeps a hard 30s book_stale guard, so mirror that
+                    # contract upstream: a *fresh* book update on an
+                    # initialized, non-INVALID book counts as md_fresh.
+                    # Quote existence/coherence/trust still bind per
+                    # candidate downstream; MERID_ENTRY_QUOTE_RELAX_TTE_S=0
+                    # restores strict gating.
+                    try:
+                        _relax_s = float(
+                            os.environ.get("MERID_ENTRY_QUOTE_RELAX_TTE_S", "150")
+                        )
+                        _tte = getattr(state, "seconds_to_expiry", None)
+                        _tte_f = float(_tte) if _tte is not None else None
+                        if (
+                            _relax_s > 0
+                            and _tte_f is not None
+                            and 0.0 < _tte_f <= _relax_s
+                            and getattr(state, "book_initialized", False)
+                            and getattr(state, "data_quality", "") != "INVALID"
+                            and getattr(state, "transition", "")
+                            != "CIRCUIT_BREAKER"
+                        ):
+                            _max_tail_age = float(
+                                os.environ.get(
+                                    "MERID_TAIL_MD_RELAX_MAX_AGE_S", "30.0"
+                                )
+                            )
+                            _wu = getattr(state, "last_book_update_wall_ts", 0.0) or 0.0
+                            if _wu > 0.0:
+                                _book_age = time.time() - _wu
+                            else:
+                                _mt = getattr(state, "last_book_update_ts", 0.0) or 0.0
+                                _book_age = (
+                                    time.monotonic() - _mt if _mt > 0 else float("inf")
+                                )
+                            if (
+                                _book_age <= _max_tail_age
+                                and (
+                                    getattr(state, "best_bid_cents", None) is not None
+                                    or getattr(state, "best_ask_cents", None) is not None
+                                )
+                            ):
+                                asset_md_fresh = True
+                                _md_tail_relaxed = True
+                                md_reason = f"tail_relaxed:book_age={_book_age:.1f}s"
+                    except Exception:
+                        pass
                 if not asset_md_fresh:
                     logger.info(
                         "[15M-LOOP-MD-READY] asset=%s ticker=%s not entry-ready: %s",
@@ -6187,6 +6244,7 @@ def _compute_allow_new_entries(self, cycle_bankroll: Optional[float]) -> bool:
                 "selected": True,
                 "md_fresh": asset_md_fresh,
                 "md_reason": md_reason if not asset_md_fresh else "",
+                "md_tail_relaxed": _md_tail_relaxed,
                 "spot_fresh": asset_spot_fresh,
                 "depth_ok": liquidity_result.decision in (LiquidityDecision.FULL, LiquidityDecision.REDUCED),
                 "market_state": state,
