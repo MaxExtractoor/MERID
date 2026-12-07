@@ -4588,3 +4588,34 @@ the #1 generic suppressor — settlement lane operates above it by design.
 dual-side simulation (3 cases); `test_settlement_pre_window_regression.py` 4/4.
 Live confirmation = first post-restart settlement ENTER reaching
 `order_attempts` (table was zero-row since 16:20Z restart).
+
+### Kill point C — settlement-tail `md_fresh` collapse (found live at 22:00Z close, fixed `5adabcfd`)
+
+First live observation of the 22:00 UTC window close on build `e9c56a46` showed
+a THIRD upstream kill the earlier forensics missed: inside TTE<=150s the venue
+book flaps one-sided/untrusted (`quote_owner=NONE_UNTRUSTED` -> derived
+UNTRADEABLE -> `executable=False` on alternating REST-poll/WS-delta writes).
+`is_market_entry_ready` failed every ~5s readiness sample -> `md_fresh=0` ->
+`ready_assets=0` -> `NO_NEW_ENTRIES` for the **entire** in_window phase
+(21:59:08-21:59:42Z, TTE 52s->18s) while `[SETTLEMENT-LANE-HB]` showed live
+candidates (ETH p_side=0.987, SOL p_side=0.952 at tte=91s).  `markets_present`
+then flipped False ~TTE 17s (catalog drops expiring markets; lane floor is
+MIN_TTE_S=15 so overlap loss is ~2s — acceptable).
+
+This explains the AGENTS.md standing note that "the in_window banked-sample
+phase has never produced a fill" — the lane was structurally unreachable, not
+merely unprofitable.
+
+**Fix:** `_compute_allow_new_entries` now mirrors the existing per-ticker
+quote-relax contract (`MERID_ENTRY_QUOTE_RELAX_TTE_S=150`, ~line 6542) upstream:
+inside the tail, an asset counts `md_fresh` when its book update is
+<= `MERID_TAIL_MD_RELAX_MAX_AGE_S` (default 30.0 — the router's own
+`book_stale` guard bound) on an initialized, non-INVALID,
+non-CIRCUIT_BREAKER book with >=1 BBO side present.  Quote
+existence/coherence/trust still bind per candidate; `=0` restores strict
+gating.  Surfaced as `md_tail_relaxed` in per-ticker readiness records.
+
+**Kill chain summary (all three now patched):**
+A. YES-only depth probe -> `ready_assets=0` (fixed e9c56a46)
+B. generic maker_bid 1.0c spread floor on settlement-owned bids (fixed e9c56a46)
+C. tail book flap -> `md_fresh=0` -> NO_NEW_ENTRIES (fixed 5adabcfd)
