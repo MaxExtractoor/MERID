@@ -8154,6 +8154,20 @@ def _compute_trade_decision_impl(
     if _no_dir_veto is not None:
         indicators["directional_veto_no"] = _no_dir_veto
 
+    # 2026-12-07: distinguish banked-sample convergence (in_window: the 60s
+    # settlement window has started and CF RTI ticks are realized arithmetic)
+    # from forecast-phase pre_window admission (zero banked samples — the
+    # claim is the Bachelier forecast itself).  Only genuine convergence may
+    # lift the lane-ownership suppressions in the generic qualify path below;
+    # a forecast-phase claim must satisfy the same suppression rules as every
+    # other candidate.  (2026-12-07 regression: requiring
+    # ``_yes_trend_hi_block is None`` here dead-zoned ALL generic YES entries —
+    # the block returns the "trend_yes_hi_band" sentinel for every out-of-band
+    # price while the lane is armed.)
+    _settle_converged = bool(settlement_lane) and not indicators.get(
+        "settlement_lane_pre_window"
+    )
+
     yes_qualifies = (
         yes_depth_ok
         and _yes_deadzone_block is None
@@ -8184,12 +8198,11 @@ def _compute_trade_decision_impl(
                 # merely because the price is in-band (flag-independent).
                 # A pf/hi-band price that fails lane economics can still
                 # trade here on pure positive edge; a disabled lane no
-                # longer dead-zones its window.
-                (settlement_lane or not _yes_pf_qualifies)
-                and (
-                    (settlement_lane and not indicators.get("settlement_lane_pre_window"))
-                    or (not _yes_trend_hi_qualifies and _yes_trend_hi_block is None)
-                )
+                # longer dead-zones its window.  2026-12-07: the bypass is
+                # earned by banked-sample convergence only — a forecast-phase
+                # pre_window claim does not lift lane-ownership suppression.
+                (_settle_converged or not _yes_pf_qualifies)
+                and (_settle_converged or not _yes_trend_hi_qualifies)
                 and _yes_eff_edge >= _yes_edge_eff_bound
                 and (
                     _yes_cbp_neg_floor
@@ -8235,7 +8248,9 @@ def _compute_trade_decision_impl(
                 # 2026-11-17 rescue-lane: same qualify-keyed suppression
                 # as YES (see above) - pf-band NO prices that fail lane
                 # economics remain reachable by the normal path on edge.
-                (settlement_lane or not _no_pf_qualifies)
+                # 2026-12-07: bypass earned by banked-sample convergence
+                # only; forecast-phase pre_window does not lift it.
+                (_settle_converged or not _no_pf_qualifies)
                 and _no_eff_edge >= _no_edge_eff_bound
                 and (
                     _no_cbp_neg_floor

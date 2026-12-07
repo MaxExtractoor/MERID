@@ -4489,6 +4489,40 @@ Forensic replay of two consecutive 100% losses in the 12:30–12:45 UTC window (
 **Shipped Remediation:**
 1. `.env`: Disabled pre-window settlement convergence (`MERID_SETTLEMENT_LANE_PRE_WINDOW_ENABLED=0`, `MAX_TTE_S=150`, `MIN_P=0.90`).  Raised `MIN_OBSERVED` from 8 -> 15 banked samples and restored `MIN_PRICE_CENTS=90`.
 2. `trade_decision.py`:
-   - Enforced that `_yes_trend_hi_block` cannot be bypassed into the generic path or pre-window settlement lane (`(settlement_lane and not indicators.get("settlement_lane_pre_window")) or (not _yes_trend_hi_qualifies and _yes_trend_hi_block is None)`).
+   - Enforced that pre-window settlement cannot inherit in-window lane-ownership bypass privileges (see "zero-trade regression" below for the corrected predicate).
    - Hardened `pre_window` admission guard: hard-capped TTE at <= 150s and required at least 1.5% moneyness distance ($|S - K| / K \ge 0.015$), preventing micro-moneyness entries with minutes remaining from claiming settlement convergence.
 3. Regression coverage: added `tests/test_settlement_pre_window_regression.py`.
+
+### Zero-trade regression + correction (same day, post-restart)
+
+The first remediation commit dead-zoned ALL generic YES entries: the qualify
+clause required `_yes_trend_hi_block is None`, but `trend_yes_hi_block()`
+returns the non-None sentinel `"trend_yes_hi_band"` for every out-of-band
+price while `MERID_TREND_YES_HI_ENABLED=1` — a *failed/absent* lane block must
+never suppress the generic path (only a *qualified* lane owns the side,
+2026-11-17 rescue-lane semantics).  Result: zero trades system-wide after
+restart despite LIVE_ENTRIES_ENABLED and healthy books.
+
+**Corrected predicate (2026-12-07):** `_settle_converged = settlement_lane
+and not indicators.get("settlement_lane_pre_window")` now gates the
+pf/trend_hi suppression lifts on both YES and NO generic paths.  Banked-sample
+`in_window` convergence (TTE <= 60s, >= `MIN_OBSERVED` realized CF RTI ticks)
+earns the bypass; forecast-phase `pre_window` claims must satisfy the same
+suppression rules as every other candidate.  When `PRE_WINDOW_ENABLED=0` the
+flag is identical to `settlement_lane` — zero behavioral change vs. the
+pre-regression semantics.
+
+**TTE verification (not inverted):** `minutes_to_expiry = (close_ts - now)/60`
+(agent_grid_15m.py) → `seconds_to_expiry = minutes_to_expiry*60`; settlement
+phase boundaries are `in_window` iff `tte <= 60s`, `expired` iff `tte <= 0`
+(settlement_distribution.py).  Spot-checked against the loss tape: SOL
+decision 12:37:14 UTC recorded `seconds_to_close=465.87` for the 12:45:00
+close — exact remaining time.  The losses were "too early" in the correct
+sense: TTE ~470s = Minute ~7.7, `pre_window` phase, `observed_count=0`.
+
+**Current intended flow:** generic lanes + pinned_fav + `in_window`
+settlement convergence (last 60s, banked samples only).  `pre_window` stays
+disabled — falsified twice now (-496c/4 fills 2026-11-23 TTE 80-147s;
+-1807c/2 fills 2026-12-07 TTE ~470s).  Re-enabling requires the bounded
+guards (TTE<=150s, moneyness>=1.5%, p>=0.90) AND accepting generic-path
+suppression rules — no lane-bypass privilege.
