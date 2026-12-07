@@ -13107,6 +13107,8 @@ def _apply_risk_based_order_sizing(
             asset=asset,
             model_prob=model_prob,  # 2026-07-12: Kelly Criterion
             side=side,  # 2026-07-13: Pass side for Kelly
+            confidence=getattr(intent, "confidence", None),
+            stake_cap_usd=getattr(intent, "stake_cap_usd", None),
             metadata=intent_metadata,  # 2026-07-31: Pass metadata for sweet spot tracking
             flb_position_multiplier=flb_position_multiplier,  # 2026-08-01: FLB position sizing
             consider_fee_impact=True,
@@ -13180,8 +13182,8 @@ def _apply_risk_based_order_sizing(
                     )
             else:
                 logger.warning(
-                    "[RISK-BASED-SIZING] ticker=%s asset=%s bankroll=%.2f price=%dc -> REJECTED (exceeds fixed exposure cap, requested_count_fp=%s)",
-                    ticker, asset, float(bankroll_usd), price_cents, requested,
+                    "[RISK-BASED-SIZING] ticker=%s asset=%s bankroll=%.2f price=%dc -> REJECTED (%s, requested_count_fp=%s)",
+                    ticker, asset, float(bankroll_usd), price_cents, reason, requested,
                 )
             return Decimal(0)
 

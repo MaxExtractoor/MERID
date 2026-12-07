@@ -1442,6 +1442,14 @@ def compute_order_size(
             if _kelly_max_ct > 0:
                 kelly_contracts = min(kelly_contracts, _kelly_max_ct)
             kelly_contracts_sized = float(kelly_contracts)
+            # 2026-12-07 (inversion fix): if this lane has an authorized probe/floor
+            # for non-positive edge, a positive-edge trade must not size smaller
+            # than that floor (a better trade should never receive less size
+            # than a zero-edge probe in the same lane).
+            if kelly_no_edge_floor_contracts is not None:
+                _floor_ct = Decimal(str(kelly_no_edge_floor_contracts))
+                if kelly_contracts < _floor_ct:
+                    kelly_contracts = _floor_ct
             if kelly_contracts < contract_count:
                 contract_count = kelly_contracts
                 kelly_sizing_applied = True
@@ -1468,10 +1476,16 @@ def compute_order_size(
     try:
         from merid.event_venues.kalshi.parabolic_fees import kalshi_fee_cents_exact
 
+        # 2026-12-07: exact fee-bounded initialization followed by a while-loop
+        # ensures notional + taker fee is strictly <= spendable cash without
+        # brittle fixed iteration caps.
         _q = contract_count.quantize(CONTRACT_COUNT_QUANTUM, rounding=ROUND_DOWN)
-        for _ in range(8):
-            if _q < CONTRACT_COUNT_QUANTUM:
-                break
+        _fee_per_ct_usd = kalshi_fee_cents_exact(price_cents / 100.0, Decimal("1.0"), "taker") / 100
+        _est_cost_per_ct = contract_cost_usd + _fee_per_ct_usd
+        if _est_cost_per_ct > 0 and spendable_usd > 0:
+            _max_fit_cash = (spendable_usd / _est_cost_per_ct).quantize(CONTRACT_COUNT_QUANTUM, rounding=ROUND_DOWN)
+            _q = min(_q, _max_fit_cash)
+        while _q >= CONTRACT_COUNT_QUANTUM:
             _fee_usd = kalshi_fee_cents_exact(price_cents / 100.0, _q, "taker") / 100
             if _q * contract_cost_usd + _fee_usd <= spendable_usd:
                 break
@@ -1672,9 +1686,9 @@ def compute_order_size(
     if min_contracts is None and _kelly_sizing_enabled():
         try:
             min_contracts = float(os.environ.get(
-                "MERID_KELLY_SIZING_MIN_CONTRACTS", "1.0"))
+                "MERID_KELLY_SIZING_MIN_CONTRACTS", "0.25"))
         except Exception:
-            min_contracts = 1.0
+            min_contracts = 0.25
     if min_notional_usd is not None and order_notional_usd < min_notional_usd:
         logger.info(
             "[UNIFIED-SIZING] Undersized trade: notional=%.2f < min_notional=%.2f. Rejecting.",
@@ -1746,19 +1760,29 @@ def compute_order_size(
             metadata["fee_cents"] = compute_fee_cents(price_cents) if _fee_cents is None else _fee_cents
             metadata["slippage_cents"] = _slippage_cents if _slippage_cents is not None else _get_slippage_cents()
 
-        kelly_fraction = calculate_kelly_fraction(
-            model_prob=model_prob,
-            price_cents=price_cents,
-            confidence=confidence_float,
-            fractional_kelly=0.25,
-            side=side,
-            consider_fee_impact=consider_fee_impact or estimated_fee_cents is not None,
-            fee_cents=_fee_cents,
-            slippage_cents=_slippage_cents,
-        )
+        # 2026-12-07: record the actual Kelly fraction computed for sizing
+        # (_kelly_frac with DR-Kelly and lane overrides) instead of a hardcoded
+        # dummy re-calculation.
+        if _kelly_frac is not None:
+            kelly_fraction = _kelly_frac
+        else:
+            kelly_fraction = calculate_kelly_fraction(
+                model_prob=model_prob,
+                price_cents=price_cents,
+                confidence=confidence_float,
+                fractional_kelly=(
+                    _kelly_sizing_fraction_for_lane(decision_lane, tte_seconds)
+                    if _kelly_sizing_enabled()
+                    else 0.50
+                ),
+                side=side,
+                consider_fee_impact=consider_fee_impact or estimated_fee_cents is not None,
+                fee_cents=_fee_cents,
+                slippage_cents=_slippage_cents,
+            )
         metadata["model_prob"] = model_prob
         metadata["confidence"] = confidence_float
-        metadata["kelly_fraction"] = kelly_fraction
+        metadata["kelly_fraction"] = float(kelly_fraction)
         # 2026-11-XX: shadow fractional-Kelly target (telemetry only) —
         # records what a 0.10-Kelly policy on the capital sleeve WOULD size,
         # alongside the cap-driven count actually returned.  Purely additive;

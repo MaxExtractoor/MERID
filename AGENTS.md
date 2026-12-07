@@ -4449,3 +4449,27 @@ reconstruction harness (tick DB dead since Nov 30).
 1. `merid/prediction/trade_decision.py` (`_evidence_escape_veto_reason`): floor escape admissions at `MERID_ESCAPE_MIN_PRICE_CENTS` (default 75c).  Candidates below 75c are immediately vetoed with `evidence_escape_price_below_floor`.  Unproven/sparse cells may no longer post maker canaries into the 40–70c coinflip zone.
 2. `.env`: armed `MERID_ESCAPE_MIN_PRICE_CENTS=75` and reduced `MERID_EVIDENCE_ESCAPE_DAILY_MAX` from 480 -> 24 submissions/day.
 3. Candidate flow in 88–93c verified clean: `settlement_convergence` floor (85c) and deep tier (90c) successfully admit high-EV favorites; non-selected candidates during this window were appropriately held during the 60s `trend_regime_fresh` stabilization cooldown.
+
+## 2026-12-07 — Kelly sizing audit: floor inversion, dust threshold, fee fit & router consistency
+
+End-to-end audit and repair of fractional Kelly sizing stack (`unified_sizing.py` + `order_router.py` + `.env`).
+
+**1. Positive-Edge Floor Inversion in Stamped Lanes (`unified_sizing.py:1445`)**
+- Flaw: In stamped-economics lanes (e.g. `settlement_convergence`), non-positive edge floored at `kelly_no_edge_floor_contracts=1.0` (deliberate probe), but positive edge sized down to raw Kelly (e.g. 0.64ct).  Combined with `min_contracts=1.0`, positive-edge candidates were rejected as `below_min_contracts` while zero-edge probes executed with 1.0ct — a severe economic inversion.
+- Fix: When `_kelly_frac > 0` in a lane with `kelly_no_edge_floor_contracts`, `kelly_contracts` now floors at at least `_floor_ct` (`max(kelly_contracts, _floor_ct)`).  A positive-edge candidate never receives less capital than a zero-edge probe in the same lane.
+
+**2. Viable Fractional Dust Guard (`unified_sizing.py:1685`, `.env:714`)**
+- Flaw: `MERID_KELLY_SIZING_MIN_CONTRACTS` defaulted to `1.0`.  On small bankrolls ($8.75), Kelly sizing on 92–95c favorites legitimately computes 0.30–0.95 contracts.  The 1.0ct guard killed these trades despite Kalshi natively supporting centi-contracts (0.01 precision) where fees on >=0.25ct are <0.7% of notional.
+- Fix: Default changed to `0.25` in `unified_sizing.py` and armed in `.env`.  Legitimate 0.25–0.99ct trades execute; sub-cent dust (<0.10ct) remains blocked.
+
+**3. Robust Exact Fee-Aware Cash Fit (`unified_sizing.py:1475`)**
+- Flaw: Fixed `for _ in range(8)` loop decremented 0.01ct at most 8 times (0.08ct max).  If total cost exceeded cash by >8c, the loop exited with notional + taker fee exceeding spendable cash, triggering exchange 400 Insufficient Funds errors.
+- Fix: `_max_fit_cash = (spendable / unit_cost)` directly initializes the count, followed by a while-loop clamp.  Guarantees `notional + fee <= spendable` 100% of the time.
+
+**4. Telemetry Kelly Fraction Consistency (`unified_sizing.py:1765`)**
+- Flaw: End-of-function metadata re-ran `calculate_kelly_fraction` with hardcoded 0.25 and raw `model_prob`, overwriting `metadata["kelly_fraction"]` and masking the DR-Kelly bound and lane overrides used for sizing.
+- Fix: Metadata now records the actual `_kelly_frac` that drove the sizing computation.
+
+**5. Order Router Sizing Alignment (`order_router.py:13105`)**
+- Flaw: Router's `compute_order_size` clamp omitted `confidence` and `stake_cap_usd` from `intent`, defaulting confidence to 0.70 and diverging from the loop's sizing calculation.  Also mislabeled sizing rejections as "exceeds fixed exposure cap".
+- Fix: Passes `confidence=getattr(intent, "confidence", None)` and `stake_cap_usd=getattr(intent, "stake_cap_usd", None)`.  Logs the exact `metadata["reason"]`.
