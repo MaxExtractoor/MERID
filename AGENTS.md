@@ -4659,3 +4659,16 @@ precomputed distribution artifacts); (2) settlement-lane reprice/chase when
 submit_revalidation shows max_price>proposed with EV intact at the new ask —
 currently a fresh decision is required by contract; (3) WS-depth↔REST-BBO
 divergence remains the quote-trust weak point inside TTE<=150s.
+
+**Kill point E fix shipped (`MERID_SETTLEMENT_ASK_CHASE_ENABLED`, default on):**
+`submit_revalidation` gained a bounded ask-chase for settlement_convergence
+taker intents — when depth at the proposed limit cannot fill the order, the
+ladder re-walks at the derived `max_price` EV bound; any price <= max_price
+satisfies required edge by construction.  The router applies the chase limit
+(`intent.price_cents`) only when `repriced_from_cents == proposed_limit`,
+lane == settlement_convergence, qty unchanged, and the env kill switch is on;
+every other permitted-economics change still fails closed as
+`submit_reapproval_required`.  Unit-verified: 98->99 chase yields
+`submit_edge_valid` ev_pc=+0.98c; p_held too low (max_price=98) or no depth
+at 99 still rejects.  Residual risk: pays the ask in a fast market — bounded
+by once-per-window lane caps and max_price.

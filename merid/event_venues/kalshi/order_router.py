@@ -23181,10 +23181,36 @@ async def route_order_async(intent: OrderIntent) -> OrderResult:
                                      market_trading=_tradable)
             _dec = (revalidate_entry(_rin) if _rin is not None else None)
             _rev_ms = round((_time.monotonic() - _rev_start) * 1000, 2)
+            # 2026-12-08 (kill point E): bounded settlement ask-chase.  The
+            # revalidation may return a HIGHER permitted limit when the
+            # held-side ask repriced above the proposal but stayed inside
+            # the derived max_price EV bound — repriced_from_cents proves
+            # the chase stayed within policy.  Apply it only for
+            # settlement_convergence taker intents; every other permitted
+            # economics change remains a fresh-decision rejection.
+            _chase_limit_cents = None
+            if (
+                _dec is not None
+                and _dec.outcome == SUBMIT_EDGE_VALID
+                and _rin is not None
+                and _dec.permitted_qty_cc == _rin.qty_cc
+                and _dec.permitted_limit_cents != _rin.proposed_limit_cents
+                and getattr(_dec, "repriced_from_cents", None)
+                    == _rin.proposed_limit_cents
+                and str(getattr(intent, "decision_lane", "") or "")
+                    == "settlement_convergence"
+                and os.environ.get(
+                    "MERID_SETTLEMENT_ASK_CHASE_ENABLED", "1"
+                ).strip().lower() not in ("0", "false", "no")
+            ):
+                _chase_limit_cents = int(_dec.permitted_limit_cents)
             if _dec is None or (
                 _dec.outcome != SUBMIT_EDGE_VALID
                 or _dec.permitted_qty_cc != _rin.qty_cc
-                or _dec.permitted_limit_cents != _rin.proposed_limit_cents
+                or (
+                    _dec.permitted_limit_cents != _rin.proposed_limit_cents
+                    and _chase_limit_cents is None
+                )
             ):
                 _out = (_dec.outcome if _dec is not None
                         else "submit_inputs_missing")
@@ -23223,6 +23249,15 @@ async def route_order_async(intent: OrderIntent) -> OrderResult:
                     reason=f"submit_revalidation:{_out}",
                     latency_ms=round((_time.monotonic() - t0) * 1000, 2),
                 )
+            if _chase_limit_cents is not None:
+                logger.warning(
+                    "[SUBMIT-REVALIDATION] settlement ask-chase applied "
+                    "ticker=%s limit %dc->%dc qty_cc=%s ev_pc=%s",
+                    intent.ticker, _rin.proposed_limit_cents,
+                    _chase_limit_cents, _rin.qty_cc,
+                    _dec.ev_per_contract_cents,
+                )
+                intent.price_cents = _chase_limit_cents
             logger.info(
                 "[SUBMIT-REVALIDATION] ok ticker=%s ev=%s ev_pc=%s "
                 "prob_age_ms=%s book_age_ms=%s reval_ms=%s",

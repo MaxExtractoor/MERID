@@ -95,6 +95,12 @@ class SubmitRevalidationInput:
     market_trading: bool = True
     resize_allowed: bool = False            # strategy policy
     post_only: bool = False                 # resting (maker) limit order
+    # 2026-12-08 (kill point E): settlement-lane ask chase — when the
+    # held-side ask has repriced above the proposed limit but stays within
+    # the derived max_price EV bound, permit walking depth at the higher
+    # bound and returning the chase limit as permitted_limit_cents.  The
+    # router applies it only for settlement_convergence taker intents.
+    allow_ask_chase: bool = False
     # self-trade-prevention policy the order will serialize; the depth
     # simulator must use the same policy or it is pricing a different trade.
     self_trade_prevention: str = "taker_at_cross"
@@ -121,6 +127,9 @@ class SubmitDecision:
     prob_age_ms: Optional[int] = None
     book_age_ms: Optional[int] = None
     eligible_qty_cc: int = 0
+    # Set when permitted_limit_cents exceeds the proposed limit via the
+    # settlement ask-chase — the value the proposal was repriced from.
+    repriced_from_cents: Optional[int] = None
 
     @property
     def valid(self) -> bool:
@@ -292,6 +301,33 @@ def revalidate_entry(inp: SubmitRevalidationInput) -> SubmitDecision:
             d.outcome = SUBMIT_DEPTH_UNRELIABLE
             d.reason = "own_gt_public_level"
             return d
+        # 2026-12-08 (kill point E): settlement-lane ask chase.  The lane's
+        # edge is banked-sample arithmetic; inside TTE<=150s the held-side
+        # ask reprices within the eval->submit gap (observed live:
+        # KXBTC15M-26DEC072300-00 BUY_NO@98 -> ask moved to 99 ->
+        # no_depth_at_or_below:98c; market settled NO, CF +11c).  Buying at
+        # any price <= max_price still satisfies the required edge by
+        # construction, so when depth at the proposed limit cannot fill the
+        # order, re-walk the ladder at the derived bound.  The router only
+        # applies the chase limit for settlement_convergence taker intents.
+        if (
+            inp.allow_ask_chase
+            and eligible_cc < inp.qty_cc
+            and (eligible_cc <= 0 or not inp.resize_allowed)
+            and d.max_price_cents is not None
+            and int(d.max_price_cents) > effective_limit
+        ):
+            _chase_limit = min(int(d.max_price_cents), 99)
+            if _chase_limit > effective_limit:
+                _ce, _cc, _ca = _walk_book_owned(
+                    book.levels, getattr(book, "own_levels", None) or {},
+                    _chase_limit, inp.qty_cc,
+                    stp=inp.self_trade_prevention)
+                if not _ca and _ce > eligible_cc:
+                    d.repriced_from_cents = effective_limit
+                    effective_limit = _chase_limit
+                    eligible_cc, expected_cost = _ce, _cc
+                    d.permitted_limit_cents = effective_limit
         d.eligible_qty_cc = eligible_cc
         d.expected_cost_cents = expected_cost
         if eligible_cc <= 0:
@@ -576,6 +612,13 @@ def input_from_intent(
         market_trading=market_trading,
         resize_allowed=os.environ.get(
             "MERID_SUBMIT_RESIZE_ALLOWED", "0").strip() in ("1", "true"),
+        allow_ask_chase=(
+            str(getattr(intent, "decision_lane", "") or "")
+            == "settlement_convergence"
+            and os.environ.get(
+                "MERID_SETTLEMENT_ASK_CHASE_ENABLED", "1").strip().lower()
+            not in ("0", "false", "no")
+        ),
         post_only=bool(getattr(intent, "post_only", False))
         or str(getattr(intent, "execution_mode", "") or "").lower()
         in ("maker", "passive_quote"),
