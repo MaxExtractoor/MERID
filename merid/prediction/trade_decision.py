@@ -7549,6 +7549,35 @@ def _compute_trade_decision_impl(
     indicators["yes_epc_eff_edge_cents"] = _yes_eff_edge * 100.0
     indicators["no_epc_eff_edge_cents"] = _no_eff_edge * 100.0
 
+    # 2026-12-08 (operator directive): dead-zone taker exemption — the
+    # in-zone block exists for maker adverse selection (NO 50-69 maker
+    # realized -34.8c, NO 75-79 maker -41.2c), but the same band's TAKER
+    # cohort measured +5.67c realized (n=6, cf_unfilled +6.3c) — paying the
+    # ask once carries none of the resting-quote pick-off risk.  A taker
+    # eval in-zone may therefore qualify when effective net edge clears
+    # the elevated floor; maker routes stay blocked and every other gate
+    # (depth, evidence, regime, caps, router revalidation) still applies.
+    _dz_taker_min_edge = (
+        float(os.environ.get("MERID_DEAD_ZONE_TAKER_MIN_EDGE_CENTS", "4.0")) / 100.0
+    )
+    if route == "taker" and _dz_taker_min_edge > 0:
+        if (
+            _yes_deadzone_block is not None
+            and _yes_eff_edge >= _dz_taker_min_edge
+        ):
+            indicators["yes_deadzone_block_was"] = _yes_deadzone_block
+            _yes_deadzone_block = None
+            indicators["yes_deadzone_block"] = None
+            indicators["yes_deadzone_taker_exempt"] = True
+        if (
+            _no_deadzone_block is not None
+            and _no_eff_edge >= _dz_taker_min_edge
+        ):
+            indicators["no_deadzone_block_was"] = _no_deadzone_block
+            _no_deadzone_block = None
+            indicators["no_deadzone_block"] = None
+            indicators["no_deadzone_taker_exempt"] = True
+
     # 2026-10-05 (canary): the countertrend regime block is an elevated
     # floor, not a categorical veto, under MERID_COUNTER_REGIME_MODE=penalty.
     # A counter-regime side may qualify only when its effective net edge
