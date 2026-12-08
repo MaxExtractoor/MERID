@@ -7183,6 +7183,32 @@ async def _run_loop(self) -> None:
                             candidates = _wp_sort.sort_candidates(candidates)
                     except Exception as _wp_sort_err:
                         logger.debug("[15m-LOOP] window_plan sort skipped: %s", _wp_sort_err)
+                    # 2026-12-08 (kill point E): settlement_convergence ENTERs
+                    # are perishable — the lane's edge is banked-sample
+                    # arithmetic against a book that reprices within seconds
+                    # inside TTE<=150s, and the observed eval->router gap was
+                    # ~8.8s (KXBTC15M-26DEC072300-00 NO@98 died to a 98->99
+                    # reprice at submit_revalidation).  Dispatch lane-owned
+                    # settlement candidates ahead of the edge-ranked batch so
+                    # they do not queue behind slower candidates' serial
+                    # _execute_candidate calls.  Stable sort preserves the
+                    # window_plan ranking inside each class; admission_owner
+                    # covers selections whose route stamp is not the lane id.
+                    try:
+                        candidates = sorted(
+                            candidates,
+                            key=lambda _c: 0 if (
+                                str(_c.get("decision_lane") or "")
+                                == "settlement_convergence"
+                                or str(_c.get("admission_owner") or "")
+                                == "settlement_convergence"
+                            ) else 1,
+                        )
+                    except Exception as _settle_sort_err:
+                        logger.debug(
+                            "[15m-LOOP] settlement dispatch priority skipped: %s",
+                            _settle_sort_err,
+                        )
                     for candidate in candidates:
                         try:
                             # CRITICAL FIX: 2026-08-02 - Log candidate lifecycle event for RECEIVED state

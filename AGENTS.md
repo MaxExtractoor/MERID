@@ -4619,3 +4619,43 @@ gating.  Surfaced as `md_tail_relaxed` in per-ticker readiness records.
 A. YES-only depth probe -> `ready_assets=0` (fixed e9c56a46)
 B. generic maker_bid 1.0c spread floor on settlement-owned bids (fixed e9c56a46)
 C. tail book flap -> `md_fresh=0` -> NO_NEW_ENTRIES (fixed 5adabcfd)
+
+### Kill points D+E — first post-fix live ENTERs traced end-to-end (2026-12-08 ~04:10Z)
+
+With A/B/C patched and build `864d5059` live, the settlement lane produced its
+first two ENTERs since the starvation window.  Both died pre-fill; both
+rejections are now fully traced in `strategy_decision_events` (decision_id =
+candidate_id:route):
+
+- **D — XRP YES@98 maker_bid-route (`cand_b85a1ae54c5958a9c0436edc:maker_bid`,
+  03:29:18Z):** taker-route evals the same 12s prior showed net_ev +0.03→+0.10
+  vs req 0.3 (taker edge genuinely ~0.2c short); the bid-priced pass cleared at
+  net +0.31.  `ALLOCATION_REJECTED price_out_of_range` — canonical 95c ceiling,
+  because `trade_decision.py` deliberately strips `settlement_convergence`
+  lane identity on bid-priced routes ("its contract is taker IOC in-window").
+  **Verdict: designed rejection, not a bug.**  An admission_owner fallback in
+  the allocator PRICE stage was implemented then REVERTED — it would have
+  silently re-laned generic maker flow into the 99c settlement band, the exact
+  adverse-selection cohort the taker-only contract exists to exclude.
+- **E — BTC NO@98 settlement taker (`cand_5bb81778544a358888d206ca:taker`,
+  03:59:18Z, net_ev +1.85c vs req 0.3):** `ROUTER_REJECTED
+  submit_revalidation:submit_depth_insufficient` /
+  `no_depth_at_or_below:98c` at 03:59:27Z — the NO ask had repriced to 99c
+  inside the ~8.8s eval→router gap (router internal latency only 188ms;
+  prob_age 181ms, book_age 578ms — inputs were fresh, the BOOK MOVED).
+  max_price bound was 99 so economics permitted the price; the proposed
+  limit 98 simply had no depth.  **Verdict: correct fail-closed gate; the
+  actionable defect is dispatch latency.**  Market settled NO — CF +11.04c.
+
+**Dispatch-latency evidence:** MODEL_SELECTED→router-engaged ≈ 8.8s while the
+loop simultaneously ran per-asset `[SETTLEMENT-DISTRIBUTION] V2 build` and
+`[DYNAMIC-THRESHOLD]` work; book WS↔REST divergence was 4-7c with
+HEALTHY↔DEGRADED↔UNTRADEABLE flapping on the same ticker.  Audit-writer
+`ledger_write_latency_ms` summed 0.5-17s/cycle (writer-thread projection +
+insert on the spindle; already threaded off the loop — telemetry/shed impact,
+not a direct trading stall).  Next fixes, ranked: (1) profile + shrink the
+candidate→router path for settlement-lane taker orders (priority dispatch or
+precomputed distribution artifacts); (2) settlement-lane reprice/chase when
+submit_revalidation shows max_price>proposed with EV intact at the new ask —
+currently a fresh decision is required by contract; (3) WS-depth↔REST-BBO
+divergence remains the quote-trust weak point inside TTE<=150s.
