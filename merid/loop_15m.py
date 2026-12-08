@@ -11399,11 +11399,19 @@ def _validate_candidate_edge(self, candidate: Dict) -> bool:
             except Exception:
                 _floor_c = None
         if _floor_c is not None:
-            if edge < _floor_c:
+            # edge_pct is a probability FRACTION (0.0073 = 0.73c) while the
+            # stamped lane floor is in CENTS — compare in cents.  The raw
+            # fraction-vs-cents comparison could never clear any realistic
+            # floor, so every stamped bounded-lane candidate died here at
+            # dispatch (first observed kill: KXXRP15M-26DEC081215-15
+            # pinned_fav YES@90 admitted at net_ev +0.73c vs floor 0.5c,
+            # rejected as 0.0073 < 0.5 on 2026-12-08).
+            _edge_cents = float(edge) * 100.0
+            if _edge_cents < _floor_c:
                 logger.warning(
                     "[EDGE-VALIDATION] Bounded-lane edge degraded past lane floor: "
-                    "edge=%.2f floor=%.2f lane=%s ticker=%s",
-                    edge, _floor_c, _lane, candidate.get("ticker", "unknown")
+                    "edge_cents=%.2f floor_cents=%.2f lane=%s ticker=%s",
+                    _edge_cents, _floor_c, _lane, candidate.get("ticker", "unknown")
                 )
                 return False
             return True
