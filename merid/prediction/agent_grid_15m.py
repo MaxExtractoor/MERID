@@ -9082,7 +9082,12 @@ class LeanAgent15m:
                             _sd_mean = float(getattr(settlement_distribution, "mean", 0.0) or 0.0)
                             _sd_std = float(getattr(settlement_distribution, "std", 0.0) or 0.0)
                             _sd_sep = _sd_mean - float(strike)
-                            logger.info(
+                            # 2026-12-08: WARNING not INFO — the console log
+                            # floor is WARNING+, so the lane's vitals were
+                            # invisible exactly when needed (post starved-
+                            # execution audit).  Throttled 15s/asset and
+                            # in-window only, so volume stays ~20 lines/window.
+                            logger.warning(
                                 "[SETTLEMENT-LANE-HB] asset=%s tte=%.0fs phase=%s p_yes=%.3f p_side=%.3f "
                                 "z=%.2f sep=$%.1f std=$%.1f obs=%s rem=%s vol=%.2f mean=%.1f strike=%.1f",
                                 asset, float(seconds_to_expiry),
