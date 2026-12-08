@@ -4752,3 +4752,53 @@ falsely excluded from `expected_samples` when the venue clock has a negative off
 while still tolerating positive clock drift per `1e5c91bb`.  Unit verified under both
 negative (-0.63s) and positive (+4.1s) offsets.
 
+### 2026-12-08 (pm) — post-clock-fix first router rejections: unit mismatch + false parity block
+
+After `9cbbb385` restored settlement-distribution builds, the lane produced its
+first `MODEL_SELECTED` candidates since the starvation window.  Two reached the
+router; both were rejected pre-fill.  Forensics:
+
+- **Kill point F — bounded-lane dispatch edge check unit mismatch
+  (`54f99f8b`).**  `_validate_candidate_edge` compared `edge_pct` (a
+  fraction, e.g. 0.03) against a cents floor (e.g. 0.75c) using mixed
+  units — every stamped lane candidate died at dispatch before reaching
+  the venue.  Fixed the comparison to a consistent unit basis; first
+  post-fix candidates then flowed to the router (~4.3s eval→router, was
+  8.8s after the `124b4ece` settlement-priority sort).
+- **Router reject 1 — `reprice_would_cross` (17:44:25Z,
+  `KXBTC15M-26DEC081245-45` YES@99c):** genuine reject — the YES ask had
+  fully converged to 100c, exceeding the 99c edge budget.  Correct
+  fail-closed; no depth existed at an admissible price.
+- **Kill point G — false `BLOCKED_PARITY` winner_mismatch (`ab991bb4`).**
+  `KXBTC15M-26DEC081400-00` YES@91c settlement_convergence taker was
+  rejected 19:00:04Z as `BLOCKED_PARITY`/`winner_mismatch`
+  (`edge_yes=-0.0302`, `edge_no=+0.0302`, `approved_price_cents=91`,
+  `dispatch_attempt=1`).  Root cause: the yes/no parity gate recomputes
+  canonical edges from `candidate.model_prob`, which for settlement
+  candidates is the **shrunk generic `p_selected`** — documented in
+  `trade_decision` cost-basis notes to systematically understate tail
+  conviction (p_selected=0.987 vs settlement p~0.995).  In deep-
+  convergence windows the generic prob sits below the book mid while the
+  banked-sample settlement prob sits above it, flipping the edge sign
+  and emitting a false winner_mismatch ~4s after MODEL_SELECTED (and
+  ~0.5s after the market's window expiry).
+
+  **Fix:** when `_td_lane == "settlement_convergence"` and
+  `market_state.settlement_fair_prob` is fresh (<=15s, published by the
+  same eval), the parity `model_prob_yes` is overridden with the
+  settlement-distribution fair (canonical YES-space, correct for both
+  YES and NO candidates).  Falls back to `model_prob` otherwise; all
+  other parity integrity checks (price parity, winner determination,
+  min_edge) unchanged.  The router's own fresh-probability recompute
+  (`order_router` ~6040-6129) already handles settlement lanes with
+  lane-aware caps + anchor release — the parity gate was the outlier.
+
+  **Verdict on the 19:00Z reject:** with the settlement fair (~0.97 for
+  that window) substituted, `edge_yes = 0.97 - mid(~0.92) = +0.05` —
+  winner stays YES, matching the chosen side; the candidate would have
+  proceeded to `submit_revalidation` (where the ask-chase `a0900c1e`
+  covers reprice drift).  Correct fix, not a policy block.
+
+**Deploy:** `ab991bb4` live `LIVE_ENTRIES_ENABLED` 19:19:42Z
+(run_id `20261208191910_9704_e23fe865`, pid 9704).
+
