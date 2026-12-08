@@ -1390,15 +1390,48 @@ def _lock_threshold_for(position) -> int:
     return _hard_profit_lock_threshold_cents()
 
 
-def _settle_hold(position) -> bool:
+def _settle_hold(position, snapshot=None) -> bool:
     """Return True if this position belongs to a hold-to-settlement lane.
 
     settlement_convergence is entered in the final minutes specifically to
     collect the settlement payoff and must never be dumped before settlement.
+
+    2026-12-08: extended to settlement-thesis lanes near expiry.  Positions
+    entered deep-ITM (own-side bid >= MERID_SETTLE_HOLD_MIN_PRICE_CENTS,
+    default 80c) with TTE <= MERID_SETTLE_HOLD_MAX_TTE_S (default 600s) on
+    lanes in MERID_SETTLE_HOLD_EXTRA_LANES are economically settlement
+    bets — the hard profit lock at entry+5c was harvesting the left tail of
+    a payoff the entry EV already priced (SOL NO@80 + DOGE NO@90 on
+    2026-12-08 both settled NO; locks banked ~+1-2c vs ~+17c/+7c held).
+    Downside protection is unaffected: _SETTLE_HOLD_SUPPRESSED covers only
+    profit-family reasons and LOSS_CAP/settlement-guard channels still run.
     """
     lane = _position_decision_lane(position)
     if lane == "settlement_convergence":
         return True
+    try:
+        extra = {
+            s.strip().lower()
+            for s in os.environ.get(
+                "MERID_SETTLE_HOLD_EXTRA_LANES",
+                "pinned_fav,current_build_provisional,late_taker,cheap_no,threshold_cell",
+            ).split(",")
+            if s.strip()
+        }
+        if lane and str(lane).lower() in extra:
+            remaining = _closeout_seconds_remaining(position, snapshot)
+            max_tte = float(os.environ.get("MERID_SETTLE_HOLD_MAX_TTE_S", "600"))
+            if remaining is not None and 0.0 < float(remaining) <= max_tte:
+                min_px = int(os.environ.get("MERID_SETTLE_HOLD_MIN_PRICE_CENTS", "80"))
+                own_bid = (
+                    getattr(snapshot, "own_side_bid_cents", None)
+                    if snapshot is not None
+                    else None
+                )
+                if own_bid is not None and int(own_bid) >= min_px:
+                    return True
+    except Exception:
+        pass
     return False
 
 
@@ -5046,7 +5079,7 @@ class PositionMonitor:
 
         candidates: List[ExitDecision] = []
 
-        _settle_hold_pos = _settle_hold(position)
+        _settle_hold_pos = _settle_hold(position, snapshot)
         _SETTLE_HOLD_SUPPRESSED = {
             ExitReason.TAKE_PROFIT,
             ExitReason.DYNAMIC_TAKE_PROFIT,
