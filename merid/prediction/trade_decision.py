@@ -747,6 +747,21 @@ MERID_SETTLEMENT_LANE_DEEP_MIN_PRICE_CENTS = float(
 MERID_SETTLEMENT_LANE_DEEP_MIN_NET_EDGE = float(
     os.environ.get("MERID_SETTLEMENT_LANE_DEEP_MIN_NET_EDGE_CENTS", "0.30")
 ) / 100.0
+# 2026-12-08 (operator directive, realized-fill evidence): the settlement
+# lane's deep-band floor is side-asymmetric in realized PnL — pooled
+# fill_realized_bias shows NO 90-94c at +5.45c/contract realized (n=70,
+# WR 97.6%, claimed +1.46c -> realized exceeds claimed by ~4c) while YES
+# 90-94c realized -2.15c (n=59, claimed +1.44c) and YES 95+ -1.47c (n=58).
+# The NO side's claim->realized gap means sub-floor evals (claimed edge
+# 0.10-0.30c) still realize positive; the YES side's gap is negative, so
+# its floor must NOT follow.  Defaults to the shared deep floor — lowering
+# requires the explicit _NO_CENTS override.
+MERID_SETTLEMENT_LANE_DEEP_MIN_NET_EDGE_NO = float(
+    os.environ.get(
+        "MERID_SETTLEMENT_LANE_DEEP_MIN_NET_EDGE_NO_CENTS",
+        os.environ.get("MERID_SETTLEMENT_LANE_DEEP_MIN_NET_EDGE_CENTS", "0.30"),
+    )
+) / 100.0
 # Empirical break-rate cap for the deep band's tail-loss reserve: settled-
 # eval counterfactual measured ~0.4% at px>=98c; 1% keeps >2x margin over
 # the observed rate while still charging real pin-break risk.
@@ -755,15 +770,21 @@ MERID_SETTLEMENT_LANE_DEEP_MAX_TAIL_LOSS = float(
 )
 
 
-def settlement_lane_min_edge(price_cents) -> float:
+def settlement_lane_min_edge(price_cents, side=None) -> float:
     """Settlement-lane net-edge floor in edge-fraction units (0.01 = 1c).
 
     Returns the deep-band floor when the held-side executable price is at or
     above MERID_SETTLEMENT_LANE_DEEP_MIN_PRICE_CENTS, else the base floor.
     Non-numeric/missing prices fall back to the base floor (fail-closed).
+    ``side`` selects the deep-band floor variant: "no" uses the
+    side-conditioned NO floor (realized-fill evidence: the NO-favored deep
+    cohort out-realizes its claim while the YES-favored cohort does not);
+    anything else — including None — keeps the shared deep floor.
     """
     try:
         if float(price_cents) >= MERID_SETTLEMENT_LANE_DEEP_MIN_PRICE_CENTS:
+            if str(side or "").lower() == "no":
+                return MERID_SETTLEMENT_LANE_DEEP_MIN_NET_EDGE_NO
             return MERID_SETTLEMENT_LANE_DEEP_MIN_NET_EDGE
     except (TypeError, ValueError):
         pass
@@ -2694,7 +2715,7 @@ def apply_bounded_live_domain_gate(
             # are cents — convert back with *100 and apply the
             # price-conditioned deep-band floor (px>=98c -> ~0.3c).
             required_cents = (
-                settlement_lane_min_edge(price_cents) * 100.0
+                settlement_lane_min_edge(price_cents, sel) * 100.0
             )
     if _is_pinned_fav:
         # 2026-10-17: same single-charge rule as the settlement lane — the
@@ -5696,7 +5717,7 @@ def _compute_trade_decision_impl(
             if _lane_favored == "yes"
             else float(no_price_cents)
         )
-        _fav_min_edge = settlement_lane_min_edge(_fav_px_cents)
+        _fav_min_edge = settlement_lane_min_edge(_fav_px_cents, _lane_favored)
         if _lane_favored == "yes":
             yes_min_edge = _fav_min_edge
         else:
@@ -10208,7 +10229,7 @@ def _compute_trade_decision_impl(
                 )
             selected_threshold = min(
                 float(selected_threshold),
-                settlement_lane_min_edge(_sel_lane_px),
+                settlement_lane_min_edge(_sel_lane_px, selected_outcome),
             )
         except Exception:
             pass

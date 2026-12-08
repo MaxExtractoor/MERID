@@ -601,7 +601,8 @@ class GlobalAllocator:
                     )
                     _lane_bound_cents = (
                         settlement_lane_min_edge(
-                            getattr(c, "price_cents", None)
+                            getattr(c, "price_cents", None),
+                            getattr(c, "side", None),
                         )
                         * 100.0
                     )
