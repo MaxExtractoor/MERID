@@ -13710,6 +13710,8 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
             no_ask = None
             market_price_yes = None
             market_price_no = None
+            _settle_fair_yes = None
+            _settle_fair_age_s = None
             try:
                 from merid.event_venues.kalshi.market_state import get_kalshi_market_state_store
                 state_store = get_kalshi_market_state_store()
@@ -13728,6 +13730,15 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
                             market_price_yes = (yes_bid + yes_ask) / 2.0 / 100.0  # Convert cents to fraction
                         if no_bid is not None and no_ask is not None:
                             market_price_no = (no_bid + no_ask) / 2.0 / 100.0  # Convert cents to fraction
+                        # 2026-12-08 (settlement parity-prob fix): capture the
+                        # settlement-distribution fair published by the eval so
+                        # the parity edge recompute below prices the lane's
+                        # actual claim, not the shrunk generic p_selected.
+                        _sfv = getattr(market_state, 'settlement_fair_prob', None)
+                        _sfts = getattr(market_state, 'settlement_fair_prob_ts', None)
+                        if _sfv is not None and _sfts is not None:
+                            _settle_fair_yes = float(_sfv)
+                            _settle_fair_age_s = max(0.0, time.time() - float(_sfts))
             except Exception as ob_err:
                 logger.debug("[15M-LOOP] Failed to get market state for parity check: %s", ob_err)
             
@@ -13741,7 +13752,35 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
             if side_raw.lower() == "no":
                 # For NO candidates, model_prob is P(NO), convert to P(YES) = 1 - P(NO)
                 model_prob_yes = 1.0 - model_prob if model_prob is not None else None
-            
+
+            # 2026-12-08 (settlement parity-prob fix): settlement_convergence
+            # candidates carry the shrunk generic p_selected as model_prob,
+            # which systematically understates the banked-sample tail
+            # conviction (documented in trade_decision cost-basis notes:
+            # p_selected=0.987 vs settlement p~0.995).  The parity edge
+            # recompute below then reads edge_yes<0 / edge_no>0 in exactly
+            # the deep-convergence windows the lane owns and emits a false
+            # WINNER_MISMATCH (observed: KXBTC15M-26DEC081400-00 YES@91c
+            # BLOCKED_PARITY edge_yes=-0.030 edge_no=+0.030 ~0.5s after
+            # MODEL_SELECTED).  Substitute the settlement-distribution fair
+            # (published to market_state.settlement_fair_prob by the same
+            # eval) when it is fresh; fall back to model_prob otherwise so
+            # the check still runs on whatever probability exists.
+            if (
+                _td_lane == "settlement_convergence"
+                and _settle_fair_yes is not None
+                and _settle_fair_age_s is not None
+                and _settle_fair_age_s <= 15.0
+                and 0.0 < _settle_fair_yes < 1.0
+            ):
+                logger.info(
+                    "[PARITY-BLOCK] settlement fair override: ticker=%s "
+                    "model_prob_yes %.4f -> settlement_fair %.4f (age=%.1fs)",
+                    ticker, model_prob_yes if model_prob_yes is not None else -1.0,
+                    _settle_fair_yes, _settle_fair_age_s,
+                )
+                model_prob_yes = _settle_fair_yes
+
             if market_price_yes is not None or market_price_no is not None:
                 logger.info(
                     "[PARITY-BLOCK-DIAG] ticker=%s side=%s model_prob=%.4f model_prob_yes=%.4f market_yes=%.4f market_no=%.4f candidate_price=%dc edge_pct=%.4f",
