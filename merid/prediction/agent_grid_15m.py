@@ -9082,6 +9082,20 @@ class LeanAgent15m:
                             _sd_mean = float(getattr(settlement_distribution, "mean", 0.0) or 0.0)
                             _sd_std = float(getattr(settlement_distribution, "std", 0.0) or 0.0)
                             _sd_sep = _sd_mean - float(strike)
+                            # 2026-12-08: adaptive-precision USD formatting —
+                            # %.1f flattened XRP (~$0.80) and DOGE (~$0.05)
+                            # mean/strike/sep/std to 0.0, hiding the actual
+                            # separation the lane gates on.  ~4 significant
+                            # figures per magnitude tier instead.
+                            def _sd_usd(v) -> str:
+                                _a = abs(float(v))
+                                if _a >= 1000.0:
+                                    return f"{float(v):.2f}"
+                                if _a >= 10.0:
+                                    return f"{float(v):.3f}"
+                                if _a >= 1.0:
+                                    return f"{float(v):.4f}"
+                                return f"{float(v):.6f}"
                             # 2026-12-08: WARNING not INFO — the console log
                             # floor is WARNING+, so the lane's vitals were
                             # invisible exactly when needed (post starved-
@@ -9089,16 +9103,16 @@ class LeanAgent15m:
                             # in-window only, so volume stays ~20 lines/window.
                             logger.warning(
                                 "[SETTLEMENT-LANE-HB] asset=%s tte=%.0fs phase=%s p_yes=%.3f p_side=%.3f "
-                                "z=%.2f sep=$%.1f std=$%.1f obs=%s rem=%s vol=%.2f mean=%.1f strike=%.1f",
+                                "z=%.2f sep=$%s std=$%s obs=%s rem=%s vol=%.2f mean=%s strike=%s",
                                 asset, float(seconds_to_expiry),
                                 getattr(settlement_distribution, "phase", "?"),
                                 _sd_p, max(_sd_p, 1.0 - _sd_p),
                                 float(getattr(settlement_distribution, "z_score", 0.0) or 0.0),
-                                _sd_sep, _sd_std,
+                                _sd_usd(_sd_sep), _sd_usd(_sd_std),
                                 getattr(settlement_distribution, "observed_count", "?"),
                                 getattr(settlement_distribution, "remaining_count", "?"),
                                 float(resolved_dist_vol or 0.0),
-                                _sd_mean, float(strike),
+                                _sd_usd(_sd_mean), _sd_usd(float(strike)),
                             )
                 except Exception:
                     pass
