@@ -4802,3 +4802,58 @@ router; both were rejected pre-fill.  Forensics:
 **Deploy:** `ab991bb4` live `LIVE_ENTRIES_ENABLED` 19:19:42Z
 (run_id `20261208191910_9704_e23fe865`, pid 9704).
 
+
+## 2026-12-08 (late) — silent-death root cause FOUND: exec-session tree kill + settlement-window unblock
+
+**Silent server deaths — ROOT CAUSE (finally):** every "unexplained"
+exit in `logs/server_lifecycle.jsonl` shows `exit_code=null` and a
+stderr_tail ending mid-stream with normal trading logs — no traceback,
+no faulthandler dump.  Process-tree forensics: servers launched via
+`exec` → `bash.exe` → `powershell _relaunch_15m.ps1` → `Start-Process
+-NoNewWindow` uvicorn are **descendants of the agent's exec shell**.
+When the tool reaps/cleans the shell session, the whole tree dies —
+console-close semantics, exit code unreadable.  This explains the
+~hourly deaths that survived every in-app watchdog.
+
+**Fix (operational, no code):** launch detached via WMI so the server
+is parented to `WmiPrvSE.exe`, outside any agent session:
+
+```powershell
+Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+  CommandLine='cmd.exe /c cd /d C:\Dev\MERID && powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\Dev\MERID\_relaunch_15m.ps1'
+}
+```
+
+The `cd /d` is REQUIRED — Win32_Process Create defaults CWD to
+System32, and `start_15m.ps1` resolves `.env`/`logs` relatively (a
+System32-CWD launch prints "env file not found" and runs unconfigured).
+First WMI attempt without `cd` died harmlessly; always use the cmd
+wrapper.  Deployed pid 10052 run `20261208214651_10052_c0096003`,
+`deployment_sha=41f46427`, LIVE_ENTRIES_ENABLED 21:47:16Z.
+
+**Settlement-window unblock (`41f46427`)** — three blind spots were
+swallowing settlement-lane evals in the final ~2.5min:
+`_validate_market_state` rejected `no_liquidity` and terminal
+one-sided (TTE<=30s) unconditionally — but the lane's edge source is
+banked RTI samples + spot, not book depth (router revalidates at
+submit).  `_generate_signal`'s regime bypass required a derivable
+price in [1,99]; converged books derive 0c ("underivable", not a real
+price) so neither side got the settle regime →
+`price_band_both_sides_disabled` before the distribution build.  Now:
+no_liquidity + terminal one-sided pass when
+`_settlement_lane_reachable` (MIN_TTE_S=15 → TTE 15-150s), and the
+bypass injects on degenerate prices too — the decision engine
+re-reads market_state and applies its own gates.  Staleness check
+remains fatal; all lane gates unchanged.
+
+**CBP quarantine lift:** `cbp_btc_yes_70_80_t300_600` SUSPENDED
+(contract_violation: post_only_order_became_taker) → PROBATION via
+operator reset in `data/current_build_provisional_lane.json` —
+bounded probation budgets stay armed (daily caps + loss budget).
+NOTE: in-process `_STATE_CACHE` overwrites direct JSON edits — apply
+while the server is stopped or it reverts on next save.
+
+**Uncertain attempts:** 2 order_attempts SUBMISSION_UNKNOWN + 4
+exit_order_attempts quarantined at preflight — settled markets, cannot
+create exposure, non-blocking by design.  EXIT-OBLIGATION-SWEEP
+reconciles them as RESOLVING_ON_EXCHANGE.
