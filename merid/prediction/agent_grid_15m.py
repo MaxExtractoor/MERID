@@ -15847,6 +15847,27 @@ class LeanAgent15m:
 
         if regime == "no_liquidity":
 
+            # 2026-12-08 settlement-window exemption: inside the lane's TTE
+            # slice the edge source is banked RTI samples + spot, not book
+            # depth.  An empty/one-sided WS book at convergence must not blind
+            # the distribution build + HB telemetry.  Non-settlement lanes
+            # still fail closed downstream on degenerate prices, and the
+            # router revalidates the real book at submit — no fill is possible
+            # on a genuinely empty book.
+            try:
+                _sv_ct = getattr(market, 'close_time', 0) or getattr(
+                    getattr(market, 'market', None), 'close_time', 0
+                )
+                _sv_tte = (float(_sv_ct) - time.time()) if _sv_ct else None
+                if _settlement_lane_reachable(_sv_tte):
+                    logger.info(
+                        "[MARKET-VALIDATION] asset=%s ticker=%s no_liquidity bypassed: settlement lane reachable tte=%.1fs",
+                        self.config.name, ticker, _sv_tte if _sv_tte is not None else -1.0,
+                    )
+                    return True
+            except Exception:
+                pass
+
             logger.warning("[MARKET-VALIDATION] asset=%s ticker=%s no liquidity yes=%d no=%d (thresholds: yes=%d no=%d) regime=%s",
 
                          self.config.name, ticker, min_depth_yes, min_depth_no, min_depth_yes_threshold, min_depth_no_threshold, regime)
@@ -15906,16 +15927,41 @@ class LeanAgent15m:
                 else:
 
                     # Last 30 seconds: reject one-sided books (terminal phase risk)
+                    # — unless the settlement lane owns this window.  At
+                    # convergence the book is legitimately one-sided (the
+                    # favorite side only); the lane's edge comes from banked
+                    # RTI samples and the router revalidates the book at
+                    # submit.  Below the lane's min-TTE the original reject
+                    # still applies.
+                    _os_reachable = False
+                    try:
+                        _os_reachable = _settlement_lane_reachable(
+                            minutes_to_expiry * 60.0
+                        )
+                    except Exception:
+                        _os_reachable = False
 
-                    logger.warning(
+                    if _os_reachable:
 
-                        "[ONE-SIDED-REJECT] asset=%s ticker=%s regime=%s depth_yes=%d depth_no=%d tte=%.1fmin <= 0.5min -> REJECT (terminal phase, exit risk)",
+                        logger.info(
 
-                        self.config.name, ticker, regime, min_depth_yes, min_depth_no, minutes_to_expiry
+                            "[ONE-SIDED-ALLOW] asset=%s ticker=%s regime=%s depth_yes=%d depth_no=%d tte=%.1fmin <= 0.5min -> ALLOW (settlement lane reachable)",
 
-                    )
+                            self.config.name, ticker, regime, min_depth_yes, min_depth_no, minutes_to_expiry
 
-                    return False
+                        )
+
+                    else:
+
+                        logger.warning(
+
+                            "[ONE-SIDED-REJECT] asset=%s ticker=%s regime=%s depth_yes=%d depth_no=%d tte=%.1fmin <= 0.5min -> REJECT (terminal phase, exit risk)",
+
+                            self.config.name, ticker, regime, min_depth_yes, min_depth_no, minutes_to_expiry
+
+                        )
+
+                        return False
 
             else:
 
@@ -16854,16 +16900,22 @@ class LeanAgent15m:
                     min_time_to_expiry_seconds=int(_sd_min_tte),
                     max_time_to_expiry_seconds=int(_sd_max_tte),
                 )
-                if (
-                    yes_regime is None
-                    and yes_price_cents
-                    and 1 <= yes_price_cents <= _sd_max_px
+                # 2026-12-08: also inject on degenerate (0/None) derived prices.
+                # At terminal convergence the BBO derivation yields 0c when the
+                # book is one-sided/sub-cent — that is "underivable", not a
+                # real 0c price.  The decision engine re-reads the book from
+                # market_state and applies its own price/edge gates, so the
+                # lane still fails closed when no executable ask exists; the
+                # injection only restores the distribution build + HB
+                # telemetry that the band reject was swallowing.
+                if yes_regime is None and (
+                    not yes_price_cents
+                    or 1 <= yes_price_cents <= _sd_max_px
                 ):
                     yes_regime = _settle_regime
-                if (
-                    no_regime is None
-                    and no_price_cents
-                    and 1 <= no_price_cents <= _sd_max_px
+                if no_regime is None and (
+                    not no_price_cents
+                    or 1 <= no_price_cents <= _sd_max_px
                 ):
                     no_regime = _settle_regime
             except Exception:
