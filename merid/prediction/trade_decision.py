@@ -7557,13 +7557,21 @@ def _compute_trade_decision_impl(
     # eval in-zone may therefore qualify when effective net edge clears
     # the elevated floor; maker routes stay blocked and every other gate
     # (depth, evidence, regime, caps, router revalidation) still applies.
+    # 2026-12-09: band cap — the 70-79c slice is toxic on BOTH routes
+    # (maker -41.1c n=7, taker -29.2c n=3) so the exemption only reaches
+    # below MERID_DEAD_ZONE_TAKER_MAX_PRICE_CENTS; that slice stays fully
+    # dead-zoned for every route.
     _dz_taker_min_edge = (
         float(os.environ.get("MERID_DEAD_ZONE_TAKER_MIN_EDGE_CENTS", "4.0")) / 100.0
+    )
+    _dz_taker_max_px = float(
+        os.environ.get("MERID_DEAD_ZONE_TAKER_MAX_PRICE_CENTS", "70")
     )
     if route == "taker" and _dz_taker_min_edge > 0:
         if (
             _yes_deadzone_block is not None
             and _yes_eff_edge >= _dz_taker_min_edge
+            and (yes_price_cents is None or float(yes_price_cents) < _dz_taker_max_px)
         ):
             indicators["yes_deadzone_block_was"] = _yes_deadzone_block
             _yes_deadzone_block = None
@@ -7572,6 +7580,7 @@ def _compute_trade_decision_impl(
         if (
             _no_deadzone_block is not None
             and _no_eff_edge >= _dz_taker_min_edge
+            and (no_price_cents is None or float(no_price_cents) < _dz_taker_max_px)
         ):
             indicators["no_deadzone_block_was"] = _no_deadzone_block
             _no_deadzone_block = None
