@@ -23147,9 +23147,12 @@ class LeanAgentGrid15m:
 
 
 
-        # Sync from REST at the beginning of each cycle
-
-        await self.sync_from_rest(tick)
+        # Sync from REST at the beginning of each cycle — overlapped with the
+        # agent evals below.  The snapshot only refreshes the position cache
+        # (30s cadence); evals already tolerate cache staleness, and awaiting
+        # the RSA-signed positions+orders REST calls serially added ~1-3s to
+        # every sixth cycle (the observed >10s eval spikes).
+        _rest_sync_task = asyncio.ensure_future(self.sync_from_rest(tick))
 
 
 
@@ -23185,9 +23188,13 @@ class LeanAgentGrid15m:
 
 
 
-        # Execute all agent tasks in parallel
+        # Execute all agent tasks in parallel (REST sync rides along so its
+        # I/O wait overlaps eval compute instead of serializing ahead of it).
 
-        results = await asyncio.gather(*agent_tasks, return_exceptions=True)
+        _gathered = await asyncio.gather(
+            _rest_sync_task, *agent_tasks, return_exceptions=True
+        )
+        results = list(_gathered[1:])
 
 
 

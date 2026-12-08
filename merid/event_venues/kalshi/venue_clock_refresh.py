@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from email.utils import parsedate_to_datetime
 from typing import Callable, Optional
@@ -19,11 +20,31 @@ _MAX_RTT_S = 2.5
 _MAX_DELIVERY_DELAY_S = 5.0
 _MAX_WALL_STEP_S = 0.5
 
+# 2026-12-08: bare ``requests.head``/``requests.get`` built a fresh TCP+TLS
+# handshake (plus proxy-env resolution) on every clock sample — py-spy showed
+# this thread owning ~17% of all process samples inside ssl_wrap_socket,
+# feeding the shared-executor saturation behind spot staleness and eval
+# spikes.  A module-level Session pools keep-alive connections; each request
+# still returns a fresh ``Date`` header so measurement semantics are
+# unchanged (transport-only change, same as unified_spot_service's session).
+_SESSION: Optional[requests.Session] = None
+_SESSION_LOCK = threading.Lock()
+
+
+def _session() -> requests.Session:
+    global _SESSION
+    if _SESSION is None:
+        with _SESSION_LOCK:
+            if _SESSION is None:
+                _SESSION = requests.Session()
+    return _SESSION
+
 
 def _sample_live_clock() -> ClockOffsetMeasurement:
     """Measure the existing live REST Date clock without blocking the WS loop."""
     last_error = None
-    for request in (requests.head, requests.get):
+    session = _session()
+    for request in (session.head, session.get):
         wall_start = time.time()
         mono_start = time.monotonic()
         try:

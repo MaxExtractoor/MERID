@@ -4672,3 +4672,55 @@ every other permitted-economics change still fails closed as
 `submit_edge_valid` ev_pc=+0.98c; p_held too low (max_price=98) or no depth
 at 99 still rejects.  Residual risk: pays the ask in a fast market — bounded
 by once-per-window lane caps and max_price.
+
+### 2026-12-08 eval-cycle spike autopsy (py-spy driven, post-chase build)
+
+Symptom: eval/cycle wall-time ~6s avg vs 5s cadence (back-to-back cycles,
+`sleep_duration` floor 0) with episodic >10s spikes; 4× EVENT-LOOP-STALL
+3-8s on MainThread; `ledger_write_latency_ms` sums 5-10s/cycle with the
+write queue pinned at shed depth=120.
+
+**Root causes found (100Hz py-spy, 90s, pid-level attribution):**
+
+- **`sync_from_rest` serialized ahead of agent evals** — every 30s it
+  awaited RSA-signed Kalshi positions+orders REST calls (~1-3s) BEFORE the
+  agent gather, so ~1/6 of cycles paid eval+REST serially.  Now overlapped:
+  `run_cycle` ensure_futures the sync and rides it inside the same
+  `asyncio.gather` as the agent tasks (`agent_grid_15m.py` ~23150).  The
+  snapshot only refreshes position cache, which evals already tolerate as
+  30s-stale; sync still completes before `run_cycle` returns.
+- **Spot-service REST volume doubled for zero signal value** —
+  `_fetch_asset` fetched ticker AND the forming 60s OHLC candle every 1s
+  (~10 public-HTTPS req/s through the shared default executor; the hybrid
+  path discards the candle close anyway).  OHLC now throttled to
+  `MERID_SPOT_OHLC_INTERVAL_S` (default 15s) per asset; skipped cycles use
+  the designed price-history proxy OHLC (`unified_spot_service.py`).
+- **`venue_clock_refresh._sample_live_clock` used bare `requests.head/get`**
+  — fresh TCP+TLS handshake + proxy-env resolution per sample; the thread
+  owned ~17% of all process samples inside `ssl_wrap_socket`.  Now uses a
+  module-level keep-alive `requests.Session` (same pattern as
+  `_SPOT_SESSION`); Date-header semantics unchanged.
+- **`parse_expiry_from_ticker` strptime per call** — fills-ledger scans and
+  market filtering re-parse identical tickers thousands of times per
+  dashboard poll/summary sweep.  Now `lru_cache(16384)` on
+  `(ticker, expiration_time_iso)` (`market_filter.py`); public signature
+  and market-dict fallback preserved.
+
+**Audit-writer thread (context, not the eval stall):** `decision-audit-
+ledger-writer` spends its cycle inside `_insert_trade_decision` — ~6
+INSERTs per decision (incl. two ~62-col side_ev rows) + `evaluate_all_gates`
+projection on the 8.4GB spindle DB.  WAL verified healthy: PASSIVE
+checkpoint merged 883/883 frames; the 64MB `-wal` file is high-water mark,
+not a pinned read-mark.  `MERID_AUDIT_WAL_AUTOCHECKPOINT=1000` retained —
+the 2026-11-15 note documents it as the deliberate anti-bloat setting.
+Queue shed (normal_dropped) is telemetry loss only; no
+`audit_writer_unhealthy` gate observed.
+
+**Remaining known gap:** `_SIGNAL_EVAL_EXECUTOR` is deliberately single-
+worker (serial eval order); per-eval CPU is now minor (~200ms×5) so the
+cycle floor is awaits, not compute.  If spikes persist after this build,
+next suspects: default-executor queueing behind remaining blocking HTTPS
+(kalshi-rest-poll is already threaded; fills-ledger `summary()` scans on
+dashboard polls still burn executor time — `_is_test_ticker`/
+`_market_is_expired_or_quarantined` per row), and WS↔REST book divergence
+inside TTE≤150s.

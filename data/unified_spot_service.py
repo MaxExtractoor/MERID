@@ -307,6 +307,18 @@ class UnifiedSpotService:
         # Per-asset last successful fetch timestamp (legacy tests/health compatibility)
         self._asset_success_ts: Dict[str, float] = {}
 
+        # 2026-12-08: OHLC candles feed ATR/ADX only — the ticker supplies the
+        # live close (hybrid path discards the candle close).  Fetching a
+        # forming 60s candle every 1s doubled public-REST volume (~10 req/s
+        # across 5 assets) on the shared default executor, which py-spy showed
+        # saturated in TLS handshakes — the upstream driver of spot staleness
+        # bursts and eval-cycle spikes.  Throttle OHLC to
+        # MERID_SPOT_OHLC_INTERVAL_S (default 15s); skipped cycles fall back
+        # to the designed price-history proxy OHLC.
+        self._ohlc_last_attempt: Dict[str, float] = {}
+        self._ohlc_interval_s = float(
+            os.getenv("MERID_SPOT_OHLC_INTERVAL_S", "15.0"))
+
         logger.info("[UNIFIED-SPOT] UnifiedSpotService initialized with SQS and recovery states (2026 best practices)")
 
         logger.info("[UNIFIED-SPOT] UnifiedSpotService initialized with WebSocket streaming support")
@@ -469,18 +481,29 @@ class UnifiedSpotService:
         except Exception as e:
             logger.warning(f"[UNIFIED-SPOT] Ticker fetch failed for {asset}: {e}")
         
-        # Try public candles endpoint (no auth required) for OHLC data
+        # Try public candles endpoint (no auth required) for OHLC data.
+        # Throttled: the forming 60s candle has no signal value at 1s
+        # cadence — see _ohlc_interval_s note in __init__.
         ohlc_data = None
+        _ohlc_due = (
+            time.monotonic() - self._ohlc_last_attempt.get(asset, 0.0)
+            >= self._ohlc_interval_s
+        )
+        if _ohlc_due:
+            self._ohlc_last_attempt[asset] = time.monotonic()
         try:
-            ohlc_data = await self._fetch_ohlc_public(pair)
+            if _ohlc_due:
+                ohlc_data = await self._fetch_ohlc_public(pair)
             if ohlc_data:
                 volume = ohlc_data.get('volume', 0)
                 logger.info(f"[UNIFIED-SPOT] Fetched {asset} OHLC (public): O={format_price(asset, ohlc_data['open'])} H={format_price(asset, ohlc_data['high'])} L={format_price(asset, ohlc_data['low'])} C={format_price(asset, ohlc_data['close'])} V={volume:.2f}")
         except Exception as e:
             logger.warning(f"[UNIFIED-SPOT] Public OHLC fetch failed for {asset}: {e}")
         
-        # Try authenticated Exchange API as secondary OHLC source
-        if not ohlc_data:
+        # Try authenticated Exchange API as secondary OHLC source — same
+        # throttle gate, otherwise a skipped public fetch would trigger the
+        # authenticated path every cycle and *increase* request volume.
+        if not ohlc_data and _ohlc_due:
             api_key, api_secret = _get_coinbase_credentials()
             if api_key and api_secret:
                 try:

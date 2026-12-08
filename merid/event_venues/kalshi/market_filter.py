@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 from datetime import datetime, timezone
 from decimal import Decimal
 from enum import Enum
@@ -579,34 +580,51 @@ def extract_asset_from_ticker(ticker: str) -> Optional[str]:
 
 def parse_expiry_from_ticker(ticker: str, market: Optional[dict] = None) -> float:
     """Parse expiry timestamp from Kalshi ticker format.
-    
+
     Handles formats:
     - KXBTC-26MAR2501-T80199.99 → parses 26MAR2501 as epoch
-    - KXBTC15M-26MAR250115-15 → parses 26MAR250115 as epoch  
+    - KXBTC15M-26MAR250115-15 → parses 26MAR250115 as epoch
     - ISO format: 2026-03-27T20:00:00 from market['expiration_time']
-    
+
     Args:
         ticker: Kalshi market ticker
         market: Optional market dict with 'expiration_time' as ISO string fallback
-    
+
     Returns:
         Epoch timestamp (float) or 0.0 if parsing fails.
     """
+    # 2026-12-08: ticker→expiry is time-invariant and this parser runs
+    # strptime+regex per call — fills_ledger scans and market filtering call
+    # it thousands of times per dashboard poll / summary sweep (py-spy:
+    # _strptime a top leaf).  Memoize on (ticker, expiration_time): the only
+    # market-dict input the impl consumes.
+    _exp_iso = (
+        market.get('expiration_time')
+        if isinstance(market, dict)
+        else None
+    )
+    return _parse_expiry_from_ticker_cached(ticker or "", _exp_iso)
+
+
+@lru_cache(maxsize=16384)
+def _parse_expiry_from_ticker_cached(
+    ticker: str, expiration_time_iso: Optional[str]
+) -> float:
     if not ticker:
         # Fallback to market data if available
-        if market and market.get('expiration_time'):
+        if expiration_time_iso:
             try:
-                exp_str = market['expiration_time']
+                exp_str = expiration_time_iso
                 dt = datetime.fromisoformat(exp_str.replace('Z', '+00:00'))
                 return dt.timestamp()
             except (ValueError, TypeError):
                 pass
         return 0.0
-    
+
     # Try ISO format from market data first (most reliable)
-    if market and market.get('expiration_time'):
+    if expiration_time_iso:
         try:
-            exp_str = market['expiration_time']
+            exp_str = expiration_time_iso
             dt = datetime.fromisoformat(exp_str.replace('Z', '+00:00'))
             return dt.timestamp()
         except (ValueError, TypeError):
