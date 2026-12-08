@@ -863,6 +863,19 @@ _state_lock = threading.RLock()
 _STATE_CACHE: Optional[Dict[str, Any]] = None
 _STATE_CACHE_PATH: Optional[str] = None
 
+# 2026-12-08 (eval-spike autopsy): telemetry-class mutations (funnel bumps,
+# markouts, decision->cell bindings) fire on every eval observation; each used
+# to pay a synchronous JSON dump + os.replace, and py-spy showed
+# _persist_state_locked hot on the signal-eval thread.  ``_defer_ok`` saves
+# coalesce to at most one disk write per interval; the full in-memory state is
+# still persisted by the next non-deferred save, so crash-loss is bounded to
+# the debounce window of telemetry counters only — suspension/probation/order/
+# fill transitions always persist immediately (``critical`` path unchanged).
+_PERSIST_DEFER_MIN_INTERVAL_S = float(
+    os.environ.get("MERID_THRESHOLD_CELL_PERSIST_DEFER_S", "0.5") or 0
+)
+_last_defer_persist_mono = 0.0
+
 _LIFECYCLE_PATH_ENV = "MERID_THRESHOLD_CELL_LIFECYCLE_PATH"
 
 
@@ -1069,10 +1082,21 @@ def _persist_state_locked(path: str, state: Dict[str, Any]) -> None:
         logger.debug("[THRESHOLD-CELL] state persist failed: %s", exc)
 
 
-def _save_state(path: Optional[str] = None) -> None:
+def _save_state(path: Optional[str] = None, *, _defer_ok: bool = False) -> None:
+    global _last_defer_persist_mono
     with _state_lock:
-        if _STATE_CACHE is not None:
-            _persist_state_locked(path or _STATE_CACHE_PATH or cell_state_path(), _STATE_CACHE)
+        if _STATE_CACHE is None:
+            return
+        if (
+            _defer_ok
+            and path is None
+            and _PERSIST_DEFER_MIN_INTERVAL_S > 0
+        ):
+            _now_m = time.monotonic()
+            if _now_m - _last_defer_persist_mono < _PERSIST_DEFER_MIN_INTERVAL_S:
+                return
+            _last_defer_persist_mono = _now_m
+        _persist_state_locked(path or _STATE_CACHE_PATH or cell_state_path(), _STATE_CACHE)
 
 
 def reset_cell_state_cache() -> None:
@@ -1485,7 +1509,7 @@ def bind_decision_cell(decision_id: str, cell_id: str) -> None:
     st = _load_state()
     st.setdefault("decision_cell_map", {})[decision_id] = cell_id
     _cap_decision_cell_map(st)
-    _save_state()
+    _save_state(_defer_ok=True)
 
 
 def cell_for_decision(decision_id: str) -> Optional[str]:
@@ -1812,7 +1836,7 @@ def record_cell_markout(
             "policy_epoch": policy_epoch,
         })
         del outs[:-25]
-    _save_state()
+    _save_state(_defer_ok=True)
     if horizon_s == 5:
         _evaluate_suspension(cell_id)
     _maybe_complete_probation(cell_id)
@@ -2230,7 +2254,7 @@ def bump_cell_funnel(stage: str, cell_id: Optional[str] = None) -> None:
     if cell_id:
         per = st.setdefault("funnel_by_cell", {}).setdefault(cell_id, {})
         per[stage] = int(per.get(stage) or 0) + 1
-    _save_state()
+    _save_state(_defer_ok=True)
 
 
 def funnel_counters() -> Dict[str, Any]:
