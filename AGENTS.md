@@ -4724,3 +4724,31 @@ next suspects: default-executor queueing behind remaining blocking HTTPS
 dashboard polls still burn executor time — `_is_test_ticker`/
 `_market_is_expired_or_quarantined` per row), and WS↔REST book divergence
 inside TTE≤150s.
+
+### 2026-12-08 Settlement-distribution venue clock offset starvation repair
+
+**Symptom:** Zero trades executed over several hours despite healthy feeds,
+`LIVE_ENTRIES_ENABLED`, and 5 ready assets.
+
+**Root cause:** When `venue_clock_refresh` was fixed in `d45e5bd4` to use a pooled
+`requests.Session`, `kalshi refreshed offset=-0.630s` became valid and negative
+(Kalshi venue clock runs ~0.6s behind local wall clock).  In
+`settlement_distribution.py`, `_future_ref_ts = state.now_ts + offset_seconds`
+shifted back by 0.6s.  However, `state.observed_samples` was grouped up to
+`state.now_ts`.  The filter `expected_samples = {ts for ts in schedule if ts <= _future_ref_ts}`
+therefore excluded the most recent elapsed second from `expected_samples`.
+This caused `not set(actual_samples).issubset(expected_samples)` to fail,
+raising `ValueError("Incomplete or inconsistent elapsed settlement samples")`
+on 100% of in-window settlement evals (22/22 observed across all assets).
+When V2 distribution build failed, it degraded to Bachelier and disabled the
+settlement lane, causing every candidate inside the final minute to reject as
+`min_tte_entry_disabled`.  Because `settlement_convergence` is the sole lane
+active in the final 60s, execution was 100% starved.
+
+**Fix (`settlement_distribution.py`):** `_expected_cutoff` now uses
+`max(state.now_ts, _future_ref_ts, *(actual_samples.keys() if actual_samples else []))`,
+ensuring that valid observed seconds within the settlement window schedule are never
+falsely excluded from `expected_samples` when the venue clock has a negative offset,
+while still tolerating positive clock drift per `1e5c91bb`.  Unit verified under both
+negative (-0.63s) and positive (+4.1s) offsets.
+

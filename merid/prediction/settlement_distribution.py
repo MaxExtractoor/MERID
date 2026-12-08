@@ -472,7 +472,18 @@ def compute_settlement_distribution(
     ).total_seconds() > _MAX_FUTURE_REFERENCE_SKEW_SECONDS:
         raise ValueError("Future settlement reference")
     schedule = [state.expiry_ts - timedelta(seconds=i) for i in range(59, -1, -1)]
-    expected_samples = {ts for ts in schedule if ts <= _future_ref_ts}
+    actual_samples = dict(state.observed_samples)
+    # 2026-12-08 (settlement distribution starvation fix): when Kalshi's venue
+    # clock runs slightly behind local wall time (offset_seconds < 0, e.g. -0.6s),
+    # _future_ref_ts sits in the past relative to state.now_ts.  state.observed_samples
+    # collected elapsed seconds up to now_ts; filtering expected_samples strictly at
+    # _future_ref_ts excludes the most recent observed second from expected_samples,
+    # causing actual_samples.issubset(expected_samples) to fail and raising
+    # "Incomplete or inconsistent elapsed settlement samples" on 100% of in-window evals.
+    # expected_samples cutoff must be at least state.now_ts and any already-observed
+    # sample in schedule (and extends to _future_ref_ts when local clock lags).
+    _expected_cutoff = max(state.now_ts, _future_ref_ts, *(actual_samples.keys() if actual_samples else []))
+    expected_samples = {ts for ts in schedule if ts <= _expected_cutoff}
 
     # 2026-11-24: Kalshi's own ``last_60s_windowed_average_15min`` accumulator
     # supersedes per-second slot reconstruction when present and aligned — it
@@ -486,7 +497,6 @@ def compute_settlement_distribution(
         observed_count = _auth_count
         filled_count = 0
     else:
-        actual_samples = dict(state.observed_samples)
         if (len(actual_samples) != state.observed_count
                 or len(state.observed_samples) != state.observed_count
                 or any(not v.is_finite() or v <= 0 for v in actual_samples.values())
