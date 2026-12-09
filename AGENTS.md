@@ -3853,6 +3853,22 @@ a forecast-accuracy improvement (~1s anticipation of the next index
 prints), expected to matter most in_window where banked arithmetic
 dominates.
 
+## 2026-12-09 latency amendment - Binance fast-spot feed bounded to 1000ms
+
+py-spy on the live 15m process (`8112f9e0`) showed the real-time Binance
+`bookTicker` websocket thread and its frame/SSL/JSON handling holding ~37% of
+GIL samples, contributing to multi-second asyncio starvation and Kalshi
+book-delta queue lag.  The settlement-forecast consumer only requires spot
+ticks fresher than `MERID_BINANCE_SPOT_MAX_AGE_MS` (default 2500ms), so the
+default stream is now Binance's documented 1000ms `miniTicker` cadence rather
+than real-time `bookTicker`.  This is a latency/scheduler containment decision:
+it preserves the fast-spot forecast input within its existing freshness budget
+while removing a continuous CPU tax that was starving the primary Kalshi data
+plane.  `MERID_BINANCE_SPOT_STREAM=bookTicker` remains an explicit opt-in for
+measurement or a future process-isolated ingestion design, but must not be
+restored as the shared-process default without evidence that event-loop stalls
+stay bounded.  `MERID_BINANCE_SPOT_WS_URL` remains a full endpoint override.
+
 ## 2026-12-02 (operator directive) - per-order contract pin to 1 until further notice
 
 **Change:** every per-order contract cap in `.env` set to 1.  Live fills
