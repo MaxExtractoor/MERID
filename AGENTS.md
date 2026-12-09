@@ -3908,8 +3908,9 @@ Other measured contributors and containment:
 
 Do not declare this closed until at least two full 15m windows after deployment
 show no multi-second event-loop stalls, no stale queue-age excursions, stable
-sequenced WS books, and no repeated >10s signal evaluations.  The current
-production process remains on the pre-follow-up code.
+sequenced WS books, and no repeated >10s signal evaluations. The source
+follow-up was deployed in process 3268 (`3aeec439`) at 16:17:48 local on
+2026-12-09; see the live validation results below. Latency remains open.
 
 ## 2026-12-09 wide-open allocator safeguard
 
@@ -3938,6 +3939,33 @@ is now included in the production dirty-tree manifest.
 The current live process has the pre-fix module loaded. Do not restart it while
 open exposure or resting orders are unresolved; verify venue positions, fills,
 and working orders first. Continue to honor freshness/reconciliation gates.
+
+## 2026-12-09 live validation after deployment
+
+Process 3268 started from `3aeec439` at 16:17:48 local. Startup preflight
+passed at 16:18:36 and auto-enabled entries; reconciliation reported zero
+external open orders/positions at boot. A post-restart DOGE YES fill at 81c
+was observed at 16:20 (fill `072b2e16-e6c1-b387-a388-efe92ae68cfd`).
+
+The first complete windows failed the latency acceptance criteria:
+
+- 16:30-16:45: 7 event-loop stalls (max 9.531s), 20 signal evaluations over
+  10s (max 19.297s), 28 `BOOK-STALE` events, and 401 book-state transitions.
+- 16:45-17:00: 10 event-loop stalls (max 10.172s), 22 signal evaluations over
+  10s (max 20.829s), 21 `BOOK-STALE` events, and 411 book-state transitions.
+- `LIVE_ENTRIES_ENABLED` remained set; per-ticker entry readiness and freshness
+  gates remain authoritative. Do not loosen them to force activity.
+
+Fresh py-spy sampling was delayed by up to 7.34s. The first sample attributed
+28% of samples to repeated `PositionExitStateStore.save()` / `_flush()` /
+`json.dumps` work on the event loop; commit `0378b47d` skips unchanged
+protection-state rewrites, but that fix is not loaded by process 3268. A later
+sample showed REST orderbook polling, signal evaluation, and rotating log I/O
+among the active stacks, but was not conclusive. Do not parallelize the
+single-worker signal path without a targeted profile. No second restart was
+performed: current venue positions/working orders could not be verified via
+the authenticated local GET endpoints, and the active process must not be
+terminated while exposure is uncertain.
 
 ## 2026-12-02 (operator directive) - per-order contract pin to 1 until further notice
 
