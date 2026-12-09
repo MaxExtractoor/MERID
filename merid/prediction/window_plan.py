@@ -475,6 +475,9 @@ def admit(
     allow_lift: bool = True,
     size_ceiling_cc: Optional[int] = None,
     now: Optional[float] = None,
+    _committed_snapshot: Optional[
+        Tuple[Decimal, int, Dict[str, Decimal], Dict[str, Decimal], Dict[str, str], bool]
+    ] = None,
 ) -> Tuple[bool, float, str, dict]:
     """Deterministic admission into the shared window plan.
 
@@ -497,7 +500,12 @@ def admit(
         return False, 0.0, "window_plan_no_window", detail
     st = _get_state(suffix)
 
-    committed_cost, committed_cc, per_asset, per_side, asset_sides, scan_ok = _committed_from_authoritative(suffix)
+    committed = (
+        _committed_snapshot
+        if _committed_snapshot is not None
+        else _committed_from_authoritative(suffix)
+    )
+    committed_cost, committed_cc, per_asset, per_side, asset_sides, scan_ok = committed
     if not scan_ok:
         # Fail closed: cannot bound committed exposure without the ledger and
         # the resting monitor.  This is a budget control, not an entry gate —
@@ -667,6 +675,20 @@ def admit(
         "client_order_id": None,
     }
     return True, final_contracts, "window_plan_admitted", detail
+
+
+async def admit_async(**kwargs):
+    """Run the authoritative exposure scan off the trading event loop."""
+    suffix = window_suffix(str(kwargs.get("ticker", "") or ""))
+    if suffix is None:
+        return admit(**kwargs)
+
+    from merid.event_venues.kalshi.fills_ledger import run_canonical_ledger_work
+
+    committed = await run_canonical_ledger_work(
+        _committed_from_authoritative, suffix
+    )
+    return admit(**kwargs, _committed_snapshot=committed)
 
 
 def record_submission(decision_id: str, *, client_order_id: Optional[str] = None,

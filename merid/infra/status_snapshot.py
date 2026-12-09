@@ -14,6 +14,8 @@ Usage:
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import os
 import time
 from dataclasses import dataclass, field
@@ -23,6 +25,12 @@ from datetime import datetime, timezone
 from utils.logger import get_logger
 
 logger = get_logger("merid.infra.status_snapshot")
+
+# Ledger summaries may scan the full fills history. Keep that work off both
+# the asyncio loop and the shared executor used by trading-path I/O.
+_STATUS_SNAPSHOT_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=1, thread_name_prefix="status-snapshot"
+)
 
 
 @dataclass
@@ -90,12 +98,14 @@ class SystemStatusSnapshot:
 
 
 async def get_status_snapshot() -> SystemStatusSnapshot:
-    """Generate complete system status snapshot (cheap - reads cached state only).
+    """Generate complete system status snapshot.
     
-    All component status functions read from in-memory state; no blocking
-    computations or external calls. Suitable for frequent dashboard polling.
+    Most component status functions read cached state. The fills-ledger
+    summary is database-backed and runs on an isolated worker so dashboard
+    polling cannot block the asyncio loop or crowd the shared executor.
     """
     start_time = time.monotonic()
+    loop = asyncio.get_running_loop()
     
     is_live = os.environ.get("KALSHI_ENV", "").lower() == "live"
     mode = "live" if is_live else "paper"
@@ -105,7 +115,7 @@ async def get_status_snapshot() -> SystemStatusSnapshot:
         mode=mode,
     )
     
-    # Gather each component (all non-blocking reads from cached state)
+    # Read cached components directly; isolate the database-backed fills scan.
     snapshot.execution_gate = _get_execution_gate_status()
     snapshot.kill_switch = _get_kill_switch_status()
     snapshot.loop_lag = _get_loop_lag_status()
@@ -113,8 +123,11 @@ async def get_status_snapshot() -> SystemStatusSnapshot:
     snapshot.redis = _get_redis_status()
     snapshot.portfolio_integrity = _get_portfolio_integrity_status()  # Reads cached last check
     snapshot.background_scheduler = _get_scheduler_status()
-    snapshot.fills_ledger = _get_fills_ledger_status()
+    fills_ledger_future = loop.run_in_executor(
+        _STATUS_SNAPSHOT_EXECUTOR, _get_fills_ledger_status
+    )
     snapshot.asset_inference = _get_asset_inference_status()
+    snapshot.fills_ledger = await fills_ledger_future
     
     # Calculate overall health
     snapshot.overall = _calculate_overall_health(snapshot)
@@ -410,7 +423,6 @@ def _calculate_overall_health(snapshot: SystemStatusSnapshot) -> Dict[str, Any]:
 
 def get_status_snapshot_dict() -> Dict[str, Any]:
     """Get status snapshot as dictionary (synchronous wrapper)."""
-    import asyncio
     try:
         snapshot = asyncio.run(get_status_snapshot())
         return snapshot.to_dict()

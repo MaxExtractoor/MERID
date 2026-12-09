@@ -9,8 +9,10 @@ returns zeros — committed exposure under test is driven through the
 plan's own pending reservation map plus monkeypatched scans.
 """
 
+import asyncio
 import os
 import sys
+import threading
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -123,6 +125,40 @@ def test_mixed_ignores_uncommitted_btc_but_honors_real_exposure(monkeypatch):
 def test_invalid_execution_profile_fails_closed():
     with pytest.raises(ValueError, match="Unknown scalp execution profile"):
         wp.execution_profile_settings("unbounded")
+
+
+def test_admit_async_offloads_authoritative_scan(monkeypatch):
+    loop_thread = threading.get_ident()
+    scan_threads = []
+    admission_threads = []
+
+    def committed_scan(suffix):
+        scan_threads.append(threading.get_ident())
+        return _no_committed()
+
+    def pending_cost(st, now):
+        admission_threads.append(threading.get_ident())
+        return Decimal("0")
+
+    monkeypatch.setattr(wp, "_committed_from_authoritative", committed_scan)
+    monkeypatch.setattr(wp, "_reconcile_pending", pending_cost)
+
+    async def admit():
+        return await wp.admit_async(
+            ticker="KXBTC15M-26OCT251445-45",
+            asset="BTC",
+            side="yes",
+            price_cents=50,
+            requested_count=1,
+            tte_s=500,
+            decision_id="async-scan",
+        )
+
+    allowed, _, reason, _ = asyncio.run(admit())
+
+    assert allowed, reason
+    assert scan_threads and scan_threads[0] != loop_thread
+    assert admission_threads == [loop_thread]
 
 
 def test_budget_fit_and_lift():
@@ -381,4 +417,3 @@ def test_disabled_passthrough_not_used_here():
     # plan_enabled is checked by callers; module functions still behave when
     # invoked directly — the flag gates call sites, not the math.
     assert wp.plan_enabled() is True
-

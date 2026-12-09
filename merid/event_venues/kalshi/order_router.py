@@ -8293,6 +8293,7 @@ async def _canonical_order_intent_validation(
             persist_order_decision,
             validate_canonical_intent,
         )
+        from merid.event_venues.kalshi.fills_ledger import run_canonical_ledger_work
 
         is_exit = _is_exit_order(intent)
 
@@ -8331,7 +8332,8 @@ async def _canonical_order_intent_validation(
 
         # Exits may need to close at a loss; use the permissive exit budget.
         adverse_pnl_budget = max_exit_adverse_pnl_cents() if is_exit else max_adverse_pnl_cents()
-        validate_canonical_intent(
+        await run_canonical_ledger_work(
+            validate_canonical_intent,
             canonical,
             exchange_position_cc=exchange_position_cc,
             position_avg_price_cents=position_avg_price_cents,
@@ -10308,8 +10310,11 @@ def _validate_signal_metadata(intent: OrderIntent) -> Optional[str]:
         if intent.edge_pct is not None and intent.price_cents is not None and "price_based" not in intent.rationale and "velocity_based" not in intent.rationale:
             # Load fee-aware edge config from profile
             try:
-                from merid.risk.profiles.crypto_15m_profile import Crypto15mProfileAdapter
-                profile_adapter = Crypto15mProfileAdapter()
+                from merid.risk.profiles.crypto_15m_profile import (
+                    Crypto15mProfileAdapter,
+                    get_active_profile,
+                )
+                profile_adapter = get_active_profile() or Crypto15mProfileAdapter()
                 profile = profile_adapter.profile
                 
                 if profile.fee_aware_edge_enabled:

@@ -8332,7 +8332,7 @@ async def _run_loop(self) -> None:
                                         _wp_asset
                                     except NameError:
                                         _wp_asset = extract_asset(ticker)
-                                    _wp_allowed, _wp_count, _wp_reason, _wp_detail = _wp.admit(
+                                    _wp_allowed, _wp_count, _wp_reason, _wp_detail = await _wp.admit_async(
                                         ticker=ticker,
                                         asset=_wp_asset,
                                         side=_wp_side,

@@ -16,6 +16,7 @@ Design principles:
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import hashlib
 import copy
 import json
@@ -111,6 +112,20 @@ except Exception:
     BINARY_PRICE_SPACE_AVAILABLE = False
 
 logger = get_logger("merid.event_venues.kalshi.fills_ledger")
+
+
+_CANONICAL_LEDGER_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=2, thread_name_prefix="kalshi-canonical-ledger"
+)
+
+
+async def run_canonical_ledger_work(func, *args, **kwargs):
+    """Run canonical-ledger scans off-loop on an isolated worker pool."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        _CANONICAL_LEDGER_EXECUTOR,
+        partial(func, *args, **kwargs),
+    )
 
 
 def _json_default(obj: Any) -> Any:
