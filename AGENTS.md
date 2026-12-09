@@ -3967,6 +3967,14 @@ performed: current venue positions/working orders could not be verified via
 the authenticated local GET endpoints, and the active process must not be
 terminated while exposure is uncertain.
 
+At 17:02 local, the running loop reported `LIVE_ENTRIES_ENABLED`, running,
+and zero loop errors. The local fills ledger and exit-state store reported a
+recent ETH NO position generation for `KXETH15M-26DEC091715-15` (1 contract,
+57c; fill `072b2f9e-2df9-88df-636b-f739b96cea7d`, 17:01:20Z). Treat this as
+open exposure until venue reconciliation proves otherwise; leave process 3268
+running and do not restart while the authenticated positions/orders endpoints
+remain unavailable.
+
 ## 2026-12-02 (operator directive) - per-order contract pin to 1 until further notice
 
 **Change:** every per-order contract cap in `.env` set to 1.  Live fills
