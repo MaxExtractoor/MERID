@@ -93,6 +93,7 @@ LIVE_MONEY_PATH_FILES = [
     "merid/risk/global_slot_allocator.py",
     "merid/risk/profiles/kalshi_crypto_15m_risk_envelope.py",
     "merid/position_management/position_monitor.py",
+    "merid/position_management/position_exit_state.py",
     "merid/position_management/exit_policy.py",
     "merid/position_management/exit_resolver.py",
     "merid/governance/trading_circuit_breaker.py",

@@ -3923,6 +3923,22 @@ bounds remain authoritative. `global_allocator.py` is now included in the
 production dirty-tree guard. Keep these invariants covered by tests and do not
 use `MERID_ALLOW_DIRTY_TREE` to bypass the guard.
 
+## 2026-12-09 exit-state persistence hot path
+
+A post-restart 20s py-spy sample found `PositionMonitor._poll_loop` spending
+28% of samples in `PositionExitStateStore.save()` / `_flush()` and
+`json.dumps`. The store contains 1,107 records (3.15 MB); each poll changed
+`updated_at` and `state_version`, forcing an atomic rewrite of the entire file
+even when no protective state changed. The dirty check now hashes stable
+protection fields, excluding those metadata fields and rounding monotonic-to-
+wall-clock conversions to 100ms for digest comparison only. Real state
+mutations still flush synchronously and atomically. `position_exit_state.py`
+is now included in the production dirty-tree manifest.
+
+The current live process has the pre-fix module loaded. Do not restart it while
+open exposure or resting orders are unresolved; verify venue positions, fills,
+and working orders first. Continue to honor freshness/reconciliation gates.
+
 ## 2026-12-02 (operator directive) - per-order contract pin to 1 until further notice
 
 **Change:** every per-order contract cap in `.env` set to 1.  Live fills

@@ -155,6 +155,10 @@ def test_global_allocator_is_in_live_money_path_manifest():
     assert "merid/risk/profiles/global_allocator.py" in LIVE_MONEY_PATH_FILES
 
 
+def test_exit_state_store_is_in_live_money_path_manifest():
+    assert "merid/position_management/position_exit_state.py" in LIVE_MONEY_PATH_FILES
+
+
 def test_production_startup_allows_dirty_tree_with_override(monkeypatch):
     _clean_prod(monkeypatch)
     monkeypatch.setenv("MERID_TRADE_MODE", "live")

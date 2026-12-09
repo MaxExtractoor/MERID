@@ -133,6 +133,24 @@ _MONOTONE_MAX_FIELDS = (
 _MONOTONE_MIN_FIELDS = ("low_watermark_cents",)
 
 
+def _record_hash(record: Dict[str, Any]) -> int:
+    """Hash protection state, not per-poll metadata or clock-conversion jitter."""
+    stable = {
+        key: value
+        for key, value in record.items()
+        if key not in ("updated_at", "state_version")
+    }
+    for field in _MONO_FIELDS:
+        wall_key = field + "_wall"
+        value = stable.get(wall_key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            stable[wall_key] = round(float(value), 1)
+    encoded = json.dumps(
+        stable, sort_keys=True, default=str, separators=(",", ":")
+    )
+    return hash(encoded)
+
+
 def _default_path() -> Path:
     env = os.getenv("MERID_EXIT_STATE_PATH", "").strip()
     if env:
@@ -234,7 +252,7 @@ class PositionExitStateStore:
                     str(k): v for k, v in records.items() if isinstance(v, dict)
                 }
                 for key, rec in self._records.items():
-                    self._last_saved_hash[key] = hash(json.dumps(rec, sort_keys=True, default=str))
+                    self._last_saved_hash[key] = _record_hash(rec)
             logger.info(
                 "[EXIT-STATE-STORE] Loaded %d durable exit-state record(s) from %s",
                 len(self._records), self._path,
@@ -404,7 +422,7 @@ class PositionExitStateStore:
                     int(prev.get("state_version", 0)),
                     int(record.get("state_version", 0)),
                 )
-            record_hash = hash(json.dumps(record, sort_keys=True, default=str))
+            record_hash = _record_hash(record)
             if self._last_saved_hash.get(key) == record_hash:
                 return
             self._records[key] = record
@@ -443,9 +461,7 @@ class PositionExitStateStore:
                 if not changed:
                     return
                 rec["updated_at"] = time.time()
-                self._last_saved_hash[str(key)] = hash(
-                    json.dumps(rec, sort_keys=True, default=str)
-                )
+                self._last_saved_hash[str(key)] = _record_hash(rec)
             self._flush()
         except Exception as exc:  # pragma: no cover - telemetry must not break exits
             logger.debug("[EXIT-STATE-STORE] clear_flags failed: %s", exc)
