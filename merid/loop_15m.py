@@ -8157,10 +8157,18 @@ async def _run_loop(self) -> None:
                                     # certain-favorite EV is small but real and
                                     # already floor-checked upstream; Kelly's
                                     # generic positive-edge sizing would zero it.
+                                    # entry_lane fallback: settlement
+                                    # admissions on the bid-priced maker_bid
+                                    # route keep entry_lane but lose
+                                    # decision_lane — resolve the same lane
+                                    # identity the allocator/router see.
                                     model_prob=(
                                         model_prob
                                         if (
-                                            candidate.get("decision_lane")
+                                            (
+                                                candidate.get("decision_lane")
+                                                or candidate.get("entry_lane")
+                                            )
                                             not in LANE_STAMPED_ECONOMICS_LANES
                                             or _kelly_sizing_on
                                         )
@@ -8170,7 +8178,10 @@ async def _run_loop(self) -> None:
                                     # sizing-only — non-positive edge floors
                                     # at 1ct rather than rejecting the probe.
                                     kelly_reject_on_no_edge=(
-                                        candidate.get("decision_lane")
+                                        (
+                                            candidate.get("decision_lane")
+                                            or candidate.get("entry_lane")
+                                        )
                                         not in LANE_STAMPED_ECONOMICS_LANES
                                     ),
                                     kelly_no_edge_floor_contracts=(
@@ -8180,7 +8191,10 @@ async def _run_loop(self) -> None:
                                     # (e.g. MERID_KELLY_SIZING_FRACTION_
                                     # SETTLEMENT_CONVERGENCE=0.5) — calibrated
                                     # banked-sample lanes may size larger.
-                                    decision_lane=candidate.get("decision_lane"),
+                                    decision_lane=(
+                                        candidate.get("decision_lane")
+                                        or candidate.get("entry_lane")
+                                    ),
                                     side=candidate_side  # 2026-07-13: Pass side for Kelly
                                 )
                                 
@@ -13295,7 +13309,14 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
             # truth for cell attribution through the order lifecycle.
             threshold_cell_id=candidate.get("threshold_cell_id"),
             provisional_cell_id=candidate.get("provisional_cell_id"),
-            decision_lane=candidate.get("decision_lane"),
+            # 2026-12-09: entry_lane survives the bid-priced maker_bid route
+            # where the settlement lane's decision_lane stamp is route-gated
+            # off — without the fallback the router's settlement-aware price
+            # cap / anchor release / edge-cap exemption never fire and a
+            # 95-99c lane admission dies post-allocation.
+            decision_lane=(
+                candidate.get("decision_lane") or candidate.get("entry_lane")
+            ),
             # 2026-09-29: immutable model inputs for warn-band Bachelier +
             # calibration recompute at the router (stale-decision revalidation).
             probability_inputs=candidate.get("probability_inputs"),

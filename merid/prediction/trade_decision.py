@@ -10112,11 +10112,20 @@ def _compute_trade_decision_impl(
             # budget; clobbering a lane-owned candidate here burned the
             # generic cap, skipped the lane's own emission/counter stage
             # (candidate_emitted never fired), and misattributed fills to
-            # the maker_bid cohort.  settlement_convergence is the sole
-            # exception: its contract is taker IOC in-window, so a
-            # bid-priced evaluation must not keep the lane identity.
+            # the maker_bid cohort.  2026-12-09: settlement_convergence
+            # joins the keep-list — 6cad127f made the resting maker bid the
+            # lane's *preferred* in-window vehicle (banked-sample arithmetic
+            # does not need queue position; the bid is already in the book
+            # when the dislocation prints), so a bid-priced settlement
+            # admission must keep its lane identity for the allocator's
+            # lane-aware price/edge bounds, the router's settlement price
+            # cap + anchor release, and lane-scoped Kelly sizing.  Order
+            # posture is unaffected — agent_grid stamps post_only/GTC
+            # explicitly at emission and settlement stays out of
+            # BOUNDED_POST_ONLY_LANES.  Pre-window forecast selections
+            # never reach this pass (the divert requires observed>0).
             _lane_s = indicators.get("decision_lane")
-            _keep_bid_lane = bool(_lane_s) and _lane_s != "settlement_convergence"
+            _keep_bid_lane = bool(_lane_s)
             if _lane_s == "pinned_fav":
                 try:
                     _keep_bid_lane = bool(_dr.pinned_fav_maker_mode())

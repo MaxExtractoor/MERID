@@ -72,6 +72,26 @@ def _to_edge_percent(edge: float) -> float:
     return edge if abs(edge) >= 1.0 else edge * 100.0
 
 
+def _effective_decision_lane(c) -> Optional[str]:
+    """Resolve the lane identity the allocator should enforce for ``c``.
+
+    ``decision_lane`` is the primary stamp but is route-gated: settlement
+    admissions routed through the bid-priced ``maker_bid`` pass lose it
+    (trade_decision only stamps decision_lane for taker-IOC lanes), while
+    ``entry_lane`` keeps "settlement_convergence" on every route.  Without
+    this fallback a 95-99c settlement admission dies on the generic
+    canonical price collar and the generic edge floor instead of its
+    lane-aware bounds.  The upgrade is settlement-scoped on purpose —
+    other lanes already carry decision_lane through the routes they use.
+    """
+    lane = getattr(c, "decision_lane", None)
+    if lane:
+        return lane
+    if getattr(c, "entry_lane", None) == "settlement_convergence":
+        return "settlement_convergence"
+    return lane
+
+
 def required_net_edge_cents(
     *,
     asset_min_edge_frac: float,
@@ -125,6 +145,12 @@ class OrderCandidate:
     # against the lane bound (which may be negative for a value lane), not
     # the profile's generic min_edge floor.
     decision_lane: Optional[str] = None
+    # 2026-12-09: entry_lane carries the settlement/pinned/etc lane identity
+    # that survives the bid-priced maker_bid route where decision_lane's
+    # lane stamp is route-gated off — the PRICE stage resolves lane-aware
+    # bands from it so a 95-99c settlement admission is not re-vetoed by the
+    # generic canonical collar.
+    entry_lane: Optional[str] = None
     threshold_cell_id: Optional[str] = None
     provisional_cell_id: Optional[str] = None
     effective_required_edge_cents: Optional[float] = None
@@ -580,7 +606,7 @@ class GlobalAllocator:
                 getattr(c, "quote_owner", "") == "REST_VERIFIED_DEGRADED"
             )
             _lane_bound_cents = getattr(c, "effective_required_edge_cents", None)
-            _decision_lane = getattr(c, "decision_lane", None)
+            _decision_lane = _effective_decision_lane(c)
             _is_lane = bool(
                 _decision_lane in BOUNDED_POST_ONLY_LANES
                 or _decision_lane == "settlement_convergence"
@@ -616,7 +642,7 @@ class GlobalAllocator:
                 ),
                 lane_bound_cents=_lane_bound_cents,
                 is_lane=_is_lane,
-                decision_lane=getattr(c, "decision_lane", None),
+                decision_lane=_decision_lane,
             )
             _required_edge_frac = _required_edge_cents / 100.0
             if candidate_edge_frac >= _required_edge_frac:
@@ -701,7 +727,11 @@ class GlobalAllocator:
         for c, d in conf_passed:
             _pmin = _pmax = None
             try:
-                _cand_lane = getattr(c, "decision_lane", None)
+                # 2026-12-09: resolve via _effective_decision_lane — settlement
+                # admissions on the bid-priced maker_bid route keep entry_lane
+                # but lose decision_lane; without the fallback a 95-99c lane
+                # admission dies on the generic canonical collar.
+                _cand_lane = _effective_decision_lane(c)
                 if _cand_lane == "window_quota":
                     # 2026-10-17: window-quota spans the lane's own band —
                     # the canonical side-aware range predates it and would

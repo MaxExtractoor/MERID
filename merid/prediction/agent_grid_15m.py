@@ -12586,7 +12586,19 @@ class LeanAgent15m:
             "min_required_edge": float(decision.min_required_edge) if decision.min_required_edge is not None else 0.03,
             # 2026-09-30: threshold-cell lane identity + unambiguous threshold
             # provenance — the router/ledger must not recompute these.
-            "decision_lane": _ind.get("decision_lane"),
+            # 2026-12-09: fall back to entry_lane — the settlement lane's
+            # decision_lane stamp is route-gated (taker-IOC lanes only) so a
+            # settlement admission evaluated on the bid-priced maker_bid pass
+            # reaches here with decision_lane=None while entry_lane still
+            # carries "settlement_convergence".  Every downstream consumer
+            # (allocator PRICE/EDGE lane bounds, router price cap + anchor
+            # release, Kelly lane fraction, audit cohort) keys off this field.
+            "decision_lane": (
+                _ind.get("decision_lane") or _ind.get("entry_lane")
+            ),
+            # 2026-12-09: entry_lane kept alongside for provenance — it marks
+            # lane eligibility even when decision_lane resolved differently.
+            "entry_lane": _ind.get("entry_lane"),
             "threshold_cell_id": _ind.get("threshold_cell_id"),
             "provisional_cell_id": _ind.get("provisional_cell_id"),
             "admission_owner": _ind.get(f"{str(side).lower()}_admission_owner"),
@@ -24066,6 +24078,8 @@ class LeanAgentGrid15m:
                         degraded_mode=_degraded_mode,
 
                         decision_lane=candidate.get('decision_lane'),
+
+                        entry_lane=candidate.get('entry_lane'),
 
                         threshold_cell_id=candidate.get('threshold_cell_id'),
 
