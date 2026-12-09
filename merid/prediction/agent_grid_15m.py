@@ -8544,22 +8544,60 @@ class LeanAgent15m:
                 exec_ready = bool(self.market_state_store.get(ticker))
                 exec_reason = None
             if not exec_ready:
-                logger.info(
-                    "[TRADE-DECISION-ENTRY-READY] asset=%s ticker=%s SKIP_MARKET_NOT_READY: %s",
-                    asset, ticker, exec_reason,
-                )
-                self._record_signal_rejection(
-                    "SKIP_MARKET_NOT_READY",
-                    **self._build_trade_decision_rejection_context(
-                        asset,
-                        spot_price,
-                        None,
-                        None,
-                        (minutes_to_expiry * 60.0) if minutes_to_expiry else 0.0,
-                        extra={"entry_ready_reason": exec_reason},
+                # 2026-12-09 settlement-window bypass: inside the settlement
+                # lane's TTE slice the edge source is banked RTI samples +
+                # spot-vs-strike, not book executability — converged terminal
+                # books legitimately flip UNTRADEABLE (one-sided 99c walls,
+                # no_trusted_quote) exactly when the lane must evaluate.
+                # Scope is deliberately narrow: only NOT-EXECUTABLE (book
+                # quality flag), only fresh initialized books, only 15m
+                # crypto tickers inside [_settlement_lane_min_tte, max_tte].
+                # Every freshness/resync/data-quality gate stays fatal, the
+                # lane's own gates still apply downstream, and the router
+                # revalidates the real book at submit — evaluation is
+                # restored, fill safety is unchanged.
+                _settle_exec_bypass = False
+                if exec_reason == "NOT-EXECUTABLE" and "15M" in (ticker or "").upper():
+                    try:
+                        _tte_s = (minutes_to_expiry * 60.0) if minutes_to_expiry else None
+                        if _settlement_lane_reachable(_tte_s):
+                            _bs = self.market_state_store.get(ticker)
+                            _book_ts = getattr(_bs, "last_book_update_ts", 0.0) or 0.0
+                            _book_age = (
+                                time.monotonic() - _book_ts if _book_ts > 0 else float("inf")
+                            )
+                            _settle_exec_bypass = bool(
+                                _bs is not None
+                                and getattr(_bs, "book_initialized", False)
+                                and _book_age <= 15.0
+                            )
+                    except Exception:
+                        _settle_exec_bypass = False
+                if _settle_exec_bypass:
+                    logger.info(
+                        "[ENTRY-READY-BYPASS] asset=%s ticker=%s NOT-EXECUTABLE bypassed: "
+                        "settlement lane reachable tte=%.1fs book_age=%.1fs",
+                        asset, ticker,
+                        (minutes_to_expiry * 60.0) if minutes_to_expiry else -1.0,
+                        _book_age,
                     )
-                )
-                return None
+                else:
+                    logger.info(
+                        "[TRADE-DECISION-ENTRY-READY] asset=%s ticker=%s SKIP_MARKET_NOT_READY: %s",
+                        asset, ticker, exec_reason,
+                    )
+                    self._record_signal_rejection(
+                        "SKIP_MARKET_NOT_READY",
+                        **self._build_trade_decision_rejection_context(
+                            asset,
+                            spot_price,
+                            None,
+                            None,
+                            (minutes_to_expiry * 60.0) if minutes_to_expiry else 0.0,
+                            extra={"entry_ready_reason": exec_reason},
+                        )
+                    )
+                    return None
 
         market_state = self.market_state_store.get(ticker) if self.market_state_store else None
         if market_state is None:
