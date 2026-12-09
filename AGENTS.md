@@ -22,6 +22,7 @@ This durable authorization applies only to the configured production process and
 
 The system must never submit an entry merely because it restarted. It may execute the **next eligible strategy decision** after successful preflight and normal entry gating.
 
+
 ## Current runtime state — 2026-11-16 reconciliation
 
 This section is the authoritative statement of *resolved live config* as of
@@ -3909,6 +3910,18 @@ Do not declare this closed until at least two full 15m windows after deployment
 show no multi-second event-loop stalls, no stale queue-age excursions, stable
 sequenced WS books, and no repeated >10s signal evaluations.  The current
 production process remains on the pre-follow-up code.
+
+## 2026-12-09 wide-open allocator safeguard
+
+The resolved `.env` sets `MERID_WIDE_OPEN_SCALP_MODE=1` and a zero-cent
+`MERID_WIDE_OPEN_SCALP_MIN_NET_EDGE_CENTS`. That flag must not lower the
+resolved net-edge floor, bypass canonical lane/side price bands, or permit a
+new entry against existing ticker exposure. The allocator may use the mode to
+relax its confidence threshold only. For non-lane candidates, the environment
+edge value can raise, never lower, the generic policy hurdle; lane-specific
+bounds remain authoritative. `global_allocator.py` is now included in the
+production dirty-tree guard. Keep these invariants covered by tests and do not
+use `MERID_ALLOW_DIRTY_TREE` to bypass the guard.
 
 ## 2026-12-02 (operator directive) - per-order contract pin to 1 until further notice
 

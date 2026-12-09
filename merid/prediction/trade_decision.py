@@ -63,7 +63,6 @@ MIN_REGIME_POSTERIOR = Decimal(os.environ.get("MERID_MIN_REGIME_POSTERIOR", "0.5
 # preserves positive-EV cost-basis trades on cheap contracts without the
 # old unconditional 0.5 directional-confidence veto.
 TRADE_DECISION_MIN_P_SELECTED = float(os.environ.get("MERID_TRADE_DECISION_MIN_P_SELECTED", "0.0"))
-
 # 2026-10-15: Counter-model directional gate (last-96 fill alignment audit).
 # The economic argmax may select the side the model scores as the underdog
 # (p_selected < 0.5) whenever its executable price sits below model fair.

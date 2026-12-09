@@ -2808,7 +2808,9 @@ class LeanAgentConfig:
 
     # This is TOTAL across all 5 assets (BTC+ETH+SOL+XRP+DOGE), not per-asset
 
-    max_concurrent_positions: int = 4  # Maximum total open positions across all assets
+    max_concurrent_positions: int = int(
+        os.environ.get("MERID_MAX_CONCURRENT_POSITIONS", "5")
+    )  # Total open positions across all 5 assets
 
     # DYNAMIC SPREAD THRESHOLD: Volatility-regime-based spread filtering (2026 best practice)
 

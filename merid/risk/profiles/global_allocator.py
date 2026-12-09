@@ -32,6 +32,12 @@ from merid.risk.global_slot_allocator import MAX_CONTRACTS_PER_ORDER
 logger = get_logger("merid.risk.profiles.global_allocator")
 
 
+def _wide_open_scalp_enabled() -> bool:
+    return os.environ.get("MERID_WIDE_OPEN_SCALP_MODE", "0").strip().lower() in (
+        "1", "true", "yes", "on"
+    )
+
+
 def _default_venue_cap_usd() -> float:
     """Resolved fixed exposure cap for the shared venue pool (USD).
 
@@ -572,6 +578,7 @@ class GlobalAllocator:
             working.append((c, d))
 
         # STAGE: EDGE
+        _wide_open_scalp = _wide_open_scalp_enabled()
         try:
             from merid.prediction.trade_decision import BOUNDED_POST_ONLY_LANES
         except Exception:
@@ -645,6 +652,20 @@ class GlobalAllocator:
                 decision_lane=_decision_lane,
             )
             _required_edge_frac = _required_edge_cents / 100.0
+            if _wide_open_scalp and not _is_lane:
+                try:
+                    _wide_open_min_edge_frac = (
+                        float(os.environ.get("MERID_WIDE_OPEN_SCALP_MIN_NET_EDGE_CENTS", "0.0"))
+                        / 100.0
+                    )
+                except (TypeError, ValueError):
+                    _wide_open_min_edge_frac = 0.0
+                # The mode may raise the generic hurdle, but cannot lower the
+                # resolved policy floor. Lane-specific bounds remain authoritative.
+                _required_edge_frac = max(
+                    _required_edge_frac, _wide_open_min_edge_frac
+                )
+            _required_edge_cents = _required_edge_frac * 100.0
             if candidate_edge_frac >= _required_edge_frac:
                 d.stage_results["EDGE"] = "PASS"
                 edge_passed.append((c, d))
@@ -708,7 +729,7 @@ class GlobalAllocator:
         # STAGE: CONFIDENCE
         conf_passed: List[Tuple[OrderCandidate, AllocationDecision]] = []
         for c, d in edge_passed:
-            if c.confidence >= self.min_confidence:
+            if c.confidence >= self.min_confidence or _wide_open_scalp:
                 d.stage_results["CONFIDENCE"] = "PASS"
                 conf_passed.append((c, d))
             else:

@@ -504,6 +504,64 @@ class TestGlobalAllocator:
         chosen = allocator.allocate([candidate])
         assert len(chosen) == 0
 
+    def test_wide_open_scalp_cannot_lower_resolved_edge_floor(self, monkeypatch):
+        monkeypatch.setenv("MERID_WIDE_OPEN_SCALP_MODE", "1")
+        monkeypatch.setenv("MERID_WIDE_OPEN_SCALP_MIN_NET_EDGE_CENTS", "0")
+        allocator = GlobalAllocator(
+            venue_cap_usd=10.00,
+            per_asset_min_edge_pct={"BTC": 0.025},
+        )
+        candidate = OrderCandidate(
+            asset="BTC",
+            ticker="KXBTC15M-TEST",
+            side="yes",
+            action="buy",
+            price_cents=40,
+            count=1,
+            edge_pct=0.0,
+            confidence=0.1,
+            model_prob=0.5,
+            agent_name="BTC_15M",
+        )
+
+        assert allocator.allocate([candidate]) == []
+
+    def test_wide_open_scalp_cannot_bypass_canonical_price_band(self, monkeypatch):
+        monkeypatch.setenv("MERID_WIDE_OPEN_SCALP_MODE", "1")
+        allocator = GlobalAllocator(venue_cap_usd=10.00)
+        candidate = OrderCandidate(
+            asset="BTC",
+            ticker="KXBTC15M-TEST",
+            side="yes",
+            action="buy",
+            price_cents=99,
+            count=1,
+            edge_pct=10.0,
+            confidence=0.1,
+            model_prob=0.9,
+            agent_name="BTC_15M",
+        )
+
+        assert allocator.allocate([candidate]) == []
+
+    def test_wide_open_scalp_cannot_bypass_existing_position_guard(self, monkeypatch):
+        monkeypatch.setenv("MERID_WIDE_OPEN_SCALP_MODE", "1")
+        allocator = GlobalAllocator(venue_cap_usd=10.00)
+        candidate = OrderCandidate(
+            asset="BTC",
+            ticker="KXBTC15M-TEST",
+            side="yes",
+            action="buy",
+            price_cents=40,
+            count=1,
+            edge_pct=10.0,
+            confidence=0.1,
+            model_prob=0.9,
+            agent_name="BTC_15M",
+        )
+
+        assert allocator.allocate([candidate], current_positions={"BTC": 1.0}) == []
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

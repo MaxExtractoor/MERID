@@ -54,6 +54,7 @@ LIVE_MONEY_PATH_FILES = [
     "data/probability_tail_calibration.json",
     "merid/startup_validations.py",
     "merid/loop_15m.py",
+    "merid/risk/profiles/global_allocator.py",
     "merid/execution/router.py",
     "merid/execution/executors/kalshi.py",
     "merid/event_venues/kalshi/order_router.py",

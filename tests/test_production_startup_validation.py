@@ -9,7 +9,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from merid.startup_validations import StartupValidationError, validate_production_startup, validate_hybrid_signal_audit
+from merid.startup_validations import (
+    LIVE_MONEY_PATH_FILES,
+    StartupValidationError,
+    validate_hybrid_signal_audit,
+    validate_production_startup,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -144,6 +149,10 @@ def test_production_startup_rejects_dirty_tree_in_live_mode(monkeypatch):
     )
     with pytest.raises(StartupValidationError, match="uncommitted"):
         validate_production_startup()
+
+
+def test_global_allocator_is_in_live_money_path_manifest():
+    assert "merid/risk/profiles/global_allocator.py" in LIVE_MONEY_PATH_FILES
 
 
 def test_production_startup_allows_dirty_tree_with_override(monkeypatch):
