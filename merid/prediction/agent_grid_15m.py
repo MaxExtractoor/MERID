@@ -9027,8 +9027,9 @@ class LeanAgent15m:
 
                 # Fast-spot-adjusted forecast level for the un-banked settlement
                 # samples (opt-in via MERID_SETTLEMENT_FAST_SPOT).  BRTI prints
-                # ~1/second and lags spot; a public Binance spot feed (~200ms)
-                # lets us forecast the remaining prints ~1s ahead of the index.
+                # ~1/second and lags spot; a public Binance spot feed (1000ms
+                # miniTicker by default, bounded to protect the trading loop)
+                # lets us forecast the remaining prints from the fresher spot move.
                 # Returns None on any doubt -> caller keeps the last BRTI print
                 # (zero regression).  Never touches the banked observed average.
                 _fast_spot_level = None

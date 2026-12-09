@@ -931,6 +931,72 @@ def aggregate_at_level(
     return agg
 
 
+def _cell_measurements(cell: Dict[str, Any]) -> Tuple[float, ...]:
+    """Extract the additive cell fields once per scan instead of once per level."""
+    return (
+        float(cell.get("w") or 0.0),
+        float(cell.get("l") or 0.0),
+        float(cell.get("n_eff") or 0.0),
+        int(cell.get("n_raw") or 0),
+        float(cell.get("entry_wsum") or 0.0),
+        float(cell.get("recent_w") or 0.0),
+        float(cell.get("recent_l") or 0.0),
+        int(cell.get("recent_n") or 0),
+        float(cell.get("w_post") or 0.0),
+        float(cell.get("l_post") or 0.0),
+        float(cell.get("n_eff_post") or 0.0),
+        int(cell.get("n_raw_post") or 0),
+        float(cell.get("entry_wsum_post") or 0.0),
+    )
+
+
+def _add_measurements(agg: CellAgg, vals: Tuple[float, ...]) -> None:
+    """Apply ``_cell_measurements`` output using the same semantics as CellAgg.add."""
+    (
+        w, l, n_eff, n_raw, entry_wsum,
+        recent_w, recent_l, recent_n,
+        w_post, l_post, n_eff_post, n_raw_post, entry_wsum_post,
+    ) = vals
+    agg.w += w
+    agg.l += l
+    agg.n_eff += n_eff
+    agg.n_raw += n_raw
+    agg.entry_wsum += entry_wsum
+    agg.recent_w += recent_w
+    agg.recent_l += recent_l
+    agg.recent_n += recent_n
+    agg.w_post += w_post
+    agg.l_post += l_post
+    agg.n_eff_post += n_eff_post
+    agg.n_raw_post += n_raw_post
+    agg.entry_wsum_post += entry_wsum_post
+
+
+def _aggregate_hierarchy(
+    cells: Dict[str, Dict[str, Any]],
+    asset: str,
+    side: str,
+    price_b: str,
+    tte_b: str,
+) -> List[Tuple[str, CellAgg]]:
+    """Build every policy-level aggregate with one parse/pass over the cells."""
+    target = (str(asset).upper(), str(side).lower(), price_b, tte_b)
+    positions = {"asset": 0, "side": 1, "price_bucket": 2, "tte_bucket": 3}
+    hierarchy = tuple((idx, tuple(positions[dim] for dim in dims)) for idx, (_, dims) in enumerate(_HIERARCHY))
+    chain = [(name, CellAgg()) for name, _ in _HIERARCHY]
+
+    for key, cell in cells.items():
+        if not isinstance(cell, dict):
+            continue
+        dims = _cell_dims(key)
+        vals = _cell_measurements(cell)
+        for idx, dim_positions in hierarchy:
+            if all(dims[pos] == target[pos] for pos in dim_positions):
+                _add_measurements(chain[idx][1], vals)
+
+    return chain
+
+
 # ---------------------------------------------------------------------------
 # Posterior
 # ---------------------------------------------------------------------------
@@ -1230,11 +1296,10 @@ def evaluate(
 
     cells = _pick_cells(evidence)
 
-    # Chain aggregates, most specific first.
-    chain = [
-        (name, aggregate_at_level(cells, asset, side_l, pb, tb, dims))
-        for name, dims in _HIERARCHY
-    ]
+    # Parse and scan the evidence map once rather than once per hierarchy tier.
+    chain = _aggregate_hierarchy(cells, asset, side_l, pb, tb)
+    chain_by_name = {name: agg for name, agg in chain}
+    chain_index = {name: idx for idx, (name, _) in enumerate(chain)}
     exact_cell = chain[0][1]  # L0 n_eff drives sparsity/escape flagging
 
     global_agg = chain[-1][1]
@@ -1342,7 +1407,7 @@ def evaluate(
         _epoch = evidence_epoch_ts()
         for hb_name in _HARD_BLOCK_LEVELS:
             hb_dims = dict(_HIERARCHY)[hb_name]
-            hb_agg = aggregate_at_level(cells, asset, side_l, pb, tb, hb_dims)
+            hb_agg = chain_by_name[hb_name]
             # Standing to hard-block requires current-epoch evidence:
             # outcomes settled before MERID_EVIDENCE_EPOCH_TS remain in the
             # artifact — they feed priors and soft margins — but cannot
@@ -1360,7 +1425,7 @@ def evaluate(
             # Parent prior = nearest broader level, leave-one-out.  The
             # prior legitimately carries pre-epoch context; the likelihood
             # is current-epoch only.
-            idx = [n for n, _ in _HIERARCHY].index(hb_name)
+            idx = chain_index[hb_name]
             _hb_pname, hb_parent = _find_loo_parent(
                 chain, idx, hb_dims, hb_agg
             )

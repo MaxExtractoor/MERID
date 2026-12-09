@@ -73,20 +73,50 @@ _ASSET_TO_BINANCE_SYMBOL: Dict[str, str] = {
 
 # Combined-stream endpoint (public market data, no auth).  ``data-stream``
 # is Binance's dedicated market-data host; ``stream.binance.com`` is the
-# equivalent.  Env override allowed for regional/test endpoints.
-_BINANCE_WS_DEFAULT = (
-    "wss://data-stream.binance.vision:443/stream?streams="
-    + "/".join(f"{sym.lower()}@bookTicker" for sym in _ASSET_TO_BINANCE_SYMBOL.values())
-)
+# equivalent.  The default uses Binance's 1000ms miniTicker stream rather
+# than real-time bookTicker: py-spy showed real-time bookTicker parsing and
+# websocket frame handling consuming ~37% of this process's GIL samples.
+# The settlement-forecast consumer only requires ticks fresher than
+# MERID_BINANCE_SPOT_MAX_AGE_MS (default 2500ms), so the documented 1000ms
+# cadence preserves correctness while removing the hot-loop ingestion tax.
+# Set MERID_BINANCE_SPOT_STREAM=bookTicker to opt back into real-time ticks,
+# or MERID_BINANCE_SPOT_WS_URL for a fully custom endpoint.
+_BINANCE_WS_BASE = "wss://data-stream.binance.vision:443/stream?streams="
 
-# Per-asset rolling history depth.  bookTicker updates are frequent; 1500
-# entries covers well over a minute of ticks even at ~20Hz/asset and bounds
-# memory.  Lookups only need the last few seconds.
+
+def _spot_stream_name() -> str:
+    raw = os.environ.get("MERID_BINANCE_SPOT_STREAM", "miniTicker")
+    normalized = str(raw or "miniTicker").strip().lower()
+    if normalized in ("bookticker", "book"):
+        return "bookTicker"
+    if normalized in ("miniticker", "mini", ""):
+        return "miniTicker"
+    logger.warning(
+        "[BINANCE-SPOT] unknown MERID_BINANCE_SPOT_STREAM=%r; using miniTicker",
+        raw,
+    )
+    return "miniTicker"
+
+
+def _binance_ws_url() -> str:
+    override = os.environ.get("MERID_BINANCE_SPOT_WS_URL")
+    if override:
+        return override
+    stream = _spot_stream_name()
+    return _BINANCE_WS_BASE + "/".join(
+        f"{sym.lower()}@{stream}" for sym in _ASSET_TO_BINANCE_SYMBOL.values()
+    )
+
+# Per-asset rolling history depth.  1500 entries covers minutes of ticks even
+# if the optional real-time bookTicker stream is enabled and bounds memory.
+# Lookups only need the last few seconds.
 _HISTORY_MAXLEN = 1500
 
-# Minimum interval between stored ticks per asset.  bookTicker can fire on
-# every best-bid/ask change; a 40ms floor (~25Hz/asset) is far finer than the
-# 1s settlement cadence we forecast and keeps parse/store cost bounded.
+# Minimum interval between stored ticks per asset.  The optional real-time
+# bookTicker stream can fire on every best-bid/ask change; a 40ms floor
+# (~25Hz/asset) is far finer than the 1s settlement cadence we forecast.  The
+# default miniTicker stream is server-throttled to 1000ms, so this floor is
+# simply the high-resolution cap when bookTicker is explicitly enabled.
 _MIN_STORE_INTERVAL_S = 0.04
 
 
@@ -246,7 +276,7 @@ _STREAM_LOCK = threading.Lock()
 
 
 class BinanceSpotStream:
-    """Public Binance combined-stream WebSocket client (bookTicker mid).
+    """Public Binance combined-stream WebSocket client (miniTicker by default).
 
     Runs in a background daemon thread with its own asyncio loop.  Mirrors the
     lifecycle of ``KalshiCfRtiStream``: ``start()``/``stop()`` are thread-safe,
@@ -261,7 +291,7 @@ class BinanceSpotStream:
     ) -> None:
         self.store = store
         self.on_tick = on_tick
-        self.ws_url = os.environ.get("MERID_BINANCE_SPOT_WS_URL") or _BINANCE_WS_DEFAULT
+        self.ws_url = _binance_ws_url()
         self._ws: Optional[Any] = None
         self._running = False
         self._thread: Optional[threading.Thread] = None
@@ -287,9 +317,9 @@ class BinanceSpotStream:
 
         bid = _safe_float(data.get("b"))
         ask = _safe_float(data.get("a"))
-        # bookTicker carries best bid/ask; fall back to a last-price field for
-        # aggTrade-style payloads if the stream type is ever overridden.
-        last = _safe_float(data.get("p"))
+        # bookTicker carries best bid/ask.  miniTicker (the default) carries
+        # last trade in ``c``; aggTrade-style payloads use ``p``.
+        last = _safe_float(data.get("p") if data.get("p") is not None else data.get("c"))
         if bid is not None and ask is not None and bid > 0 and ask > 0:
             price = (bid + ask) / 2.0
         elif last is not None and last > 0:
@@ -561,5 +591,6 @@ def spot_feed_health() -> Dict[str, Any]:
         "enabled": _env_bool("MERID_BINANCE_SPOT_ENABLED", False),
         "forecast_enabled": _env_bool("MERID_SETTLEMENT_FAST_SPOT", False),
         "running": _STREAM is not None and _STREAM._running,
+        "stream": _spot_stream_name(),
         "assets": _STORE.snapshot(),
     }

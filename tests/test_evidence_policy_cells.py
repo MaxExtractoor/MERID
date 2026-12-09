@@ -56,6 +56,35 @@ def _eval(cells, **kw):
     return ep.evaluate(_artifact(cells), **args)
 
 
+def test_one_pass_hierarchy_aggregates_match_per_level_reference():
+    cells = {
+        "SOL|no|30-39|late": _cell(12, 3, entry=35.0),
+        "SOL|no|30-39|mid": _cell(7, 4, entry=36.0),
+        "SOL|yes|30-39|late": _cell(2, 5, entry=34.0),
+        "BTC|no|30-39|late": _cell(8, 1, entry=33.0),
+        "malformed|key": _cell(1, 1),
+        "SOL|no|30-39|late|extra": _cell(1, 0),
+        "SOL|no|30-39|late|not-a-cell": "ignored",
+    }
+
+    actual = ep._aggregate_hierarchy(cells, "sol", "NO", "30-39", "late")
+    expected = [
+        (
+            name,
+            ep.aggregate_at_level(
+                cells, "sol", "NO", "30-39", "late", dims
+            ),
+        )
+        for name, dims in ep._HIERARCHY
+    ]
+
+    for (actual_name, actual_agg), (expected_name, expected_agg) in zip(
+        actual, expected
+    ):
+        assert actual_name == expected_name
+        assert actual_agg == expected_agg
+
+
 @pytest.fixture(autouse=True)
 def _isolate_env(tmp_path, monkeypatch):
     """Deterministic env: default knobs, no real escape-cap file."""
@@ -89,6 +118,11 @@ def _isolate_env(tmp_path, monkeypatch):
     monkeypatch.setenv("MERID_DRIFT_LANE_ENABLED", "0")
     monkeypatch.setenv("MERID_CHEAP_NO_LANE_ENABLED", "0")
     monkeypatch.setenv("MERID_PINNED_FAV_ENABLED", "0")
+    # Production .env relaxes the NO-side soft-penalty reserve; these tests
+    # assert the shared default reserve unless they opt in explicitly.
+    monkeypatch.setenv("MERID_EVIDENCE_SOFT_PENALTY_C", "4.0")
+    monkeypatch.delenv("MERID_EVIDENCE_SOFT_PENALTY_C_YES", raising=False)
+    monkeypatch.delenv("MERID_EVIDENCE_SOFT_PENALTY_C_NO", raising=False)
     monkeypatch.setenv(
         "MERID_DRIFT_LANE_STATE_PATH", str(tmp_path / "drift.json")
     )
