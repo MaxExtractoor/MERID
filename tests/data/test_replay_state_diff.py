@@ -20,6 +20,7 @@ from merid.data.ingress_replay import (
 from merid.audit.replay_state_diff import (
     record_state_checksum,
     reset_replay_state_diff,
+    state_checksum_capture_enabled,
 )
 from merid.utils.state_checksum import state_checksum
 
@@ -68,6 +69,29 @@ def _isolate():
         os.environ["MERID_REPLAY_STATE_DIFF_DIR"] = old_dir
     else:
         os.environ.pop("MERID_REPLAY_STATE_DIFF_DIR", None)
+
+
+def test_live_prod_checksum_capture_default_disabled(monkeypatch) -> None:
+    """Production live trading skips diagnostic checksum CPU unless opted in."""
+    monkeypatch.setenv("MERID_ENV", "prod")
+    monkeypatch.setenv("MERID_TRADING_MODE", "live")
+    monkeypatch.setenv("TRADING_ENABLED", "true")
+    monkeypatch.delenv("MERID_REPLAY_STATE_DIFF_ENABLED", raising=False)
+    monkeypatch.delenv("MERID_REPLAY_TAPE", raising=False)
+    assert not state_checksum_capture_enabled()
+
+    monkeypatch.setenv("MERID_REPLAY_STATE_DIFF_ENABLED", "1")
+    assert state_checksum_capture_enabled()
+
+
+def test_nonlive_checksum_capture_default_enabled(monkeypatch) -> None:
+    """Tests/paper operation retain always-on determinism diagnostics."""
+    monkeypatch.setenv("MERID_ENV", "testing")
+    monkeypatch.setenv("MERID_TRADING_MODE", "paper")
+    monkeypatch.setenv("TRADING_ENABLED", "false")
+    monkeypatch.delenv("MERID_REPLAY_STATE_DIFF_ENABLED", raising=False)
+    monkeypatch.delenv("MERID_REPLAY_TAPE", raising=False)
+    assert state_checksum_capture_enabled()
 
 
 def test_state_checksum_is_deterministic() -> None:

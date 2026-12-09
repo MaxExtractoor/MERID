@@ -4873,3 +4873,15 @@ while the server is stopped or it reverts on next save.
 exit_order_attempts quarantined at preflight — settled markets, cannot
 create exposure, non-blocking by design.  EXIT-OBLIGATION-SWEEP
 reconciles them as RESOLVING_ON_EXCHANGE.
+
+## 2026-12-09 — GIL-latency containment round 2 (post-miniTicker)
+
+The 2026-12-09 py-spy profile showed process-wide CPython GIL saturation rather than isolated asyncio blocking. After the `06792d64` miniTicker/evidence changes, three further measured hot-path reductions were applied:
+
+- **Production-live replay checksum capture is diagnostic-opt-in.** `record_state_checksum` canonicalizes/serializes full decision objects and was visible in the GIL profile. It is now skipped by default only when `MERID_ENV=prod|production`, `MERID_TRADING_MODE=live`, and `TRADING_ENABLED=true`; replay tapes, tests, paper/spectator operation, and `MERID_REPLAY_STATE_DIFF_ENABLED=1` retain capture. Do not re-enable live capture casually — it is useful determinism telemetry but is not a trading input.
+- **REST position/open-order sync reuses the canonical singleton Kalshi client.** `agent_grid_15m.sync_from_rest` had constructed a fresh `KalshiVenueClient` every 30s, forcing a new per-loop HTTP client/TLS session/RSA key load into an eval cycle. It now uses `get_kalshi_client(...)`; this remains a direct REST client rather than the cache-backed venue adapter, so the circular-sync prohibition still holds.
+- **Beta posterior LCB uses `scipy.special.betaincinv` first.** It is the same inverse-regularized-beta/Beta-PPF operation but measured ~20-30x faster than `scipy.stats.beta.ppf` on representative posteriors (exact equality within 1e-12 in regression coverage). The slower scipy fallback and Wilson approximation remain.
+
+Already verified operational constraints: Kalshi websocket compression is already disabled (`compression=None`) and server-side orderbook conflation is already at the documented maximum (`MERID_KALSHI_OB_UPDATE_INTERVAL_MS=1000`). Do not treat either as an available additional quick win. If the process remains GIL-saturated after restart, the next correct step is a fresh py-spy profile and then process isolation/batching of the dominant measured consumer — not blind thread offloading of pure-Python CPU work.
+
+CI note: the required MERID CI and Kalshi 15m Crypto CI workflows were green on `e89301d5`. The `Full Test Discovery` job is explicitly informational/continue-on-error even though its annotation says exit code 1; do not confuse that annotation with required workflow failure.

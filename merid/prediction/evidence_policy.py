@@ -30,6 +30,11 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 try:  # posterior quantile; falls back to a Wilson-style approximation
+    from scipy.special import betaincinv as _betaincinv
+except Exception:  # pragma: no cover - scipy is installed in prod/test envs
+    _betaincinv = None
+
+try:  # compatibility fallback for scipy versions without special.betaincinv
     from scipy.stats import beta as _beta_dist
 except Exception:  # pragma: no cover - scipy is installed in prod/test envs
     _beta_dist = None
@@ -1005,6 +1010,13 @@ def _beta_lcb(alpha: float, bet: float, q: float) -> float:
     """q-quantile of Beta(alpha, beta); Wilson-style approx if scipy missing."""
     alpha = max(alpha, 1e-9)
     bet = max(bet, 1e-9)
+    if _betaincinv is not None:
+        try:
+            value = float(_betaincinv(alpha, bet, q))
+            if math.isfinite(value) and 0.0 <= value <= 1.0:
+                return value
+        except Exception:
+            pass
     if _beta_dist is not None:
         try:
             return float(_beta_dist.ppf(q, alpha, bet))

@@ -44,7 +44,10 @@ from merid.prediction import model_calibration_log as _mcl
 from merid.prediction import forecast_event as _fe
 from merid.prediction.settlement_distribution import SettlementDistribution
 from merid.data.ingress_replay import replay_time
-from merid.audit.replay_state_diff import record_state_checksum
+from merid.audit.replay_state_diff import (
+    record_state_checksum,
+    state_checksum_capture_enabled,
+)
 from utils.logger import get_logger
 
 logger = get_logger("merid.prediction.trade_decision")
@@ -4449,7 +4452,7 @@ def _compute_trade_decision_impl(
             build_sha=_build_sha,
             indicators=dict(indicators),
         )
-        if not _fe.side_effects_suppressed():
+        if not _fe.side_effects_suppressed() and state_checksum_capture_enabled():
             record_state_checksum(decision_id, asdict(decision), kind="trade_decision")
         return decision
 
@@ -10458,7 +10461,7 @@ def _compute_trade_decision_impl(
     )
     decision = apply_model_edge_floor_gate(decision)
 
-    if not _fe.side_effects_suppressed():
+    if not _fe.side_effects_suppressed() and state_checksum_capture_enabled():
         record_state_checksum(decision_id, asdict(decision), kind="trade_decision")
 
     # 2026-08-29: Write the decision-time ledger snapshot before any order is

@@ -22780,7 +22780,7 @@ class LeanAgentGrid15m:
 
             from merid.event_venues.kalshi.position_cache import get_position_cache
 
-            from merid.event_venues.kalshi.client import KalshiVenueClient
+            from merid.event_venues.kalshi.client import get_kalshi_client
 
             from merid.event_venues.kalshi.kalshi_config import get_kalshi_config
 
@@ -22788,9 +22788,13 @@ class LeanAgentGrid15m:
 
             if position_cache:
 
-                # Get positions directly from Kalshi REST API
-
-                client = KalshiVenueClient(config=get_kalshi_config())
+                # Get positions directly from Kalshi REST API.  Reuse the
+                # canonical singleton client rather than constructing a fresh
+                # one every 30s: a fresh instance forced a new per-loop HTTP
+                # client, TLS session, and RSA key load onto the eval cycle.
+                # This is still a direct REST client (not the cache-backed
+                # venue adapter), so it does not reintroduce circular sync.
+                client = get_kalshi_client(get_kalshi_config())
 
                 await client.connect()
 

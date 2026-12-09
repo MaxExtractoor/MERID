@@ -43,6 +43,32 @@ def _is_replay() -> bool:
     return get_replay_dispatcher() is not None
 
 
+def state_checksum_capture_enabled() -> bool:
+    """Whether live decision-state checksums should be captured now.
+
+    The checksum stream is determinism diagnostic telemetry, not a trading
+    input.  Canonicalizing and JSON-serializing every live decision was visible
+    in the 2026-12-09 GIL profile, so it is default-off only in the production
+    live-trading process.  Replay mode, tests, paper/spectator operation, and
+    explicit operator opt-in keep the legacy always-on behavior.
+    """
+    explicit = os.environ.get("MERID_REPLAY_STATE_DIFF_ENABLED")
+    if explicit is not None and explicit.strip():
+        return explicit.strip().lower() in ("1", "true", "yes", "on")
+    if _is_replay():
+        return True
+    env = os.environ.get("MERID_ENV", "").strip().lower()
+    mode = os.environ.get("MERID_TRADING_MODE", "").strip().lower()
+    trading_enabled = os.environ.get("TRADING_ENABLED", "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+    return not (
+        env in ("prod", "production")
+        and mode == "live"
+        and trading_enabled
+    )
+
+
 def record_state_checksum(
     decision_id: str,
     state: Any,

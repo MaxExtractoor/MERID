@@ -56,6 +56,16 @@ def _eval(cells, **kw):
     return ep.evaluate(_artifact(cells), **args)
 
 
+def test_beta_lcb_matches_scipy_beta_ppf():
+    """The fast betaincinv path must preserve exact Beta-PPF semantics."""
+    pytest.importorskip("scipy.stats")
+    from scipy.stats import beta as scipy_beta
+    for alpha, bet in ((2.5, 7.3), (11.2, 4.1), (101.7, 211.3)):
+        assert ep._beta_lcb(alpha, bet, 0.10) == pytest.approx(
+            scipy_beta.ppf(0.10, alpha, bet), rel=0, abs=1e-12
+        )
+
+
 def test_one_pass_hierarchy_aggregates_match_per_level_reference():
     cells = {
         "SOL|no|30-39|late": _cell(12, 3, entry=35.0),
