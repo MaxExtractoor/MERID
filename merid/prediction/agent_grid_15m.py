@@ -9615,7 +9615,34 @@ class LeanAgent15m:
         # an ask-priced maker selection cannot rest either; resting maker orders
         # belong in the bid-priced pass below (decision_maker_bid).
         if _taker_sel:
-            use_taker = True
+            # 2026-12-09 (settlement-maker preference — Strike15 S15-2026-01
+            # execution-isolation evidence): the settlement lane's edge is
+            # banked-sample arithmetic, not queue position.  Their 310-signal
+            # isolation flipped -3.43% -> +3.30% ROI purely by replacing taker
+            # IOC with resting maker bids (Ask-2c, hold to expiry): the bid
+            # price is better, the maker fee ~75% cheaper, and the resting
+            # order is already in the book when the dislocation prints instead
+            # of racing the ~1-2s repricing we keep losing (BTC YES@99c eval
+            # reached the router 2026-12-09 01:14:21Z and died on ask=100c).
+            # In-window selections (observed>0) therefore divert into the
+            # bid-priced pass, which emits post_only GTC when a resting bid
+            # clears and otherwise falls through to this same taker eval —
+            # taker remains the fallback, never suppressed.  Pre-window
+            # (forecast-only, obs=0, settlement_lane_pre_window) keeps taker:
+            # the paper's minute-13 cohort is negative-EV and the pick-off
+            # risk without banked samples is unpriced.
+            _td_settle_maker = False
+            if maker_entries_enabled and _bid_pass_enabled():
+                try:
+                    _tdi = decision_taker.indicators or {}
+                    _td_settle_maker = (
+                        _tdi.get("entry_lane") == "settlement_convergence"
+                        and not _tdi.get("settlement_lane_pre_window")
+                        and int(_tdi.get("settlement_lane_observed") or 0) > 0
+                    )
+                except Exception:
+                    _td_settle_maker = False
+            use_taker = not _td_settle_maker
         else:
             use_taker = False
 
