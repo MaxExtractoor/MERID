@@ -4885,3 +4885,7 @@ The 2026-12-09 py-spy profile showed process-wide CPython GIL saturation rather 
 Already verified operational constraints: Kalshi websocket compression is already disabled (`compression=None`) and server-side orderbook conflation is already at the documented maximum (`MERID_KALSHI_OB_UPDATE_INTERVAL_MS=1000`). Do not treat either as an available additional quick win. If the process remains GIL-saturated after restart, the next correct step is a fresh py-spy profile and then process isolation/batching of the dominant measured consumer — not blind thread offloading of pure-Python CPU work.
 
 CI note: the required MERID CI and Kalshi 15m Crypto CI workflows were green on `e89301d5`. The `Full Test Discovery` job is explicitly informational/continue-on-error even though its annotation says exit code 1; do not confuse that annotation with required workflow failure.
+
+## 2026-12-09 — WS catalog-sync cross-loop lock wedge
+
+Production post-`644f14bd` telemetry showed multi-minute websocket-forwarder stalls and >10s eval spikes caused by `asyncio.Lock ... bound to a different event loop` in `_run_catalog_sync`. The catalog sync can run on either the main loop or the dedicated forwarder loop, so a singleton asyncio lock is invalid once contended. The bridge now uses a threading lock acquired non-blocking inside an async retry loop, preserving cross-loop mutual exclusion without blocking either loop. Do not reintroduce a shared asyncio lock for cross-loop bridge synchronization.

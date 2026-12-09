@@ -709,8 +709,15 @@ class KalshiWebSocketBridge:
         # Sync request queue for catalog-driven resubscription
         # Catalog refresh thread can add sync requests here
         self._sync_requested: bool = False
-        self._sync_lock: Optional[asyncio.Lock] = None  # Lazy-init to avoid event loop binding
+        self._sync_lock: Optional[asyncio.Lock] = None  # Legacy; do not use across loops
         self._sync_lock_init_lock = threading.Lock()
+        # Catalog sync can be scheduled on either the main loop or the dedicated
+        # forwarder loop.  asyncio.Lock is loop-bound once contended; using one
+        # instance across those loops wedges the forwarder with
+        # "bound to a different event loop".  A threading lock acquired
+        # non-blocking in an async retry loop provides cross-loop exclusion
+        # without blocking either event loop.
+        self._sync_thread_lock = threading.Lock()
         self._last_sync_attempt_ts: float = 0.0  # Track last sync attempt for backoff
         self._sync_retry_interval_s: float = 5.0  # Minimum 5s between sync attempts
         # Debounce duplicate immediate-sync requests from catalog refresh
@@ -987,19 +994,26 @@ class KalshiWebSocketBridge:
 
     async def _run_catalog_sync(self) -> None:
         """Background task that runs sync_to_catalog without blocking the forwarder loop."""
+        acquired = False
         try:
-            async with self._ensure_sync_lock():
-                if not self._sync_requested:
-                    return
-                logger.info("[WS-FORWARDER-LOOP] Starting background catalog sync")
-                sync_success = await self.sync_to_catalog()
-                if sync_success:
-                    self._sync_requested = False
-                    logger.info("[WS-FORWARDER-LOOP] Background catalog sync completed")
-                else:
-                    logger.warning("[WS-FORWARDER-LOOP] Background catalog sync did not complete - will retry")
+            while not acquired:
+                acquired = self._sync_thread_lock.acquire(blocking=False)
+                if not acquired:
+                    await asyncio.sleep(0.05)
+            if not self._sync_requested:
+                return
+            logger.info("[WS-FORWARDER-LOOP] Starting background catalog sync")
+            sync_success = await self.sync_to_catalog()
+            if sync_success:
+                self._sync_requested = False
+                logger.info("[WS-FORWARDER-LOOP] Background catalog sync completed")
+            else:
+                logger.warning("[WS-FORWARDER-LOOP] Background catalog sync did not complete - will retry")
         except Exception as sync_error:
             logger.error("[WS-FORWARDER-LOOP] Background catalog sync failed: %s", sync_error)
+        finally:
+            if acquired:
+                self._sync_thread_lock.release()
 
     def _start_rest_polling_loop(self) -> Optional[asyncio.Task]:
         """Start the REST orderbook polling loop as a singleton background task.
