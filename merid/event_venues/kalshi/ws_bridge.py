@@ -184,6 +184,17 @@ _ws_forward_queue_size: int = 0
 _ws_forward_stalled: bool = False
 _ws_forwarder_healthy: bool = True  # Overall health flag for WS forwarder
 
+# Stall detection threshold (seconds since last forwarded event before the
+# STALLED branch engages; reconnect still needs _CONSECUTIVE_STALL_THRESHOLD
+# consecutive 5s health checks).  Env-tunable: 15m crypto books are never
+# silent this long while subscribed and live, and every second of detection
+# delay lands inside the settlement tail (2026-12-09: ~45s detect + ~63s
+# recover = full tail missed).  Rollover-quiet suppression still applies.
+try:
+    _WS_STALL_THRESHOLD_S = float(os.environ.get("MERID_WS_STALL_THRESHOLD_S", "30.0"))
+except (TypeError, ValueError):
+    _WS_STALL_THRESHOLD_S = 30.0
+
 # Prometheus metrics for WS bridge backpressure (P2 Task 7)
 # CRITICAL FIX (2026-08-02): Use singleton guard to prevent duplicate registration
 # Metrics are created lazily and only once per process
@@ -1416,6 +1427,7 @@ class KalshiWebSocketBridge:
         Phase 4 (last resort): schedule a full stop/start reconnect on the main loop.
         """
         saved_subscriptions: List[str] = []
+        _t0 = _time.monotonic()
         try:
             saved_subscriptions = list(self._subscribed_tickers) if self._subscribed_tickers else []
             logger.info("[WS-AUTO-RECONNECT] Starting in-band stall recovery, saved=%d", len(saved_subscriptions))
@@ -1425,38 +1437,12 @@ class KalshiWebSocketBridge:
                 self._reconnect_in_progress = False
                 return
 
-            # Get current tickers from catalog for resubscription.
-            # Use the config-driven whitelist plus assets with open positions.
-            from merid.event_venues.kalshi.market_catalog import get_market_catalog
-            catalog = get_market_catalog()
-            tickers: List[str] = []
-            try:
-                ws_assets = _resolve_ws_subscription_assets()
-                for asset in sorted(ws_assets):
-                    current_market = catalog.get_current_15m_market(asset)
-                    if current_market:
-                        market_id = current_market.market.market_id if hasattr(current_market, 'market') else current_market.market_id
-                        tickers.append(market_id)
-                logger.info("[WS-AUTO-RECONNECT] Retrieved %d tickers from catalog", len(tickers))
-            except Exception as e:
-                logger.error("[WS-AUTO-RECONNECT] Catalog error: %s", e, exc_info=True)
-
-            if not tickers and saved_subscriptions:
-                tickers = saved_subscriptions
-                logger.info("[WS-AUTO-RECONNECT] Falling back to %d saved subscriptions", len(tickers))
-
-            if not tickers:
-                logger.error("[WS-AUTO-RECONNECT] No tickers found - will retry in next stall check")
-                self._reconnect_in_progress = False
-                return
-
-            # Keep subscription state current for the resubscribe that will happen
-            # automatically inside the WS client after force_session_reconnect.
-            self._subscribed_tickers = list(tickers)
-
             # Dead WS I/O thread: an in-band recycle cannot run on a dead loop.
             # Halt live entries (durable fail-closed) and go straight to the
             # full stop/start reconnect instead of pretending Phase 1 worked.
+            # Checked BEFORE any catalog/position-cache work: those paths can
+            # block for tens of seconds (fills-ledger lookups on slow storage)
+            # and must never sit in front of the socket recycle.
             if not self._ws_data_plane_alive():
                 logger.critical(
                     "[WS-AUTO-RECONNECT] WS data plane dead (thread/loop gone) - "
@@ -1467,37 +1453,112 @@ class KalshiWebSocketBridge:
                 self._reconnect_in_progress = False
                 return
 
-            # Phase 1: in-band session recycle on the WS-owned loop.
+            # Phase 1: request the in-band session recycle IMMEDIATELY.
+            # The socket close needs no catalog data — force_session_reconnect
+            # preserves the subscription sets so the WS client replays them on
+            # reconnect.  Catalog enrichment below only updates bridge-side
+            # tracking; it must not delay the recycle (observed 2026-12-09:
+            # ~63s stall-recovery latency when catalog/position-cache lookups
+            # ran first, blowing through the entire settlement tail).
             recycle = self._request_ws_session_reconnect(reason="stall")
+            logger.info(
+                "[WS-AUTO-RECONNECT] phase=recycle_requested dt=%.2fs future=%s",
+                _time.monotonic() - _t0, recycle is not None,
+            )
+
+            # Get current tickers from catalog for resubscription tracking.
+            # Use the config-driven whitelist plus assets with open positions.
+            # NON-FATAL and NON-BLOCKING-for-recovery: failures fall back to
+            # saved subscriptions.
+            from merid.event_venues.kalshi.market_catalog import get_market_catalog
+            catalog = get_market_catalog()
+            tickers: List[str] = []
+            try:
+                ws_assets = _resolve_ws_subscription_assets()
+                for asset in sorted(ws_assets):
+                    if catalog is None:
+                        break
+                    current_market = catalog.get_current_15m_market(asset)
+                    if current_market:
+                        market_id = current_market.market.market_id if hasattr(current_market, 'market') else current_market.market_id
+                        tickers.append(market_id)
+                logger.info(
+                    "[WS-AUTO-RECONNECT] Retrieved %d tickers from catalog dt=%.2fs",
+                    len(tickers), _time.monotonic() - _t0,
+                )
+            except Exception as e:
+                logger.error("[WS-AUTO-RECONNECT] Catalog error: %s", e, exc_info=True)
+
+            if not tickers and saved_subscriptions:
+                tickers = saved_subscriptions
+                logger.info("[WS-AUTO-RECONNECT] Falling back to %d saved subscriptions", len(tickers))
+
+            if tickers:
+                # Keep subscription state current for the resubscribe tracking
+                # used by Phase 2. The in-flight recycle already preserves and
+                # replays the WS client's own subscription sets regardless.
+                self._subscribed_tickers = list(tickers)
+            else:
+                logger.warning(
+                    "[WS-AUTO-RECONNECT] No tickers resolved - recycle still in "
+                    "flight on preserved subscriptions; Phase 2 sync will retry"
+                )
 
             # Give the WS loop a moment to close, reconnect, and resubscribe.
             await asyncio.sleep(2.0)
 
             # Phase 2: sync subscriptions to the current desired set.
+            # Bounded: on a still-wedged WS loop each _ws_call inside can burn
+            # its full 30s timeout; the recycle is already in flight, so a
+            # slow sync must not delay the Phase-4 escalation below.
             self._sync_requested = True
             self._last_sync_attempt_ts = 0.0
-            await self._run_catalog_sync()
+            try:
+                await asyncio.wait_for(self._run_catalog_sync(), timeout=20.0)
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "[WS-AUTO-RECONNECT] catalog sync exceeded 20s - proceeding to verification"
+                )
 
             # Phase 3: invalidate live sequence confirmation across all markets.
             if self._market_state_store is not None:
                 try:
                     self._market_state_store.invalidate_all_live_sequence()
-                    self._market_state_store.cleanup_stale_states(tickers)
+                    _keep = tickers or saved_subscriptions or list(self._subscribed_tickers)
+                    if _keep:
+                        self._market_state_store.cleanup_stale_states(_keep)
                 except Exception as e:
                     logger.warning("[WS-AUTO-RECONNECT] market state invalidation failed: %s", e)
 
-            # Verify the WS data plane specifically is still alive.  The
-            # forwarder thread alone keeps is_running() True even with a dead
-            # socket, which previously short-circuited Phase 4 forever.
-            if self._ws_data_plane_alive():
-                logger.info("[WS-AUTO-RECONNECT] In-band session recycle completed")
+            # Verify DATA actually resumed — not merely that the WS loop object
+            # is alive.  A wedged-but-running loop passes _ws_data_plane_alive()
+            # forever while forwarding zero events (observed 2026-12-09: the
+            # recycle coroutine sat queued ~63s behind a congested WS loop
+            # before executing; the whole settlement tail was lost).  Escalate
+            # to the full stop/start reconnect when no event has arrived within
+            # a generous post-recycle window.
+            _secs_since_event = (
+                _time.monotonic() - _ws_forward_last_event_ts
+                if _ws_forward_last_event_ts else float("inf")
+            )
+            _data_resumed = self._ws_data_plane_alive() and _secs_since_event < 35.0
+            if _data_resumed:
+                logger.info(
+                    "[WS-AUTO-RECONNECT] In-band session recycle completed "
+                    "(last_event=%.1fs ago)", _secs_since_event,
+                )
                 self._reconnect_count += 1
                 self._reconnect_in_progress = False
                 self._rest_fallback_mode = False
                 return
 
             # Phase 4: full emergency reconnect as last resort.
-            logger.error("[WS-AUTO-RECONNECT] In-band recycle did not restore connection - scheduling emergency reconnect")
+            logger.error(
+                "[WS-AUTO-RECONNECT] In-band recycle did not restore data "
+                "(plane_alive=%s last_event=%.1fs ago) - scheduling emergency reconnect",
+                self._ws_data_plane_alive(), _secs_since_event,
+            )
+            self._dump_ws_thread_stack("phase4_escalation")
             self._halt_live_entries_for_dead_data_plane("ws_recycle_failed")
             self._schedule_emergency_reconnect_on_main_loop()
             self._reconnect_in_progress = False
@@ -2796,6 +2857,39 @@ class KalshiWebSocketBridge:
         if loop is None or loop.is_closed() or not loop.is_running():
             return False
         return True
+
+    def _dump_ws_thread_stack(self, reason: str) -> None:
+        """Dump the kalshi-ws-io thread's current Python stack.
+
+        Works even when the WS event loop is wedged — sys._current_frames()
+        reads live thread state without scheduling anything on the loop.
+        This is the diagnostic that identifies what blocks the loop during
+        stall-recovery failures (observed ~63s wedges on 2026-12-09).
+        """
+        try:
+            import sys as _sys
+            import threading as _threading
+            import traceback as _traceback
+
+            frames = _sys._current_frames()
+            for th in _threading.enumerate():
+                if th.name != "kalshi-ws-io":
+                    continue
+                frame = frames.get(th.ident)
+                if frame is None:
+                    logger.error("[WS-LOOP-DIAG] reason=%s thread=%s no frame", reason, th.name)
+                    continue
+                stack = _traceback.format_stack(frame)
+                # Keep the dump bounded: last 25 frames is plenty to see the blocker.
+                tail = stack[-25:]
+                logger.error(
+                    "[WS-LOOP-DIAG] reason=%s thread=%s alive=%s stack_tail:\n%s",
+                    reason, th.name, th.is_alive(), "".join(tail),
+                )
+                return
+            logger.error("[WS-LOOP-DIAG] reason=%s kalshi-ws-io thread not found", reason)
+        except Exception as e:
+            logger.error("[WS-LOOP-DIAG] dump failed: %s", e)
 
     def _halt_live_entries_for_dead_data_plane(self, reason: str) -> None:
         """Fail closed: halt live entries when the WS data plane is dead.
@@ -5310,7 +5404,7 @@ class KalshiWebSocketBridge:
                             getattr(self, '_ws_events_enqueued', 0),
                             events_processed
                         )
-                    elif time_since_last_event > 30.0:
+                    elif time_since_last_event > _WS_STALL_THRESHOLD_S:
                         _ws_forward_stalled = True
                         logger.error(
                             "[WS-FORWARD-HEALTH] STALLED: last_event=%.1fs ago events/sec=%.1f queue_size=%d subscriptions=%d",
