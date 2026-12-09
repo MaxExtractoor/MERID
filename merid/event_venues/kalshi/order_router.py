@@ -10310,11 +10310,8 @@ def _validate_signal_metadata(intent: OrderIntent) -> Optional[str]:
         if intent.edge_pct is not None and intent.price_cents is not None and "price_based" not in intent.rationale and "velocity_based" not in intent.rationale:
             # Load fee-aware edge config from profile
             try:
-                from merid.risk.profiles.crypto_15m_profile import (
-                    Crypto15mProfileAdapter,
-                    get_active_profile,
-                )
-                profile_adapter = get_active_profile() or Crypto15mProfileAdapter()
+                from merid.risk.profiles.crypto_15m_profile import Crypto15mProfileAdapter
+                profile_adapter = Crypto15mProfileAdapter()
                 profile = profile_adapter.profile
                 
                 if profile.fee_aware_edge_enabled:

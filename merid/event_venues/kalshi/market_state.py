@@ -1331,6 +1331,13 @@ class KalshiMarketStateStore:
                         if not self._batch_worker_running:
                             break
 
+                        # Skip tickers with no queued deltas.  _delta_queues keeps
+                        # a key per ticker ever seen, so without this check the
+                        # scheduler submits a no-op drain for every known ticker
+                        # every 10ms (measured ~13% of GIL in ThreadPoolExecutor.submit).
+                        if not self._ticker_queue_nonempty(ticker):
+                            continue
+
                         # 2026-10-28: submit a drain task per ticker instead of
                         # draining inline on this thread.  The single-writer
                         # round-robin made every ticker wait behind the slowest
@@ -1381,6 +1388,37 @@ class KalshiMarketStateStore:
             self._drain_executor.shutdown(wait=False, cancel_futures=True)
         except Exception:
             pass
+
+    def _ticker_queue_nonempty(self, ticker: str) -> bool:
+        """Cheap check whether a ticker has queued deltas before submitting a drain.
+
+        ``_delta_queues`` keeps a key per ticker ever seen, so the scheduler
+        would otherwise submit a no-op drain for every known ticker every
+        ``_batch_interval_ms``.  Returns False only when the queue is
+        positively observed empty; lock contention or errors return True so a
+        ticker with fresh work is never skipped.
+        """
+        try:
+            with self._ticker_locks_lock:
+                queue = self._delta_queues.get(ticker)
+                queue_lock = self._delta_queue_locks.get(ticker)
+        except Exception:
+            return True
+        if queue is None:
+            return False
+        if queue_lock is None:
+            try:
+                return len(queue) > 0
+            except Exception:
+                return True
+        if not queue_lock.acquire(blocking=False):
+            return True
+        try:
+            return len(queue) > 0
+        except Exception:
+            return True
+        finally:
+            queue_lock.release()
 
     def _drain_ticker_delta_batch(self, ticker: str) -> None:
         """Drain one batch of queued deltas for a single ticker.

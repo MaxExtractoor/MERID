@@ -10963,39 +10963,52 @@ class KalshiFillsLedger:
         import time
         _last_dlq_flush = time.monotonic()
         _dlq_flush_interval = 30.0  # Flush DLQ every 30 seconds
+        _last_db_flush = time.monotonic()
+        _db_flush_interval = float(os.getenv("MERID_FILLS_WRITER_FLUSH_INTERVAL_S", "30.0"))
 
         while not self._ensure_shutdown_event().is_set():
             try:
-                # Wait for work signal with shorter timeout to reduce event-loop lag
+                # Wait for work signal.  The queue only carries wake signals;
+                # the writer reads the full in-memory ledger on flush.
+                _got_signal = False
                 try:
                     await asyncio.wait_for(
                         self._ensure_persist_queue().get(),
                         timeout=_FILLS_WRITER_QUEUE_TIMEOUT
                     )
+                    _got_signal = True
                 except asyncio.TimeoutError:
-                    # Periodic flush even if no signals - but don't block event loop
                     pass
 
+                now = time.monotonic()
+                # Flush on a real persist signal, or on the periodic fallback
+                # interval.  Previously this flushed the entire in-memory
+                # ledger every 0.5s even when idle, which showed up as
+                # multi-second event-loop stalls under load.
+                if not _got_signal and (now - _last_db_flush) < _db_flush_interval:
+                    continue
+
                 # Batch collect any additional signals (with limit to prevent starvation)
-                batch_signals = 1
+                batch_signals = 1 if _got_signal else 0
                 max_batch_collect = 50  # Limit to prevent event loop blocking
-                while batch_signals < max_batch_collect and not self._ensure_persist_queue().empty():
-                    try:
-                        self._ensure_persist_queue().get_nowait()
-                        batch_signals += 1
-                    except asyncio.QueueEmpty:
-                        break
-                    except Exception:
-                        break
+                if _got_signal:
+                    while batch_signals < max_batch_collect and not self._ensure_persist_queue().empty():
+                        try:
+                            self._ensure_persist_queue().get_nowait()
+                            batch_signals += 1
+                        except asyncio.QueueEmpty:
+                            break
+                        except Exception:
+                            break
 
                 # Perform the actual persistence with the persistent connection
                 await self._flush_to_db(_writer_db)
+                _last_db_flush = time.monotonic()
 
                 # Periodic DLQ flush (non-blocking)
-                now = time.monotonic()
-                if now - _last_dlq_flush > _dlq_flush_interval:
+                if time.monotonic() - _last_dlq_flush > _dlq_flush_interval:
                     await self._flush_dlq_buffer()
-                    _last_dlq_flush = now
+                    _last_dlq_flush = time.monotonic()
 
             except asyncio.CancelledError:
                 logger.info("Fills writer loop cancelled")
