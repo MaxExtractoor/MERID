@@ -51,6 +51,9 @@ def _clean_env_and_registry(monkeypatch):
         "MERID_ALLOW_UNPROTECTED_ENTRIES",
     ):
         monkeypatch.delenv(var, raising=False)
+    # Production .env disables loss-stop exits globally; these legacy guard
+    # tests exercise the pre-disable mechanical path unless a test opts in.
+    monkeypatch.setenv("MERID_DISABLE_LOSS_STOPS", "0")
     monkeypatch.setenv("MERID_ENTRY_IDEMPOTENCY_ENABLED", "1")
     monkeypatch.setenv("MERID_ENTRY_IDEMPOTENCY_TTL_SECONDS", "900")
     clear_entry_idempotency_registry()
@@ -430,12 +433,22 @@ class TestStalePreSubmitIdempotency:
 
     def test_stale_pre_submit_no_gate_replacement(self, monkeypatch):
         """A pre-submit record with no gate entry is replaced after the TTL."""
-        monkeypatch.setenv("MERID_ENTRY_PRE_SUBMIT_TTL_SECONDS", "0.01")
+        # Use a whole-second TTL for the fresh-duplicate assertion: validation
+        # itself can exceed a 10ms TTL on a loaded CI runner, which made this
+        # test race the machinery it was meant to verify.  Age the record
+        # explicitly instead of sleeping past a tiny TTL.
+        monkeypatch.setenv("MERID_ENTRY_PRE_SUBMIT_TTL_SECONDS", "1.0")
         _validate_open(_open_intent(client_order_id="coid-1", intent_id="intent-1"))
         # Fresh duplicate is still rejected.
         with pytest.raises(OrderIntentValidationError, match="duplicate_entry"):
             _validate_open(_open_intent(client_order_id="coid-2", intent_id="intent-2"))
-        time.sleep(0.02)
+
+        from merid.event_venues.kalshi import order_intent_contract as oic
+
+        key = ("KXBTC15M-26AUG160100-00", "yes")
+        with oic._entry_idempotency_lock:
+            oic._accepted_entry_intents[key]["ts"] -= 2.0
+
         # After TTL, the stale record is replaced.
         canonical = _validate_open(
             _open_intent(client_order_id="coid-2", intent_id="intent-2")
