@@ -11,6 +11,21 @@ from merid.event_venues.kalshi.venue_clock import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _session_delegates_to_monkeypatched_requests(monkeypatch):
+    """Keep transport tests monkeypatchable after production switched to Session.
+
+    The production code uses a pooled ``requests.Session`` to avoid repeated
+    TLS handshakes.  These tests still patch ``requests.head``/``requests.get``
+    as their transport seam, so inject a session-shaped adapter that resolves
+    those attributes at call time.
+    """
+    monkeypatch.setattr(refresh, "_session", lambda: SimpleNamespace(
+        head=lambda *a, **kw: refresh.requests.head(*a, **kw),
+        get=lambda *a, **kw: refresh.requests.get(*a, **kw),
+    ))
+
+
 def _sample(monotonic=None, wall=None):
     return ClockOffsetMeasurement(
         server_minus_local_seconds=-2.5,
