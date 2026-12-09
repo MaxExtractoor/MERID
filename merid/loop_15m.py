@@ -6829,6 +6829,53 @@ async def _hedge_sizing_bankroll_cents(bankroll_service) -> int:
         return 0
     return int(equity * 100)
 
+
+def _seconds_to_next_settlement_close() -> float:
+    """Seconds until the next Kalshi 15m quarter-hour close (:00/:15/:30/:45 UTC).
+
+    The settlement-critical window is the last ~150s before each close — the
+    settlement lane's pre_window+in_window span.  Pure wall-clock; no market
+    data required, so it is cheap enough to evaluate every cycle.
+    """
+    now = datetime.now(timezone.utc)
+    now_s = (
+        now.hour * 3600
+        + now.minute * 60
+        + now.second
+        + now.microsecond / 1e6
+    )
+    next_boundary = (int(now_s // 900) + 1) * 900
+    return max(0.0, next_boundary - now_s)
+
+
+def _effective_cadence_seconds(base_cadence: float) -> float:
+    """Cadence for the upcoming sleep: faster inside the settlement window.
+
+    2026-12-09 (settlement-window latency): the lane's edge lives in the last
+    ~150s before each quarter-hour close, where settlement MMs reprice off the
+    same RTI prints we bank — typically within ~1s.  A fixed 5s cadence plus
+    ~2-4s eval->submit latency meant transient book-vs-model dislocations
+    closed before the next sample (BTC YES@99c reached the router 01:14:21Z
+    and died on ask=100c).  Inside ``MERID_SETTLEMENT_FAST_CADENCE_TTE_S`` of a
+    close we compress the inter-cycle sleep to
+    ``MERID_SETTLEMENT_FAST_CADENCE_S`` so the book is re-sampled before the
+    dislocation decays.  Outside the window cadence is unchanged; the env
+    pair is reversible without a deploy.
+    """
+    try:
+        fast_s = float(os.environ.get("MERID_SETTLEMENT_FAST_CADENCE_S", "2.0"))
+        tte_s = float(
+            os.environ.get("MERID_SETTLEMENT_FAST_CADENCE_TTE_S", "160")
+        )
+    except (TypeError, ValueError):
+        return base_cadence
+    if fast_s <= 0 or tte_s <= 0:
+        return base_cadence
+    if _seconds_to_next_settlement_close() <= tte_s:
+        return min(fast_s, base_cadence)
+    return base_cadence
+
+
 async def _run_loop(self) -> None:
     # Main loop execution - runs trading cycles at configured cadence.
     tick_id = 0
@@ -8819,9 +8866,12 @@ async def _run_loop(self) -> None:
                 self._error_count += 1
                 logger.error("[15m-LOOP] Cycle %d failed: %s", tick_id, e, exc_info=True)
             
-            # Maintain cadence
+            # Maintain cadence — compressed inside the settlement window so
+            # transient book-vs-model dislocations are sampled before the
+            # ~1s MM reprice closes them (see _effective_cadence_seconds).
             cycle_duration = time.time() - cycle_start
-            sleep_duration = max(0, self.cadence_seconds - cycle_duration)
+            _cad = _effective_cadence_seconds(self.cadence_seconds)
+            sleep_duration = max(0, _cad - cycle_duration)
             try:
                 await asyncio.wait_for(asyncio.sleep(sleep_duration), timeout=sleep_duration + 1.0)
             except asyncio.TimeoutError:
