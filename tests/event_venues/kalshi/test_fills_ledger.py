@@ -10,6 +10,7 @@ This module tests the `KalshiFillsLedger` class:
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 from typing import AsyncGenerator, Generator
@@ -54,6 +55,40 @@ async def ledger(monkeypatch, tmp_path) -> AsyncGenerator[KalshiFillsLedger, Non
     # Clean up after test
     KalshiFillsLedger._initialized = False
     KalshiFillsLedger._instance = None
+
+
+@pytest.mark.asyncio
+async def test_decision_trace_lookup_index_is_created(ledger: KalshiFillsLedger) -> None:
+    await ledger._init_db()
+
+    with sqlite3.connect(ledger._db_path) as conn:
+        indexes = {
+            row[1] for row in conn.execute("PRAGMA index_list(kalshi_fills)")
+        }
+        assert "idx_fills_decision_trace" in indexes
+
+        plan = conn.execute(
+            """
+            EXPLAIN QUERY PLAN
+            SELECT fill_id, order_id, execution_outcome_side, execution_action,
+                   execution_price_cents, fee_cost
+            FROM kalshi_fills
+            WHERE decision_trace_id = ?
+              AND COALESCE(is_exit, 0) = 0
+              AND COALESCE(reduce_only, 0) = 0
+              AND COALESCE(entry_or_exit, 'entry') = 'entry'
+              AND execution_price_cents IS NOT NULL
+              AND COALESCE(canonicalization_state, 'UNTRUSTED_LEGACY')
+                  NOT IN ('UNTRUSTED_LEGACY', 'UNTRUSTED_RAW',
+                          'UNTRUSTED_SIDE_CONFLICT')
+            ORDER BY created_time DESC
+            LIMIT 1
+            """,
+            ("test-decision",),
+        ).fetchall()
+        assert any(
+            "idx_fills_decision_trace" in row[3] for row in plan
+        ), plan
 
 
 class TestFillsLedgerIdempotency:

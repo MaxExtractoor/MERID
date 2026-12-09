@@ -3869,6 +3869,47 @@ measurement or a future process-isolated ingestion design, but must not be
 restored as the shared-process default without evidence that event-loop stalls
 stay bounded.  `MERID_BINANCE_SPOT_WS_URL` remains a full endpoint override.
 
+## 2026-12-09 post-e719fbe9 latency follow-up
+
+The cross-loop catalog-lock exception is gone in the observed process, but
+latency is **not resolved**.  The 2026-12-09 server log recorded 19 event-loop
+stalls (one 58s), 36 `BOOK_DELTA_QUEUE_LAG` events (max 27.6s), and 514 book
+state transitions, including repeated `HEALTHY`/`UNTRADEABLE` reversals.  At
+13:05 the runtime correctly halted entries on `ws_recycle_failed` /
+`STALE_MARKET_DATA`, then returned to `LIVE_ENTRIES_ENABLED` after verified
+recovery.  Do not interpret zero cross-loop-lock errors as an end-to-end
+latency fix or relax freshness/parity gates to hide the flapping.
+
+**Confirmed additional event-loop blocker:** the 13:05 loop diagnostic captured
+`kalshi-ws-io` inside `ws.py::_process_queue` ->
+`BoundedJsonlWriter.append` -> `os.makedirs` / `os.path.exists`.  This performs
+filesystem I/O synchronously on the WS I/O loop, contrary to the writer's
+worker-thread-only contract, and can block the data plane on the older disk /
+Windows filesystem.  Async WS profile writes now use
+`BoundedJsonlWriter.schedule_append()` (tracked background tasks backed by
+`asyncio.to_thread`); this source fix is not active in production until
+deployed and restarted.
+
+Other measured contributors and containment:
+
+- A 150s py-spy sample found settlement attribution spending 7.5% of sampled
+  thread time in `_resolve_entry_fill_from_fills_db`; the fills DB had no
+  `decision_trace_id` index and SQLite planned a full table scan.  Fills DB
+  initialization now creates `idx_fills_decision_trace`.
+- Catalog sync could accumulate async waiters on the cross-loop mutex; startup
+  also bypassed that mutex, and a sync could clear a newer desired-ticker
+  request.  Sync now returns immediately on lock contention, all entry points
+  share the lock, and completion is generation-checked.
+- Signal eval now logs executor wait separately from synchronous run time when
+  total exceeds 2s.  Use these values to decide whether queueing or per-asset
+  evaluation is dominant before attempting parallel execution; the executor
+  is intentionally single-worker to preserve decision ordering.
+
+Do not declare this closed until at least two full 15m windows after deployment
+show no multi-second event-loop stalls, no stale queue-age excursions, stable
+sequenced WS books, and no repeated >10s signal evaluations.  The current
+production process remains on the pre-follow-up code.
+
 ## 2026-12-02 (operator directive) - per-order contract pin to 1 until further notice
 
 **Change:** every per-order contract cap in `.env` set to 1.  Live fills

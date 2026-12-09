@@ -10218,6 +10218,13 @@ class KalshiFillsLedger:
                 except Exception as migrate_exc:
                     logger.error(f"Failed to add decision_trace_id column: {migrate_exc}")
 
+            # Settlement attribution looks up fills by decision id and newest
+            # first. Keep that background query off the table-scan path.
+            await db.execute("""
+                CREATE INDEX IF NOT EXISTS idx_fills_decision_trace
+                ON kalshi_fills(decision_trace_id)
+            """)
+
             # SCHEMA-FIX-001: Migrate proceeds_dollars column (fixes production incident)
             if "proceeds_dollars" not in _cols:
                 try:
@@ -10832,6 +10839,10 @@ class KalshiFillsLedger:
         await db.execute("CREATE INDEX IF NOT EXISTS idx_fills_created ON kalshi_fills(created_at)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_fills_order ON kalshi_fills(order_id)")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_fills_client_order ON kalshi_fills(client_order_id)")
+        await db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_fills_decision_trace
+            ON kalshi_fills(decision_trace_id)
+        """)
 
         await db.commit()
         await db.close()

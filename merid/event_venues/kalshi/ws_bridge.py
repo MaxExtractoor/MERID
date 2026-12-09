@@ -994,26 +994,23 @@ class KalshiWebSocketBridge:
 
     async def _run_catalog_sync(self) -> None:
         """Background task that runs sync_to_catalog without blocking the forwarder loop."""
-        acquired = False
+        if not self._sync_thread_lock.acquire(blocking=False):
+            # A sync is already running on the other loop. Leave the request
+            # pending; the owning loop's normal retry cadence will pick it up.
+            return
         try:
-            while not acquired:
-                acquired = self._sync_thread_lock.acquire(blocking=False)
-                if not acquired:
-                    await asyncio.sleep(0.05)
             if not self._sync_requested:
                 return
             logger.info("[WS-FORWARDER-LOOP] Starting background catalog sync")
             sync_success = await self.sync_to_catalog()
             if sync_success:
-                self._sync_requested = False
                 logger.info("[WS-FORWARDER-LOOP] Background catalog sync completed")
             else:
                 logger.warning("[WS-FORWARDER-LOOP] Background catalog sync did not complete - will retry")
         except Exception as sync_error:
             logger.error("[WS-FORWARDER-LOOP] Background catalog sync failed: %s", sync_error)
         finally:
-            if acquired:
-                self._sync_thread_lock.release()
+            self._sync_thread_lock.release()
 
     def _start_rest_polling_loop(self) -> Optional[asyncio.Task]:
         """Start the REST orderbook polling loop as a singleton background task.
@@ -2684,7 +2681,9 @@ class KalshiWebSocketBridge:
             # while catalog has already rolled to new window tickers (e.g., 26JUN021945-45)
             logger.info("[WS-STARTUP-SYNC] Checking catalog sync immediately after startup...")
             try:
-                sync_success = await asyncio.wait_for(self.sync_to_catalog(), timeout=30.0)
+                sync_success = await asyncio.wait_for(
+                    self._run_catalog_sync(), timeout=30.0
+                )
                 if sync_success:
                     logger.info("[WS-STARTUP-SYNC] Catalog sync completed successfully on startup")
                 else:
@@ -2694,8 +2693,6 @@ class KalshiWebSocketBridge:
             except Exception as e:
                 logger.error("[WS-STARTUP-SYNC] Catalog sync failed on startup: %s", e, exc_info=True)
             
-            # CRITICAL FIX: Lock cleanup not needed since we bypassed the lock
-            # This allows startup sequence to proceed without hanging
         except Exception as e:
             # CRITICAL: ws_bridge.start() must never swallow startup failures.
             # The previous broad catch hid connection/auth/subscription crashes and
@@ -3263,6 +3260,14 @@ class KalshiWebSocketBridge:
         Returns:
             True if sync was performed, False if skipped (e.g., empty desired set)
         """
+        # Keep the generation tied to the desired snapshot used by this sync.
+        # set_markets() may run on another thread while the WS calls below await.
+        sync_generation = self._desired_tickers_gen
+
+        def clear_request_if_current() -> None:
+            if self._desired_tickers_gen == sync_generation:
+                self._sync_requested = False
+
         # Use desired_tickers set by loop (not catalog query)
         desired = set(self._desired_tickers) if self._desired_tickers else set()
 
@@ -3331,7 +3336,7 @@ class KalshiWebSocketBridge:
                 logger.info(
                     "[WS-SYNC] Desired ticker set is empty and no current subscriptions - nothing to do"
                 )
-                self._sync_requested = False
+                clear_request_if_current()
                 return True
         else:
             if desired == current:
@@ -3339,7 +3344,7 @@ class KalshiWebSocketBridge:
                     "[WS-SYNC] Already in sync with desired tickers: %s",
                     sorted(desired)
                 )
-                self._sync_requested = False
+                clear_request_if_current()
                 return True
             to_unsub = sorted(current - desired)
             to_sub = sorted(desired - current)
@@ -3354,7 +3359,7 @@ class KalshiWebSocketBridge:
                 "(desired=%d current=%d)",
                 len(desired), len(current)
             )
-            self._sync_requested = False
+            clear_request_if_current()
             return False
 
         if not self._ws:
@@ -3418,7 +3423,7 @@ class KalshiWebSocketBridge:
         if sync_ok:
             # Update subscribed tickers to match desired only after successful WS ops
             self._subscribed_tickers = sorted(desired)
-            self._sync_requested = False
+            clear_request_if_current()
             logger.info(
                 "[WS-SUB-STATE] subscribed_markets=%s",
                 self._subscribed_tickers

@@ -12,14 +12,129 @@ Baseline: Commit c25d2702
 
 import asyncio
 import json
+import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch, call
 
 import pytest
 
 from merid.event_venues.kalshi.ws import KalshiWebSocket
+from merid.event_venues.kalshi.ws_bridge import KalshiWebSocketBridge
 from merid.event_venues.kalshi.models import KalshiConfig
+from merid.prediction.agent_grid_15m import _run_signal_eval_timed
+from merid.utils.rollup_writer import BoundedJsonlWriter
 from core.fault_manager import reset_fault_manager
+
+
+@pytest.mark.asyncio
+async def test_catalog_sync_contention_returns_without_queueing_waiters():
+    bridge = object.__new__(KalshiWebSocketBridge)
+    bridge._sync_thread_lock = threading.Lock()
+    bridge._sync_requested = True
+    bridge.sync_to_catalog = AsyncMock(return_value=True)
+
+    assert bridge._sync_thread_lock.acquire(blocking=False)
+    try:
+        started = time.monotonic()
+        await bridge._run_catalog_sync()
+        assert time.monotonic() - started < 0.1
+        assert bridge._sync_requested is True
+        bridge.sync_to_catalog.assert_not_awaited()
+    finally:
+        bridge._sync_thread_lock.release()
+
+    await bridge._run_catalog_sync()
+    bridge.sync_to_catalog.assert_awaited_once()
+
+
+def test_signal_eval_timing_reports_executor_wait_and_runtime(caplog):
+    result = _run_signal_eval_timed(
+        lambda value: value + 1,
+        time.monotonic_ns() - 1_000_000,
+        "BTC",
+        7,
+        0.0,
+        41,
+    )
+
+    assert result == 42
+    record = next(
+        record for record in caplog.records
+        if "[SIGNAL-EVAL-TIMING]" in record.getMessage()
+    )
+    assert "asset=BTC" in record.getMessage()
+    assert "tick=7" in record.getMessage()
+    assert "executor_wait_ms=" in record.getMessage()
+    assert "run_ms=" in record.getMessage()
+
+
+@pytest.mark.asyncio
+async def test_rollup_writer_schedules_slow_append_off_loop(tmp_path):
+    release_write = threading.Event()
+    write_started = threading.Event()
+
+    class ThreadRecordingWriter(BoundedJsonlWriter):
+        def append(self, row):
+            self.thread_id = threading.get_ident()
+            write_started.set()
+            release_write.wait(timeout=2.0)
+            return True
+
+    writer = ThreadRecordingWriter(str(tmp_path / "rollup.jsonl"))
+    loop_thread_id = threading.get_ident()
+
+    task = writer.schedule_append({"kind": "test"})
+    try:
+        assert await asyncio.to_thread(write_started.wait, 1.0)
+        assert not task.done()
+        assert writer.thread_id != loop_thread_id
+    finally:
+        release_write.set()
+    assert await task is True
+    assert not writer._pending_tasks
+
+
+@pytest.mark.asyncio
+async def test_catalog_sync_does_not_clear_newer_desired_ticker_request():
+    bridge = object.__new__(KalshiWebSocketBridge)
+    bridge._desired_tickers = ["KXBTC15M-OLD"]
+    bridge._desired_tickers_gen = 1
+    bridge._desired_tickers_set = frozenset(bridge._desired_tickers)
+    bridge._subscribed_tickers = []
+    bridge._sync_requested = True
+    bridge._rest_fallback_mode = False
+    bridge._market_state_store = None
+    bridge._ws = SimpleNamespace(
+        _ws=object(),
+        get_orderbook_tickers_async=object(),
+        is_connected_async=object(),
+        reduce_subscription_scope=object(),
+        subscribe_orderbooks_batch=object(),
+    )
+
+    ws_call_count = 0
+    async def ws_call(method, *_args, **_kwargs):
+        nonlocal ws_call_count
+        ws_call_count += 1
+        if ws_call_count == 1:
+            return set()
+        if ws_call_count == 2:
+            return True
+        if ws_call_count == 3:
+            bridge._desired_tickers = ["KXBTC15M-NEW"]
+            bridge._desired_tickers_set = frozenset(bridge._desired_tickers)
+            bridge._desired_tickers_gen += 1
+            bridge._sync_requested = True
+        return None
+
+    bridge._ws_call = AsyncMock(side_effect=ws_call)
+    bridge._ws.reduce_subscription_scope = AsyncMock()
+    bridge._ws.subscribe_orderbooks_batch = AsyncMock()
+
+    assert await bridge.sync_to_catalog() is True
+    assert bridge._subscribed_tickers == ["KXBTC15M-OLD"]
+    assert bridge._sync_requested is True
 
 
 @pytest.fixture(autouse=True)

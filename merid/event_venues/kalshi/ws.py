@@ -2246,7 +2246,7 @@ class KalshiWebSocket(EventVenueStream):
                                                     "pq_drain_profile.jsonl",
                                                 )
                                             )
-                                        _rp["writer"].append({
+                                        _rp["writer"].schedule_append({
                                             "ts": _time.strftime(
                                                 "%Y-%m-%dT%H:%M:%SZ", _time.gmtime()
                                             ),
@@ -2917,7 +2917,7 @@ class KalshiWebSocket(EventVenueStream):
                             )
                         _n = max(_pq_prof["items"], 1)
                         _g = max(_pq_prof["nonempty_iters"], 1)
-                        _pq_prof["writer"].append({
+                        _pq_prof["writer"].schedule_append({
                             "ts": _time.strftime(
                                 "%Y-%m-%dT%H:%M:%SZ", _time.gmtime()
                             ),

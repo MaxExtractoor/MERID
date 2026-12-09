@@ -208,6 +208,36 @@ from merid.validation.regime_gating_invariants import (
 # Import candidate tracing for end-to-end validation
 logger = get_logger("merid.prediction.agent_grid_15m")
 
+
+def _run_signal_eval_timed(
+    signal_fn: Any,
+    submitted_ns: int,
+    asset: str,
+    tick: int,
+    warn_ms: float,
+    *args: Any,
+) -> Any:
+    """Measure executor queue delay separately from synchronous eval runtime."""
+    started_ns = time.monotonic_ns()
+    try:
+        return signal_fn(*args)
+    finally:
+        finished_ns = time.monotonic_ns()
+        queue_ms = max(0.0, (started_ns - submitted_ns) / 1_000_000.0)
+        run_ms = max(0.0, (finished_ns - started_ns) / 1_000_000.0)
+        total_ms = max(0.0, (finished_ns - submitted_ns) / 1_000_000.0)
+        if total_ms >= warn_ms:
+            logger.warning(
+                "[SIGNAL-EVAL-TIMING] asset=%s tick=%d executor_wait_ms=%.1f "
+                "run_ms=%.1f total_ms=%.1f",
+                asset,
+                tick,
+                queue_ms,
+                run_ms,
+                total_ms,
+            )
+
+
 # 2026-11-04: single-worker executor for the synchronous signal/decision
 # eval.  One worker preserves the serial eval order the trading loop had
 # on the uvicorn loop while keeping HTTP/bankroll/WS responsive.
@@ -21883,9 +21913,15 @@ class LeanAgent15m:
             # Run it on a dedicated single-worker executor: serial eval
             # order is preserved exactly (one worker), but the loop stays
             # responsive for HTTP, bankroll refresh and WS bookkeeping.
+            submitted_ns = time.monotonic_ns()
             signal = await asyncio.get_running_loop().run_in_executor(
                 _SIGNAL_EVAL_EXECUTOR,
+                _run_signal_eval_timed,
                 self._generate_signal,
+                submitted_ns,
+                self.config.name,
+                tick,
+                2000.0,
                 spot_price,
                 market,
                 minutes_to_expiry,
