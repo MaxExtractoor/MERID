@@ -823,6 +823,58 @@ MERID_SETTLEMENT_LANE_PRE_WINDOW_MAX_TTE_S = float(
 MERID_SETTLEMENT_LANE_PRE_WINDOW_ANCHOR_KEEP = float(
     os.environ.get("MERID_SETTLEMENT_LANE_PRE_WINDOW_ANCHOR_KEEP", "0.20")
 )
+# 2026-12-09: confidence-scaled pre-window moneyness floor.  The flat 1.5%
+# separation floor dead-lettered the lane — observed 15m spot-strike
+# separations at TTE 60-150s run 0.1-0.3% while the Bachelier forecast
+# already prices residual variance through p_side/z_score (e.g. p_side=1.00
+# at z=3.31 with 0.21% separation was vetoed).  When the forecast is
+# extreme — p_side >= HI_P AND |z| >= HI_P_MIN_ABS_Z — the required
+# separation drops to HI_P_MIN_MONEYNESS; every other eval keeps the base
+# MIN_MONEYNESS.  Env-reversible; fail-closed on non-finite inputs.
+MERID_SETTLEMENT_LANE_PRE_WINDOW_MIN_MONEYNESS = float(
+    os.environ.get("MERID_SETTLEMENT_LANE_PRE_WINDOW_MIN_MONEYNESS", "0.015")
+)
+MERID_SETTLEMENT_LANE_PRE_WINDOW_HI_P = float(
+    os.environ.get("MERID_SETTLEMENT_LANE_PRE_WINDOW_HI_P", "0.97")
+)
+MERID_SETTLEMENT_LANE_PRE_WINDOW_HI_P_MIN_MONEYNESS = float(
+    os.environ.get("MERID_SETTLEMENT_LANE_PRE_WINDOW_HI_P_MIN_MONEYNESS", "0.002")
+)
+MERID_SETTLEMENT_LANE_PRE_WINDOW_HI_P_MIN_ABS_Z = float(
+    os.environ.get("MERID_SETTLEMENT_LANE_PRE_WINDOW_HI_P_MIN_ABS_Z", "1.75")
+)
+
+
+def _settlement_pre_window_moneyness_ok(
+    dist: Any, spot_price: Any, strike_price: Any, p_side: float
+) -> bool:
+    """Pre-window moneyness gate with a confidence-scaled floor.
+
+    Base requirement is ``MERID_SETTLEMENT_LANE_PRE_WINDOW_MIN_MONEYNESS``
+    (1.5%).  When the settlement forecast is extreme — ``p_side`` at or above
+    ``..._HI_P`` with ``|z_score|`` at or above ``..._HI_P_MIN_ABS_Z`` — the
+    floor relaxes to ``..._HI_P_MIN_MONEYNESS`` because the Bachelier
+    z-score already encodes the residual-variance confidence the flat floor
+    was double-guarding.  Fail-closed on any non-finite input.
+    """
+    try:
+        strike = float(strike_price)
+        spot = float(spot_price)
+        if not (math.isfinite(strike) and math.isfinite(spot)) or strike <= 0:
+            return False
+        mny = abs(spot - strike) / strike
+        floor = MERID_SETTLEMENT_LANE_PRE_WINDOW_MIN_MONEYNESS
+        if float(p_side) >= MERID_SETTLEMENT_LANE_PRE_WINDOW_HI_P:
+            try:
+                _z = getattr(dist, "z_score", None)
+                abs_z = abs(float(_z)) if _z is not None else 0.0
+            except (TypeError, ValueError):
+                abs_z = 0.0
+            if math.isfinite(abs_z) and abs_z >= MERID_SETTLEMENT_LANE_PRE_WINDOW_HI_P_MIN_ABS_Z:
+                floor = MERID_SETTLEMENT_LANE_PRE_WINDOW_HI_P_MIN_MONEYNESS
+        return bool(mny >= floor)
+    except (TypeError, ValueError):
+        return False
 
 # In the settlement window the book prices the *terminal tick* while the
 # settlement distribution prices the *banked average* — the model is strictly
@@ -4442,9 +4494,8 @@ def _compute_trade_decision_impl(
             and _sd_phase == "pre_window"
             and float(seconds_to_expiry) <= min(150.0, MERID_SETTLEMENT_LANE_PRE_WINDOW_MAX_TTE_S)
             and _sd_p_side >= MERID_SETTLEMENT_LANE_PRE_WINDOW_MIN_P
-            and (
-                float(strike_price) > 0
-                and abs(float(spot_price) - float(strike_price)) / float(strike_price) >= 0.015
+            and _settlement_pre_window_moneyness_ok(
+                settlement_distribution, spot_price, strike_price, _sd_p_side
             )
         ):
             # Forecast-phase admission: no banked samples exist yet (the
