@@ -7266,6 +7266,19 @@ def _compute_trade_decision_impl(
         if _no_cheap_qualifies:
             _no_coinflip_eff = None
             indicators["no_coinflip_cheap_exempt"] = _coinflip_block
+        # 2026-12-09 (live near-miss audit): in_window settlement-lane evals
+        # were dying on moneyness_coin_flip despite carrying the lane's own
+        # edge floor (0.75c) — XRP NO@~88c p_side=0.966 +8.1c edge at TTE=22s
+        # rejected 2026-12-08T23:29:39Z.  The veto exists for forecast-phase
+        # coin flips (2026-12-02 SOL NO@62c -$3.72, mid-window Bachelier),
+        # but in_window p_side is computed from >=MIN_OBSERVED banked CF RTI
+        # prints — measurement, not forecast — so spot-pinned structure
+        # cannot make the claim "regime-tilt noise".  Pre-window evals keep
+        # the veto (no banked samples yet).
+        if settlement_lane and not indicators.get("settlement_lane_pre_window"):
+            _yes_coinflip_eff = None
+            _no_coinflip_eff = None
+            indicators["coinflip_settlement_lane_exempt"] = _coinflip_block
     # 2026-12-06 (24h loss replay): mid-price dead-zone guard.  Entries
     # whose effective cost sits in [LO, HI) are the thrice-falsified
     # disagreement cohort — coin-flip-zone prices where no lane owns a
