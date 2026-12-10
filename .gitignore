@@ -54,6 +54,7 @@ preflight_output.txt
 audit_*.txt
 full_collect*.txt
 _pytest_tail*.txt
+cilog_*.txt
 
 # Non-source artifacts (read only if absolutely needed, never commit changes):
 
@@ -159,12 +160,16 @@ web/react/.cache/
 *.timestamp-*.mjs
 
 # Databases / runtime locks
+*.sqlite
 *.sqlite3
 *.db
+data/*.pkl
 neo4j/data/
 redis-data/
 data/*.db-shm
 data/*.db-wal
+data/*.db-*
+data/*.db.*
 
 # Deployment / runtime miscellany
 backups/
@@ -368,6 +373,8 @@ tmp/
 /_*.py
 /_*.txt
 /tmp_*
+/rt2.json
+/rt_state.json
 /.venv-clean/
 /2026-08-14
 /2026-08-14/
@@ -382,6 +389,7 @@ tmp/
 
 # Output / audit artifacts
 reports/
+results/
 output/
 audit_output_*/
 spread_analysis_output/
@@ -408,7 +416,18 @@ merid_audit_bundle.zip
 # Data runtime artifacts
 data/audit/
 data/data/
+data/audit_outcome_sweep_backfill_decision_audit.json*
+data/cbp_shadow_scores*.json
+data/decision_spine.pkl
+data/epc_fit_modelcal_train.json
+data/fade_gate_state.json
 data/paper_positions.json
+data/probability_tail_calibration.json.bak-*
+data/probability_tail_calibration.json.refit-*.tmp.json
+data/probability_tail_calibration.refit_full.json
+data/probability_tail_calibration_v*.json
+data/quarantine_sweep_*.json
+data/side_ev_extract.done
 data/live_runtime_state*.json
 data/cheap_tail_canary_daily.json
 data/live_entry_evidence.json

@@ -3,5 +3,6 @@
   "python.defaultInterpreterPath": "python",
   "terminal.integrated.env.windows": {
     "MERID_ENV": "development"
-  }
+  },
+  "markdown.validate.enabled": true
 }
