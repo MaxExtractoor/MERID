@@ -5,10 +5,12 @@ floor was rejected ``post only cross``, then the maker->taker conversion
 submitted an IOC that swept the repriced book and filled 4@91.5 + 2@91.6 —
 *below* the 92c floor the lane exists to defend — and settled NO for -552c.
 
-The lane contract is now unconditional: ``resolve_bounded_lane_execution_policy``
-returns a maker ExecutionPolicy with ``allow_taker_fallback=False`` for every
-pinned_fav intent, the IOC-conversion path honors that flag for entries, and
-the strict-passivity repricer may not drift below the lane's admission band.
+The lane contract is posture-aware after the 2026-11-30 taker-enforcement
+amendment: maker-posture pinned_fav intents carry an immutable maker
+ExecutionPolicy with ``allow_taker_fallback=False``, deliberate taker/IOC
+intents carry the immutable taker contract, the IOC-conversion path honors
+the maker no-fallback flag for entries, and the strict-passivity repricer may
+not drift below the lane's admission band.
 """
 
 import ast
@@ -43,10 +45,10 @@ def test_pinned_fav_policy_is_immutable_maker():
     assert pol.allow_taker_fallback is False
 
 
-def test_pinned_fav_taker_posture_still_gets_maker_contract():
-    """A non-post-only pinned_fav intent carries the maker contract too, so
-    it fails closed at PRE_WIRE_POST_ONLY_UNAVAILABLE instead of routing
-    taker.  The lane is maker-mode by design."""
+def test_pinned_fav_taker_posture_gets_taker_contract():
+    """2026-11-30 posture-aware contract: under PF_TAKER_ENFORCE the decision
+    layer deliberately emits pinned_fav IOCs.  Those intents receive the
+    immutable taker contract; maker-posture intents remain post-only above."""
     from merid.event_venues.kalshi.order_router import (
         resolve_bounded_lane_execution_policy,
         _intent_requires_post_only,
@@ -54,12 +56,13 @@ def test_pinned_fav_taker_posture_still_gets_maker_contract():
 
     pol = resolve_bounded_lane_execution_policy("pinned_fav", post_only=False)
     assert pol is not None
-    assert pol.required_post_only is True
+    assert pol.required_post_only is False
+    assert pol.required_liquidity_role == "taker"
     assert pol.allow_taker_fallback is False
 
     intent = _intent(post_only=False)
     intent.execution_policy = pol
-    assert _intent_requires_post_only(intent) is True
+    assert _intent_requires_post_only(intent) is False
 
 
 def test_intent_requires_post_only_via_stamped_policy():

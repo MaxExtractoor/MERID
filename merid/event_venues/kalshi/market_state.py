@@ -7705,12 +7705,17 @@ class KalshiMarketStateStore:
             levels = []
             for item in raw:
                 if isinstance(item, (list, tuple)) and len(item) >= 2:
-                    levels.append(OrderbookLevel(price_cents=int(item[0]), size=int(item[1])))
+                    levels.append(
+                        OrderbookLevel(
+                            price_cents=int(item[0]),
+                            size=round(float(item[1]), 2),
+                        )
+                    )
                 elif isinstance(item, dict):
                     levels.append(
                         OrderbookLevel(
                             price_cents=int(item.get("price", item.get("price_cents", 0))),
-                            size=int(item.get("size", item.get("quantity", 0))),
+                            size=round(float(item.get("size", item.get("quantity", 0))), 2),
                         )
                     )
             return tuple(levels)
@@ -8756,12 +8761,17 @@ class KalshiMarketStateStore:
             levels = []
             for item in raw:
                 if isinstance(item, (list, tuple)) and len(item) >= 2:
-                    levels.append(OrderbookLevel(price_cents=int(item[0]), size=int(item[1])))
+                    levels.append(
+                        OrderbookLevel(
+                            price_cents=int(item[0]),
+                            size=round(float(item[1]), 2),
+                        )
+                    )
                 elif isinstance(item, dict):
                     levels.append(
                         OrderbookLevel(
                             price_cents=int(item.get("price", item.get("price_cents", 0))),
-                            size=int(item.get("size", item.get("quantity", 0))),
+                            size=round(float(item.get("size", item.get("quantity", 0))), 2),
                         )
                     )
             return tuple(levels)

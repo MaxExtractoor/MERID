@@ -86,6 +86,11 @@ class BookDepth:
     # semantics), whereas ``vwap_cents`` is only the average — a sell limit
     # exactly at VWAP can still leave the marginal fills unexecuted.
     marginal_price_cents: Optional[int] = None
+    # Full normalized ladder in held-contract price space, not truncated at
+    # the requested quantity.  ``levels`` is the quantity walk used for the
+    # full-size VWAP; limit-order executability must instead walk only the
+    # levels at-or-better than the order's limit.
+    all_levels: Optional[List[Tuple[int, int]]] = None
 
 
 @dataclass(frozen=True)
@@ -311,89 +316,125 @@ class ExecutionRiskFirewall:
         if book.book_age_ms > self._max_quote_age_ms():
             return self._rejected(f"stale_book:age_ms={book.book_age_ms}", canonical)
 
-        # 6. Depth must cover the requested quantity.  For a forced/safety
-        # exit, a partial close strictly dominates a deferred full close —
-        # resize to the visible depth and let the residual position re-fire
-        # its trigger next tick.  Discretionary exits keep the hard reject.
-        if book.available_qty_cc < qty_cc:
-            if self._is_forced_exit(original_intent, canonical, pos) and book.available_qty_cc > 0:
-                new_qty_cc = int(book.available_qty_cc)
-                logger.warning(
-                    "[FIREWALL-RESIZE-FORCED-EXIT] ticker=%s intent_id=%s "
-                    "qty_cc=%d -> %d (book depth shortfall) - partial close "
-                    "approved, residual re-triggers next tick",
-                    ticker, canonical.intent_id, qty_cc, new_qty_cc,
-                )
-                canonical = replace(canonical, qty_cc=new_qty_cc)
-                qty_cc = new_qty_cc
-                order_yes_delta = yes_delta(canonical.action, canonical.contract, qty_cc)
-                expected_after = pos.position_cc + order_yes_delta
-            else:
-                return self._rejected(
-                    f"insufficient_depth:requested={qty_cc}:available={book.available_qty_cc}",
-                    canonical,
-                )
-
-        # 7. Limit must be executable at the requested size (VWAP check).
-        # Capture the requested limit and start the attribution chain BEFORE
-        # any firewall transform so the persisted decision can explain every
-        # cent between the exit's requested price and the wire price.
+        # 6/7. Limit-order executability is depth at-or-better than the
+        # limit, not the full-depth VWAP.  Lower bids (for a sell) cannot be
+        # filled by that limit order and must not reject it.  Capture the
+        # requested limit before any transform so the persisted decision can
+        # explain every cent between the exit's requested price and the wire.
         requested_limit = int(canonical.limit_cents)
         price_transforms: List[Dict[str, Any]] = []
-        if not self._limit_executable(canonical, book):
+        full_book = book
+
+        if full_book.available_qty_cc < qty_cc and not self._is_partial_close_eligible(
+            original_intent, canonical, pos
+        ):
+            return self._rejected(
+                f"insufficient_depth:requested={qty_cc}:available={full_book.available_qty_cc}",
+                canonical,
+            )
+
+        exec_book = self._book_within_limit(
+            canonical,
+            full_book,
+            limit_cents=int(canonical.limit_cents),
+            qty_cc=qty_cc,
+        )
+
+        if exec_book is None or exec_book.available_qty_cc < qty_cc:
             # 2026-10-16 (loss audit): a forced/safety exit must not wedge on a
-            # limit that sits inside the book's walk — the BTC hard stop at
-            # limit=44 vs vwap=43 was deferred ~15s and filled -4c worse.
-            # Reprice to the depth-aware marginal level (the deepest level the
-            # full quantity needs): for a sell, limit <= marginal guarantees
-            # the IOC consumes every needed level.  Steps 8-9 still run on the
-            # repriced limit, and the slippage bound (vwap vs best_bid) is
-            # enforced independently of the limit, so this cannot widen the
-            # loss budget — it only stops a *rejection* from bleeding the
-            # position further while the book falls.
+            # limit that sits inside the book's walk.  Reprice to the depth-aware
+            # marginal level first — full risk reduction dominates a partial
+            # close for a true safety liquidation.  Operational mechanical exits
+            # do not reprice through their profit floor; they partial-close at
+            # the visible at-limit depth below.
             _loss_stops_disabled = os.environ.get("MERID_DISABLE_LOSS_STOPS", "0").strip().lower() in ("1", "true", "yes", "on")
             if (
                 _env_bool("MERID_FIREWALL_FORCED_EXIT_REPRICE", True)
                 and not _loss_stops_disabled
                 and self._is_forced_exit(original_intent, canonical, pos)
-                and book.marginal_price_cents is not None
+                and full_book.marginal_price_cents is not None
             ):
                 _old_limit = int(canonical.limit_cents)
                 if canonical.action == "sell":
                     _new_limit = max(
-                        1, min(_old_limit, int(book.marginal_price_cents))
+                        1, min(_old_limit, int(full_book.marginal_price_cents))
                     )
                 else:
                     _new_limit = min(
-                        99, max(_old_limit, int(book.marginal_price_cents))
+                        99, max(_old_limit, int(full_book.marginal_price_cents))
                     )
+                if _new_limit != _old_limit:
+                    logger.warning(
+                        "[FIREWALL-REPRICE-FORCED-EXIT] ticker=%s intent_id=%s "
+                        "limit=%dc -> %dc (vwap=%dc marginal=%dc depth_cc=%d) - "
+                        "forced exit repriced to executable depth, not rejected",
+                        ticker,
+                        canonical.intent_id,
+                        _old_limit,
+                        _new_limit,
+                        full_book.vwap_cents,
+                        full_book.marginal_price_cents,
+                        full_book.available_qty_cc,
+                    )
+                    canonical = replace(canonical, limit_cents=_new_limit)
+                    price_transforms.append(
+                        {
+                            "stage": "forced_exit_reprice",
+                            "input_cents": _old_limit,
+                            "output_cents": _new_limit,
+                            "reason": "depth_marginal_clamp",
+                            "policy_id": "MERID_FIREWALL_FORCED_EXIT_REPRICE",
+                        }
+                    )
+                    exec_book = self._book_within_limit(
+                        canonical,
+                        full_book,
+                        limit_cents=int(canonical.limit_cents),
+                        qty_cc=qty_cc,
+                    )
+
+        if exec_book is None or exec_book.available_qty_cc < qty_cc:
+            partial_qty_cc = int(exec_book.available_qty_cc) if exec_book is not None else 0
+            if partial_qty_cc > 0 and self._is_partial_close_eligible(
+                original_intent, canonical, pos
+            ):
+                new_qty_cc = partial_qty_cc
                 logger.warning(
-                    "[FIREWALL-REPRICE-FORCED-EXIT] ticker=%s intent_id=%s "
-                    "limit=%dc -> %dc (vwap=%dc marginal=%dc depth_cc=%d) - "
-                    "forced exit repriced to executable depth, not rejected",
+                    "[FIREWALL-RESIZE-AT-LIMIT] ticker=%s intent_id=%s "
+                    "qty_cc=%d -> %d limit=%dc full_vwap=%dc full_depth_cc=%d - "
+                    "partial close approved at visible at-limit depth; residual "
+                    "re-triggers next tick",
                     ticker,
                     canonical.intent_id,
-                    _old_limit,
-                    _new_limit,
-                    book.vwap_cents,
-                    book.marginal_price_cents,
-                    book.available_qty_cc,
+                    qty_cc,
+                    new_qty_cc,
+                    int(canonical.limit_cents),
+                    full_book.vwap_cents,
+                    full_book.available_qty_cc,
                 )
-                canonical = replace(canonical, limit_cents=_new_limit)
-                price_transforms.append(
-                    {
-                        "stage": "forced_exit_reprice",
-                        "input_cents": _old_limit,
-                        "output_cents": _new_limit,
-                        "reason": "depth_marginal_clamp",
-                        "policy_id": "MERID_FIREWALL_FORCED_EXIT_REPRICE",
-                    }
+                canonical = replace(canonical, qty_cc=new_qty_cc)
+                qty_cc = new_qty_cc
+                order_yes_delta = yes_delta(canonical.action, canonical.contract, qty_cc)
+                expected_after = pos.position_cc + order_yes_delta
+                exec_book = self._book_within_limit(
+                    canonical,
+                    full_book,
+                    limit_cents=int(canonical.limit_cents),
+                    qty_cc=qty_cc,
                 )
             else:
+                _at_vwap = exec_book.vwap_cents if exec_book is not None else -1
                 return self._rejected(
-                    f"limit_not_executable:limit={canonical.limit_cents}:vwap={book.vwap_cents}",
+                    f"limit_not_executable:limit={canonical.limit_cents}:vwap={full_book.vwap_cents}:at_limit_vwap={_at_vwap}:at_limit_depth={partial_qty_cc}",
                     canonical,
                 )
+
+        if exec_book is None or exec_book.available_qty_cc < qty_cc or not self._limit_executable(canonical, exec_book):
+            return self._rejected(
+                f"limit_not_executable:limit={canonical.limit_cents}:vwap={full_book.vwap_cents}",
+                canonical,
+            )
+        book = exec_book
 
         # 8. Recompute expected realized PnL from fresh state.
         from merid.event_venues.kalshi.order_intent_contract import (
@@ -895,55 +936,74 @@ class ExecutionRiskFirewall:
         else:
             source_contract = canonical.contract
 
-        raw_levels: List[Any] = []
-        if book is not None:
-            raw_levels = list(getattr(book, f"{source_contract}_bids", []) or [])
-        else:
-            raw_levels = list(getattr(state, f"{source_contract}_bids", []) or [])
+        # Prefer the raw market-state ladders for the depth walk.  The unified
+        # typed snapshot historically integer-cast both price and size; Kalshi
+        # depth is fractional-contract (delta_fp), so that cast can delete a
+        # sub-one-contract top level entirely and make an executable exit look
+        # empty or much deeper-in-the-book than it is.  Fall back to the typed
+        # snapshot only when the raw ladder is unavailable.
+        raw_state_levels = list(getattr(state, f"{source_contract}_bids", []) or [])
+        typed_book_levels = (
+            list(getattr(book, f"{source_contract}_bids", []) or [])
+            if book is not None else []
+        )
+        raw_levels: List[Any] = raw_state_levels or typed_book_levels
 
         if not raw_levels:
             return None
 
-        # Normalize to (contract_price_cents, size_contracts), best first.
+        # Normalize to (held-contract price_cents, quantity_cc), best first.
         # For BUY, derive the held-contract price from the opposite-side bid.
-        def _price(p: int) -> int:
+        # Price integerization stays conservative for the order direction;
+        # quantity is floored to centi-contracts rather than truncated to
+        # whole contracts (0.28ct is executable as 28cc, not zero).
+        def _price(p: Any) -> int:
             return (100 - int(p)) if is_buy else int(p)
+
+        def _qty_cc(size: Any) -> int:
+            try:
+                return int(
+                    (Decimal(str(size)) * Decimal("100")).to_integral_value(
+                        rounding=ROUND_FLOOR
+                    )
+                )
+            except Exception:
+                return 0
 
         levels: List[Tuple[int, int]] = []
         for lvl in raw_levels:
-            if isinstance(lvl, tuple) and len(lvl) >= 2:
-                price, size = int(lvl[0]), int(lvl[1])
+            if isinstance(lvl, (tuple, list)) and len(lvl) >= 2:
+                price, size = lvl[0], lvl[1]
             elif hasattr(lvl, "price_cents") and hasattr(lvl, "size"):
-                price, size = int(lvl.price_cents), int(lvl.size)
+                price, size = lvl.price_cents, lvl.size
             else:
                 continue
-            if size > 0:
-                levels.append((_price(price), size))
+            size_cc = _qty_cc(size)
+            if size_cc > 0:
+                levels.append((_price(price), size_cc))
 
         if not levels:
             return None
 
-        # Walk the book to fill the requested quantity (in contracts).
-        requested_contracts = Decimal(canonical.qty_cc) / Decimal("100")
-        remaining = requested_contracts
+        # Walk the book to fill the requested quantity (centi-contracts).
+        remaining_cc = int(canonical.qty_cc)
         filled_value = Decimal(0)
         available_cc = 0
         walked_levels: List[Tuple[int, int]] = []
 
-        for price, size in levels:
-            take_contracts = min(Decimal(size), remaining)
-            if take_contracts <= 0:
+        for price, size_cc in levels:
+            take_cc = min(size_cc, remaining_cc)
+            if take_cc <= 0:
                 break
-            filled_value += take_contracts * Decimal(price)
-            remaining -= take_contracts
-            take_cc = int(take_contracts * Decimal("100"))
+            filled_value += Decimal(take_cc) * Decimal(price)
+            remaining_cc -= take_cc
             available_cc += take_cc
             walked_levels.append((price, take_cc))
-            if remaining <= 0:
+            if remaining_cc <= 0:
                 break
 
-        filled_contracts = requested_contracts - remaining
-        if filled_contracts <= 0:
+        filled_cc = int(canonical.qty_cc) - remaining_cc
+        if filled_cc <= 0:
             return None
 
         # VWAP rounding must err against the exit's proceeds: a SELL
@@ -952,7 +1012,7 @@ class ExecutionRiskFirewall:
         # unconditional CEILING overstated sell-side VWAP by up to 1c.
         _vwap_round = ROUND_CEILING if canonical.action == "buy" else ROUND_FLOOR
         vwap_cents = int(
-            (filled_value / filled_contracts).to_integral_value(rounding=_vwap_round)
+            (filled_value / Decimal(filled_cc)).to_integral_value(rounding=_vwap_round)
         )
 
         # A book with no timestamp is UNKNOWN-stale, not fresh: market_state
@@ -978,7 +1038,93 @@ class ExecutionRiskFirewall:
             book_age_ms=book_age_ms,
             book_sequence=seq,
             marginal_price_cents=marginal_price,
+            all_levels=levels,
         )
+
+    def _book_within_limit(
+        self,
+        canonical: "CanonicalOrderIntent",
+        book: BookDepth,
+        *,
+        limit_cents: int,
+        qty_cc: int,
+    ) -> Optional[BookDepth]:
+        """Depth walk restricted to levels executable at ``limit_cents``.
+
+        A limit order cannot fill through its limit: for a sell, bids below
+        the limit are irrelevant; for a buy, asks above it are irrelevant.
+        The legacy full-size VWAP walk treated those unreachable lower levels
+        as evidence against the order and rejected marketable profit exits on
+        thin top-of-book depth.  This view prices only the quantity the IOC
+        can actually consume at-or-better than the limit.
+        """
+        source_levels = list(book.all_levels or book.levels or [])
+        if qty_cc <= 0 or not source_levels:
+            return None
+
+        remaining_cc = int(qty_cc)
+        filled_value = Decimal(0)
+        available_cc = 0
+        walked: List[Tuple[int, int]] = []
+        for price, size_cc in source_levels:
+            if canonical.action == "sell":
+                if int(price) < int(limit_cents):
+                    break
+            else:
+                if int(price) > int(limit_cents):
+                    break
+            take_cc = min(int(size_cc), remaining_cc)
+            if take_cc <= 0:
+                continue
+            filled_value += Decimal(take_cc) * Decimal(int(price))
+            remaining_cc -= take_cc
+            available_cc += take_cc
+            walked.append((int(price), take_cc))
+            if remaining_cc <= 0:
+                break
+
+        filled_cc = int(qty_cc) - remaining_cc
+        if filled_cc <= 0:
+            return None
+        _vwap_round = ROUND_CEILING if canonical.action == "buy" else ROUND_FLOOR
+        vwap_cents = int(
+            (filled_value / Decimal(filled_cc)).to_integral_value(rounding=_vwap_round)
+        )
+        return BookDepth(
+            vwap_cents=vwap_cents,
+            available_qty_cc=available_cc,
+            levels=walked,
+            best_bid_cents=book.best_bid_cents,
+            best_ask_cents=book.best_ask_cents,
+            book_age_ms=book.book_age_ms,
+            book_sequence=book.book_sequence,
+            marginal_price_cents=walked[-1][0] if walked else None,
+            all_levels=source_levels,
+        )
+
+    def _is_partial_close_eligible(
+        self,
+        original_intent: Optional[Any],
+        canonical: "CanonicalOrderIntent",
+        pos: Optional[PositionSnapshot] = None,
+    ) -> bool:
+        """True when a partial risk reduction is preferable to no dispatch.
+
+        Forced exits already resize.  Operational mechanical exits (signal
+        reversal / trail / time or model-state protection) need the same
+        partial-close treatment: they are not discretionary profit-seeking
+        orders, and leaving the full position to settlement because only
+        0.4ct was visible at the limit is strictly worse exposure.  Unknown
+        or discretionary exits keep the hard depth rejection.
+        """
+        if self._is_forced_exit(original_intent, canonical, pos):
+            return True
+        exit_class = (
+            getattr(canonical, "exit_class", None)
+            or getattr(original_intent, "exit_class", None)
+            or ""
+        )
+        return str(exit_class).strip().lower() == "operational"
 
     def _limit_executable(self, canonical: "CanonicalOrderIntent", book: BookDepth) -> bool:
         if canonical.action == "sell":

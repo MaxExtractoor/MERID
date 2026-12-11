@@ -422,3 +422,65 @@ async def test_reduce_only_fallback_rejects_wrong_direction():
 
     assert decision.status in ("rejected", "observe_only")
     assert "no_local_position" in decision.reason
+
+
+@pytest.mark.asyncio
+async def test_operational_exit_resizes_to_at_limit_fractional_depth():
+    """Limit-order executability must not walk unreachable lower bids.  Only
+    depth at or above the sell limit is executable; visible fractional
+    top-of-book depth must partially close instead of rejecting the whole
+    position."""
+    _mock_position_store(yes_exposure_cc=100, avg_price_cents=50, side="yes")
+    # 0.40ct at the 55c bid, then deep size one tick lower.  For a limit-55
+    # sell only the first level is executable; legacy int(size) truncation
+    # treated the 0.40ct level as empty and the lower depth made VWAP 54.
+    _mock_market_state(yes_bids=[(55, 0.40), (54, 5.0)])
+
+    canonical = _make_canonical(
+        qty_cc=100,
+        limit_cents=55,
+        reason="trailing_stop",
+        exit_class="operational",
+    )
+    decision = await ExecutionRiskFirewall.get_instance().validate_exit(canonical)
+
+    assert decision.status == "approved", decision.reason
+    assert decision.qty_cc == 40
+    assert decision.approved_limit_cents == 55
+    assert decision.vwap_cents == 55
+    assert decision.available_depth_cc == 40
+
+
+@pytest.mark.asyncio
+async def test_operational_exit_uses_full_fractional_depth_when_sufficient():
+    _mock_position_store(yes_exposure_cc=40, avg_price_cents=50, side="yes")
+    _mock_market_state(yes_bids=[(55, 0.40), (54, 5.0)])
+
+    canonical = _make_canonical(
+        qty_cc=40,
+        limit_cents=55,
+        reason="signal_reversal",
+        exit_class="operational",
+    )
+    decision = await ExecutionRiskFirewall.get_instance().validate_exit(canonical)
+
+    assert decision.status == "approved", decision.reason
+    assert decision.qty_cc == 40
+    assert decision.approved_limit_cents == 55
+
+
+@pytest.mark.asyncio
+async def test_discretionary_exit_still_rejects_when_at_limit_depth_partial():
+    _mock_position_store(yes_exposure_cc=100, avg_price_cents=50, side="yes")
+    _mock_market_state(yes_bids=[(55, 0.40), (54, 5.0)])
+
+    canonical = _make_canonical(
+        qty_cc=100,
+        limit_cents=55,
+        reason="take_profit",
+    )
+    decision = await ExecutionRiskFirewall.get_instance().validate_exit(canonical)
+
+    assert decision.status in ("rejected", "observe_only")
+    assert "limit_not_executable" in decision.reason
+    assert "at_limit_depth=40" in decision.reason

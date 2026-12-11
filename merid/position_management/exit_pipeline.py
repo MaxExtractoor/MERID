@@ -91,26 +91,72 @@ def _generation_id_of(position: Any) -> Optional[str]:
     return None
 
 
-def _breakeven_floor_cents(position: Any) -> int:
-    """Fee-adjusted no-loss floor for the held side (entry + round-trip
-    fees).  Conservative fallback: entry price + 8c when the fee helper is
-    unavailable."""
-    entry = getattr(position, "entry_fill_price_cents", None) or getattr(
-        position, "avg_entry_price_cents", None)
+def breakeven_floor_cents_for_entry(
+    entry: Any,
+    size: Any = None,
+    entry_execution_mode: Any = None,
+) -> int:
+    """Fee-adjusted no-loss floor in held-side cents.
+
+    This is deliberately a *breakeven* calculation, not the take-profit
+    target validator.  ``min_profitable_exit_price_cents`` adds the
+    discretionary profit margin and fee buffer (default +3c) on top of the
+    round-trip fee; using it here pushed single-contract floors ~6-7c above
+    entry and turned small profitable trails into ``held_unmarketable`` even
+    when the current bid covered all-in costs.  Conservative fallback:
+    entry + 8c when the fee helper is unavailable.
+
+    Entry fees are role-aware: a confirmed maker/post-only fill paid no entry
+    fee, while unknown or taker entries conservatively reserve taker entry
+    cost.  The exit leg is always reserved as taker because the arbiter's
+    immediate liquidation path is an IOC.
+    """
     if not entry:
         return 0
     try:
+        from decimal import ROUND_CEILING
         from merid.event_venues.kalshi.fees import (
-            min_profitable_exit_price_cents,
+            compute_taker_fee_per_contract_cents,
         )
-        size = getattr(position, "size", None)
-        floor = min_profitable_exit_price_cents(
-            int(entry), size, gross_min_cents=0)
-        if floor is not None:
-            return int(floor)
+        entry_i = int(entry)
+        mode = str(entry_execution_mode or "").strip().lower()
+        maker_entry = mode in ("maker", "post_only", "passive", "passive_quote")
+        entry_fee_per_contract = (
+            Decimal("0")
+            if maker_entry
+            else compute_taker_fee_per_contract_cents(entry_i, size)
+        )
+        target = entry_i + 1
+        for _ in range(5):
+            exit_fee_per_contract = compute_taker_fee_per_contract_cents(
+                target, size
+            )
+            required = (
+                Decimal(entry_i)
+                + entry_fee_per_contract
+                + exit_fee_per_contract
+            )
+            if Decimal(target) >= required:
+                break
+            target = int(required.to_integral_value(rounding=ROUND_CEILING))
+            if target > 99:
+                break
+        return int(min(99, target))
     except Exception:
         pass
     return int(entry) + 8
+
+
+def _breakeven_floor_cents(position: Any) -> int:
+    """Fee-adjusted no-loss floor for the held side (entry + round-trip
+    fees)."""
+    entry = getattr(position, "entry_fill_price_cents", None) or getattr(
+        position, "avg_entry_price_cents", None)
+    return breakeven_floor_cents_for_entry(
+        entry,
+        getattr(position, "size", None),
+        getattr(position, "entry_execution_mode", None),
+    )
 
 
 def context_from_position(

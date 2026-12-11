@@ -214,3 +214,61 @@ def test_firewall_still_blocks_when_fsm_nonterminal(store, monkeypatch):
     blocked = fw._has_in_flight_exit(canonical)
     assert blocked is not None
     assert blocked.client_order_id == coid
+
+
+def _terminal_supersede(store, attempt_id):
+    _walk_to_acknowledged(store, attempt_id)
+    store.transition_exit_attempt(attempt_id, "FILLED", "test", reason="f")
+    store.transition_exit_attempt(
+        attempt_id,
+        "SUPERSEDED_AFTER_CONFIRMED_TERMINAL",
+        "test",
+        reason="superseded_for_rearm",
+    )
+
+
+def test_ordinal_rearm_coid_never_reuses_tombstoned_base(store):
+    """2026-12-11 XRP/BTC wedge: after supersede, the tombstone renames the
+    original client_order_id, exact lookup misses, and the deterministic base
+    id was reused.  finalize_order_identity then minted a different wire id,
+    so the durable attempt died exit_router_identity_mismatch.  Re-arm ids
+    must be ordinal-bound whenever any prior durable attempt exists."""
+    from merid.loop_15m import _ordinal_rearm_exit_client_order_id
+
+    base = "exit_base_rearm"
+    first = _exit_attempt(store, base)
+    _terminal_supersede(store, first.attempt_id)
+
+    coid1 = _ordinal_rearm_exit_client_order_id(
+        store,
+        intent_id="intent_exit_test",
+        exit_parent_id="parent-fill",
+        exit_reason="model_exit",
+        base_client_order_id=base,
+    )
+    assert coid1 != base
+
+    second = _exit_attempt(store, coid1)
+    _terminal_supersede(store, second.attempt_id)
+
+    coid2 = _ordinal_rearm_exit_client_order_id(
+        store,
+        intent_id="intent_exit_test",
+        exit_parent_id="parent-fill",
+        exit_reason="model_exit",
+        base_client_order_id=base,
+    )
+    assert coid2 not in (base, coid1)
+
+
+def test_ordinal_rearm_coid_preserves_first_unresolved_retry(store):
+    from merid.loop_15m import _ordinal_rearm_exit_client_order_id
+
+    base = "exit_first_unresolved"
+    assert _ordinal_rearm_exit_client_order_id(
+        store,
+        intent_id="intent_never_attempted",
+        exit_parent_id="parent-fill",
+        exit_reason="model_exit",
+        base_client_order_id=base,
+    ) == base

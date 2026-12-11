@@ -37,7 +37,7 @@ class OrderbookLevel:
     """
 
     price_cents: int
-    size: int  # contracts available at this level
+    size: float  # contracts available at this level (Kalshi fractional fp grid)
 
 
 @dataclass(frozen=True)
@@ -96,11 +96,11 @@ class OrderbookSnapshot:
         m = self.mid_cents
         return m / 100.0 if m is not None else None
 
-    def depth_within(self, cents: int) -> int:
+    def depth_within(self, cents: int) -> float:
         """YES contracts within *cents* of the best bid (slippage estimation)."""
         bid = self.best_yes_bid
         if bid is None:
-            return 0
+            return 0.0
         return sum(lv.size for lv in self.yes_bids if lv.price_cents >= bid - cents)
 
     def imbalance(self) -> Optional[float]:
@@ -273,9 +273,9 @@ class UnifiedMarketState:
         return self.book.spread_cents if self.book else None
 
     @property
-    def depth_10c(self) -> int:
+    def depth_10c(self) -> float:
         """YES contracts within 10 cents of best bid."""
-        return self.book.depth_within(10) if self.book else 0
+        return self.book.depth_within(10) if self.book else 0.0
 
     @property
     def imbalance(self) -> Optional[float]:

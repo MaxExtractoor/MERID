@@ -3352,7 +3352,16 @@ def _intent_requires_post_only(intent: "OrderIntent") -> bool:
     policy = getattr(intent, "execution_policy", None)
     if policy is not None:
         return bool(getattr(policy, "required_post_only", False))
-    return getattr(intent, "decision_lane", None) in (
+    lane = getattr(intent, "decision_lane", None)
+    if lane in (
+        "cheap_tail_canary",
+        "canary_maker",
+        "late_edge_probe",
+        "drift_fav",
+        "cheap_no_settle",
+    ):
+        return True
+    return lane in (
         "threshold_cell",
         "evidence_cell_escape",
         "current_build_provisional",
@@ -3593,12 +3602,37 @@ def resolve_bounded_lane_execution_policy(
     post-only contract the lanes were designed around.
     """
     if decision_lane not in (
+        "cheap_tail_canary",
+        "evidence_cell_escape",
         "threshold_cell",
         "current_build_provisional",
         "empirical_marginal_maker",
+        "canary_maker",
         "pinned_fav",
+        "late_edge_probe",
+        "drift_fav",
+        "cheap_no_settle",
     ):
         return None
+    # These lanes are bid-basis maker economics by construction (the drift
+    # lane epoch is explicit that taker fees exceed the measured edge).  They
+    # have no taker-posture contract at all — even a malformed marketable
+    # emission must fail closed rather than receive the generic taker stamp.
+    if decision_lane in (
+        "cheap_tail_canary",
+        "canary_maker",
+        "late_edge_probe",
+        "drift_fav",
+        "cheap_no_settle",
+    ):
+        return ExecutionPolicy(
+            lane=str(decision_lane),
+            required_post_only=True,
+            required_liquidity_role="maker",
+            allow_taker_fallback=False,
+            max_reprice_attempts=1,
+            max_order_lifetime_s=60,
+        )
     # 2026-10-29: pinned_fav maker-posture intents carry an immutable maker
     # contract — the lane's audited edge is the resting bid inside
     # MAKER_LO..MAKER_HI; letting a crossed post-only downgrade to taker
@@ -19185,9 +19219,16 @@ async def _route_live(
                         is False
                     )
                     # Lane-identity fallback (mirrors _intent_requires_post_only):
-                    # an unstamped pinned_fav intent still carries the
+                    # an unstamped pinned_fav/drift_fav intent still carries the
                     # immutable maker contract.
-                    or getattr(intent, "decision_lane", None) == "pinned_fav"
+                    or getattr(intent, "decision_lane", None) in (
+                        "pinned_fav",
+                        "cheap_tail_canary",
+                        "canary_maker",
+                        "late_edge_probe",
+                        "drift_fav",
+                        "cheap_no_settle",
+                    )
                 ):
                     logger.warning(
                         "[MAKER->TAKER-POLICY-VETO] intent_id=%s ticker=%s "

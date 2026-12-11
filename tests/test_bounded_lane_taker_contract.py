@@ -249,3 +249,79 @@ def test_no_mid_band_relief_off_by_default(monkeypatch):
     monkeypatch.delenv("MERID_PROVISIONAL_MIN_EV_C_BTC_NO", raising=False)
     no_mid = _cell("cbp_btc_no_50_60_t120_300")
     assert cbp.cell_min_ev_cents(no_mid) == pytest.approx(2.0)
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-11 drift_fav sniping regression
+# ---------------------------------------------------------------------------
+
+def test_drift_fav_has_only_the_maker_contract():
+    """drift_fav edge exists only net of maker economics.  The lane is a
+    BOUNDED_POST_ONLY_LANES member, but it was missing from the immutable
+    execution-policy resolver, so dynamic-route sniping converted evaluated
+    resting bids into taker IOCs at the ask (2026-12-10/11 loss replay)."""
+    for posture in (True, False):
+        pol = resolve_bounded_lane_execution_policy("drift_fav", post_only=posture)
+        assert pol is not None
+        assert pol.required_post_only is True
+        assert pol.required_liquidity_role == "maker"
+        assert pol.allow_taker_fallback is False
+
+
+def test_drift_fav_requires_post_only_even_without_stamp():
+    intent = _intent("drift_fav", post_only=True, policy=None)
+    assert _intent_requires_post_only(intent) is True
+
+
+def test_drift_fav_malformed_marketable_posture_still_fails_closed_without_stamp():
+    intent = _intent("drift_fav", post_only=False, policy=None)
+    assert _intent_requires_post_only(intent) is True
+
+
+def test_drift_fav_marketable_mutation_is_flagged_pre_wire():
+    from merid.event_venues.kalshi.maker_taker_integration import (
+        apply_maker_taker_policy,
+    )
+
+    intent = _intent(
+        "drift_fav",
+        post_only=False,
+        policy=resolve_bounded_lane_execution_policy("drift_fav", post_only=True),
+    )
+    apply_maker_taker_policy(intent)
+
+    assert getattr(intent, "_execution_policy_violation", None) == (
+        "PRE_WIRE_POST_ONLY_UNAVAILABLE"
+    )
+    assert intent.post_only is True
+
+
+@pytest.mark.parametrize(
+    "lane",
+    [
+        "cheap_tail_canary",
+        "canary_maker",
+        "late_edge_probe",
+        "cheap_no_settle",
+    ],
+)
+def test_other_maker_only_bounded_lanes_never_get_taker_contract(lane):
+    """Audit companion to the drift_fav repair: lanes whose measured edge is
+    explicitly bid-basis must fail closed if malformed taker posture reaches
+    stamping.  Generic maker_bid and the route-dependent scalp/quota lanes are
+    deliberately not in this set — dynamic-route sniping remains available to
+    them when their contract permits taker."""
+    for posture in (True, False):
+        pol = resolve_bounded_lane_execution_policy(lane, post_only=posture)
+        assert pol is not None
+        assert pol.required_post_only is True
+        assert pol.required_liquidity_role == "maker"
+        assert pol.allow_taker_fallback is False
+
+
+def test_evidence_escape_is_stamped_by_posture():
+    maker = resolve_bounded_lane_execution_policy("evidence_cell_escape", post_only=True)
+    taker = resolve_bounded_lane_execution_policy("evidence_cell_escape", post_only=False)
+    assert maker is not None and maker.required_post_only is True
+    assert taker is not None and taker.required_liquidity_role == "taker"
+    assert taker.allow_taker_fallback is False

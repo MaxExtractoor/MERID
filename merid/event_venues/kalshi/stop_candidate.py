@@ -2170,6 +2170,7 @@ async def _maybe_degraded_stop_exit(
     from merid.position_management.exit_arbiter import ExitBook as _ExitBook
     from merid.position_management.exit_pipeline import (
         ExitContext as _ExitContext,
+        breakeven_floor_cents_for_entry as _breakeven_floor_cents_for_entry,
     )
     _arb_pk = None
     if parent_entry_fill_id:
@@ -2178,8 +2179,10 @@ async def _maybe_degraded_stop_exit(
             generation_id=str(parent_entry_fill_id),
             held_side=str(held_side).lower(),
             remaining_cc=int(held_qty_cc),
-            breakeven_floor_cents=int(
-                candidate.entry_price_cents or 0) + 8,
+            breakeven_floor_cents=_breakeven_floor_cents_for_entry(
+                candidate.entry_price_cents or 0,
+                Decimal(held_qty_cc) / Decimal("100"),
+            ),
             book=_ExitBook(
                 held_side=str(held_side).lower(),
                 liquidation_cents=int(

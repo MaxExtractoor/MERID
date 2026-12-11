@@ -626,10 +626,17 @@ class TestFractionalQuantityAndRolePrecedence:
         assert _format_count_fp(1) == "1"
         assert _format_count_fp(0.15) == "0.15"
 
-    def test_unified_sizing_reserves_min_fee_headroom(self):
+    def test_unified_sizing_reserves_min_fee_headroom(self, monkeypatch):
         from merid.prediction.unified_sizing import compute_order_size
 
         from merid.event_venues.kalshi.parabolic_fees import kalshi_fee_cents_exact
+
+        # Isolate the fee-headroom invariant from production sizing policy
+        # loaded from .env: the correlated-strip dollar cap is only $0.0025
+        # at this fixture bankroll, and fractional-Kelly policy rejects any
+        # order below 0.25 contracts.  Both are unrelated to exact fee fit.
+        monkeypatch.setenv("MERID_STRIP_CONC_MAX_SAME_SIDE_USD", "0")
+        monkeypatch.setenv("MERID_KELLY_SIZING_ENABLED", "0")
 
         # Bankroll of $0.005 at 50c: the minimum 0.01-contract order costs
         # $0.005 + exact taker fee $0.0002 = $0.0052 > cash -> unaffordable.

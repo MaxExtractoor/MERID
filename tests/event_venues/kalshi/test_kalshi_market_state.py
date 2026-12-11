@@ -1016,3 +1016,24 @@ class TestFullSnapshotPendingDeltaDrop:
         )
         ob = store._ob.get_book(t)
         assert ob.yes_levels.get(30) == 5
+
+
+def test_unified_book_preserves_fractional_level_sizes():
+    """Kalshi delta_fp sizes are fractional contracts.  The unified typed book
+    must not int-truncate them to zero/whole contracts — the exit firewall
+    uses this depth to decide whether a reduce-only IOC can dispatch."""
+    ticker = "KXBTC15M-FRACTIONAL-DEPTH"
+    store = KalshiMarketStateStore()
+    state = KalshiMarketState(ticker=ticker)
+    state.yes_bids = [(55, 0.40), (54, 2.75)]
+    state.no_bids = [(44, 0.65)]
+    state.last_book_update_ts = time.time()
+
+    with store._lock:
+        store._sync_unified_book(ticker, state)
+
+    unified = store._unified[ticker].book
+    assert unified is not None
+    assert [lv.size for lv in unified.yes_bids] == [0.40, 2.75]
+    assert [lv.size for lv in unified.no_bids] == [0.65]
+    assert unified.depth_within(2) == pytest.approx(3.15)

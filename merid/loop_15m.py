@@ -2413,6 +2413,35 @@ def _coerce_attempt_version_int(value: Any) -> int:
     return 0
 
 
+def _ordinal_rearm_exit_client_order_id(
+    store: Any,
+    *,
+    intent_id: str,
+    exit_parent_id: str,
+    exit_reason: str,
+    base_client_order_id: str,
+) -> str:
+    """Fresh client order id for a re-armed exit obligation.
+
+    The deterministic base id is correct only while the first attempt is
+    unresolved.  Once any durable attempt exists under the stable exit intent
+    id — especially a superseded attempt whose tombstone renamed the original
+    client_order_id — reusing the base id lets ``finalize_order_identity``
+    mint a different wire id and wedges the durable attempt in
+    ``exit_router_identity_mismatch``.  Bind the id to the attempt ordinal.
+    """
+    try:
+        prior_attempts = int(store.count_exit_attempts_for_intent(intent_id) or 0)
+    except Exception:
+        prior_attempts = 0
+    if prior_attempts <= 0:
+        return base_client_order_id
+    salt = hashlib.sha256(
+        f"client_order_id:{exit_parent_id}:{exit_reason}:{intent_id}:{prior_attempts}".encode()
+    ).hexdigest()[:20]
+    return f"exit_{salt}"
+
+
 def _run_exit_price_guard(
     position: Any,
     exit_reason: Any,
@@ -4358,6 +4387,7 @@ async def _execute_exit_order(
             # 2026-11-07 XRP-0745: exit_0746… wedged RESOLVING_ON_EXCHANGE after an
             # identity-mismatch reject).  Mint the fresh exit id up front so the
             # FSM record and the wire identity agree.
+            _base_exit_client_order_id = client_order_id
             _identity_row = store.get_by_client_order_id(client_order_id)
             if _identity_row is not None and _identity_row.status in (
                 "FILLED", "REJECTED", "CANCELED",
@@ -4430,6 +4460,41 @@ async def _execute_exit_order(
                             logger.info(_retry_msg)
                     except Exception:
                         pass
+            if durable_exit_attempt is None and client_order_id == _base_exit_client_order_id:
+                # Supersede tombstones release the original client_order_id
+                # (``<coid>:superseded:<attempt8>``) so exact lookup cannot see
+                # the terminal predecessor on the next re-arm.  The deterministic
+                # base id then repeats, while finalize_order_identity correctly
+                # treats it as consumed and mints a different wire id — the live
+                # exit_router_identity_mismatch wedge.  Any prior durable attempt
+                # under this stable exit intent means this is a re-arm, not the
+                # first unresolved retry: mint an ordinal-bound fresh id instead.
+                _rearm_client_order_id = _ordinal_rearm_exit_client_order_id(
+                    store,
+                    intent_id=intent.intent_id,
+                    exit_parent_id=exit_parent_id,
+                    exit_reason=exit_reason_str,
+                    base_client_order_id=client_order_id,
+                )
+                if _rearm_client_order_id != client_order_id:
+                    try:
+                        _prior_exit_attempts = int(
+                            store.count_exit_attempts_for_intent(intent.intent_id) or 0
+                        )
+                    except Exception:
+                        _prior_exit_attempts = 0
+                    client_order_id = _rearm_client_order_id
+                    intent.client_order_id = client_order_id
+                    intent.client_tag = client_order_id
+                    intent.order_attempt_id = None
+                    logger.warning(
+                        "[EXIT-ORDER-IDENTITY] re-arm after %d prior attempt(s) for "
+                        "intent=%s; minting fresh %s instead of reusing tombstoned %s",
+                        _prior_exit_attempts,
+                        intent.intent_id[:24],
+                        client_order_id[:12],
+                        _base_exit_client_order_id[:12],
+                    )
             if durable_exit_attempt is None:
                 # exit_policy may be None or malformed; a missing policy must
                 # never prevent the durable attempt record from being created —

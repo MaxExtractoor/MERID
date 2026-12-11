@@ -39,17 +39,17 @@ class MicrostructureView:
     spread_cents: Optional[int] = None
     spread_pct: Optional[float] = None  # Spread as percentage of mid
     
-    # Depth metrics (contracts)
-    depth_yes_at_best: int = 0
-    depth_no_at_best: int = 0
-    depth_yes_within_10c: int = 0  # YES depth within 10 cents of best bid
-    depth_no_within_10c: int = 0   # NO depth within 10 cents of best bid
+    # Depth metrics (contracts; Kalshi sizes are fractional fp)
+    depth_yes_at_best: float = 0.0
+    depth_no_at_best: float = 0.0
+    depth_yes_within_10c: float = 0.0  # YES depth within 10 cents of best bid
+    depth_no_within_10c: float = 0.0   # NO depth within 10 cents of best bid
     
     # Imbalance metrics
     book_skew: Optional[float] = None  # (yes_sz - no_sz) / (yes_sz + no_sz)
     
     # Fillability for a specific size
-    size: int = 1
+    size: float = 1.0
     fillable_yes: bool = False  # Can we fill this size on YES side?
     fillable_no: bool = False   # Can we fill this size on NO side?
     
@@ -76,7 +76,7 @@ class MicrostructureView:
 def compute_side_microstructure(
     ob: OrderbookSnapshot,
     side: Literal["yes", "no"],
-    size: int = 1,
+    size: float = 1.0,
     depth_window_cents: int = 10,
 ) -> MicrostructureView:
     """Compute microstructure metrics for a specific side and size.

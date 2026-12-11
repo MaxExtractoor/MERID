@@ -295,7 +295,7 @@ def test_drift_rescue_stamps_lane_and_floor(tmp_path, monkeypatch):
         lambda *args, **kwargs: 2.0,
     )
     d = _decision(asset="DOGE", seconds_to_expiry=700.0, spot_price=99.85,
-                  model_uncertainty=0.15)
+                  model_uncertainty=0.10, no_bid_cents=50.0)
     assert -12.0 <= float(d.no_edge_breakdown.net_edge) * 100 < 0.0
     assert d.selected_outcome is not None, (
         d.indicators.get("yes_block"), d.indicators.get("no_block"),
