@@ -441,7 +441,14 @@ async def test_exit_order_partial_fill(client: DeterministicKalshiClient, monkey
 
     rec = _gate_record(coid)
     assert rec is not None
-    assert rec.status == OrderStatus.PARTIAL
+    # The IOC residual is dead once the create ack returns (nothing rests —
+    # verified above), so the record must terminalize as CANCELED rather than
+    # persist in PARTIAL: a lingering PARTIAL is non-terminal in every gate
+    # consumer (find_resting_duplicate / has_in_flight_order_for_side) and
+    # would block re-entry capacity forever while overstating working
+    # exposure.  The filled quantity evidence is preserved on the record.
+    assert rec.status == OrderStatus.CANCELED
+    assert rec.filled_qty_cc == 100
 
 
 @pytest.mark.asyncio
@@ -473,10 +480,13 @@ async def test_exit_order_zero_fill_ioc(client: DeterministicKalshiClient, monke
     assert (await client.get_open_orders_result()).data == []
     assert client._fills == []
 
-    # The gate slot is freed for a retry on the next cycle.
+    # The gate slot is freed for a retry on the next cycle.  The venue
+    # accepted the order and canceled the uncrossed residual, so the terminal
+    # state is CANCELED — a pre-accept refusal would be REJECTED.  Both are
+    # terminal and release the slot/reservation identically.
     rec = _gate_record(coid)
     assert rec is not None
-    assert rec.status == OrderStatus.REJECTED
+    assert rec.status == OrderStatus.CANCELED
 
 
 @pytest.mark.asyncio

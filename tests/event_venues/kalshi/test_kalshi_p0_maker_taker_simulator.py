@@ -374,10 +374,13 @@ async def test_taker_ioc_zero_fill_leaves_no_resting_reservation(
     assert client._balance_usd == Decimal("10000")
     assert client._position_yes.get(TICKER_TAKER_ZERO, Decimal("0")) == Decimal("0")
 
-    # The gate slot is freed so a fresh signal can retry next cycle.
+    # The gate slot is freed so a fresh signal can retry next cycle.  The
+    # venue accepted the order and canceled the uncrossed residual, so the
+    # terminal state is CANCELED — a pre-accept refusal would be REJECTED.
+    # Both are terminal and release the slot/reservation identically.
     rec = _gate_record(coid)
     assert rec is not None
-    assert rec.status == OrderStatus.REJECTED
+    assert rec.status == OrderStatus.CANCELED
 
 
 @pytest.mark.asyncio

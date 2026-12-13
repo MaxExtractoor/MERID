@@ -1022,8 +1022,13 @@ class TestOrderPriceAdjustment:
         )
 
         adjusted_price = _adjust_order_price_for_fill_rate(intent, state)
-        # Should be adjusted to 25% of the distance to mid: 60 - (60-50)*0.25 = 57.5 -> 57
-        assert adjusted_price == 57
+        # Adjusted 25% of the distance to mid: 60 - (60-50)*0.25 = 57.5.
+        # KXBTC-TEST is not on the fractional crypto-15m grid, so the limit
+        # must quantize to whole cents.  A sell limit is a floor on the
+        # acceptable price: rounding down to 57 would permit selling 0.5c
+        # below the intended price, so canonical sell-floor rounding moves
+        # up to 58 (the buy-side counterpart rounds down symmetrically).
+        assert adjusted_price == 58
 
     def test_skips_adjustment_for_market_orders(self):
         """Test that market orders skip price adjustment."""

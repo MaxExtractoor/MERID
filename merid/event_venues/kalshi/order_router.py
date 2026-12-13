@@ -20845,20 +20845,13 @@ async def _route_live_impl(
                             order_data.status,
                         )
                         # Terminal does not imply zero fills (canceled orders
-                        # can be partially filled), but the normalized snapshot
-                        # carries exact size/filled/remaining quantities.  Use
-                        # the same classifier as every other reconciliation
-                        # path: zero-fill terminal duplicates release cleanly,
-                        # partial terminal duplicates preserve execution, and
-                        # only inconsistent/unparseable evidence falls back to
-                        # duplicate_unknown for manual/background recovery.
-                        wire_intent = copy.copy(intent)
-                        wire_intent.client_order_id = _wire_coid
-                        reconciled = _apply_reconciled_order(
-                            order_data, wire_intent, mode, latency,
-                        )
-                        if reconciled is not None:
-                            return reconciled
+                        # can be partially filled). Retain reservations and
+                        # reconcile by the original client order id.  The
+                        # colliding order belongs to an earlier attempt whose
+                        # lifecycle owns any fills; adopting them here would
+                        # double-attribute execution evidence, so this path
+                        # stays fail-closed (duplicate_unknown) and defers to
+                        # background reconciliation.
                         return _duplicate_terminal_recovery_result(order_data, mode, latency)
                     if _dup_status in ("resting", "open", "pending", "accepted", "partially_filled"):
                         wire_intent = copy.copy(intent)
