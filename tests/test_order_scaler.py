@@ -1,6 +1,7 @@
 """Tests for order scaling engine (TWAP, VWAP, iceberg, adaptive)."""
 
 import pytest
+from decimal import Decimal
 from merid.event_venues.kalshi.order_scaler import (
     OrderScaler,
     ScalingConfig,
@@ -405,3 +406,80 @@ class TestScalingIntegration:
         # Verify total matches
         actual_total = sum(child.count for child in plan.child_orders)
         assert actual_total == 10
+
+
+@pytest.mark.asyncio
+async def test_scaled_execution_counts_partial_child_fill_quantity(monkeypatch):
+    """Aggregate scaled progress must use actual child fill quantity, not child size."""
+    import merid.event_venues.kalshi.order_scaler as scaler_module
+    import merid.event_venues.kalshi.order_router as router
+    from merid.event_venues.kalshi.order_router import OrderIntent, OrderResult
+    from merid.prediction.trading_mode import TradingMode
+
+    child_orders = [
+        ChildOrder(
+            ticker="KXBTC15M-SCALE", side="yes", action="buy", price_cents=60,
+            count=1.0, delay_seconds=0.0,
+        ),
+        ChildOrder(
+            ticker="KXBTC15M-SCALE", side="yes", action="buy", price_cents=60,
+            count=1.0, delay_seconds=0.0,
+        ),
+    ]
+    plan = ScalingPlan(
+        parent_intent_id="parent", strategy=ScalingStrategy.TWAP,
+        total_contracts=2.0, child_orders=child_orders,
+        expected_duration_seconds=0.0, rationale="test",
+    )
+
+    class _FakeScaler:
+        def create_scaling_plan(self, **kwargs):
+            return plan
+
+    monkeypatch.setattr(scaler_module, "get_order_scaler", lambda config=None: _FakeScaler())
+
+    responses = iter([
+        OrderResult(
+            status="partial_live", mode=TradingMode.PAPER,
+            fill={"count_fp": "0.50", "quantity_cc": 50},
+        ),
+        OrderResult(
+            status="filled_live", mode=TradingMode.PAPER,
+            fill={"count_fp": "1.00", "quantity_cc": 100},
+        ),
+    ])
+    monkeypatch.setattr(router, "_route_sync_non_live", lambda child_intent, mode, t0: next(responses))
+
+    intent = OrderIntent(
+        ticker="KXBTC15M-SCALE", side="yes", action="buy", price_cents=60,
+        count=2.0, edge_pct=0.05, yes_depth=100, scaling_enabled=True,
+    )
+
+    result = await router._execute_scaled_order(intent, TradingMode.PAPER, 0.0)
+
+    assert result is not None
+    assert result.fill["filled_contracts"] == pytest.approx(1.5)
+    assert result.fill["rejected_contracts"] == pytest.approx(0.5)
+
+
+def test_fractional_scaling_plans_conserve_centi_contracts_exactly():
+    """TWAP/iceberg/adaptive plans must neither drop nor invent centi-contracts."""
+    for strategy in (ScalingStrategy.TWAP, ScalingStrategy.ICEBERG, ScalingStrategy.ADAPTIVE):
+        scaler = OrderScaler(ScalingConfig(strategy=strategy, max_child_orders=5))
+        if strategy == ScalingStrategy.TWAP:
+            plan = scaler._create_twap_plan("KXBTC15M-FRAC", "yes", "buy", 60, 3.37, "parent")
+        elif strategy == ScalingStrategy.ICEBERG:
+            plan = scaler._create_iceberg_plan("KXBTC15M-FRAC", "yes", "buy", 60, 3.37, "parent")
+        else:
+            plan = scaler._create_adaptive_plan("KXBTC15M-FRAC", "yes", "buy", 60, 3.37, 0.04, "parent")
+        child_total = sum(Decimal(str(child.count)) for child in plan.child_orders)
+        assert child_total == Decimal("3.37")
+        assert plan.total_contracts == pytest.approx(3.37)
+        assert all((Decimal(str(child.count)) * 100) == (Decimal(str(child.count)) * 100).to_integral_value() for child in plan.child_orders)
+
+
+def test_scaling_dust_is_floored_not_rounded_up():
+    scaler = OrderScaler(ScalingConfig(strategy=ScalingStrategy.TWAP, max_child_orders=5))
+    plan = scaler._create_twap_plan("KXBTC15M-DUST", "yes", "buy", 60, 3.379, "parent")
+    assert sum(Decimal(str(child.count)) for child in plan.child_orders) == Decimal("3.37")
+    assert plan.total_contracts == pytest.approx(3.37)

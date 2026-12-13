@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional
 
 from merid.event_venues.base import EventMarket, PlacedOrder, VenueOrder, VenuePosition
 from merid.event_venues.kalshi.binary_price_space import v2_to_legacy
+from merid.event_venues.kalshi.price_grid import quantize_cents_noise
 from utils.logger import get_logger
 from merid.event_venues.kalshi.client import get_kalshi_client, KalshiVenueClient
 from merid.event_venues.kalshi.port import (
@@ -37,6 +38,23 @@ from merid.event_venues.kalshi.port import (
 
 
 logger = get_logger("merid.event_venues.kalshi.venue_client_port")
+
+
+def _decimal_cents_from_dollars(value: Any) -> Optional[float]:
+    """Convert dollar-denominated venue prices to exact decimal cents."""
+    if value in (None, ""):
+        return None
+    try:
+        cents = quantize_cents_noise(Decimal(str(value)) * Decimal("100"))
+    except Exception:
+        return None
+    return float(cents) if cents is not None else None
+
+
+def _decimal_cents_from_cents(value: Any) -> Optional[float]:
+    """Normalize a cent-denominated venue price without integer truncation."""
+    cents = quantize_cents_noise(value)
+    return float(cents) if cents is not None else None
 
 
 def _failed_create_order_response(result: Any) -> CreateOrderResponse:
@@ -90,7 +108,7 @@ class KalshiVenueClientExecutionPort:
             market_id=request.ticker,
             side=request.side,
             size=request.size,
-            price=Decimal(request.price_cents) / Decimal(100) if request.price_cents is not None else None,
+            price=Decimal(str(request.price_cents)) / Decimal(100) if request.price_cents is not None else None,
             order_type=request.order_type,
             outcome_id=request.outcome,
             client_order_id=request.client_order_id,
@@ -329,7 +347,7 @@ class KalshiVenueClientExecutionPort:
                 side=entry.get("side", ""),
                 outcome=entry.get("outcome", ""),
                 size=Decimal(str(entry.get("count", 0))),
-                price_cents=int(float(entry.get("price", 0)) * 100),
+                price_cents=_decimal_cents_from_dollars(entry.get("price", 0)) or 0.0,
                 fee_usd=Decimal(str(entry.get("fees_paid", 0))) if entry.get("fees_paid") is not None else None,
                 timestamp=None,
                 raw_data=entry,
@@ -390,11 +408,11 @@ class KalshiVenueClientExecutionPort:
             return OrderbookResult(success=False, error=str(result.error))
         ob = result.data
         yes_levels = [
-            OrderbookLevel(price_cents=int(price * 100), size=size, side="yes")
+            OrderbookLevel(price_cents=_decimal_cents_from_dollars(price) or 0.0, size=size, side="yes")
             for price, size in ob.bids
         ]
         no_levels = [
-            OrderbookLevel(price_cents=int(price * 100), size=size, side="no")
+            OrderbookLevel(price_cents=_decimal_cents_from_dollars(price) or 0.0, size=size, side="no")
             for price, size in ob.asks
         ]
         _ob_raw = getattr(ob, "raw_data", None)
@@ -415,7 +433,7 @@ def _placed_order_to_response(placed: PlacedOrder, client_order_id: Optional[str
     if placed.price is not None:
         # Round to the nearest cent; Kalshi V2 prices can arrive as decimals
         # like 0.0670 (6.7c) and truncation would understate fills.
-        price_cents_int = int(round(placed.price * Decimal("100")))
+        price_cents_int = _decimal_cents_from_dollars(placed.price)
     else:
         price_cents_int = None
 
@@ -437,7 +455,7 @@ def _placed_order_to_response(placed: PlacedOrder, client_order_id: Optional[str
             yes_space_price_dollars = Decimal("1") - placed.price
 
     if yes_space_price_dollars is not None:
-        average_price_cents = int(round(yes_space_price_dollars * Decimal("100")))
+        average_price_cents = _decimal_cents_from_dollars(yes_space_price_dollars)
     else:
         average_price_cents = None
 
@@ -457,7 +475,7 @@ def _placed_order_to_response(placed: PlacedOrder, client_order_id: Optional[str
 def _dict_to_order(raw: Dict[str, Any]) -> Order:
     """Convert a raw order dict (from order groups) into the normalized ``Order``."""
     price = raw.get("price", raw.get("yes_price", raw.get("no_price")))
-    price_cents = int(float(price) * 100) if price is not None else None
+    price_cents = _decimal_cents_from_dollars(price)
     return Order(
         order_id=raw.get("order_id", "") or raw.get("id", ""),
         client_order_id=raw.get("client_order_id"),
@@ -495,8 +513,12 @@ def _placed_order_to_order(placed: PlacedOrder) -> Order:
         outcome=outcome,
         size=placed.size,
         filled_size=placed.filled_size,
-        remaining_size=placed.remaining_size or Decimal("0"),
-        price_cents=int(placed.price * 100) if placed.price is not None else None,
+        remaining_size=(
+            placed.remaining_size
+            if placed.remaining_size is not None
+            else max(Decimal("0"), placed.size - placed.filled_size)
+        ),
+        price_cents=_decimal_cents_from_dollars(placed.price),
         status=_normalize_status(placed.status),
         time_in_force=placed.raw_data.get("time_in_force", "GTC") if placed.raw_data else "GTC",
         created_at=placed.created_at,
@@ -518,7 +540,7 @@ def _venue_position_to_position(pos: VenuePosition) -> Position:
         ticker=pos.market_id,
         outcome=pos.outcome_id or "",
         size=pos.size,
-        average_entry_price_cents=int(pos.average_entry_price * 100),
+        average_entry_price_cents=_decimal_cents_from_dollars(pos.average_entry_price) or 0.0,
         realized_pnl_usd=pos.realized_pnl,
         unrealized_pnl_usd=pos.unrealized_pnl,
         raw_data={"venue_position": pos.raw_data} if pos.raw_data else {},
@@ -614,8 +636,8 @@ def _venue_trade_to_fill(trade: Any) -> Fill:
             # buy/yes — a missing VenueTrade side must not invent a position.
             action, outcome = "", ""
         price_cents = (
-            int(round(trade.price * Decimal("100")))
-            if trade.price is not None else 0
+            _decimal_cents_from_dollars(trade.price)
+            if trade.price is not None else 0.0
         )
         return Fill(
             fill_id=trade.trade_id,
@@ -646,20 +668,23 @@ def _venue_trade_to_fill(trade: Any) -> Fill:
     book_side = (trade.get("book_side") or "").lower()
     outcome_side = (trade.get("outcome_side") or trade.get("side") or "").lower()
 
-    def _yes_space_cents() -> int:
+    def _yes_space_cents() -> float:
         yes_price = trade.get("yes_price_dollars")
         no_price = trade.get("no_price_dollars")
         price = trade.get("price")
         if yes_price not in (None, ""):
-            return int(round(float(yes_price) * 100))
+            return _decimal_cents_from_dollars(yes_price) or 0.0
         if no_price not in (None, ""):
-            return 100 - int(round(float(no_price) * 100))
+            no_cents = _decimal_cents_from_dollars(no_price)
+            if no_cents is not None:
+                comp = quantize_cents_noise(Decimal("100") - Decimal(str(no_cents)))
+                return float(comp) if comp is not None else 0.0
         if price not in (None, ""):
             p = float(price)
             if p < 1.0:
-                return int(round(p * 100))
-            return int(round(p))
-        return 0
+                return _decimal_cents_from_dollars(p) or 0.0
+            return _decimal_cents_from_cents(p) or 0.0
+        return 0.0
 
     price_cents = 0
     try:
@@ -687,7 +712,11 @@ def _venue_trade_to_fill(trade: Any) -> Fill:
             action = "buy"
             outcome = outcome_side
             _ysc = _yes_space_cents()
-            price_cents = _ysc if outcome_side == "yes" else (100 - _ysc if _ysc else 0)
+            if outcome_side == "yes":
+                price_cents = _ysc
+            else:
+                _comp = quantize_cents_noise(Decimal("100") - Decimal(str(_ysc))) if _ysc else None
+                price_cents = float(_comp) if _comp is not None else 0.0
         else:
             raise ValueError("missing V2 fill fields")
     except Exception:
@@ -708,7 +737,10 @@ def _venue_trade_to_fill(trade: Any) -> Fill:
         legacy_price = trade.get("price", 0)
         if legacy_price not in (None, ""):
             p = float(legacy_price)
-            price_cents = int(round(p * 100)) if p < 1.0 else int(round(p))
+            if p < 1.0:
+                price_cents = _decimal_cents_from_dollars(p) or 0.0
+            else:
+                price_cents = _decimal_cents_from_cents(p) or 0.0
 
     # Size: V2 uses count_fp; legacy used count/size.
     size = Decimal("0")

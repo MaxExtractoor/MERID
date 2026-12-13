@@ -335,3 +335,19 @@ class TestEdgeMetricsFormatting:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_taker_edge_uses_exact_fractional_fee_not_whole_cent_bound():
+    """The active microstructure gate must not tax a 90c taker contract 1c."""
+    spread_metrics = compute_canonical_spreads(yes_bid_cents=89, no_bid_cents=9)
+    yes_edge, _ = compute_per_side_edges(
+        p_hat_yes_cents=95.0,
+        spread_metrics=spread_metrics,
+        order_price_cents=90,
+        contracts=1,
+        order_side="yes",
+        use_maker_economics=False,
+    )
+
+    assert yes_edge.taker_fee_cents == pytest.approx(0.63, abs=1e-6)
+    assert yes_edge.taker_fee_cents < 1.0

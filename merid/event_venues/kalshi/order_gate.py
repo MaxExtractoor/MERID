@@ -40,6 +40,7 @@ import time as _time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+from decimal import Decimal
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from utils.logger import get_logger
@@ -80,7 +81,7 @@ def _lane_band_match(decision_lane: Optional[str], price_cents: int) -> bool:
         from merid.risk.global_slot_allocator import _lane_entry_band_cents
         _band = _lane_entry_band_cents(decision_lane)
         if _band is not None:
-            return int(_band[0]) <= int(price_cents) <= int(_band[1])
+            return float(_band[0]) <= float(price_cents) <= float(_band[1])
     except Exception:
         pass
     return False
@@ -141,7 +142,7 @@ class OrderRecord:
     price_cents: int
     status: OrderStatus = OrderStatus.PENDING
     venue_order_id: Optional[str] = None
-    filled_count: int = 0
+    filled_count: float = 0.0    # display/legacy contracts; fractional fills preserved
     target_qty_cc: int = 0       # canonical centi-contracts for this order
     filled_qty_cc: int = 0       # canonical centi-contracts filled so far
     created_at: float = field(default_factory=_time.time)
@@ -315,6 +316,24 @@ class IdempotentOrderStore:
         with self._lock:
             existing = self._orders.get(record.client_order_id)
             if existing is not None:
+                # The gate coid is a local lifecycle key, not the venue wire
+                # client_order_id.  Once a zero-fill/rejected/expired order is
+                # terminal there is no venue object left to be idempotent with,
+                # so retaining the dead key would block a legitimate retry.
+                # FILLED is different: it is terminal but economically real and
+                # must continue to suppress a blind replay of the same logical
+                # entry; position/scaling gates govern any deliberate add.
+                if (
+                    existing.status in (
+                        OrderStatus.CANCELED,
+                        OrderStatus.REJECTED,
+                        OrderStatus.EXPIRED,
+                    )
+                    and int(existing.filled_qty_cc or 0) <= 0
+                    and int(existing.filled_count or 0) <= 0
+                ):
+                    self._orders[record.client_order_id] = record
+                    return True, None
                 return False, existing
             self._orders[record.client_order_id] = record
             return True, None
@@ -333,6 +352,17 @@ class IdempotentOrderStore:
         async with self._ensure_async_lock():
             existing = self._orders.get(record.client_order_id)
             if existing is not None:
+                if (
+                    existing.status in (
+                        OrderStatus.CANCELED,
+                        OrderStatus.REJECTED,
+                        OrderStatus.EXPIRED,
+                    )
+                    and int(existing.filled_qty_cc or 0) <= 0
+                    and int(existing.filled_count or 0) <= 0
+                ):
+                    self._orders[record.client_order_id] = record
+                    return True, None
                 return False, existing
             self._orders[record.client_order_id] = record
             return True, None
@@ -447,7 +477,7 @@ class IdempotentOrderStore:
     def mark_filled(
         self,
         client_order_id: str,
-        filled_count: int,
+        filled_count: float,
         fill_id: Optional[str] = None,
         filled_qty_cc: Optional[int] = None,
     ) -> None:
@@ -517,7 +547,15 @@ class IdempotentOrderStore:
                     from merid.risk.profiles.kalshi_crypto_15m_risk_envelope import get_kalshi_crypto_15m_risk_envelope
                     envelope = get_kalshi_crypto_15m_risk_envelope()
                     if envelope:
-                        order_notional_usd = (rec.target_count * rec.price_cents) / 100.0
+                        # Release only the unexecuted residual.  A partial-fill
+                        # cancel still has real position exposure for the filled
+                        # quantity; releasing the full original target would
+                        # understate window exposure.
+                        _target_qty_cc = int(rec.target_qty_cc or round(float(rec.target_count or 0) * 100.0))
+                        _residual_qty_cc = max(0, _target_qty_cc - int(rec.filled_qty_cc or 0))
+                        order_notional_usd = (
+                            Decimal(_residual_qty_cc) * Decimal(str(float(rec.price_cents or 0))) / Decimal("10000")
+                        )
                         envelope.release_resting_order_exposure(
                             agent_id=rec.agent_id,
                             order_notional_usd=order_notional_usd
@@ -581,8 +619,12 @@ class IdempotentOrderStore:
                     rec.contract_id == contract_id
                     and rec.side == side
                     and rec.strategy_group == strategy_group
-                    and rec.status in (OrderStatus.FILLED, OrderStatus.PARTIAL)
+                    and rec.filled_qty_cc > 0
                 ):
+                    # Filled quantity is economic truth even when the residual
+                    # order later terminalized as CANCELED/EXPIRED.  Counting
+                    # only FILLED/PARTIAL erased partial-fill evidence and
+                    # weakened the already-satisfied guard.
                     total += rec.filled_qty_cc
             return total
 
@@ -1078,26 +1120,27 @@ class PreTradeGate:
         # 3c. CRITICAL: Price repeat check - prevent executing same price multiple times
         # Forces scaling in at lower prices - if same price was executed before, reject
         # unless new price is lower (for buy) or higher (for sell)
-        price_allowed, price_reason, last_price = self._store.check_price_repeat(
-            contract_id=contract_id,
-            side=side,
-            price_cents=price_cents,
-            allow_lower_price=True,  # Allow scaling in at lower prices
-        )
-        if not price_allowed:
-            self._store._metrics.blocked_price_repeat += 1
-            # ENHANCED LOGGING: Include full context for debugging
-            logger.warning(
-                "[GATE-ALERT] price_repeat_blocked contract=%s side=%s price=%dc reason=%s last_price=%s "
-                "agent=%s strategy=%s action=%s count=%d intent_id=%s (metric: blocked_price_repeat=%d)",
-                contract_id, side, price_cents, price_reason, last_price, agent_id, strategy_group,
-                action, target_count, intent_id, self._store._metrics.blocked_price_repeat,
+        if is_entry:
+            price_allowed, price_reason, last_price = self._store.check_price_repeat(
+                contract_id=contract_id,
+                side=side,
+                price_cents=price_cents,
+                allow_lower_price=True,  # Allow scaling in at lower prices
             )
-            return GateVerdict(
-                allowed=False,
-                client_order_id=coid,
-                reason=f"price_repeat:{price_reason}",
-            )
+            if not price_allowed:
+                self._store._metrics.blocked_price_repeat += 1
+                # ENHANCED LOGGING: Include full context for debugging
+                logger.warning(
+                    "[GATE-ALERT] price_repeat_blocked contract=%s side=%s price=%dc reason=%s last_price=%s "
+                    "agent=%s strategy=%s action=%s count=%d intent_id=%s (metric: blocked_price_repeat=%d)",
+                    contract_id, side, price_cents, price_reason, last_price, agent_id, strategy_group,
+                    action, target_count, intent_id, self._store._metrics.blocked_price_repeat,
+                )
+                return GateVerdict(
+                    allowed=False,
+                    client_order_id=coid,
+                    reason=f"price_repeat:{price_reason}",
+                )
 
         # 3c.5. CRITICAL FIX: Position existence validation for exit orders (2026-07-08)
         # Prevents exit orders from executing as new entry trades when no position exists
@@ -1604,26 +1647,27 @@ class PreTradeGate:
         # 3c. CRITICAL: Price repeat check - prevent executing same price multiple times
         # Forces scaling in at lower prices - if same price was executed before, reject
         # unless new price is lower (for buy) or higher (for sell)
-        price_allowed, price_reason, last_price = self._store.check_price_repeat(
-            contract_id=contract_id,
-            side=side,
-            price_cents=price_cents,
-            allow_lower_price=True,  # Allow scaling in at lower prices
-        )
-        if not price_allowed:
-            self._store._metrics.blocked_price_repeat += 1
-            # ENHANCED LOGGING: Include full context for debugging
-            logger.warning(
-                "[GATE-ALERT] price_repeat_blocked contract=%s side=%s price=%dc reason=%s last_price=%s "
-                "agent=%s strategy=%s action=%s count=%d intent_id=%s (metric: blocked_price_repeat=%d)",
-                contract_id, side, price_cents, price_reason, last_price, agent_id, strategy_group,
-                action, target_count, intent_id, self._store._metrics.blocked_price_repeat,
+        if is_entry:
+            price_allowed, price_reason, last_price = self._store.check_price_repeat(
+                contract_id=contract_id,
+                side=side,
+                price_cents=price_cents,
+                allow_lower_price=True,  # Allow scaling in at lower prices
             )
-            return GateVerdict(
-                allowed=False,
-                client_order_id=coid,
-                reason=f"price_repeat:{price_reason}",
-            )
+            if not price_allowed:
+                self._store._metrics.blocked_price_repeat += 1
+                # ENHANCED LOGGING: Include full context for debugging
+                logger.warning(
+                    "[GATE-ALERT] price_repeat_blocked contract=%s side=%s price=%dc reason=%s last_price=%s "
+                    "agent=%s strategy=%s action=%s count=%d intent_id=%s (metric: blocked_price_repeat=%d)",
+                    contract_id, side, price_cents, price_reason, last_price, agent_id, strategy_group,
+                    action, target_count, intent_id, self._store._metrics.blocked_price_repeat,
+                )
+                return GateVerdict(
+                    allowed=False,
+                    client_order_id=coid,
+                    reason=f"price_repeat:{price_reason}",
+                )
 
         # 3.5. Price guard: prevent deep OTM longshots and high-price low-profit trades (critical guardrail)
         # Load min_contract_price_cents from profile with fallback to 5 cents

@@ -445,6 +445,46 @@ except Exception:  # pragma: no cover - prometheus optional
     _book_queue_wait_ms = None
 
 
+def _exact_cents_price(value) -> Optional[float]:
+    """Normalize a cents-denominated price to exact int-or-float cents.
+
+    Binary-float noise is quantized to the canonical 0.0001c normalization;
+    integral values collapse to int.  Returns None for non-finite input.
+    """
+    if value is None:
+        return None
+    try:
+        from merid.event_venues.kalshi.price_grid import quantize_cents_noise
+        q = quantize_cents_noise(Decimal(str(value)))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    if q is None or not q.is_finite():
+        return None
+    return int(q) if q == q.to_integral_value() else float(q)
+
+
+def _dollars_to_exact_cents(value) -> Optional[float]:
+    """Convert a dollar-denominated price (e.g. 0.9530) to exact cents (95.3)."""
+    if value is None:
+        return None
+    try:
+        cents = Decimal(str(value)) * Decimal("100")
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    return _exact_cents_price(cents)
+
+
+def _exact_mid_cents(bid_cents, ask_cents) -> Optional[float]:
+    """Exact midpoint of a bid/ask pair in cents (fractional-tail safe)."""
+    if bid_cents is None or ask_cents is None:
+        return None
+    try:
+        mid = (Decimal(str(bid_cents)) + Decimal(str(ask_cents))) / Decimal("2")
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    return _exact_cents_price(mid)
+
+
 def _inc_book_invalidation(ticker: str, reason: str) -> None:
     if _book_invalidations_total is None:
         return
@@ -708,9 +748,9 @@ class MarketQuote:
     """
     market_ticker: str  # Kalshi ticker for that 15m contract
     series_ticker: str  # BTC15M / ETH15M / etc
-    best_bid_cents: Optional[int] = None  # in cents
-    best_ask_cents: Optional[int] = None
-    mid_cents: Optional[int] = None
+    best_bid_cents: Optional[float] = None  # in cents
+    best_ask_cents: Optional[float] = None
+    mid_cents: Optional[float] = None
     status: str = "unknown"  # open/closed/paused/unknown
     source: QuoteSource = QuoteSource.WEBSOCKET
     ts_exchange: float = 0.0  # derived from Kalshi timestamp
@@ -4167,8 +4207,9 @@ class KalshiMarketStateStore:
                         # Since book.get_best_bid() returns YES-space, we need to get NO-side best bid/ask
                         # For now, derive from YES-space (this is acceptable for validation only)
                         # TODO: Add book.get_best_no_bid() and book.get_best_no_ask() methods to LocalOrderbook
-                        no_ask_cents = 100 - yes_bid_cents if yes_bid_cents is not None else None
-                        no_bid_cents = 100 - yes_ask_cents if yes_ask_cents is not None else None
+                        from merid.event_venues.kalshi.binary_price_space import yes_to_no_price as _y2n
+                        no_ask_cents = _y2n(yes_bid_cents) if yes_bid_cents is not None else None
+                        no_bid_cents = _y2n(yes_ask_cents) if yes_ask_cents is not None else None
 
                         if self._validate_yes_no_invariants(ticker, yes_bid_cents, yes_ask_cents, no_bid_cents, no_ask_cents):
                             # A fresh REST snapshot is an authoritative recovery source.
@@ -5226,10 +5267,12 @@ class KalshiMarketStateStore:
             # BBO is only set by an orderbook snapshot or a contiguous delta stream.
             if not state.book_initialized:
                 if bid_cents is not None and ask_cents is not None:
-                    state.mid_cents = int(round((bid_cents + ask_cents) / 2))
-                    state.spread_cents = int(round(ask_cents - bid_cents))
+                    state.mid_cents = _exact_mid_cents(bid_cents, ask_cents)
+                    state.spread_cents = _exact_cents_price(
+                        Decimal(str(ask_cents)) - Decimal(str(bid_cents))
+                    )
                 elif last_cents is not None:
-                    state.mid_cents = int(round(last_cents))
+                    state.mid_cents = _exact_cents_price(last_cents)
 
                 if bid_cents is not None and ask_cents is not None and bid_cents >= ask_cents:
                     # Crossed quote on a fresh market: record it as a fallback but
@@ -6192,9 +6235,11 @@ class KalshiMarketStateStore:
             if ws_bid is None or ws_ask is None:
                 return None
 
-            # Convert to cents for comparison
-            rest_bid_cents = int(rest_bid) if isinstance(rest_bid, (int, float)) else None
-            rest_ask_cents = int(rest_ask) if isinstance(rest_ask, (int, float)) else None
+            # Convert to exact cents for comparison.  Truncating to int would
+            # report false parity (95.9 vs 95.3 both -> 95) and miss genuine
+            # sub-cent divergence in the tapered tail bands.
+            rest_bid_cents = _exact_cents_price(rest_bid) if isinstance(rest_bid, (int, float)) else None
+            rest_ask_cents = _exact_cents_price(rest_ask) if isinstance(rest_ask, (int, float)) else None
 
             if rest_bid_cents is None or rest_ask_cents is None:
                 return None
@@ -6869,27 +6914,28 @@ class KalshiMarketStateStore:
                         logger.warning("[market-state] Failed to parse %s value '%s': %s - skipping", field_name, str(value)[:50], e)
                         return None
 
-                if "yes_bid" in market and market["yes_bid"] is not None:
-                    best_bid = int(market["yes_bid"] * 100)
-                elif "yes_bid_dollars" in market and market["yes_bid_dollars"] is not None:
+                if "yes_bid_dollars" in market and market["yes_bid_dollars"] is not None:
                     bid_dollars = safe_parse_dollar_field(market["yes_bid_dollars"], "yes_bid_dollars")
                     if bid_dollars is not None:
-                        best_bid = int(bid_dollars * 100)
+                        best_bid = _dollars_to_exact_cents(bid_dollars)
                         price_source = "dollars"
-                if "yes_ask" in market and market["yes_ask"] is not None:
-                    best_ask = int(market["yes_ask"] * 100)
-                elif "yes_ask_dollars" in market and market["yes_ask_dollars"] is not None:
+                elif "yes_bid" in market and market["yes_bid"] is not None:
+                    # Legacy plain field is already cents (integer or decimal).
+                    best_bid = _exact_cents_price(market["yes_bid"])
+                if "yes_ask_dollars" in market and market["yes_ask_dollars"] is not None:
                     ask_dollars = safe_parse_dollar_field(market["yes_ask_dollars"], "yes_ask_dollars")
                     if ask_dollars is not None:
-                        best_ask = int(ask_dollars * 100)
+                        best_ask = _dollars_to_exact_cents(ask_dollars)
                         price_source = "dollars"
-                if "last_price" in market and market["last_price"] is not None:
-                    mid = int(market["last_price"] * 100)
-                elif "last_price_dollars" in market and market["last_price_dollars"] is not None:
+                elif "yes_ask" in market and market["yes_ask"] is not None:
+                    best_ask = _exact_cents_price(market["yes_ask"])
+                if "last_price_dollars" in market and market["last_price_dollars"] is not None:
                     last_dollars = safe_parse_dollar_field(market["last_price_dollars"], "last_price_dollars")
                     if last_dollars is not None:
-                        mid = int(last_dollars * 100)
+                        mid = _dollars_to_exact_cents(last_dollars)
                         price_source = "dollars"
+                elif "last_price" in market and market["last_price"] is not None:
+                    mid = _exact_cents_price(market["last_price"])
 
                 # Sanity check: bid must be <= ask
                 if best_bid is not None and best_ask is not None and best_bid > best_ask:
@@ -7549,19 +7595,15 @@ class KalshiMarketStateStore:
             if side not in ("yes", "no"):
                 return None, None, None, None
 
-            # Extract price in cents
-            price_cents: Optional[int] = None
+            # Extract price in exact cents.  Fractional tail prices (95.3c)
+            # must remain distinct keys: rounding to whole cents here would
+            # merge deltas belonging to different price levels and corrupt
+            # the coalesced book mutation.
+            price_cents: Optional[float] = None
             if "price_dollars" in msg:
-                try:
-                    price_dollars = float(msg["price_dollars"]) if isinstance(msg["price_dollars"], str) else msg["price_dollars"]
-                    price_cents = int(round(price_dollars * 100))
-                except Exception:
-                    pass
+                price_cents = _dollars_to_exact_cents(msg["price_dollars"])
             elif "price" in msg:
-                try:
-                    price_cents = int(round(float(msg["price"])))
-                except Exception:
-                    pass
+                price_cents = _exact_cents_price(msg.get("price"))
 
             if price_cents is None or not 1 <= price_cents <= 99:
                 return None, None, None, None
@@ -7707,14 +7749,14 @@ class KalshiMarketStateStore:
                 if isinstance(item, (list, tuple)) and len(item) >= 2:
                     levels.append(
                         OrderbookLevel(
-                            price_cents=int(item[0]),
+                            price_cents=float(item[0]),
                             size=round(float(item[1]), 2),
                         )
                     )
                 elif isinstance(item, dict):
                     levels.append(
                         OrderbookLevel(
-                            price_cents=int(item.get("price", item.get("price_cents", 0))),
+                            price_cents=float(item.get("price", item.get("price_cents", 0))),
                             size=round(float(item.get("size", item.get("quantity", 0))), 2),
                         )
                     )
@@ -8348,11 +8390,13 @@ class KalshiMarketStateStore:
         # CRITICAL FIX (2026-08-01): Populate NO-side specific fields from the
         # canonical YES BBO (which may come from ticker fallback).
         if state.best_ask_cents is not None:
-            state.best_no_bid_cents = 100 - state.best_ask_cents
+            from merid.event_venues.kalshi.binary_price_space import yes_to_no_price
+            state.best_no_bid_cents = yes_to_no_price(state.best_ask_cents)
         else:
             state.best_no_bid_cents = None
         if state.best_bid_cents is not None:
-            state.best_no_ask_cents = 100 - state.best_bid_cents
+            from merid.event_venues.kalshi.binary_price_space import yes_to_no_price
+            state.best_no_ask_cents = yes_to_no_price(state.best_bid_cents)
         else:
             state.best_no_ask_cents = None
 
@@ -8458,7 +8502,17 @@ class KalshiMarketStateStore:
         # the book is not strictly crossed.  Locked or quote-fallback books are
         # allowed for pricing.
         if not book_inverted and state.best_bid_cents is not None and state.best_ask_cents is not None:
-            state.mid_cents = int(round((state.best_bid_cents + state.best_ask_cents) / 2.0))
+            try:
+                from merid.event_venues.kalshi.price_grid import quantize_cents_noise
+                _mid_q = quantize_cents_noise(
+                    (Decimal(str(state.best_bid_cents)) + Decimal(str(state.best_ask_cents))) / Decimal("2")
+                )
+                state.mid_cents = (
+                    int(_mid_q) if _mid_q is not None and _mid_q == _mid_q.to_integral_value()
+                    else float(_mid_q) if _mid_q is not None else None
+                )
+            except Exception:
+                state.mid_cents = (state.best_bid_cents + state.best_ask_cents) / 2.0
             state.spread_cents = state.best_ask_cents - state.best_bid_cents
         else:
             state.mid_cents = None
@@ -8520,8 +8574,8 @@ class KalshiMarketStateStore:
         depth_10c = 0
 
         if mid is not None:
-            lo = int(mid) - _DEPTH_WINDOW_CENTS
-            hi = int(mid) + _DEPTH_WINDOW_CENTS
+            lo = float(mid) - _DEPTH_WINDOW_CENTS
+            hi = float(mid) + _DEPTH_WINDOW_CENTS
             yes_depth = sum(sz for p, sz in ob.yes_levels.items() if lo <= p <= hi)
             # CRITICAL FIX: NO depth calculation - convert NO price range to YES-equivalent range
             # NO prices should be converted to YES-equivalent: yes_equiv = 100 - no_price
@@ -8554,7 +8608,8 @@ class KalshiMarketStateStore:
             new_depth_yes = best_bid[1] if best_bid else 0
         if state.best_ask_cents is not None:
             # YES ask = 100 - NO bid.  Look up the NO bid level that yields this ask.
-            new_depth_no = ob.no_levels.get(100 - state.best_ask_cents, 0)
+            from merid.event_venues.kalshi.binary_price_space import yes_to_no_price
+            new_depth_no = ob.no_levels.get(yes_to_no_price(state.best_ask_cents), 0)
         else:
             new_depth_no = best_ask[1] if best_ask else 0
 
@@ -8665,14 +8720,17 @@ class KalshiMarketStateStore:
             ):
                 state.best_bid_cents = state.last_rest_bid_cents
                 state.best_ask_cents = state.last_rest_ask_cents
-                state.best_no_bid_cents = 100 - state.last_rest_ask_cents
-                state.best_no_ask_cents = 100 - state.last_rest_bid_cents
+                from merid.event_venues.kalshi.binary_price_space import yes_to_no_price as _y2n_rp
+                state.best_no_bid_cents = _y2n_rp(state.last_rest_ask_cents)
+                state.best_no_ask_cents = _y2n_rp(state.last_rest_bid_cents)
                 if state.last_rest_yes_bids is not None:
                     state.yes_bids = list(state.last_rest_yes_bids)
                 if state.last_rest_no_bids is not None:
                     state.no_bids = list(state.last_rest_no_bids)
-                state.mid_cents = int(round((state.best_bid_cents + state.best_ask_cents) / 2.0))
-                state.spread_cents = state.best_ask_cents - state.best_bid_cents
+                state.mid_cents = _exact_mid_cents(state.best_bid_cents, state.best_ask_cents)
+                state.spread_cents = _exact_cents_price(
+                    Decimal(str(state.best_ask_cents)) - Decimal(str(state.best_bid_cents))
+                )
                 state.has_bid = True
                 state.has_ask = True
                 state.has_no_bid = True
@@ -8763,14 +8821,14 @@ class KalshiMarketStateStore:
                 if isinstance(item, (list, tuple)) and len(item) >= 2:
                     levels.append(
                         OrderbookLevel(
-                            price_cents=int(item[0]),
+                            price_cents=float(item[0]),
                             size=round(float(item[1]), 2),
                         )
                     )
                 elif isinstance(item, dict):
                     levels.append(
                         OrderbookLevel(
-                            price_cents=int(item.get("price", item.get("price_cents", 0))),
+                            price_cents=float(item.get("price", item.get("price_cents", 0))),
                             size=round(float(item.get("size", item.get("quantity", 0))), 2),
                         )
                     )

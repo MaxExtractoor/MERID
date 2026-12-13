@@ -485,6 +485,40 @@ def test_canonical_settlement_market_pk_and_counterfactual():
     assert Decimal(rec.counterfactual_delta_cents) == Decimal("-50")
 
 
+def test_residual_entry_fee_basis_does_not_overwrite_segment_total():
+    """Later partial exits carry residual open-position fee basis; the
+    counterfactual must retain the original segment-total acquisition fee."""
+    registry = ExitEvaluationRegistry(persist_dir=None)
+    registry.register_position(
+        market_key=MARKET,
+        position_id="pos-fee-total",
+        held_side="no",
+        quantity_contracts=2,
+        entry_price_cents=36,
+        entry_fees_cents=2,
+    )
+    registry.record_exit_fill(
+        market_key=MARKET,
+        held_side="no",
+        quantity=1,
+        price_cents=71,
+        entry_fees_cents=2,
+        total_entry_qty=2,
+    )
+    registry.record_exit_fill(
+        market_key=MARKET,
+        held_side="no",
+        quantity=1,
+        price_cents=71,
+        entry_fees_cents=1,  # residual basis after the first partial exit
+        total_entry_qty=1,
+    )
+
+    rec = registry.on_settlement(MARKET, "no")
+    assert rec is not None
+    assert Decimal(rec.entry_fees_cents) == Decimal("2")
+
+
 def test_conflicting_market_identifiers_raise():
     """Identifier disagreement is an error, not a silent misattribution."""
     with pytest.raises(ValueError):

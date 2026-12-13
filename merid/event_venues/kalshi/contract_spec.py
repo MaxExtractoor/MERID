@@ -498,15 +498,14 @@ def evaluate_market_contract(
         else:
             fee_verified = True
 
-    # Maker-lane verification asks whether the declared schedule bounds maker
-    # cost at/below the modeled 0.0175*P*(1-P) rate — not whether makers pay.
-    #   quadratic                    -> makers pay 0        (model is an upper bound)
-    #   quadratic_with_maker_fees    -> makers pay 0.0175   (model is exact)
-    # A declared fee_type is required either way: absent metadata cannot prove
-    # the schedule, and an unsupported type has already failed `compatible`.
+    # Maker-lane verification is schedule-exact for the active crypto 15m
+    # universe: plain ``quadratic`` is taker-only (maker cost 0).  A series
+    # declaring ``quadratic_with_maker_fees`` would violate the zero-maker-fee
+    # economics used in sizing, so maker entries must demote to taker-only
+    # rather than silently under-charging the order.
     maker_fee_verified = True
     if maker_entries_enabled:
-        maker_fee_verified = str(fee_type or "").lower() in _SUPPORTED_FEE_TYPES
+        maker_fee_verified = str(fee_type or "").lower() == "quadratic"
         if not maker_fee_verified:
             reasons.append(f"maker_fees_unverified:{fee_type}")
 

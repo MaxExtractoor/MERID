@@ -6,7 +6,7 @@ Tracks open positions with TP/SL, trailing stops, and exit policy references.
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple
 import logging
@@ -239,22 +239,22 @@ class Position:
     # Position details
     side: PositionSide = PositionSide.YES
     size: Decimal = Decimal("0")  # Number of contracts (fixed-point; fractional OK)
-    avg_entry_price_cents: int = 0
+    avg_entry_price_cents: float = 0
     opened_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
     # Exit targets
-    take_profit_price_cents: Optional[int] = None
+    take_profit_price_cents: Optional[float] = None
     take_profit_r_multiple: Optional[float] = None
-    stop_loss_price_cents: Optional[int] = None
+    stop_loss_price_cents: Optional[float] = None
     stop_loss_enabled: bool = True  # CRITICAL FIX (2026-08-10): upstream/midstream/downstream SL kill switch
 
     # Break-even tracking (research: move SL to entry at 1R for capital preservation)
     break_even_triggered: bool = False
-    break_even_price_cents: Optional[int] = None  # Entry price when break-even triggered
+    break_even_price_cents: Optional[float] = None  # Entry price when break-even triggered
 
     # Partial scale-out tracking (research: close 50% at 1.5-2R, trail remainder)
     # 2026-08-01: "Pay Yourself" strategy - lock profits at 1.5R while letting runner capture larger moves
-    scale_out_price_cents: Optional[int] = None  # Price at which to scale out 50%
+    scale_out_price_cents: Optional[float] = None  # Price at which to scale out 50%
     scale_out_triggered: bool = False
     scale_out_remaining_size: Decimal = Decimal("0")  # Size after scale-out
     scale_out_r_multiple: Optional[float] = None  # R-multiple trigger for scale-out (from profile)
@@ -262,9 +262,9 @@ class Position:
     # Trailing stop configuration
     trailing_type: TrailingType = TrailingType.NONE
     trailing_param: float = 0.0  # e.g., 1.0 R or 1% trail
-    max_favorable_price_cents: int = 0  # Updated as price moves favorably
-    high_watermark_cents: int = 0  # CRITICAL FIX (2026-08-09): best own-side bid observed
-    low_watermark_cents: int = 100  # CRITICAL FIX (2026-08-09): worst own-side bid observed
+    max_favorable_price_cents: float = 0  # Updated as price moves favorably
+    high_watermark_cents: float = 0  # CRITICAL FIX (2026-08-09): best own-side bid observed
+    low_watermark_cents: float = 100  # CRITICAL FIX (2026-08-09): worst own-side bid observed
     # 2026-10-05: Durable hard-profit-lock obligation.  A trusted executable
     # bid >= lock threshold latches this record; the obligation survives a
     # vanishing book until a terminal venue result, a recovered quote below
@@ -277,7 +277,7 @@ class Position:
     # Stop-loss observation confirmation (soft vs hard)
     soft_stop_observations: int = 0  # Consecutive polls where own-side bid <= soft stop
     hard_stop_confirmed: bool = False  # True once a hard stop has triggered
-    hard_stop_price_cents: Optional[int] = None  # soft stop - extra buffer for taker fee/slippage
+    hard_stop_price_cents: Optional[float] = None  # soft stop - extra buffer for taker fee/slippage
     # 2026-10-07: tail-loss floor (profit_only_v1 has no armed SL — this is the
     # catastrophic salvage trigger, emitted as a HARD_STOP-class StopCandidate).
     tail_loss_floor_fired: bool = False
@@ -319,8 +319,8 @@ class Position:
 
     # CRITICAL FIX (2026-08-11): Executable entry book for spread-only exit invariants.
     # These are the bid/ask of the position's own side at the moment of the opening fill.
-    entry_executable_bid_cents: Optional[int] = None
-    entry_executable_ask_cents: Optional[int] = None
+    entry_executable_bid_cents: Optional[float] = None
+    entry_executable_ask_cents: Optional[float] = None
     # Quality of the entry book capture. Only "AT_FILL" is trusted for spread-only invariants.
     entry_book_capture_quality: str = "UNKNOWN"
     # CRITICAL FIX (2026-09-02): Canonical all-in entry basis.  This is the
@@ -329,13 +329,13 @@ class Position:
     # average only when no fill price is available.  avg_entry_price_cents is
     # retained for reconciliation and telemetry but is no longer the primary
     # basis for profit/loss calculations.
-    all_in_entry_basis_cents: Optional[int] = None
+    all_in_entry_basis_cents: Optional[float] = None
     basis_state: str = "UNKNOWN"
     basis_version: int = 0
     basis_sources: List[str] = field(default_factory=list)
 
     # Immutable fill and book timestamps/prices captured at entry.
-    entry_fill_price_cents: Optional[int] = None
+    entry_fill_price_cents: Optional[float] = None
     entry_fill_timestamp: Optional[datetime] = None
     entry_book_timestamp: Optional[datetime] = None
     entry_book_sequence: Optional[int] = None
@@ -347,8 +347,8 @@ class Position:
     exit_policy: Optional[Dict[str, Any]] = None  # Resolved ExitPolicyResolution as JSON-safe dict
 
     # Runtime state (not persisted)
-    current_price_cents: int = 0
-    unrealized_pnl_cents: int = 0
+    current_price_cents: float = 0
+    unrealized_pnl_cents: Decimal = Decimal("0")
     r_multiple: float = 0.0
     time_since_entry_seconds: float = 0.0
     trailing_profit_threshold_reached_at: Optional[float] = None  # Timestamp when profit threshold was reached (for activation delay) - runtime only
@@ -369,7 +369,7 @@ class Position:
     ratchet_trimmed: bool = False  # Track if position has been trimmed
 
     # Dynamic take profit tracking (2026-07-06)
-    dynamic_tp_target_cents: Optional[int] = None  # Dynamic take profit target based on entry price
+    dynamic_tp_target_cents: Optional[float] = None  # Dynamic take profit target based on entry price
     dynamic_tp_triggered: bool = False  # Track if dynamic TP has been triggered
     entry_edge_pct: float = 0.03  # Edge percentage at entry (default 3% for dynamic TP adjustment)
     # 2026-10-26: Provenance label for entry_edge_pct.  The 0.03 compat
@@ -408,7 +408,7 @@ class Position:
     staged_exit_stage_2_timestamp: Optional[datetime] = None  # When stage 2 was executed
 
     # Initial risk for R-multiple calculation
-    initial_risk_cents: int = 0  # |entry_price - stop_loss_price| if stop_loss set
+    initial_risk_cents: float = 0  # |entry_price - stop_loss_price| if stop_loss set
 
     # Take-profit debounce state (CRITICAL FIX 2026-08-27).
     # Prevents one-tick spikes from triggering TP; price must stay at/above TP
@@ -600,7 +600,7 @@ class Position:
             if _outcome_side and self.size is not None and Decimal(str(self.size)) > 0:
                 try:
                     _validation = validate_exit_policy_targets(
-                        entry_price_cents=int(_entry_basis_cents),
+                        entry_price_cents=float(_entry_basis_cents),
                         take_profit_price_cents=self.take_profit_price_cents,
                         stop_loss_price_cents=self.stop_loss_price_cents,
                         side=_outcome_side,
@@ -613,7 +613,7 @@ class Position:
                                 "invalid_tp=%s reasons=%s - clearing to force fallback/re-derivation",
                                 self.position_id[:8],
                                 _outcome_side,
-                                int(_entry_basis_cents),
+                                float(_entry_basis_cents),
                                 self.take_profit_price_cents,
                                 _validation.reason,
                             )
@@ -625,7 +625,7 @@ class Position:
                                 "invalid_sl=%s reasons=%s - clearing",
                                 self.position_id[:8],
                                 _outcome_side,
-                                int(_entry_basis_cents),
+                                float(_entry_basis_cents),
                                 self.stop_loss_price_cents,
                                 _validation.reason,
                             )
@@ -662,8 +662,8 @@ class Position:
             and (self.all_in_entry_basis_cents or self.avg_entry_price_cents) > 0
             and has_trusted_entry_anchor
         ):
-            entry_ref = int(self.all_in_entry_basis_cents or self.entry_fill_price_cents or self.avg_entry_price_cents)
-            fallback_sl = max(1, entry_ref - FALLBACK_STOP_LOSS_BUFFER_CENTS)
+            entry_ref = float(self.all_in_entry_basis_cents or self.entry_fill_price_cents or self.avg_entry_price_cents)
+            fallback_sl = max(0.1, entry_ref - FALLBACK_STOP_LOSS_BUFFER_CENTS)
             self.stop_loss_price_cents = fallback_sl
             if self.risk_params_state == RiskParamsState.UNKNOWN:
                 self.risk_params_state = RiskParamsState.FALLBACK
@@ -717,19 +717,20 @@ class Position:
                         compute_taker_fee_per_contract_cents,
                         min_profitable_exit_price_cents,
                     )
-                    fair_value_cents = max(1, min(99, round(self.entry_model_probability * 100.0)))
+                    fair_value_cents = max(0.1, min(99.9, float(self.entry_model_probability) * 100.0))
                     estimated_exit_fee = compute_taker_fee_per_contract_cents(fair_value_cents, self.size)
-                    safety_buffer_cents = 1
-                    max_executable_tp_cents = fair_value_cents - int(
-                        estimated_exit_fee.to_integral_value(rounding=ROUND_CEILING)
-                    ) - safety_buffer_cents
+                    safety_buffer_cents = 1.0
+                    max_executable_tp_cents = (
+                        fair_value_cents - float(estimated_exit_fee) - safety_buffer_cents
+                    )
                     edge_cents = (self.entry_model_probability - self.entry_market_probability) * 100.0
-                    capture_distance = int(edge_cents * 0.75)
-                    target_cents = entry_ref + capture_distance
+                    capture_distance = float(edge_cents) * 0.75
+                    target_cents = float(entry_ref) + capture_distance
                     fee_aware_floor = min_profitable_exit_price_cents(
                         entry_ref,
                         self.size,
                         gross_min_cents=TAKE_PROFIT_MIN_PROFIT_CENTS,
+                        ticker=self.market_id,
                     )
                     # 2026-09-24: The fee-aware value is a FLOOR, not another
                     # cap.  Keeping it inside min() let the fair cap push the
@@ -737,10 +738,21 @@ class Position:
                     # got TP=76c, +5c gross ~= +2c net).  If the floor exceeds
                     # the fair-capped maximum, no profitable TP exists — hold
                     # to settlement rather than lock a near-scratch exit.
-                    fallback_tp = int(min(99, max_executable_tp_cents, target_cents))
-                    if fee_aware_floor is not None and fallback_tp < fee_aware_floor:
+                    continuous_cap = min(99.9, max_executable_tp_cents, target_cents)
+                    try:
+                        from merid.event_venues.kalshi.price_grid import quantize_price_to_grid_cents
+                        _cap_q = quantize_price_to_grid_cents(
+                            continuous_cap, direction="down", ticker=self.market_id,
+                        )
+                        fallback_tp = (
+                            int(_cap_q) if _cap_q is not None and _cap_q == _cap_q.to_integral_value()
+                            else float(_cap_q) if _cap_q is not None else None
+                        )
+                    except Exception:
+                        fallback_tp = continuous_cap
+                    if fee_aware_floor is not None and fallback_tp is not None and fallback_tp < fee_aware_floor:
                         if fee_aware_floor <= max_executable_tp_cents and fee_aware_floor < 100:
-                            fallback_tp = int(fee_aware_floor)
+                            fallback_tp = fee_aware_floor
                         else:
                             fallback_tp = None
                     if (
@@ -774,12 +786,13 @@ class Position:
             ):
                 try:
                     from merid.event_venues.kalshi.fees import min_profitable_exit_price_cents
-                    entry_ref = int(self.all_in_entry_basis_cents or self.entry_fill_price_cents)
+                    entry_ref = float(self.all_in_entry_basis_cents or self.entry_fill_price_cents)
                     if 0 < entry_ref < 100:
                         fallback_tp = min_profitable_exit_price_cents(
                             entry_ref,
                             self.size,
                             gross_min_cents=TAKE_PROFIT_MIN_PROFIT_CENTS,
+                            ticker=self.market_id,
                         )
                         if fallback_tp is not None and fallback_tp > entry_ref:
                             self.take_profit_price_cents = fallback_tp
@@ -831,7 +844,7 @@ class Position:
 
     def update_runtime_state(
         self,
-        current_price_cents: int,
+        current_price_cents: float,
         now: Optional[datetime] = None
     ) -> None:
         """
@@ -845,7 +858,7 @@ class Position:
             now = datetime.now(timezone.utc)
 
         now_ts = time.monotonic()
-        self.current_price_cents = int(current_price_cents)
+        self.current_price_cents = float(current_price_cents)
         opened_at = self.opened_at
         if opened_at is not None and opened_at.tzinfo is None:
             opened_at = opened_at.replace(tzinfo=timezone.utc)
@@ -859,15 +872,21 @@ class Position:
         # The previous NO branch assumed YES-space current price and inverted NO PnL.
         # CRITICAL FIX (2026-09-02): Use the canonical all-in basis when available;
         # avg_entry_price_cents is kept for reconciliation but is not the primary PnL basis.
-        _entry_basis = self.all_in_entry_basis_cents or self.avg_entry_price_cents
-        self.unrealized_pnl_cents = (current_price_cents - _entry_basis) * self.size
+        _entry_basis = (
+            self.all_in_entry_basis_cents
+            or self.entry_fill_price_cents
+            or self.avg_entry_price_cents
+        )
+        self.unrealized_pnl_cents = (
+            Decimal(str(current_price_cents)) - Decimal(str(_entry_basis))
+        ) * Decimal(str(self.size))
 
         # Calculate R-multiple (PnL per unit of risk)
         if self.initial_risk_cents > 0:
-            self.r_multiple = self.unrealized_pnl_cents / self.initial_risk_cents
+            self.r_multiple = self.unrealized_pnl_cents / Decimal(str(self.initial_risk_cents))
         elif _entry_basis > 0:
             # If no stop loss set, use entry price as risk proxy
-            self.r_multiple = self.unrealized_pnl_cents / _entry_basis
+            self.r_multiple = self.unrealized_pnl_cents / Decimal(str(_entry_basis))
         else:
             # Both initial_risk_cents and avg_entry_price_cents are 0 - cannot calculate R-multiple
             self.r_multiple = 0.0
@@ -886,7 +905,7 @@ class Position:
                 self.low_watermark_cents = current_price_cents
                 self.low_watermark_updated_at = now_ts
 
-    def get_trail_level(self) -> Optional[int]:
+    def get_trail_level(self) -> Optional[float]:
         """
         Calculate current trailing stop level.
 
@@ -962,13 +981,13 @@ class Position:
             # Percent trail: trail_level = max_favorable * (1 - trail_percent)
             # trailing_param is already a decimal (e.g., 0.10 for 10%)
             # CRITICAL FIX (2026-07-16): Side-space — trail below max favorable for BOTH sides
-            trail_level = int(self.max_favorable_price_cents * (1 - trailing_param))
+            trail_level = self.max_favorable_price_cents * (1 - trailing_param)
             return trail_level
 
         elif self.trailing_type == TrailingType.R_MULTIPLE:
             # R-multiple trail: trail_level = max_favorable - trail_r * initial_risk
             trail_r = trailing_param
-            trail_level = int(self.max_favorable_price_cents - (trail_r * self.initial_risk_cents))
+            trail_level = self.max_favorable_price_cents - (trail_r * self.initial_risk_cents)
             return trail_level
 
         elif self.trailing_type == TrailingType.FIXED_CENTS:
@@ -979,7 +998,7 @@ class Position:
             # it is set, so the resolved ExitPolicyResolution controls the trail distance.
             fixed_distance = None
             if trailing_param and trailing_param > 0:
-                fixed_distance = int(trailing_param)
+                fixed_distance = float(trailing_param)
             else:
                 try:
                     from merid.risk.profiles.crypto_15m_profile import get_active_profile, is_profile_active
@@ -1001,7 +1020,7 @@ class Position:
 
         return None
 
-    def get_probability_adjusted_trail_level(self) -> Optional[int]:
+    def get_probability_adjusted_trail_level(self) -> Optional[float]:
         """
         Calculate probability-adjusted trailing stop level.
 
@@ -1046,7 +1065,7 @@ class Position:
 
         # Apply adjustment to trail distance from max favorable (trail below for both sides)
         trail_distance = self.max_favorable_price_cents - base_trail_level
-        adjusted_distance = int(trail_distance * adjustment_factor)
+        adjusted_distance = trail_distance * adjustment_factor
         adjusted_trail_level = self.max_favorable_price_cents - adjusted_distance
 
         return adjusted_trail_level
@@ -1345,22 +1364,25 @@ class Position:
         # own-side cents for BOTH sides; trigger when own-side price rises to it
         return current_price_cents >= self.scale_out_price_cents
 
-    def trigger_scale_out(self) -> int:
-        """
-        Trigger partial scale-out: close ~50% of position.
+    def scale_out_close_size(self) -> Decimal:
+        """Centi-contract size for the configured ~50% scale-out.
 
-        Returns:
-            Number of whole contracts to close (rounded half-up, at least 1 if
-            the position is at least one contract, and never more than size).
+        Fractional Kelly positions must not be rounded to whole contracts:
+        whole-contract rounding both under-closes multi-contract fractional
+        positions and can emit a zero/dust close for small positions.  Floor
+        to the executable 0.01-contract grid so the requested close never
+        exceeds the intended half.
         """
+        if self.size <= 0:
+            return Decimal("0")
+        half = (self.size / Decimal("2")).quantize(Decimal("0.01"), rounding=ROUND_FLOOR)
+        close_size = min(self.size, half)
+        return close_size if close_size >= Decimal("0.01") else Decimal("0")
+
+    def trigger_scale_out(self) -> Decimal:
+        """Trigger partial scale-out and return the fractional close size."""
         self.scale_out_triggered = True
-        if self.size < Decimal("1"):
-            contracts_to_close = 0
-        else:
-            half = (self.size / Decimal("2")).to_integral_value(rounding=ROUND_HALF_UP)
-            if half < Decimal("1"):
-                half = Decimal("1")
-            contracts_to_close = int(min(self.size, half))
+        contracts_to_close = self.scale_out_close_size()
         self.scale_out_remaining_size = self.size - contracts_to_close
         return contracts_to_close
 

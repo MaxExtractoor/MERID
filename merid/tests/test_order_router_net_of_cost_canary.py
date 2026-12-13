@@ -109,7 +109,9 @@ class TestNetOfCostCanary:
         # books lag each other during volatile 15m windows, so the gate
         # falls through to economics instead of rejecting on book shape.
         self._market_state = self._state(best_bid_cents=60, best_ask_cents=50)
-        intent = self._intent(edge_pct=3.0)
+        # Keep the economics comfortably positive so this test isolates book
+        # tolerance; the active zero-maker schedule still reserves a taker exit.
+        intent = self._intent(edge_pct=5.0)
         reason = _round_trip_net_of_cost_gate(intent)
         assert reason is None
         assert intent.policy_mode == "NEUTRAL_MM"

@@ -871,7 +871,7 @@ class PredictionMarketRisk:
         # Kalshi 7% winner fee turns <2% edge into breakeven/negative EV
         _effective_price_cents = price_cents if price_cents > 0 else Decimal("50")
         if edge > 0:
-            fee = Decimal(str(kalshi_fee_cents(int(_effective_price_cents), contracts)))
+            fee = Decimal(str(kalshi_fee_cents(float(_effective_price_cents), contracts)))
             fee_per = fee / max(contracts, 1)
             if side in ("no", "buy_no", "sell_no"):
                 payout_per = _effective_price_cents  # NO pays price_cents if YES loses

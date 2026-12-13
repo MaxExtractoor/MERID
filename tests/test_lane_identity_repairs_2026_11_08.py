@@ -332,8 +332,8 @@ def test_realized_vol_provenance_is_not_silently_dropped(monkeypatch):
 
 
 def test_lane_entry_band_cents_covers_bounded_lanes():
-    """Every bounded lane resolves to its own verified price band; generic
-    lanes return None (profile band applies)."""
+    """Bounded/bid-basis lanes resolve their own verified price band; ordinary
+    unowned candidates return None (profile band applies)."""
     band = _lane_entry_band_cents("current_build_provisional")
     assert band is not None and band[0] <= 20 and band[1] >= 89
     band = _lane_entry_band_cents("threshold_cell")
@@ -342,8 +342,11 @@ def test_lane_entry_band_cents_covers_bounded_lanes():
     assert band is not None and band[0] <= 20 and band[1] >= 89
     band = _lane_entry_band_cents("marginal_band")
     assert band is not None and band[0] <= 50 and band[1] >= 89
+    band = _lane_entry_band_cents("empirical_marginal_maker")
+    assert band is not None and band[0] <= 50 and band[1] >= 89
+    band = _lane_entry_band_cents("maker_bid")
+    assert band is not None and band[0] <= 25 and band[1] >= 89
     band = _lane_entry_band_cents("settlement_convergence")
     assert band is not None and band[1] >= 97
-    for lane in (None, "", "maker_bid", "empirical_marginal_maker",
-                 "drift_fav", "cheap_no_settle", "formula"):
+    for lane in (None, "", "drift_fav", "cheap_no_settle", "formula"):
         assert _lane_entry_band_cents(lane) is None, lane

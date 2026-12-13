@@ -323,7 +323,17 @@ class KalshiVenueAdapter:
                         # Fetch from KalshiMarketStateStore if average_entry_price is missing
                         avg_price_cents = None
                         if p.average_entry_price:
-                            avg_price_cents = int(float(p.average_entry_price) * 100)
+                            try:
+                                from decimal import Decimal as _Dec_va
+                                from merid.event_venues.kalshi.price_grid import quantize_cents_noise as _qcn_va
+                                _va_q = _qcn_va(_Dec_va(str(p.average_entry_price)) * _Dec_va("100"))
+                                avg_price_cents = (
+                                    int(_va_q) if _va_q is not None and _va_q == _va_q.to_integral_value()
+                                    else float(_va_q) if _va_q is not None
+                                    else float(p.average_entry_price) * 100.0
+                                )
+                            except Exception:
+                                avg_price_cents = float(p.average_entry_price) * 100.0
                         else:
                             # Try to get from market state store as fallback
                             try:

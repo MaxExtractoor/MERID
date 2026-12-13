@@ -6,6 +6,7 @@ Tests polling, exit intents, and callback mechanism.
 
 import pytest
 import asyncio
+import os
 import unittest
 from datetime import datetime
 from unittest.mock import Mock, patch
@@ -164,8 +165,12 @@ class TestPositionMonitorExitCallback:
 
         # Manually trigger stop loss check twice; hard stops now require executable
         # book + confirmation before recording a StopCandidate.
-        asyncio.run(monitor._legacy_check_position(position, 35))
-        asyncio.run(monitor._legacy_check_position(position, 35))
+        with patch.dict(os.environ, {
+            "MERID_DISABLE_LOSS_STOPS": "0",
+            "MERID_LOSS_EXITS_ENABLED": "1",
+        }):
+            asyncio.run(monitor._legacy_check_position(position, 35))
+            asyncio.run(monitor._legacy_check_position(position, 35))
 
         # Direct exit callback must NOT be called while replay tests are in progress.
         callback.assert_not_called()
@@ -1538,6 +1543,7 @@ class TestPositionMonitorPositionCacheIntegration:
         # Mock fills_ledger to avoid database dependency
         mock_ledger = Mock()
         mock_ledger.get_fill_by_id.return_value = None
+        mock_ledger.get_fills_by_market.side_effect = RuntimeError("ledger market index unavailable")
         
         with patch('merid.event_venues.kalshi.fills_ledger.get_fills_ledger', return_value=mock_ledger):
             # First, create a position in cache
@@ -1628,6 +1634,7 @@ class TestPositionMonitorPositionCacheIntegration:
         # Mock fills_ledger to avoid database dependency
         mock_ledger = Mock()
         mock_ledger.get_fill_by_id.return_value = None
+        mock_ledger.get_fills_by_market.side_effect = RuntimeError("ledger market index unavailable")
         
         # Mock get_kalshi_risk to return our mock risk manager
         with patch('merid.event_venues.kalshi.fills_ledger.get_fills_ledger', return_value=mock_ledger), \

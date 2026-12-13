@@ -30,16 +30,18 @@ class ExitPriceSnapshot:
 
     market_id: str
     position_side: PositionSide
-    mid_cents: int
-    own_side_bid_cents: int
+    # Prices are exact decimal cents: int when integral, float for valid
+    # tapered-grid fractional prices (e.g. 95.3).  Never truncate to int.
+    mid_cents: float
+    own_side_bid_cents: float
     # 2026-10-05: Optional — a SELL exit executes into the own-side bid only.
     # On one-sided books (e.g. YES bid absent at end-of-window) the own-side
     # ask has no valid reciprocal representation and must not poison the
     # snapshot: no_ask = 100 - yes_bid is 100 or absent exactly when the
     # contract is decided, while the own bid (100 - yes_ask) is executable.
-    own_side_ask_cents: Optional[int]
-    opposite_bid_cents: Optional[int]
-    opposite_ask_cents: Optional[int]
+    own_side_ask_cents: Optional[float]
+    opposite_bid_cents: Optional[float]
+    opposite_ask_cents: Optional[float]
     book_age_ms: int
     data_source: str
     data_quality: str
@@ -51,14 +53,14 @@ class ExitPriceSnapshot:
     seconds_to_expiry: Optional[float] = None
     # CRITICAL FIX (2026-08-10): Full book provenance for exit attribution
     book_sequence: Optional[int] = None
-    yes_bid_cents: Optional[int] = None
-    yes_ask_cents: Optional[int] = None
-    no_bid_cents: Optional[int] = None
-    no_ask_cents: Optional[int] = None
+    yes_bid_cents: Optional[float] = None
+    yes_ask_cents: Optional[float] = None
+    no_bid_cents: Optional[float] = None
+    no_ask_cents: Optional[float] = None
     yes_depth: Optional[int] = None
     no_depth: Optional[int] = None
-    entry_side_executable_bid_cents: Optional[int] = None
-    entry_side_executable_ask_cents: Optional[int] = None
+    entry_side_executable_bid_cents: Optional[float] = None
+    entry_side_executable_ask_cents: Optional[float] = None
     # 2026-10-05: True when the executable own-side price was derived from the
     # reciprocal book level (NO bid = 100 - YES ask) rather than a direct
     # own-side level.  Audit-only — reciprocal derivation is valid execution

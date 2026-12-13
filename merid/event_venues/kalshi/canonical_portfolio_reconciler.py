@@ -470,7 +470,7 @@ class CanonicalPortfolioReconciler:
                 market_id=market_id,
                 outcome=exchange_outcome,
                 quantity_fp=qty,
-                avg_entry_price_cents=int(pos.get("avg_price_cents", 0) or 0),
+                avg_entry_price_cents=float(pos.get("avg_price_cents", 0) or 0),
                 entry_order_id=pos.get("entry_order_id"),
                 entry_fill_id=pos.get("entry_fill_id"),
                 provenance=PositionProvenance.EXCHANGE_REST,
@@ -493,7 +493,7 @@ class CanonicalPortfolioReconciler:
                 market_id=market_id,
                 outcome=_extract_position_outcome(pos),
                 quantity_fp=cache_qty,
-                avg_entry_price_cents=int(pos.avg_price_cents or 0),
+                avg_entry_price_cents=float(pos.avg_price_cents or 0),
                 entry_order_id=pos.entry_order_id,
                 entry_fill_id=pos.entry_fill_id,
                 provenance=PositionProvenance.CACHE,
@@ -517,7 +517,7 @@ class CanonicalPortfolioReconciler:
                 market_id=market_id,
                 outcome=_ledger_side,
                 quantity_fp=qty,
-                avg_entry_price_cents=int(pos.get("avg_price_cents", 0) or 0),
+                avg_entry_price_cents=float(pos.get("avg_price_cents", 0) or 0),
                 entry_order_id=pos.get("entry_order_id"),
                 entry_fill_id=pos.get("entry_fill_id"),
                 provenance=PositionProvenance.LOCAL_LEDGER,
@@ -541,7 +541,7 @@ class CanonicalPortfolioReconciler:
                 quantity_fp=Decimal(str(order.get("quantity", 0))),
                 filled_quantity_fp=Decimal(str(order.get("filled_quantity", 0))),
                 remaining_quantity_fp=Decimal(str(order.get("remaining_quantity", order.get("quantity", 0)))),
-                price_cents=int(order.get("price_cents", 0) or 0),
+                price_cents=float(order.get("price_cents", 0) or 0),
                 status=order.get("status", "pending"),
                 source=order.get("source", OrderProvenance.EXCHANGE_REST),
                 timestamp=time.monotonic(),
@@ -558,8 +558,8 @@ class CanonicalPortfolioReconciler:
                 side=fill.get("side", ""),
                 action=fill.get("action", ""),
                 quantity_fp=Decimal(str(fill.get("quantity", 0))),
-                price_cents=int(fill.get("price_cents", 0) or 0),
-                fee_cents=int(fill.get("fee_cents", 0) or 0),
+                price_cents=float(fill.get("price_cents", 0) or 0),
+                fee_cents=float(fill.get("fee_cents_exact", fill.get("fee_cents", 0)) or 0),
                 timestamp=fill.get("timestamp", time.monotonic()),
                 source=fill.get("source", FillProvenance.WS_FILL),
             )
@@ -792,7 +792,7 @@ class CanonicalPortfolioReconciler:
                     "outcome": pos.get("outcome") or pos.get("side") or "",
                     "quantity_fp": str(qty_fp),
                     "quantity_cc": int(qty_fp * Decimal("100")),
-                    "avg_price_cents": int(pos.get("avg_price_cents", 0) or 0),
+                    "avg_price_cents": float(pos.get("avg_price_cents", 0) or 0),
                     "source": str(pos.get("source", source)),
                     "entry_order_id": pos.get("entry_order_id"),
                     "entry_fill_id": pos.get("entry_fill_id"),
@@ -806,7 +806,7 @@ class CanonicalPortfolioReconciler:
                         "outcome": getattr(pos, "outcome", getattr(pos, "side", "")) or "",
                         "quantity_fp": str(qty_fp),
                         "quantity_cc": int(qty_fp * Decimal("100")),
-                        "avg_price_cents": int(getattr(pos, "avg_price_cents", 0) or 0),
+                        "avg_price_cents": float(getattr(pos, "avg_price_cents", 0) or 0),
                         "source": str(source),
                         "entry_order_id": getattr(pos, "entry_order_id", None),
                         "entry_fill_id": getattr(pos, "entry_fill_id", None),
@@ -1020,7 +1020,7 @@ class CanonicalPortfolioReconciler:
                             "contracts": int(qty_fp),
                             "quantity_fp": qty_fp,
                             "quantity_cc": qty_cc,
-                            "avg_price_cents": int(exp.get("avg_price_cents", 0) or 0),
+                            "avg_price_cents": float(exp.get("avg_price_cents", 0) or 0),
                             "take_profit_price_cents": existing_tp,
                             "stop_loss_price_cents": existing_sl,
                             "source": "exchange_rest_rebuild",
@@ -1472,9 +1472,11 @@ class CanonicalPortfolioReconciler:
                     "outcome": pos.outcome_id or "",
                     "contracts": float(pos.size) if pos.size else 0.0,
                     "quantity_fp": Decimal(str(pos.size)) if pos.size else Decimal("0"),
-                    "avg_price_cents": int(
-                        (pos.average_entry_price * Decimal("100")).to_integral_value()
-                    )
+                    "avg_price_cents": (
+                        lambda _pxc: (
+                            int(_pxc) if _pxc == _pxc.to_integral_value() else float(_pxc)
+                        )
+                    )(pos.average_entry_price * Decimal("100"))
                     if pos.average_entry_price
                     else 0,
                     "source": PositionProvenance.EXCHANGE_REST,
@@ -1590,7 +1592,11 @@ class CanonicalPortfolioReconciler:
                         "quantity": o.size,
                         "filled_quantity": o.filled_size,
                         "remaining_quantity": remaining,
-                        "price_cents": int((o.price * Decimal("100")).to_integral_value())
+                        "price_cents": (
+                            float(o.price * Decimal("100"))
+                            if o.price and (o.price * Decimal("100")) != (o.price * Decimal("100")).to_integral_value()
+                            else int((o.price * Decimal("100")).to_integral_value())
+                        )
                         if o.price
                         else 0,
                         "status": o.status,

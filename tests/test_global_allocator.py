@@ -3,7 +3,7 @@ Tests for global allocator - edge-based allocation under venue cap
 """
 
 import pytest
-from merid.risk.profiles.global_allocator import GlobalAllocator, OrderCandidate
+from merid.risk.profiles.global_allocator import GlobalAllocator, OrderCandidate, CanonicalLivePosition
 
 
 class TestGlobalAllocator:
@@ -565,3 +565,61 @@ class TestGlobalAllocator:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+class TestAllocatorExistingExposure:
+    """Fixed exposure cap is a total account cap, not a per-new-batch cap."""
+
+    def _candidate(self, asset="ETH", ticker="KXETH15M-T", price_cents=50, count=1.0):
+        return OrderCandidate(
+            asset=asset,
+            ticker=ticker,
+            side="yes",
+            action="buy",
+            price_cents=price_cents,
+            count=count,
+            edge_pct=10.0,
+            confidence=0.8,
+            model_prob=0.6,
+            agent_name=f"{asset}_15M",
+        )
+
+    def _position(self, asset="BTC", ticker="KXBTC15M-T", notional=0.60):
+        return CanonicalLivePosition(
+            asset=asset,
+            ticker=ticker,
+            side="yes",
+            contracts=1.0,
+            avg_price_cents=int(notional * 100),
+            notional_usd=notional,
+            exchange_confirmed_open=True,
+        )
+
+    def test_existing_exposure_consumes_total_venue_cap(self):
+        allocator = GlobalAllocator(venue_cap_usd=1.00)
+        candidate = self._candidate(price_cents=50, count=1.0)  # $0.50 new cash
+
+        chosen = allocator.allocate(
+            [candidate],
+            canonical_live_positions=[self._position(notional=0.60)],
+        )
+
+        assert candidate not in chosen  # $0.60 existing + $0.50 new > $1.00 cap
+
+    def test_asset_cap_counts_same_asset_exposure_across_windows(self):
+        allocator = GlobalAllocator(
+            venue_cap_usd=1.00,
+            max_single_asset_fraction=0.75,
+        )
+        candidate = self._candidate(
+            asset="BTC", ticker="KXBTC15M-NEW", price_cents=30, count=1.0
+        )
+
+        chosen = allocator.allocate(
+            [candidate],
+            canonical_live_positions=[
+                self._position(asset="BTC", ticker="KXBTC15M-OLD", notional=0.50)
+            ],
+        )
+
+        assert candidate not in chosen  # $0.50 existing + $0.30 new > $0.75 asset cap

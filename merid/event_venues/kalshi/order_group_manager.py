@@ -8,15 +8,31 @@ import asyncio
 import json
 import sys
 import threading
-from collections import defaultdict
-from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Set
+import time
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
+from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 from merid.event_venues.kalshi.client import KalshiVenueClient
 from merid.event_venues.kalshi.ws import KalshiWebSocket
 from utils.logger import get_logger
 
 logger = get_logger("merid.event_venues.kalshi.order_group_manager")
+
+
+def _canonical_contract_count(value: Any) -> float:
+    """Return a centi-contract-safe float without binary arithmetic dust.
+
+    Kalshi fractional contract quantities are centi-contracts.  Local order-group
+    accounting repeatedly moves the same quantity between reservation and rolling
+    matched buckets; unrounded binary float arithmetic can leave ~1e-17 positive
+    residue in ``used_contracts`` forever.  Eight decimal places is far below the
+    venue's 0.01-contract quantum while preserving exact centi-contract values.
+    """
+    try:
+        return round(float(value or 0.0), 8)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 @dataclass
@@ -27,24 +43,86 @@ class OrderGroupState:
     """
     order_group_id: str
     status: str = "active"
-    contracts_limit: int = 0
-    matched_contracts: int = 0
-    used_contracts: int = 0
+    contracts_limit: float = 0.0
+    matched_contracts: float = 0.0
+    used_contracts: float = 0.0
     subaccount: int = 0
+    exchange_index: Optional[int] = None
+    rolling_window_seconds: float = 15.0
+    _matched_events: Deque[Tuple[float, float]] = field(default_factory=deque, repr=False)
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "OrderGroupState":
-        """Create OrderGroupState from dict (WS or REST payload)."""
+        """Create OrderGroupState from a current Kalshi REST/WS payload.
+
+        Kalshi's current REST schema exposes ``contracts_limit_fp`` and
+        ``is_auto_cancel_enabled``; it does not expose rolling usage.  Older
+        local fixtures used integer ``contracts_limit``/``status`` fields, so
+        both shapes are accepted.  Usage remains locally tracked because the
+        venue is authoritative but does not publish the rolling counter.
+        """
+        def _float_or_none(value: Any) -> Optional[float]:
+            try:
+                if value is None or value == "":
+                    return None
+                return float(value)
+            except (TypeError, ValueError):
+                return None
+
+        contracts_limit = _float_or_none(data.get("contracts_limit_fp"))
+        if contracts_limit is None:
+            contracts_limit = _float_or_none(data.get("contracts_limit")) or 0.0
+
+        if "status" in data:
+            status = str(data.get("status") or "unknown")
+        elif data.get("is_auto_cancel_enabled") is True:
+            # The misleadingly named REST field is true when the group is
+            # triggered/auto-canceled, not when it is merely configured.
+            status = "triggered"
+        elif data.get("is_auto_cancel_enabled") is False:
+            status = "active"
+        else:
+            status = "unknown"
+
+        exchange_index = data.get("exchange_index")
+        try:
+            exchange_index = int(exchange_index) if exchange_index is not None else None
+        except (TypeError, ValueError):
+            exchange_index = None
+
         return cls(
-            order_group_id=data.get("order_group_id", ""),
-            status=data.get("status", "unknown"),
-            contracts_limit=data.get("contracts_limit", 0),
-            matched_contracts=data.get("matched_contracts", 0),
-            used_contracts=data.get("used_contracts", 0),
-            subaccount=data.get("subaccount", 0),
+            order_group_id=data.get("order_group_id") or data.get("id", ""),
+            status=status,
+            contracts_limit=contracts_limit,
+            matched_contracts=float(data.get("matched_contracts", 0) or 0),
+            used_contracts=float(data.get("used_contracts", 0) or 0),
+            subaccount=int(data.get("subaccount", 0) or 0),
+            exchange_index=exchange_index,
+            # exchange_index 4 uses a 3s window in both prod and demo; other
+            # production groups use 15s.  Default to the production window.
+            rolling_window_seconds=3.0 if exchange_index == 4 else 15.0,
         )
 
-    def can_add_contracts(self, new_contracts: int) -> bool:
+    def _prune_matched_events(self, now: Optional[float] = None) -> None:
+        """Drop matched contracts outside the rolling server window."""
+        now = time.time() if now is None else now
+        cutoff = now - float(self.rolling_window_seconds or 15.0)
+        while self._matched_events and self._matched_events[0][0] < cutoff:
+            self._matched_events.popleft()
+        self.matched_contracts = _canonical_contract_count(sum(qty for _, qty in self._matched_events))
+
+    def _seed_matched_if_untracked(self) -> None:
+        """Represent legacy/injected matched state as current rolling usage.
+
+        Current Kalshi REST does not expose usage, so this matters mainly for
+        tests and legacy payloads.  Treat unknown-age input as current usage:
+        it is conservative for at most one rolling window and never understates
+        the server-side trigger risk.
+        """
+        if self.matched_contracts > 0 and not self._matched_events:
+            self._matched_events.append((time.time(), float(self.matched_contracts)))
+
+    def can_add_contracts(self, new_contracts: float) -> bool:
         """Check if adding contracts stays within limit.
 
         Args:
@@ -57,36 +135,59 @@ class OrderGroupState:
             return False
         if self.contracts_limit <= 0:
             return True  # No limit set
-        return (self.used_contracts + new_contracts) <= self.contracts_limit
+        self._seed_matched_if_untracked()
+        self._prune_matched_events()
+        # ``used_contracts`` is the still-unresolved worst-case quantity that
+        # may become a future match; ``matched_contracts`` is the portion that
+        # already matched inside the venue's rolling window.  A fill moves
+        # quantity from the first bucket to the second, so both must count.
+        projected = self.used_contracts + self.matched_contracts + new_contracts
+        return projected <= self.contracts_limit
 
     @property
-    def remaining_contracts(self) -> int:
-        """Remaining contracts before hitting limit."""
+    def remaining_contracts(self) -> float:
+        """Remaining worst-case contracts before hitting the rolling limit."""
         if self.contracts_limit <= 0:
-            return sys.maxsize  # No limit set — return sentinel max int
-        return max(0, self.contracts_limit - self.used_contracts)
+            return float(sys.maxsize)  # No limit set — return sentinel max
+        self._seed_matched_if_untracked()
+        self._prune_matched_events()
+        return max(0.0, self.contracts_limit - self.used_contracts - self.matched_contracts)
 
     @property
     def utilization_pct(self) -> float:
-        """Return used_contracts as a percentage of contracts_limit."""
+        """Return worst-case rolling usage as a percentage of the limit."""
         if not self.contracts_limit:
             return 0.0
-        return 100.0 * self.used_contracts / self.contracts_limit
+        self._seed_matched_if_untracked()
+        self._prune_matched_events()
+        return 100.0 * (self.used_contracts + self.matched_contracts) / self.contracts_limit
 
     def is_active(self) -> bool:
         """Check if group is active (not triggered/canceled)."""
         return self.status not in ("triggered", "canceled", "completed")
 
-    def record_new_order(self, contracts: int) -> None:
+    def record_new_order(self, contracts: float) -> None:
         """Optimistically record a new order (increases used_contracts)."""
-        self.used_contracts += contracts
+        contracts = _canonical_contract_count(contracts)
+        self.used_contracts = _canonical_contract_count(self.used_contracts + contracts)
 
-    def record_fill(self, contracts: int) -> None:
-        """Record a fill: decreases used_contracts (clamp at 0), increases matched."""
-        self.used_contracts = max(0, self.used_contracts - contracts)
-        self.matched_contracts += contracts
+    def record_fill(self, contracts: float) -> None:
+        """Record a fill as rolling matched usage and release its reservation."""
+        contracts = _canonical_contract_count(contracts)
+        if contracts <= 0:
+            return
+        self.used_contracts = _canonical_contract_count(max(0.0, self.used_contracts - contracts))
+        self._seed_matched_if_untracked()
+        self._prune_matched_events()
+        self._matched_events.append((time.time(), contracts))
+        self.matched_contracts = _canonical_contract_count(sum(qty for _, qty in self._matched_events))
 
-    def release_reservation(self, contracts: int) -> None:
+    def reset_matched_window(self) -> None:
+        """Clear local rolling matched usage after a venue reset event."""
+        self._matched_events.clear()
+        self.matched_contracts = 0.0
+
+    def release_reservation(self, contracts: float) -> None:
         """Release reserved contracts on failure/rejection.
 
         This ONLY decrements used_contracts and NEVER touches matched_contracts.
@@ -95,7 +196,8 @@ class OrderGroupState:
         Args:
             contracts: Number of reserved contracts to release
         """
-        self.used_contracts = max(0, self.used_contracts - contracts)
+        contracts = _canonical_contract_count(contracts)
+        self.used_contracts = _canonical_contract_count(max(0.0, self.used_contracts - contracts))
         # Note: matched_contracts is NOT incremented - no match occurred
 
 
@@ -121,11 +223,28 @@ class OrderGroupRiskManager:
             raise RuntimeError(f"Failed to fetch groups: {result.error}")
 
         groups = result.data or []
-        self.groups.clear()
+        merged: Dict[str, OrderGroupState] = {}
         for og in groups:
             og_id = og.get("order_group_id") or og.get("id")
-            if og_id:
-                self.groups[og_id] = OrderGroupState.from_dict(og)
+            if not og_id:
+                continue
+            incoming = OrderGroupState.from_dict(og)
+            existing = self.groups.get(og_id)
+            if existing is not None:
+                # REST does not publish rolling usage.  Preserve local
+                # reservation/match evidence instead of wiping it on every
+                # refresh (the router refreshes immediately before placement).
+                incoming.used_contracts = existing.used_contracts
+                incoming._matched_events = existing._matched_events
+                incoming._prune_matched_events()
+                if incoming.status == "triggered":
+                    # Triggering cancels every resting order in the group, so
+                    # unresolved reservations can no longer become matches.
+                    incoming.used_contracts = 0.0
+            elif incoming.matched_contracts > 0:
+                incoming._seed_matched_if_untracked()
+            merged[og_id] = incoming
+        self.groups = merged
         return dict(self.groups)
 
     def get_group(self, og_id: str) -> Optional[OrderGroupState]:
@@ -139,7 +258,7 @@ class OrderGroupRiskManager:
         """
         return self.groups.get(og_id)
 
-    def can_add_contracts(self, og_id: str, new_contracts: int) -> bool:
+    def can_add_contracts(self, og_id: str, new_contracts: float) -> bool:
         """Check if we can add contracts to this group.
 
         BUG-7 fix: on a cache miss we previously returned False unconditionally,
@@ -178,7 +297,7 @@ class OrderGroupRiskManager:
             return True
         return state.can_add_contracts(new_contracts)
 
-    def record_new_order(self, og_id: str, contracts: int) -> None:
+    def record_new_order(self, og_id: str, contracts: float) -> None:
         """Record a new order locally (optimistic update).
 
         Args:
@@ -187,9 +306,9 @@ class OrderGroupRiskManager:
         """
         state = self.groups.get(og_id)
         if state:
-            state.used_contracts += contracts
+            state.record_new_order(contracts)
 
-    def record_fill(self, og_id: str, matched_contracts: int) -> None:
+    def record_fill(self, og_id: str, matched_contracts: float) -> None:
         """Record a fill (decreases used_contracts, increases matched_contracts).
 
         Args:
@@ -198,10 +317,9 @@ class OrderGroupRiskManager:
         """
         state = self.groups.get(og_id)
         if state:
-            state.used_contracts = max(0, state.used_contracts - matched_contracts)
-            state.matched_contracts += matched_contracts
+            state.record_fill(matched_contracts)
 
-    def release_reservation(self, og_id: str, contracts: int) -> None:
+    def release_reservation(self, og_id: str, contracts: float) -> None:
         """Release reserved contracts on failure/rejection.
 
         This ONLY decrements used_contracts and NEVER increments matched_contracts.
@@ -215,7 +333,7 @@ class OrderGroupRiskManager:
         if state:
             state.release_reservation(contracts)
             logger.debug(
-                "[order-group-risk] Released reservation for %s: %d contracts",
+                "[order-group-risk] Released reservation for %s: %s contracts",
                 og_id, contracts
             )
 
@@ -228,10 +346,24 @@ class OrderGroupRiskManager:
         Returns:
             Updated OrderGroupState or None
         """
-        data = msg.get("data", msg)
+        # Current Kalshi WS shape is {"type": "order_group_updates",
+        # "msg": {"event_type": ..., "order_group_id": ...}}.  Accept the
+        # older data-wrapped and bare shapes used by existing tests/fixtures.
+        data = msg.get("msg") or msg.get("data") or msg
         og_id = data.get("order_group_id") or data.get("group_id")
         if not og_id:
             return None
+
+        event_type = str(data.get("event_type") or "").lower()
+        if event_type:
+            if "status" not in data:
+                data = dict(data)
+                if event_type == "triggered":
+                    data["status"] = "triggered"
+                elif event_type == "deleted":
+                    data["status"] = "canceled"
+                elif event_type in ("created", "reset"):
+                    data["status"] = "active"
 
         # Update existing or create new
         if og_id in self.groups:
@@ -239,17 +371,31 @@ class OrderGroupRiskManager:
             # Update fields from message
             if "status" in data:
                 state.status = data["status"]
-            if "contracts_limit" in data:
-                state.contracts_limit = data["contracts_limit"]
-            if "matched_contracts" in data:
-                state.matched_contracts = data["matched_contracts"]
-            if "used_contracts" in data:
-                state.used_contracts = data["used_contracts"]
+            if "contracts_limit_fp" in data:
+                try:
+                    state.contracts_limit = float(data["contracts_limit_fp"])
+                except (TypeError, ValueError):
+                    pass
+            elif "contracts_limit" in data:
+                state.contracts_limit = float(data["contracts_limit"])
             if "subaccount" in data:
-                state.subaccount = data["subaccount"]
+                state.subaccount = int(data["subaccount"])
+            if "exchange_index" in data:
+                try:
+                    state.exchange_index = int(data["exchange_index"])
+                    state.rolling_window_seconds = 3.0 if state.exchange_index == 4 else 15.0
+                except (TypeError, ValueError):
+                    pass
         else:
             state = OrderGroupState.from_dict(data)
             self.groups[og_id] = state
+
+        if event_type == "reset":
+            state.reset_matched_window()
+        elif event_type in ("triggered", "deleted"):
+            # Trigger/delete cancels resting group orders, so unresolved local
+            # reservations can no longer become rolling matched contracts.
+            state.used_contracts = 0.0
 
         # Log triggered status
         if state.status == "triggered":
@@ -304,6 +450,33 @@ class OrderGroupRiskManager:
         }
 
 
+_ORDER_GROUP_RISK_MANAGER: Optional[OrderGroupRiskManager] = None
+_ORDER_GROUP_RISK_MANAGER_LOCK = threading.Lock()
+
+
+def get_order_group_risk_manager(client: KalshiVenueClient) -> OrderGroupRiskManager:
+    """Return the process-local rolling-usage tracker for this client.
+
+    The router previously constructed a fresh manager for every order.  Since
+    Kalshi does not expose the rolling matched counter in REST, that discarded
+    all local fill/reservation evidence before it could protect the next order.
+    The server-side group remains authoritative; this singleton merely preserves
+    the conservative local precheck across placements in one process.
+    """
+    global _ORDER_GROUP_RISK_MANAGER
+    with _ORDER_GROUP_RISK_MANAGER_LOCK:
+        if _ORDER_GROUP_RISK_MANAGER is None or _ORDER_GROUP_RISK_MANAGER.client is not client:
+            _ORDER_GROUP_RISK_MANAGER = OrderGroupRiskManager(client)
+        return _ORDER_GROUP_RISK_MANAGER
+
+
+def reset_order_group_risk_manager_for_tests() -> None:
+    """Clear the process-local tracker singleton (test isolation hook)."""
+    global _ORDER_GROUP_RISK_MANAGER
+    with _ORDER_GROUP_RISK_MANAGER_LOCK:
+        _ORDER_GROUP_RISK_MANAGER = None
+
+
 class KalshiOrderGroupManager:
     """Manager for Kalshi order groups with REST + WS integration.
 
@@ -344,6 +517,7 @@ class KalshiOrderGroupManager:
         subaccount: int = 0,
         contracts_limit: Optional[int] = None,
         contracts_limit_fp: Optional[str] = None,
+        exchange_index: Optional[int] = None,
     ) -> str:
         """Create a new order group.
 
@@ -357,7 +531,14 @@ class KalshiOrderGroupManager:
         Returns:
             order_group_id
         """
-        result = await self.client.create_order_group(name, max_cost_cents)
+        result = await self.client.create_order_group(
+            name,
+            max_cost_cents,
+            contracts_limit=contracts_limit,
+            contracts_limit_fp=contracts_limit_fp,
+            exchange_index=exchange_index,
+            subaccount=subaccount,
+        )
         if not result.success:
             raise RuntimeError(f"Failed to create order group: {result.error}")
 
@@ -367,10 +548,12 @@ class KalshiOrderGroupManager:
             self.groups[og_id]["id"] = og_id
             self.groups[og_id]["name"] = name
             self.groups[og_id]["max_cost"] = max_cost_cents
-
-        # If we have contracts limit, update it
-        if contracts_limit is not None or contracts_limit_fp is not None:
-            await self.update_limit(og_id, contracts_limit, contracts_limit_fp)
+            if contracts_limit is not None:
+                self.groups[og_id]["contracts_limit"] = contracts_limit
+            if contracts_limit_fp is not None:
+                self.groups[og_id]["contracts_limit_fp"] = contracts_limit_fp
+            if exchange_index is not None:
+                self.groups[og_id]["exchange_index"] = exchange_index
 
         return og_id
 

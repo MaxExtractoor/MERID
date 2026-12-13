@@ -4112,7 +4112,7 @@ class KalshiWebSocketBridge:
                     contracts=row.count_fp,
                     quantity_cc=getattr(row, 'quantity_cc', None),
                     price_cents=max(0, pc),
-                    fee_cents=int(float(row.fee_cost) * 100),
+                    fee_cents=float(Decimal(str(row.fee_cost or 0)) * Decimal("100")),
                     side=row.side,
                     client_order_id=getattr(row, 'client_order_id', None),
                     fill_id=str(fill_id),  # BUG-FIX: Pass fill_id for ledger lookup
@@ -4124,6 +4124,7 @@ class KalshiWebSocketBridge:
                     ).lower(),
                     is_exit=getattr(row, 'is_exit', None),
                     canonicalization_state=getattr(row, 'canonicalization_state', None),
+                    proceeds_dollars=getattr(row, 'proceeds_dollars', None),
                 )
         except Exception as exc:
             # P2: Fill handling failures are expected during high volume or temporary
@@ -6231,18 +6232,31 @@ class KalshiWebSocketBridge:
                         )
                         continue
 
-                    ws_fill = {
+                    # Preserve the raw exact fields (count_fp, *_price_dollars,
+                    # outcome_side, book_side) so the ledger parser derives exact
+                    # fractional prices/quantities instead of truncated legacy ints.
+                    ws_fill = dict(fill)
+                    ws_fill.update({
                         "fill_id": fill.get("fill_id") or fill.get("id"),
                         "trade_id": fill.get("trade_id"),
                         "order_id": fill.get("order_id"),
                         "market_ticker": fill.get("ticker") or fill.get("market_ticker"),
                         "side": fill_side,
-                        "price_cents": int(fill.get("price", 0) * 100),
-                        "count": int(fill.get("count") or fill.get("contracts", 1)),
                         "action": str(fill.get("action") or "").lower(),
                         "ts": fill.get("created_time") or fill.get("ts"),
                         "client_order_id": fill.get("client_order_id"),
-                    }
+                    })
+                    if "price_cents" not in ws_fill and fill.get("price") is not None:
+                        try:
+                            from merid.event_venues.kalshi.price_grid import quantize_cents_noise as _qcn_ws
+                            from decimal import Decimal as _Dec_ws
+                            _wsq = _qcn_ws(_Dec_ws(str(fill.get("price"))) * _Dec_ws("100"))
+                            if _wsq is not None:
+                                ws_fill["price_cents"] = (
+                                    int(_wsq) if _wsq == _wsq.to_integral_value() else float(_wsq)
+                                )
+                        except Exception:
+                            pass
                     # Fail-closed: never fabricate a buy for a missing action.
                     if ws_fill["action"] not in ("buy", "sell"):
                         logger.error(
@@ -6319,18 +6333,31 @@ async def _sync_fills_with_rest_on_reconnect(self) -> None:
                     )
                     continue
 
-                ws_fill = {
+                # Preserve the raw exact fields (count_fp, *_price_dollars,
+                # outcome_side, book_side) so the ledger parser derives exact
+                # fractional prices/quantities instead of truncated legacy ints.
+                ws_fill = dict(fill)
+                ws_fill.update({
                     "fill_id": fill.get("fill_id") or fill.get("id"),
                     "trade_id": fill.get("trade_id"),
                     "order_id": fill.get("order_id"),
                     "market_ticker": fill.get("ticker") or fill.get("market_ticker"),
                     "side": fill_side,
-                    "price_cents": int(fill.get("price", 0) * 100),
-                    "count": int(fill.get("count") or fill.get("contracts", 1)),
                     "action": str(fill.get("action") or "").lower(),
                     "ts": fill.get("created_time") or fill.get("ts"),
                     "client_order_id": fill.get("client_order_id"),
-                }
+                })
+                if "price_cents" not in ws_fill and fill.get("price") is not None:
+                    try:
+                        from merid.event_venues.kalshi.price_grid import quantize_cents_noise as _qcn_ws
+                        from decimal import Decimal as _Dec_ws
+                        _wsq = _qcn_ws(_Dec_ws(str(fill.get("price"))) * _Dec_ws("100"))
+                        if _wsq is not None:
+                            ws_fill["price_cents"] = (
+                                int(_wsq) if _wsq == _wsq.to_integral_value() else float(_wsq)
+                            )
+                    except Exception:
+                        pass
                 # Fail-closed: never fabricate a buy for a missing action.
                 if ws_fill["action"] not in ("buy", "sell"):
                     logger.error(

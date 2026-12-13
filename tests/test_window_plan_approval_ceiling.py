@@ -27,11 +27,15 @@ def _plan_env(tmp_path, monkeypatch):
     monkeypatch.setenv("MERID_WINDOW_PLAN_MAX_SUBMISSIONS", "6")
     monkeypatch.setenv("MERID_WINDOW_PLAN_ORDER_CAP_USD", "6.00")
     monkeypatch.setenv("MERID_WINDOW_PLAN_MAX_QTY_CC", "600")
+    monkeypatch.setenv("MERID_WINDOW_PLAN_MIN_QTY_CC", "25")
     monkeypatch.setenv("MERID_WINDOW_PLAN_PER_ASSET_CAP_USD", "6.00")
     monkeypatch.setenv("MERID_WINDOW_PLAN_CORR_CAP_PCT", "1.0")
     monkeypatch.setenv("MERID_WINDOW_PLAN_CELL_SHARES", "1.0")
     monkeypatch.setenv("MERID_WINDOW_PLAN_PENDING_TTL_S", "45")
     monkeypatch.setenv("MERID_WINDOW_PLAN_LIFT_SIZING", "1")
+    # Legacy deterministic lift tests opt into Kelly explicitly; do not
+    # inherit the production .env Kelly-enabled sizing policy.
+    monkeypatch.setenv("MERID_KELLY_SIZING_ENABLED", "0")
     monkeypatch.setenv("MERID_MAX_CONTRACTS_PER_ORDER", "6")
     monkeypatch.setenv("MERID_WINDOW_PLAN_STATE_PATH", str(tmp_path / "wp.json"))
     wp.reset_for_tests()
@@ -108,9 +112,9 @@ def test_negative_ceiling_rejects():
 
 
 def test_ceiling_below_min_qty_rejects_as_dust():
-    """A sub-1-contract approval must skip, never be forced up to min qty."""
+    """A sub-0.25-contract approval must skip, never be forced up to min qty."""
     with _patches()[0], _patches()[1]:
-        allowed, count, reason, detail = _admit(size_ceiling_cc=50)
+        allowed, count, reason, detail = _admit(size_ceiling_cc=10)
         assert allowed is False
         assert count == 0.0
         assert reason == "window_plan_no_size"
@@ -166,3 +170,47 @@ def test_clamp_mode_respects_ceiling(monkeypatch):
         )
         assert allowed is True
         assert count == pytest.approx(2.5)
+
+
+def test_fractional_kelly_viable_size_is_not_window_plan_dust():
+    """The 2026-12-07 fractional-Kelly floor is 0.25ct, not 1ct.
+
+    A 0.75ct decision-approved order is economically viable on Kalshi's
+    centi-contract grid; the window plan must not discard it as legacy dust.
+    """
+    with _patches()[0], _patches()[1]:
+        allowed, count, reason, detail = _admit(
+            requested_count=0.75,
+            size_ceiling_cc=75,
+            allow_lift=False,
+        )
+        assert allowed is True, reason
+        assert count == pytest.approx(0.75)
+        assert detail["fit_cc"] >= 75
+
+
+def test_kelly_sized_order_is_never_lifted_to_budget_fit(monkeypatch):
+    """Kelly is a contract-count ceiling; window-plan budget lift must not undo it."""
+    monkeypatch.setenv("MERID_KELLY_SIZING_ENABLED", "1")
+    with _patches()[0], _patches()[1]:
+        allowed, count, reason, detail = _admit(
+            requested_count=0.75,
+            size_ceiling_cc=600,
+            allow_lift=True,
+        )
+        assert allowed is True, reason
+        assert count == pytest.approx(0.75)
+        assert detail["fit_cc"] > 75
+
+
+def test_final_fractional_size_below_viable_floor_rejects_even_when_budget_fit_is_large():
+    """The dust floor applies to the order actually admitted, not only budget fit."""
+    with _patches()[0], _patches()[1]:
+        allowed, count, reason, detail = _admit(
+            requested_count=0.10,
+            size_ceiling_cc=10,
+            allow_lift=False,
+        )
+        assert allowed is False
+        assert count == 0.0
+        assert reason == "window_plan_no_size"

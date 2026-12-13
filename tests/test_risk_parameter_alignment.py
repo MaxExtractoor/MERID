@@ -220,12 +220,19 @@ class TestRiskParameterCrossValidation:
 class TestUnifiedRiskManagerBehavior:
     """Test UnifiedRiskManager behavior with aligned parameters."""
 
-    def test_check_order_slot_model_contract_limit(self):
+    def test_check_order_slot_model_contract_limit(self, monkeypatch):
         """Test check_order under the slot model: 11 contracts allowed, 12 rejected.
 
         2026-11-14: per_trade_max_contracts=11 (slot model MAX_CONTRACTS_PER_ORDER).
         Per-trade notional cap is the fixed $11 exposure cap, NOT a pct of bankroll.
+        Pin the runtime resolver to the 11-contract profile ceiling so the
+        operator's lower production .env safety cap cannot leak into this
+        profile-alignment test.
         """
+        monkeypatch.setattr(
+            "merid.risk.global_slot_allocator.get_max_contracts_per_order",
+            lambda: 11,
+        )
         UnifiedRiskManager.reset_for_tests()
         manager = UnifiedRiskManager()
         
@@ -259,3 +266,67 @@ class TestUnifiedRiskManagerBehavior:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_unified_risk_contract_limit_uses_runtime_safety_cap(monkeypatch):
+    """UnifiedRiskManager must not bypass a lower resolved/env per-order cap.
+
+    Its YAML/default 11-contract ceiling is only the profile ceiling.  The
+    operator safety cap (production currently 6) is authoritative in the router
+    and sizing layers; the independent risk-manager check must enforce the same
+    ceiling rather than becoming a downstream bypass.
+    """
+    from merid.config.live_config import reset_resolved_live_config
+
+    reset_resolved_live_config()
+    monkeypatch.setenv("MERID_MAX_CONTRACTS_PER_ORDER", "4")
+    try:
+        UnifiedRiskManager.reset_for_tests()
+        manager = UnifiedRiskManager()
+        manager._limits.per_trade_max_contracts = 11
+        manager.calibrate_from_balance(balance_cents=100000)
+
+        allowed, reason = manager.check_order(
+            ticker="KXBTC15M-TEST",
+            contracts=5,
+            price_cents=50,
+            category="crypto",
+            underlying="BTC",
+        )
+
+        assert not allowed
+        assert "MAX_CONTRACTS" in reason
+        assert "4" in reason
+    finally:
+        reset_resolved_live_config()
+        UnifiedRiskManager.reset_for_tests()
+
+
+def test_unified_risk_notional_cap_uses_runtime_fixed_exposure_cap(monkeypatch):
+    """UnifiedRiskManager must enforce env/resolved fixed exposure ceilings."""
+    from merid.config.live_config import reset_resolved_live_config
+
+    reset_resolved_live_config()
+    monkeypatch.setenv("MERID_FIXED_EXPOSURE_CAP_USD", "2.00")
+    monkeypatch.delenv("MERID_MAX_EXPOSURE_USD", raising=False)
+    try:
+        UnifiedRiskManager.reset_for_tests()
+        manager = UnifiedRiskManager()
+        manager._limits.fixed_exposure_cap_usd = 11.0
+        manager._limits.per_trade_max_contracts = 11
+        manager.calibrate_from_balance(balance_cents=100000)
+
+        allowed, reason = manager.check_order(
+            ticker="KXBTC15M-TEST",
+            contracts=3,
+            price_cents=90,
+            category="crypto",
+            underlying="BTC",
+        )
+
+        assert not allowed
+        assert "PER_TRADE_NOTIONAL" in reason or "TOTAL_EXPOSURE" in reason
+        assert "2.00" in reason
+    finally:
+        reset_resolved_live_config()
+        UnifiedRiskManager.reset_for_tests()

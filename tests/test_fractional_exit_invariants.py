@@ -145,3 +145,22 @@ def test_order_router_exit_delta_matches_intent_post(pre_cc, requested_cc, expec
 
     result = _check_exit_delta_invariant(intent, TradingMode.PAPER)
     assert result is None, f"valid exit was rejected: {result}"
+
+
+def test_scale_out_preserves_fractional_half_position():
+    """Scale-out must quantize to centi-contracts, never whole contracts."""
+    from merid.position_management.position import Position, PositionSide
+
+    pos = Position(size=Decimal("2.50"), side=PositionSide.YES)
+    close_size = pos.trigger_scale_out()
+
+    assert close_size == Decimal("1.25")
+    assert pos.scale_out_remaining_size == Decimal("1.25")
+
+
+def test_staged_exit_close_size_floors_to_centi_contracts():
+    from merid.position_management.position_monitor import _staged_exit_close_size
+
+    assert _staged_exit_close_size(Decimal("2.07"), 40) == Decimal("0.82")
+    assert _staged_exit_close_size(Decimal("0.02"), 40) == Decimal("0")
+    assert _staged_exit_close_size(Decimal("2.07"), 100) == Decimal("2.07")

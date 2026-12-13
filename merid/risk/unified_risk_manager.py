@@ -400,7 +400,7 @@ class UnifiedRiskManager:
 
             # Per-trade max risk is the fixed exposure cap (worst-case notional loss
             # for one filled order).  Daily = 3x, weekly = 2x daily.
-            per_trade_max_risk = max(self._limits.fixed_exposure_cap_usd, 0.01)
+            per_trade_max_risk = max(self._get_fixed_exposure_cap_usd(), 0.01)
             daily_cap = min(
                 self._bankroll_usd * self._limits.daily_loss_pct,
                 3.0 * per_trade_max_risk,
@@ -421,6 +421,15 @@ class UnifiedRiskManager:
                 return max(0.0, 1.0 - (max_frac - 0.5) * 2.0)
             return 1.0
 
+    def _get_fixed_exposure_cap_usd(self) -> float:
+        """Return the tighter configured/runtime fixed exposure cap."""
+        configured = float(self._limits.fixed_exposure_cap_usd)
+        try:
+            from merid.risk.global_slot_allocator import get_fixed_exposure_cap_usd
+            return min(configured, float(get_fixed_exposure_cap_usd()))
+        except Exception:
+            return configured
+
     def _get_cycle_cap_usd(self) -> float:
         """Get cycle cap in USD.
 
@@ -430,7 +439,7 @@ class UnifiedRiskManager:
         underfunded account cannot allocate more notional than it has.
         """
         if self._limits.max_cycle_risk_pct == 0.0:
-            return min(self._limits.fixed_exposure_cap_usd, self._bankroll_usd)
+            return min(self._get_fixed_exposure_cap_usd(), self._bankroll_usd)
         # Legacy fallback for non-15m profiles that still configure a pct
         return min(
             self._bankroll_usd,
@@ -448,7 +457,7 @@ class UnifiedRiskManager:
         CRITICAL FIX (2026-08-16): Total exposure can never exceed live bankroll.
         """
         if self._limits.max_total_risk_pct == 0.0:
-            return min(self._limits.fixed_exposure_cap_usd, self._bankroll_usd)
+            return min(self._get_fixed_exposure_cap_usd(), self._bankroll_usd)
         # Legacy fallback for non-15m profiles that still configure a pct
         return min(
             self._bankroll_usd,
@@ -486,7 +495,7 @@ class UnifiedRiskManager:
         """
         if category == "crypto":
             if self._limits.category_crypto_max_notional_pct == 0.0:
-                return min(self._limits.fixed_exposure_cap_usd, self._bankroll_usd)
+                return min(self._get_fixed_exposure_cap_usd(), self._bankroll_usd)
             # Legacy fallback for non-15m profiles that still configure a pct
             return min(
                 self._bankroll_usd,
@@ -501,7 +510,7 @@ class UnifiedRiskManager:
         self,
         ticker: str,
         contracts: Union[int, float, Decimal],
-        price_cents: int,
+        price_cents: Union[int, float],
         category: str = "crypto",
         underlying: str = "",
     ) -> Tuple[bool, str]:
@@ -530,7 +539,7 @@ class UnifiedRiskManager:
         # granularity).  Truncating to int here turned 0.15-contract orders into
         # zero and caused local rejection before the order could be submitted.
         contracts = float(contracts) if contracts is not None else 0.0
-        price_cents = int(price_cents) if price_cents is not None else 0
+        price_cents = float(price_cents) if price_cents is not None else 0.0
 
         with self._lock:
             # Emergency halt check
@@ -550,9 +559,21 @@ class UnifiedRiskManager:
             # Calculate order notional
             notional_usd = (contracts * price_cents) / 100.0
             
-            # Per-trade contract limit
-            if contracts > self._limits.per_trade_max_contracts:
-                reason = f"MAX_CONTRACTS: {contracts} > {self._limits.per_trade_max_contracts}"
+            # Per-trade contract limit.  The YAML/default value is the profile
+            # ceiling, but MERID_MAX_CONTRACTS_PER_ORDER/resolved live config is
+            # a process-wide safety cap that may be lower.  Enforce the tighter
+            # value here as well as in sizing/router clamps so this independent
+            # risk layer cannot become a downstream bypass.
+            per_trade_max_contracts = self._limits.per_trade_max_contracts
+            try:
+                from merid.risk.global_slot_allocator import get_max_contracts_per_order
+                per_trade_max_contracts = min(
+                    int(per_trade_max_contracts), int(get_max_contracts_per_order())
+                )
+            except Exception:
+                pass
+            if contracts > per_trade_max_contracts:
+                reason = f"MAX_CONTRACTS: {contracts} > {per_trade_max_contracts}"
                 self._rejections += 1
                 logger.warning(f"[UNIFIED_RISK] Order rejected: {reason}")
                 return False, reason
@@ -562,7 +583,7 @@ class UnifiedRiskManager:
             # Defers to the fixed $1 exposure cap (global slot allocator model).
             # CRITICAL FIX (2026-08-16): Per-trade cap can never exceed live bankroll.
             if self._limits.per_trade_max_notional_pct == 0.0:
-                per_trade_cap = min(self._limits.fixed_exposure_cap_usd, self._bankroll_usd)
+                per_trade_cap = min(self._get_fixed_exposure_cap_usd(), self._bankroll_usd)
             else:
                 # Legacy fallback for non-15m profiles that still configure a pct
                 per_trade_cap = min(
@@ -708,7 +729,7 @@ class UnifiedRiskManager:
             contracts_dec = Decimal("0")
         else:
             contracts_dec = Decimal(str(contracts))
-        price_cents = int(price_cents) if price_cents is not None else 0
+        price_cents = float(price_cents) if price_cents is not None else 0.0
 
         with self._lock:
             notional_usd = float(contracts_dec * Decimal(price_cents) / Decimal("100"))
@@ -764,7 +785,7 @@ class UnifiedRiskManager:
             contracts_dec = Decimal("0")
         else:
             contracts_dec = Decimal(str(contracts))
-        price_cents = int(price_cents) if price_cents is not None else 0
+        price_cents = float(price_cents) if price_cents is not None else 0.0
 
         with self._lock:
             notional_usd = float(contracts_dec * Decimal(price_cents) / Decimal("100"))

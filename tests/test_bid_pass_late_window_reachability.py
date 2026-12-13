@@ -69,9 +69,9 @@ def test_bid_pass_else_branch_has_decision_fallback():
     anchor = text.index('route="maker_bid"')
     # The fallback assignment must appear before the maker_bid eval call.
     head = text[:anchor]
-    assert "if decision_maker is not None" in head, (
-        "else-branch lost the decision_maker-None fallback — "
-        "decision would be None at is_late and crash on .indicators access"
+    assert "decision = decision_taker" in head, (
+        "else-branch lost the decision_maker-None fallback — the retained "
+        "failed taker eval must be the non-None baseline before the bid pass"
     )
 
 

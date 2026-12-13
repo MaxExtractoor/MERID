@@ -1987,7 +1987,14 @@ class ExitEvaluationRegistry:
             if ep is not None and pos.entry_price_cents is None:
                 pos.entry_price_cents = ep
             if entry_fees_cents is not None:
-                pos.entry_fees_cents = _dec(entry_fees_cents)
+                # Entry-fee input is segment-total acquisition cost.  Later
+                # partial exits must not overwrite it with the smaller residual
+                # open-position fee basis; additional acquisition fills may
+                # increase it.  This matches register_position()'s max-update
+                # semantics.
+                fees = _dec(entry_fees_cents)
+                if fees > pos.entry_fees_cents:
+                    pos.entry_fees_cents = fees
             pos.exit_fills.append(
                 {
                     "fill_id": fill_id,
@@ -2356,7 +2363,7 @@ class ExitAttemptResolver:
                 fill_id=str(fill_id) if fill_id else "",
                 quantity_cc=int(quantity_cc or 0),
                 exchange_order_id=order_id or record.exchange_order_id,
-                price_cents=int(price_cents) if price_cents is not None else None,
+                price_cents=float(price_cents) if price_cents is not None else None,
                 actor="ev_exit_resolver",
             )
         except Exception as exc:

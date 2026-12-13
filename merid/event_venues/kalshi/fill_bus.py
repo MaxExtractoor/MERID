@@ -66,6 +66,20 @@ async def publish_order_filled_for_ledger_fill(fill: "KalshiFill") -> None:
         # fields remain available on the KalshiFill for audit.
         _can_side = fill.canonical_position_side or fill.side
         _can_action = fill.canonical_position_action or fill.action
+        from merid.event_venues.kalshi.fills_ledger import (
+            fee_dollars_to_cents,
+            fee_dollars_to_cents_exact,
+        )
+        _exact_fee_cents = float(fee_dollars_to_cents_exact(fill.fee_cost))
+
+        def _leg_cents(value):
+            if value is None:
+                return None
+            cents = Decimal(str(value)) * Decimal("100")
+            return int(cents) if cents == cents.to_integral_value() else float(cents)
+
+        _yes_price_cents = _leg_cents(fill.yes_price_dollars)
+        _no_price_cents = _leg_cents(fill.no_price_dollars)
         payload = {
             "fill_id": fill.fill_id,
             "venue_fill_id": fill.trade_id or fill.fill_id,
@@ -81,8 +95,9 @@ async def publish_order_filled_for_ledger_fill(fill: "KalshiFill") -> None:
             "quantity_cc": getattr(fill, "quantity_cc", None)
             if getattr(fill, "quantity_cc", None) is not None
             else int(Decimal(str(fill.count_fp)) * Decimal("100")),
-            "price_cents": int(price_cents),
-            "fee_cents": int(float(fill.fee_cost) * 100),
+            "price_cents": float(price_cents),
+            "fee_cents": fee_dollars_to_cents(fill.fee_cost),
+            "fee_cents_exact": _exact_fee_cents,
             "simulated": False,
             "agent": fill.agent_id or "",
             "timestamp": fill.created_time.isoformat() if fill.created_time else "",
@@ -116,14 +131,17 @@ async def publish_order_filled_for_ledger_fill(fill: "KalshiFill") -> None:
                 market_id=fill.market_ticker,
                 contracts=float(fill.count_fp),
                 quantity_cc=getattr(fill, 'quantity_cc', None),
-                price_cents=int(price_cents),
-                fee_cents=int(float(fill.fee_cost) * 100),
+                price_cents=float(price_cents),
+                fee_cents=_exact_fee_cents,
                 side=_can_side,
                 client_order_id=fill.client_order_id,
                 fill_id=fill.fill_id,  # Task 1: Pass fill_id for ledger lookup
                 action=(_can_action or "").lower(),
                 is_exit=getattr(fill, 'is_exit', None),
                 canonicalization_state=getattr(fill, 'canonicalization_state', None),
+                yes_price_cents=_yes_price_cents,
+                no_price_cents=_no_price_cents,
+                proceeds_dollars=getattr(fill, 'proceeds_dollars', None),
             )
             if fill.fill_source == "hedge":
                 logger.debug("fill_bus notified position_cache of hedge fill %s", fill.fill_id)

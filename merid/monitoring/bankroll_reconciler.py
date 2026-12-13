@@ -94,7 +94,7 @@ class ReconciliationRecord:
     equity_diff_pct: Optional[float] = None
 
     # Expected change from the triggering event (for diagnosis)
-    expected_change_cents: Optional[int] = None
+    expected_change_cents: Optional[float] = None
     notes: List[str] = field(default_factory=list)
 
 
@@ -161,7 +161,7 @@ class BankrollReconciler:
         price_cents: Optional[int] = None,
         status: Optional[str] = None,
         error: Optional[str] = None,
-        expected_change_cents: Optional[int] = None,
+        expected_change_cents: Optional[float] = None,
     ) -> None:
         """Queue a reconcile triggered by an order placement/ack/reject."""
         self._schedule(
@@ -190,7 +190,7 @@ class BankrollReconciler:
         action: Optional[str] = None,
         quantity_cc: Optional[int] = None,
         price_cents: Optional[int] = None,
-        fee_cents: Optional[int] = None,
+        fee_cents: Optional[float] = None,
     ) -> None:
         """Queue a reconcile triggered by a fill."""
         self._schedule(
@@ -466,11 +466,11 @@ class BankrollReconciler:
         events.sort(key=lambda e: priority.get(e["trigger"], 0), reverse=True)
         context: Dict[str, Any] = {}
         # Counters that should be netted rather than overwritten.
-        summed: Dict[str, int] = {
-            "expected_change_cents": 0,
-            "realized_pnl_cents": 0,
-            "fee_cents": 0,
-            "quantity_cc": 0,
+        summed: Dict[str, float] = {
+            "expected_change_cents": 0.0,
+            "realized_pnl_cents": 0.0,
+            "fee_cents": 0.0,
+            "quantity_cc": 0.0,
         }
         merged_keys: Dict[str, List[Any]] = {}
 
@@ -479,7 +479,7 @@ class BankrollReconciler:
                 if v is None:
                     continue
                 if k in summed and isinstance(v, (int, float)):
-                    summed[k] += int(v)
+                    summed[k] += float(v)
                 elif k not in context:
                     context[k] = v
                 # Collect all values for diagnostic keys (e.g. fill_ids).
@@ -501,27 +501,23 @@ class BankrollReconciler:
         self,
         quantity_cc: Optional[int],
         price_cents: Optional[int],
-        fee_cents: Optional[int],
+        fee_cents: Optional[float],
         action: Optional[str],
-    ) -> Optional[int]:
-        """Compute the expected cash change for a fill in cents.
+    ) -> Optional[float]:
+        """Compute the expected cash change for a fill in exact cents.
 
         For a buy, cash decreases by (qty * price + fee).
         For a sell, cash increases by (qty * price - fee).
-        This is a coarse heuristic; the real P&L depends on the held side.
+        This remains a coarse side heuristic, but fractional quantities and
+        sub-cent Kalshi fees must not be truncated away.
         """
         if quantity_cc is None or price_cents is None:
             return None
-        # quantity_cc is centi-contracts; convert to contract-level cents using
-        # the same ROUND_HALF_UP policy as the rest of the ledger.
-        gross_cents = (
-            Decimal(quantity_cc) * Decimal(price_cents) / Decimal(100)
-        ).quantize(Decimal("1."), rounding=ROUND_HALF_UP)
-        fee = fee_cents or 0
+        gross_cents = Decimal(quantity_cc) * Decimal(price_cents) / Decimal(100)
+        fee = Decimal(str(fee_cents or 0))
         if str(action).lower() == "buy":
-            return int(-(gross_cents + fee))
-        else:
-            return int(gross_cents - fee)
+            return float(-(gross_cents + fee))
+        return float(gross_cents - fee)
 
 
 # Convenience helpers used by live call sites.

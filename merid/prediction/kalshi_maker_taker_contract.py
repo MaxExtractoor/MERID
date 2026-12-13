@@ -25,6 +25,10 @@ from typing import Optional, Dict, Any
 from datetime import datetime, timezone
 
 from utils.logger import get_logger
+from merid.event_venues.kalshi.price_grid import (
+    adjacent_grid_price_cents,
+    quantize_cents_noise,
+)
 
 logger = get_logger("merid.prediction.kalshi_maker_taker_contract")
 
@@ -81,15 +85,16 @@ class PlacementInvalidError(ValueError):
 class CanonicalBook:
     """Canonical executable YES book at a point in time."""
 
-    yes_bid_cents: int
-    yes_ask_cents: int
+    yes_bid_cents: float
+    yes_ask_cents: float
     observed_at: datetime
     sequence: int
+    ticker: Optional[str] = None
 
     def is_tradable(self) -> bool:
-        if not (1 <= self.yes_bid_cents <= 99):
+        if not (0.0 < float(self.yes_bid_cents) < 100.0):
             return False
-        if not (1 <= self.yes_ask_cents <= 99):
+        if not (0.0 < float(self.yes_ask_cents) < 100.0):
             return False
         # A locked book (bid == ask) is a normal marketable-limit configuration
         # on Kalshi; the role-specific placement checks below reject maker
@@ -106,7 +111,7 @@ class PlacementDecision:
 
     intent_role: LiquidityIntentRole
     resolved_role: LiquidityIntentRole
-    price_cents: int
+    price_cents: float
     tif: str
     post_only: bool
     crosses_at_decision: bool
@@ -163,7 +168,7 @@ DEFAULT_FEE_SCHEDULE = FeeSchedule(
     schedule_id="kalshi-standard-2026",
     version="1",
     taker_coefficient=Decimal("0.07"),
-    maker_coefficient=Decimal("0.0175"),
+    maker_coefficient=Decimal("0.0"),
 )
 
 
@@ -171,7 +176,7 @@ DEFAULT_FEE_SCHEDULE = FeeSchedule(
 class FeeScheduleEstimate:
     """A fee estimate; never used as an authoritative accounting source."""
 
-    price_cents: int
+    price_cents: float
     quantity_cc: Decimal
     fee_cents: Decimal
     schedule_id: str
@@ -183,7 +188,7 @@ class ExecutionEvent:
     """Per-fill execution event; multiple fills may exist per order."""
 
     quantity_cc: Decimal
-    price_cents: int
+    price_cents: float
     fee_cents: Decimal
     realized_role: RealizedLiquidityRole
     aggressor_flag: Optional[bool]
@@ -443,22 +448,29 @@ def decide_placement(
         post_only = False
         effective_tif = tif if tif != "gtc" else "ioc"
         if yes_action == "buy":
-            price_cents = int(book.yes_ask_cents)
+            price_cents = float(book.yes_ask_cents)
         else:
-            price_cents = int(book.yes_bid_cents)
+            price_cents = float(book.yes_bid_cents)
         crosses = True
     elif role == LiquidityIntentRole.MAKER:
         post_only = True
         effective_tif = tif if tif != "ioc" else "gtc"
         if yes_action == "buy":
-            price_cents = int(book.yes_ask_cents) - 1
+            passive = adjacent_grid_price_cents(
+                book.yes_ask_cents, direction="down", ticker=book.ticker
+            )
         else:
-            price_cents = int(book.yes_bid_cents) + 1
+            passive = adjacent_grid_price_cents(
+                book.yes_bid_cents, direction="up", ticker=book.ticker
+            )
+        if passive is None:
+            raise PlacementInvalidError("no_strict_passive_grid_price")
+        price_cents = float(passive)
         crosses = False
     else:
         raise PlacementInvalidError(f"unsupported_role:{role}")
 
-    if not (1 <= price_cents <= 99):
+    if not (0.0 < float(price_cents) < 100.0):
         raise PlacementInvalidError(f"price_out_of_range:{price_cents}")
 
     return PlacementDecision(
@@ -479,10 +491,10 @@ def map_liquidity_role_to_price_placement(
     role: LiquidityRole,
     side: str,
     action: str,
-    best_bid: Optional[int] = None,
-    best_ask: Optional[int] = None,
+    best_bid: Optional[float] = None,
+    best_ask: Optional[float] = None,
     reference_price: int = 50,
-) -> tuple[int, bool]:
+) -> tuple[float, bool]:
     """Backward-compatible placement mapping.
 
     The ``side`` parameter is retained only for compatibility and is ignored;
@@ -494,8 +506,8 @@ def map_liquidity_role_to_price_placement(
     book = None
     if best_bid is not None and best_ask is not None:
         book = CanonicalBook(
-            yes_bid_cents=int(best_bid),
-            yes_ask_cents=int(best_ask),
+            yes_bid_cents=float(best_bid),
+            yes_ask_cents=float(best_ask),
             observed_at=datetime.now(timezone.utc),
             sequence=0,
         )
@@ -529,7 +541,7 @@ def map_liquidity_role_to_stp(
 def validate_price_placement_invariant(
     role: LiquidityRole,
     signed_yes_delta: Decimal,
-    price_cents: int,
+    price_cents: float,
     book: Optional[CanonicalBook],
 ) -> tuple[bool, Optional[str]]:
     """Validate that a canonical YES price placement matches the liquidity role.
@@ -538,7 +550,7 @@ def validate_price_placement_invariant(
     """
     if book is None or not book.is_tradable():
         return False, "book_unavailable_or_invalid"
-    if not (1 <= int(price_cents) <= 99):
+    if not (0.0 < float(price_cents) < 100.0):
         return False, f"price_out_of_range:{price_cents}c"
 
     delta = Decimal(signed_yes_delta)
@@ -550,14 +562,14 @@ def validate_price_placement_invariant(
         return False, "signed_yes_delta_zero"
 
     if role == LiquidityRole.TAKER:
-        if yes_action == "buy" and int(price_cents) < book.yes_ask_cents:
+        if yes_action == "buy" and float(price_cents) < float(book.yes_ask_cents):
             return False, f"Taker buy price {price_cents}c below best ask {book.yes_ask_cents}c - won't cross"
-        if yes_action == "sell" and int(price_cents) > book.yes_bid_cents:
+        if yes_action == "sell" and float(price_cents) > float(book.yes_bid_cents):
             return False, f"Taker sell price {price_cents}c above best bid {book.yes_bid_cents}c - won't cross"
     elif role == LiquidityRole.MAKER:
-        if yes_action == "buy" and int(price_cents) >= book.yes_ask_cents:
+        if yes_action == "buy" and float(price_cents) >= float(book.yes_ask_cents):
             return False, f"Maker buy price {price_cents}c at or above best ask {book.yes_ask_cents}c - would cross"
-        if yes_action == "sell" and int(price_cents) <= book.yes_bid_cents:
+        if yes_action == "sell" and float(price_cents) <= float(book.yes_bid_cents):
             return False, f"Maker sell price {price_cents}c at or below best bid {book.yes_bid_cents}c - would cross"
     return True, None
 
@@ -569,7 +581,7 @@ def validate_price_placement_invariant(
 
 def compute_fee_estimate(
     role: LiquidityRole,
-    price_cents: int,
+    price_cents: float,
     quantity_cc: Decimal,
     schedule: FeeSchedule = DEFAULT_FEE_SCHEDULE,
 ) -> FeeScheduleEstimate:
@@ -580,13 +592,16 @@ def compute_fee_estimate(
     this adapter uses the schedule's coefficient and the documented formula
     ``fee = coefficient * contracts * P * (1 - P)`` (P in dollars).
     """
-    price_dollars = Decimal(int(price_cents)) / Decimal("100")
+    _price_q = quantize_cents_noise(price_cents)
+    if _price_q is None:
+        raise ValueError(f"invalid_price_cents:{price_cents}")
+    price_dollars = _price_q / Decimal("100")
     contracts = Decimal(quantity_cc) / Decimal("100")
     coefficient = schedule.maker_coefficient if role == LiquidityRole.MAKER else schedule.taker_coefficient
     fee_dollars = coefficient * contracts * price_dollars * (Decimal("1") - price_dollars)
     fee_cents = (fee_dollars * Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_CEILING)
     return FeeScheduleEstimate(
-        price_cents=int(price_cents),
+        price_cents=float(_price_q),
         quantity_cc=Decimal(quantity_cc),
         fee_cents=fee_cents,
         schedule_id=schedule.schedule_id,
@@ -596,19 +611,21 @@ def compute_fee_estimate(
 def compute_expected_fee(
     role: LiquidityRole,
     notional_cents: int,
-    contracts: int,
+    contracts: float,
     maker_fee_bps: float = 2.0,
     taker_fee_bps: float = 5.0,
 ) -> Decimal:
     """Deprecated bps-based fee estimate; use ``compute_fee_estimate`` instead.
 
     Retained for compatibility with existing callers. Returns the schedule-based
-    estimate in cents as ``Decimal``.
+    estimate in cents as ``Decimal``.  ``contracts`` may be fractional on
+    Kalshi's centi-contract grid; truncating it would understate fee economics
+    for sub-contract and fractional multi-contract orders.
     """
     estimate = compute_fee_estimate(
         role=role,
-        price_cents=int(notional_cents),
-        quantity_cc=Decimal(int(contracts)) * Decimal("100"),
+        price_cents=float(notional_cents),
+        quantity_cc=Decimal(str(contracts)) * Decimal("100"),
     )
     return estimate.fee_cents
 

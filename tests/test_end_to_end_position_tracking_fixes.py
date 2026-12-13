@@ -306,16 +306,16 @@ class TestFix11PersistentSlotAllocatorState:
             status=SlotStatus.OCCUPIED,
         )
 
-    def test_orphan_slot_removed_by_cache_sync(self):
-        """A slot with no backing position is removed by cache reconciliation."""
+    def test_pre_fill_slot_retained_by_cache_sync(self):
+        """A slot with no backing position is retained as a working reservation."""
         from merid.risk.global_slot_allocator import get_global_slot_allocator
 
         allocator = get_global_slot_allocator()
         try:
             self._add_slot(allocator)
             changed = allocator.sync_with_position_cache()
-            assert changed >= 1
-            assert "test_slot" not in allocator._slots
+            assert changed == 0
+            assert "test_slot" in allocator._slots
         finally:
             allocator._slots.clear()
 

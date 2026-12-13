@@ -34,6 +34,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
+from merid.event_venues.kalshi.binary_price_space import yes_to_no_price
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
@@ -492,14 +493,14 @@ def loss_sell_blocked(
     )
     if floor is None or exit_price_cents is None:
         return False
-    exit_price = int(exit_price_cents)
+    exit_price = float(exit_price_cents)
     if exit_price >= floor:
         return False
     if (
         hold_value_cents is not None
         and _env_bool("MERID_LOSS_SELL_EV_SALVAGE", True)
         and exit_price
-        >= int(hold_value_cents)
+        >= float(hold_value_cents)
         + _env_int("MERID_LOSS_SELL_SALVAGE_MARGIN_CENTS", 5)
     ):
         return False
@@ -558,7 +559,7 @@ def resolve_loss_sell_floor(
         return None
     if entry_price_cents is None:
         return None
-    entry_price = int(entry_price_cents)
+    entry_price = float(entry_price_cents)
     _no_edge_entry = False
     try:
         _no_edge_entry = entry_edge is not None and float(entry_edge) <= 0.0
@@ -573,12 +574,12 @@ def resolve_loss_sell_floor(
             1,
             min(
                 entry_price,
-                int(hold_value_cents)
+                float(hold_value_cents)
                 - _env_int("MERID_LOSS_SELL_PROBE_MARGIN_CENTS", 2),
             ),
         )
     elif peak_price_cents is not None:
-        peak = int(peak_price_cents)
+        peak = float(peak_price_cents)
         arm = _env_int("MERID_BREAKEVEN_RATCET_ARM_CENTS", 8)
         if peak >= entry_price + arm:
             floor = max(
@@ -719,7 +720,7 @@ class StopCandidate:
     source_book_age_ms: Optional[int] = None
     fair_value_cents: Optional[int] = None
     executable_exit_cents: Optional[int] = None
-    predicted_net_pnl_cents: Optional[int] = None
+    predicted_net_pnl_cents: Optional[float] = None
     total_exit_cost_cents: Optional[int] = None
     hysteresis_cents: Optional[int] = None
     consecutive_edge_below: int = 0
@@ -846,7 +847,7 @@ class StopCandidateLedger:
             val = getattr(result, attr, None)
             if val is not None:
                 try:
-                    fill_price_cents = int(val)
+                    fill_price_cents = float(val)
                     break
                 except (TypeError, ValueError):
                     pass
@@ -1079,30 +1080,37 @@ def _now_utc() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _safe_int_cents(value: Any) -> Optional[int]:
+def _safe_int_cents(value: Any) -> Optional[float]:
+    """Parse a cent-denominated price without rejecting tapered-tail decimals.
+
+    The historical name is retained for the local call sites; the return is
+    exact decimal cents normalized only to the internal 0.0001c representation.
+    """
     if value is None:
         return None
     try:
-        d = Decimal(str(value))
-        if d != d.to_integral_value():
+        from merid.event_venues.kalshi.price_grid import quantize_cents_noise
+
+        d = quantize_cents_noise(value)
+        if d is None or d <= 0 or d >= 100:
             return None
-        return int(d)
+        return int(d) if d == d.to_integral_value() else float(d)
     except Exception:
         return None
 
 
-def _kalshi_taker_fee_cents(qty_cc: int, price_cents: int, fee_rate_bps: float = 10.0) -> int:
-    """Estimate taker fee in cents.  Default 0.1% (10 bps) of notional.
-
-    ``qty_cc`` is the canonical integer number of centi-contracts.
-    """
+def _kalshi_taker_fee_cents(qty_cc: int, price_cents: int) -> float:
+    """Exact active-schedule taker fee in cents for a centi-contract quantity."""
     qty_cc = int(qty_cc)
-    price_cents = int(price_cents)
-    notional_cents = Decimal(qty_cc * price_cents) / Decimal(100)
-    fee = notional_cents * Decimal(str(fee_rate_bps)) / Decimal(10_000)
-    if fee > 0:
-        return max(1, int(fee.to_integral_value(rounding=ROUND_HALF_UP)))
-    return 0
+    price_cents = float(price_cents)
+    if qty_cc <= 0 or not (0 < price_cents < 100):
+        return 0.0
+    from merid.event_venues.kalshi.parabolic_fees import kalshi_fee_cents_exact
+
+    contracts = Decimal(qty_cc) / Decimal("100")
+    return float(kalshi_fee_cents_exact(
+        Decimal(str(price_cents)) / Decimal("100"), contracts, "taker"
+    ))
 
 
 # ── Edge stop evaluation ──────────────────────────────────────────────────────
@@ -1350,7 +1358,8 @@ def _get_executable_exit_cents(
                 else None
             )
             if yes_ask is not None:
-                bid = _safe_int_cents(100 - int(yes_ask))
+                from merid.event_venues.kalshi.binary_price_space import yes_to_no_price
+                bid = _safe_int_cents(yes_to_no_price(yes_ask))
 
     corrected = _locked_ws_divergent_rest_bid(state, held_contract)
     if corrected is not None and bid is not None and corrected != bid:
@@ -1395,9 +1404,9 @@ def _get_depth_marginal_exit_cents(
     for lvl in raw_levels:
         try:
             if isinstance(lvl, (tuple, list)) and len(lvl) >= 2:
-                price, size = int(lvl[0]), float(lvl[1])
+                price, size = float(lvl[0]), float(lvl[1])
             elif hasattr(lvl, "price_cents") and hasattr(lvl, "size"):
-                price, size = int(lvl.price_cents), float(lvl.size)
+                price, size = float(lvl.price_cents), float(lvl.size)
             else:
                 continue
         except (TypeError, ValueError):
@@ -1426,7 +1435,7 @@ def _locked_ws_divergent_rest_bid(
     try:
         ws_bid = getattr(state, "last_ws_bid_cents", None)
         ws_ask = getattr(state, "last_ws_ask_cents", None)
-        if ws_bid is None or ws_ask is None or int(ws_bid) < int(ws_ask):
+        if ws_bid is None or ws_ask is None or float(ws_bid) < float(ws_ask):
             return None  # unlocked or absent WS top — not the locked-book case
 
         rest_bid = getattr(state, "last_rest_bid_cents", None)
@@ -1441,8 +1450,9 @@ def _locked_ws_divergent_rest_bid(
         ):
             return None
 
-        ws_held_bid = int(ws_bid) if held_contract == "yes" else 100 - int(ws_ask)
-        rest_held_bid = int(rest_bid) if held_contract == "yes" else 100 - int(rest_ask)
+        from merid.event_venues.kalshi.binary_price_space import yes_to_no_price
+        ws_held_bid = float(ws_bid) if held_contract == "yes" else float(yes_to_no_price(ws_ask))
+        rest_held_bid = float(rest_bid) if held_contract == "yes" else float(yes_to_no_price(rest_ask))
         div_cap = int(os.environ.get("MERID_EXIT_QUOTE_DIVERGENCE_CENTS", "3"))
         if abs(ws_held_bid - rest_held_bid) <= div_cap:
             return None
@@ -1542,18 +1552,18 @@ def _get_model_fair_value_cents(state: Any, held_contract: Literal["yes", "no"])
         ):
             p = _fresh_model_prob(unified, prob_attr, ts_attr)
             if p is not None:
-                yes_fair = int(round(p * 100))
+                yes_fair = float(Decimal(str(p)) * Decimal("100"))
                 if 1 <= yes_fair <= 99:
-                    return yes_fair if held_contract == "yes" else 100 - yes_fair
+                    return yes_fair if held_contract == "yes" else float(yes_to_no_price(yes_fair))
 
     if hasattr(unified, "external_fair_value") and unified.external_fair_value is not None:
         try:
-            yes_fair = int(round(float(unified.external_fair_value) * 100))
+            yes_fair = float(Decimal(str(unified.external_fair_value)) * Decimal("100"))
             if not 1 <= yes_fair <= 99:
                 return None
             if held_contract == "yes":
                 return yes_fair
-            return 100 - yes_fair
+            return float(yes_to_no_price(yes_fair))
         except Exception:
             pass
 
@@ -1616,9 +1626,9 @@ def _get_fair_value_provenance(state: Any, held_contract: Literal["yes", "no"]) 
                 continue
             if age_s <= _model_fair_value_max_age_s():
                 out["model_fresh"] = True
-                yes_fair = int(round(float(model_val) * 100))
+                yes_fair = float(Decimal(str(model_val)) * Decimal("100"))
                 if 1 <= yes_fair <= 99:
-                    out["value_cents"] = yes_fair if held_contract == "yes" else 100 - yes_fair
+                    out["value_cents"] = yes_fair if held_contract == "yes" else float(yes_to_no_price(yes_fair))
                     out["source"] = prob_attr
                     return out
                 if out["fallback_reason"] is None:
@@ -1636,11 +1646,11 @@ def _get_fair_value_provenance(state: Any, held_contract: Literal["yes", "no"]) 
     ext_val = getattr(unified, "external_fair_value", None)
     if ext_val is not None:
         try:
-            yes_fair = int(round(float(ext_val) * 100))
+            yes_fair = float(Decimal(str(ext_val)) * Decimal("100"))
             if not 1 <= yes_fair <= 99:
                 out["fallback_reason"] = "external_fair_value_out_of_range"
                 return out
-            out["value_cents"] = yes_fair if held_contract == "yes" else 100 - yes_fair
+            out["value_cents"] = yes_fair if held_contract == "yes" else float(yes_to_no_price(yes_fair))
             out["source"] = "external_fair_value"
             return out
         except Exception:
@@ -1650,11 +1660,11 @@ def _get_fair_value_provenance(state: Any, held_contract: Literal["yes", "no"]) 
     implied_val = getattr(unified, "implied_prob", None)
     if implied_val is not None:
         try:
-            yes_fair = int(round(float(implied_val) * 100))
+            yes_fair = float(Decimal(str(implied_val)) * Decimal("100"))
             if not 1 <= yes_fair <= 99:
                 out["fallback_reason"] = "implied_prob_out_of_range"
                 return out
-            out["value_cents"] = yes_fair if held_contract == "yes" else 100 - yes_fair
+            out["value_cents"] = yes_fair if held_contract == "yes" else float(yes_to_no_price(yes_fair))
             out["source"] = "implied_prob"
             return out
         except Exception:
@@ -1738,9 +1748,7 @@ def build_stop_candidate(
         pnl_per = executable - entry_price_cents
         gross_cents = Decimal(qty) * Decimal(pnl_per) / Decimal(100)
         fee_cents = _kalshi_taker_fee_cents(qty, executable)
-        predicted_pnl = int(
-            (gross_cents - Decimal(fee_cents)).to_integral_value(rounding=ROUND_HALF_UP)
-        )
+        predicted_pnl = float(gross_cents - Decimal(str(fee_cents)))
 
     if total_exit_cost_cents is None:
         total_exit_cost_cents = STOP_EDGE_TOTAL_EXIT_COST_CENTS
@@ -1849,7 +1857,7 @@ def _residual_policy_version(candidate: StopCandidate) -> Dict[str, Any]:
     }
 
 
-def _normalize_venue_limit(raw_cents: float, side: str) -> int:
+def _normalize_venue_limit(raw_cents: float, side: str, ticker: Optional[str] = None) -> float:
     """Normalize a computed limit to venue tick bounds.  Kalshi 15m binaries
     price in whole cents on [1, 99]; the degraded bound can never expand the
     permitted loss envelope past the executable range.  ``side`` is the held
@@ -1860,7 +1868,11 @@ def _normalize_venue_limit(raw_cents: float, side: str) -> int:
     envelope."""
     import math
     del side  # kept for call-site readability; both held sides sell.
-    return max(1, min(99, int(math.ceil(float(raw_cents) - 1e-9))))
+    from merid.event_venues.kalshi.price_grid import quantize_price_to_grid_cents
+    q = quantize_price_to_grid_cents(raw_cents, direction="up", ticker=ticker)
+    if q is None:
+        return max(0.1, min(99.9, float(math.ceil(float(raw_cents) - 1e-9))))
+    return int(q) if q == q.to_integral_value() else float(q)
 
 
 async def _maybe_degraded_stop_exit(
@@ -2047,7 +2059,7 @@ async def _maybe_degraded_stop_exit(
         return
 
     raw_limit = min(vwap_cents, fresh_bid) - STOP_DEGRADED_RESIDUAL_SLIP_CENTS
-    degraded_limit = _normalize_venue_limit(raw_limit, held_side)
+    degraded_limit = _normalize_venue_limit(raw_limit, held_side, ticker=candidate.market_ticker)
     record["degraded_limit_raw"] = raw_limit
     record["degraded_limit_cents"] = degraded_limit
 
@@ -2182,10 +2194,11 @@ async def _maybe_degraded_stop_exit(
             breakeven_floor_cents=_breakeven_floor_cents_for_entry(
                 candidate.entry_price_cents or 0,
                 Decimal(held_qty_cc) / Decimal("100"),
+                ticker=candidate.market_ticker,
             ),
             book=_ExitBook(
                 held_side=str(held_side).lower(),
-                liquidation_cents=int(
+                liquidation_cents=float(
                     vwap_cents or fresh_bid or degraded_limit),
                 qty_cc=int(held_qty_cc),
                 age_ms=int(candidate.quote_age_ms or 0),
@@ -2976,7 +2989,7 @@ async def _maybe_submit_stop_candidate_impl(
                     reason=str(exit_reason),
                     client_order_id=intent.client_order_id,
                     requested_quantity=qty_cc,
-                    requested_limit_cents=int(exit_price),
+                    requested_limit_cents=float(exit_price),
                     payload={
                         "source": "stop_candidate",
                         "candidate_id": candidate.candidate_id,

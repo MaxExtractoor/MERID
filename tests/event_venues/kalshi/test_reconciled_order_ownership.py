@@ -92,7 +92,7 @@ def test_working_partial_reconciliation_keeps_attempt_and_fractional_gate(monkey
     assert result.is_resting
     assert mark_status.call_args.args[1] == "ACKNOWLEDGED"
     gate.mark_filled.assert_called_once_with(
-        "coid-1", 0, fill_id=None, filled_qty_cc=25
+        "coid-1", 0.25, fill_id=None, filled_qty_cc=25
     )
     gate.mark_canceled.assert_not_called()
 

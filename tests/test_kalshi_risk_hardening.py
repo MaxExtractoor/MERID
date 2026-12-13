@@ -124,23 +124,23 @@ class TestKalshiFeeCents:
         # Rate should be 7% tier
         assert kalshi_fee_rate(50) == 0.07
 
-    def test_fee_tier_100_to_999(self):
-        """5% rate for 100-999 contracts."""
-        assert kalshi_fee_rate(100) == 0.05
-        assert kalshi_fee_rate(500) == 0.05
-        assert kalshi_fee_rate(999) == 0.05
-
-    def test_fee_tier_1000_plus(self):
-        """3% rate for 1000+ contracts."""
-        assert kalshi_fee_rate(1000) == 0.03
-        assert kalshi_fee_rate(5000) == 0.03
+    def test_fee_rate_flat_after_100(self):
+        """Event contracts have no volume-tier discount."""
+        assert kalshi_fee_rate(100) == 0.07
+        assert kalshi_fee_rate(500) == 0.07
+        assert kalshi_fee_rate(999) == 0.07
+        assert kalshi_fee_rate(1000) == 0.07
+        assert kalshi_fee_rate(5000) == 0.07
 
     def test_fee_formula_correctness(self):
         """Verify fee formula: ceil(rate * C * P * (1-P) * 100) with 1c floor."""
-        # price_cents=50, contracts=100, rate=0.05
-        # fee = ceil(0.05 * 100 * 0.5 * 0.5 * 100) = ceil(125) = 125 cents
+        # price_cents=50, contracts=100, flat rate=0.07
+        # fee = ceil(0.07 * 100 * 0.5 * 0.5 * 100) = ceil(175) = 175 cents
         fee = kalshi_fee_cents(price_cents=50, contracts=100)
-        expected = max(1, math.ceil(0.05 * 100 * 0.5 * 0.5 * 100))
+        # Use the exact decimal value: binary floating point represents the
+        # mathematically exact 175 as slightly above 175, which would make
+        # math.ceil() invent a spurious extra cent.
+        expected = 175
         assert fee == expected
 
 

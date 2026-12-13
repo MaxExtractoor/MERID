@@ -101,3 +101,43 @@ def test_taker_walk_unchanged():
     d2 = revalidate_entry(_mk(limit=87, post_only=False))
     assert d2.outcome == SUBMIT_EDGE_VALID, d2.reason
     assert d2.expected_cost_cents == Decimal(87) * Decimal(300) / Decimal(100)
+
+
+def test_fractional_tail_max_price_is_not_floored_to_whole_cent():
+    """A continuous 95.8c economic cap must permit a 95.5c executable limit.
+
+    The legacy integer bound floored the cap to 95c and incorrectly required
+    reapproval for valid tapered-grid tail orders.
+    """
+    inp = _mk(
+        limit=95.5,
+        p_held=Decimal("96"),
+        req_edge=Decimal("0.1"),
+        fee=Decimal("0.1"),
+        book=_book([(96.0, 10000)]),
+    )
+    inp.ticker = "KXBTC15M-26DEC121645-45"
+    d = revalidate_entry(inp)
+    assert d.outcome == SUBMIT_EDGE_VALID, d.reason
+    assert d.max_price_cents == Decimal("95.8")
+    assert d.permitted_limit_cents == 95.5
+    assert d.expected_cost_cents == Decimal("95.5") * Decimal(300) / Decimal(100)
+
+
+def test_fractional_tail_book_cost_and_complement_precision():
+    """Held-side acquisition cost preserves deci-cent ladder prices."""
+    book = _book([(95.3, 300)])
+    inp = _mk(
+        limit=95.3,
+        qty_cc=300,
+        post_only=False,
+        p_held=Decimal("97"),
+        req_edge=Decimal("0"),
+        fee=Decimal("0.05"),
+        book=book,
+    )
+    inp.ticker = "KXBTC15M-26DEC121645-45"
+    d = revalidate_entry(inp)
+    assert d.outcome == SUBMIT_EDGE_VALID, d.reason
+    assert d.expected_cost_cents == Decimal("95.3") * Decimal(3)
+    assert d.worst_cost_cents == Decimal("95.3") * Decimal(3)

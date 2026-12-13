@@ -40,27 +40,27 @@ class CellExposure:
     timeframe: str
     
     # Alpha (trading) exposure
-    yes_notional_cents: int = 0
-    no_notional_cents: int = 0
-    yes_contracts: int = 0
-    no_contracts: int = 0
+    yes_notional_cents: float = 0.0
+    no_notional_cents: float = 0.0
+    yes_contracts: float = 0.0
+    no_contracts: float = 0.0
     
     # Hedge exposure (separate tracking)
-    hedge_yes_notional_cents: int = 0
-    hedge_no_notional_cents: int = 0
-    hedge_yes_contracts: int = 0
-    hedge_no_contracts: int = 0
+    hedge_yes_notional_cents: float = 0.0
+    hedge_no_notional_cents: float = 0.0
+    hedge_yes_contracts: float = 0.0
+    hedge_no_contracts: float = 0.0
     
     # Pending orders
-    pending_yes_cents: int = 0
-    pending_no_cents: int = 0
+    pending_yes_cents: float = 0.0
+    pending_no_cents: float = 0.0
     
     # CRITICAL FIX (2026-07-29): Alpha position metadata for pairing
     # Tracks which alpha positions contribute to this cell's exposure
     alpha_positions: Dict[str, Dict[str, Any]] = field(default_factory=dict)  # position_id -> {fill_id, entry_time, side, size}
 
     @property
-    def net_delta_cents(self) -> int:
+    def net_delta_cents(self) -> float:
         """Signed net directional exposure from FILLED positions only.
         
         CRITICAL FIX (2026-07-29): Removed pending orders from exposure calculation.
@@ -75,22 +75,22 @@ class CellExposure:
         )
     
     @property
-    def alpha_net_delta_cents(self) -> int:
+    def alpha_net_delta_cents(self) -> float:
         """Net alpha (trading) exposure only."""
         return self.yes_notional_cents - self.no_notional_cents
     
     @property
-    def hedge_net_delta_cents(self) -> int:
+    def hedge_net_delta_cents(self) -> float:
         """Net hedge exposure (offset to alpha)."""
         return self.hedge_yes_notional_cents - self.hedge_no_notional_cents
     
     @property
-    def hedged_exposure_cents(self) -> int:
+    def hedged_exposure_cents(self) -> float:
         """Net exposure after hedging (alpha + hedge)."""
         return self.alpha_net_delta_cents + self.hedge_net_delta_cents
 
     @property
-    def gross_cents(self) -> int:
+    def gross_cents(self) -> float:
         return (
             self.yes_notional_cents
             + self.no_notional_cents
@@ -112,9 +112,9 @@ class ExposureSnapshot:
             self.cells[key] = CellExposure(asset=asset.upper(), timeframe=tf)
         return self.cells[key]
 
-    def net_delta_cents(self, asset: str, tf: str) -> int:
+    def net_delta_cents(self, asset: str, tf: str) -> float:
         cell = self.cells.get((asset.upper(), tf))
-        return cell.net_delta_cents if cell else 0
+        return cell.net_delta_cents if cell else 0.0
 
     def all_asset_timeframes(self) -> List[Tuple[str, str]]:
         """Return all (asset, timeframe) pairs with non-zero exposure."""
@@ -158,7 +158,23 @@ def build_exposure_snapshot() -> ExposureSnapshot:
             tf = get_series_timeframe_bucket(ticker)
             cell = snap.get_cell(asset, tf)
             # CRITICAL FIX (2026-07-23): Handle None avg_price_cents (unknown entry price)
-            notional = pos.contracts * pos.avg_price_cents if pos.avg_price_cents is not None else 0
+            # 2026-12 fractional repair: CachedPosition.contracts is a Decimal
+            # display value while quantity_cc is the canonical centi-contract
+            # integer.  Mixing Decimal into these float accumulators raised
+            # TypeError and the broad outer exception silently produced an
+            # empty exposure snapshot.  Convert once at the boundary.
+            qty_cc = int(getattr(pos, "quantity_cc", 0) or 0)
+            qty_contracts = (
+                qty_cc / 100.0
+                if qty_cc
+                else float(getattr(pos, "contracts", 0) or 0)
+            )
+            avg_price_cents = (
+                float(pos.avg_price_cents)
+                if pos.avg_price_cents is not None
+                else 0.0
+            )
+            notional = qty_contracts * avg_price_cents
             
             # Task 2: Check if position came from hedge fill
             # Use fill_source_map from ledger (primary) or client_order_id prefix (fallback)
@@ -180,18 +196,18 @@ def build_exposure_snapshot() -> ExposureSnapshot:
                 # Hedge exposure - separate tracking
                 if pos.side == "yes":
                     cell.hedge_yes_notional_cents += notional
-                    cell.hedge_yes_contracts += pos.contracts
+                    cell.hedge_yes_contracts += qty_contracts
                 else:
                     cell.hedge_no_notional_cents += notional
-                    cell.hedge_no_contracts += pos.contracts
+                    cell.hedge_no_contracts += qty_contracts
             else:
                 # Alpha exposure - what we hedge against
                 if pos.side == "yes":
                     cell.yes_notional_cents += notional
-                    cell.yes_contracts += pos.contracts
+                    cell.yes_contracts += qty_contracts
                 else:
                     cell.no_notional_cents += notional
-                    cell.no_contracts += pos.contracts
+                    cell.no_contracts += qty_contracts
                 
                 # CRITICAL FIX (2026-07-29): Track alpha position metadata for pairing
                 # Store market_id, fill_id, entry_time, side, and size for hedge pairing
@@ -201,7 +217,7 @@ def build_exposure_snapshot() -> ExposureSnapshot:
                         "fill_id": getattr(pos, 'fill_id', None),
                         "entry_time": getattr(pos, 'entry_time', None),
                         "side": pos.side,
-                        "size": pos.contracts,
+                        "size": qty_contracts,
                         "avg_price_cents": pos.avg_price_cents,
                     }
     except Exception as exc:
@@ -224,7 +240,12 @@ def build_exposure_snapshot() -> ExposureSnapshot:
                 continue
             tf = _gstb(rec.contract_id)
             cell = snap.get_cell(asset, tf)
-            notional = rec.target_count * rec.price_cents
+            target_qty_cc = getattr(rec, "target_qty_cc", None)
+            if target_qty_cc is not None:
+                qty_contracts = float(target_qty_cc) / 100.0
+            else:
+                qty_contracts = float(getattr(rec, "target_count", 0) or 0)
+            notional = qty_contracts * float(rec.price_cents or 0)
             if rec.side == "yes":
                 cell.pending_yes_cents += notional
             else:
@@ -238,7 +259,7 @@ def build_exposure_snapshot() -> ExposureSnapshot:
     total_hedged = sum(c.hedged_exposure_cents for c in snap.cells.values())
     
     logger.debug(
-        "[EXPOSURE-SNAPSHOT] cells=%d alpha=%d¢ hedge=%d¢ net=%d¢",
+        "[EXPOSURE-SNAPSHOT] cells=%d alpha=%.4f¢ hedge=%.4f¢ net=%.4f¢",
         len(snap.cells), total_alpha, total_hedge, total_hedged
     )
 

@@ -99,3 +99,34 @@ async def test_terminal_order_with_invalid_fill_evidence_stays_tracked(monkeypat
     )
     assert not await monitor._sync_order_status(record)
     assert record.remaining_size == 2
+
+
+@pytest.mark.asyncio
+async def test_initial_partial_fill_does_not_collapse_live_residual(monkeypatch):
+    """Cumulative fill evidence and total original size must share one basis.
+
+    If a 1.50-contract order fills 0.40 immediately, the monitor receives a
+    1.10 residual.  Using the residual as original_size would compute
+    1.10 - 0.40 = 0.70 and falsely collapse still-working quantity.
+    """
+    snapshot = SimpleNamespace(status="resting", remaining_size="1.10", filled_size="0.40")
+    client = SimpleNamespace(
+        get_order_result=AsyncMock(return_value=OperationResult.ok(snapshot)),
+    )
+    fill = SimpleNamespace(order_id="order-1", client_order_id="wire-coid", quantity_cc=40)
+    ledger = SimpleNamespace(
+        get_canonical_fills=lambda **_: SimpleNamespace(authoritative=[fill]),
+    )
+    monkeypatch.setattr("merid.event_venues.kalshi.client.get_kalshi_client", lambda: client)
+    monkeypatch.setattr("merid.event_venues.kalshi.fills_ledger.get_fills_ledger", lambda: ledger)
+    monitor = RestingOrderMonitor()
+    record = RestingOrderRecord(
+        kalshi_order_id="order-1", ticker="KXTEST",
+        original_size=1.50, remaining_size=1.10, filled_size=0.40,
+        wire_client_order_id="wire-coid",
+    )
+
+    assert not await monitor._sync_order_status(record)
+    assert record.status == "resting"
+    assert record.filled_size == 0.40
+    assert record.remaining_size == 1.10

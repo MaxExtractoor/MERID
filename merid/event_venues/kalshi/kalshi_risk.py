@@ -1250,9 +1250,9 @@ class KalshiRiskManager:
         Returns:
             (allowed, reason) — True if order passes all checks
         """
-        contracts = int(contracts) if contracts is not None else 0
-        price_cents = int(price_cents) if price_cents is not None else 0
-        existing_position = int(existing_position) if existing_position is not None else 0
+        contracts = float(contracts) if contracts is not None else 0.0
+        price_cents = float(price_cents) if price_cents is not None else 0.0
+        existing_position = float(existing_position) if existing_position is not None else 0.0
 
         now = datetime.now(timezone.utc)
         # Normalize group_id to string for consistent key lookup
@@ -2059,8 +2059,8 @@ class KalshiRiskManager:
         timeframe: Optional[str] = None,
     ) -> None:
         """Record an order for rate limiting and exposure tracking."""
-        contracts = int(contracts) if contracts is not None else 0
-        price_cents = int(price_cents) if price_cents is not None else 0
+        contracts = float(contracts) if contracts is not None else 0.0
+        price_cents = float(price_cents) if price_cents is not None else 0.0
 
         now = datetime.now(timezone.utc)
         self._reset_rate_counters(now)
@@ -2153,8 +2153,8 @@ class KalshiRiskManager:
         else:
             close_contracts_fp = Decimal(int(contracts)) if contracts is not None else Decimal("0")
             close_qty_cc = int(close_contracts_fp * Decimal("100"))
-        price_cents = int(price_cents) if price_cents is not None else 0
-        notional = float(close_contracts_fp * Decimal(price_cents) / Decimal("100"))
+        price_cents = float(price_cents) if price_cents is not None else 0.0
+        notional = float(close_contracts_fp * Decimal(str(price_cents)) / Decimal("100"))
         contracts_int = int(close_contracts_fp)
         self._state.total_notional_usd = max(0.0, self._state.total_notional_usd - notional)
 

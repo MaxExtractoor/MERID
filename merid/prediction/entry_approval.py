@@ -29,6 +29,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from enum import Enum
 from typing import Any, Dict, Optional
 
@@ -91,6 +92,47 @@ def _coerce_timestamp_utc(value: Any) -> Optional[datetime]:
     return ts
 
 
+def coerce_approved_size_ceiling_cc(value: Any) -> Optional[int]:
+    """Coerce a centi-contract approval ceiling to the executable integer grid."""
+    try:
+        asc_dec = Decimal(str(value))
+        if not asc_dec.is_finite():
+            raise InvalidOperation
+        # approved_size_cc is denominated in integer centi-contracts.  Binary
+        # float sizing can surface values such as 74.999999cc for an intended
+        # 75cc ceiling; snap only sub-micro-lot representation error to the
+        # nearest centi-contract.  Larger fractional residuals still floor
+        # conservatively rather than rounding through the approved ceiling.
+        nearest_cc = int(asc_dec.to_integral_value(rounding=ROUND_HALF_UP))
+        if abs(asc_dec - Decimal(nearest_cc)) <= Decimal("0.000001"):
+            return nearest_cc
+        return int(asc_dec)
+    except (TypeError, ValueError, InvalidOperation):
+        return None
+
+
+def execution_approval_ceiling_cc(candidate: Dict[str, Any]) -> Optional[int]:
+    """Return the approval ceiling execution must enforce for ``candidate``.
+
+    A present ``_entry_approval_ceiling_cc`` key is authoritative even when its
+    value is None: shadow-mode/unapproved candidates deliberately carry no
+    ceiling.  Legacy candidates without the stamped key fall back to the raw
+    TradeDecision field using the same centi-contract coercion as the resolver.
+    """
+    if not isinstance(candidate, dict):
+        return None
+    if "_entry_approval_ceiling_cc" in candidate:
+        stamped = candidate.get("_entry_approval_ceiling_cc")
+        if stamped is None:
+            return None
+        ceiling = coerce_approved_size_ceiling_cc(stamped)
+        return ceiling if ceiling is not None else 0
+    td = candidate.get("trade_decision")
+    if td is None:
+        return None
+    return coerce_approved_size_ceiling_cc(getattr(td, "approved_size_cc", None))
+
+
 def resolve_entry_approval(
     candidate: Dict[str, Any],
     *,
@@ -132,9 +174,8 @@ def resolve_entry_approval(
             decision_id=decision_id,
             reason="approved_size_missing",
         )
-    try:
-        ceiling_cc = int(asc)  # centi-contracts; int() floors fractional cc
-    except (TypeError, ValueError):
+    ceiling_cc = coerce_approved_size_ceiling_cc(asc)
+    if ceiling_cc is None:
         return EntryApproval(
             state=ApprovalState.UNAVAILABLE,
             decision_id=decision_id,

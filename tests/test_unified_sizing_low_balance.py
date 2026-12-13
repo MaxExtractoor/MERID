@@ -14,6 +14,16 @@ from merid.prediction.unified_sizing import compute_order_size
 def _env(monkeypatch):
     monkeypatch.setenv("MERID_FIXED_EXPOSURE_CAP_USD", "0.90")
     monkeypatch.setenv("MERID_MAX_CONTRACTS_PER_ORDER", "1")
+    # These tests isolate exact cash+fee fit from the operator's Kelly dust
+    # policy.  Production currently enables Kelly sizing; its 0.25ct minimum
+    # would correctly reject the 0.15ct cash-fit result before the assertions
+    # under test here.
+    monkeypatch.setenv("MERID_KELLY_SIZING_ENABLED", "0")
+    # Isolate exact cash+fee fit from the correlated same-side percentage cap;
+    # that portfolio control is tested separately.
+    monkeypatch.setenv("MERID_STRIP_CONC_MAX_SAME_SIDE_USD", "0")
+    sf._last_result = None
+    yield
     sf._last_result = None
 
 

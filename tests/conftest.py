@@ -921,7 +921,7 @@ def _reset_replay_dispatcher_for_isolation(monkeypatch):
 
     # Snapshot and clear replay settings so a replay test's settings mutation
     # does not leak into non-replay tests (settings is a process singleton).
-    old_settings_tape = settings.MERID_REPLAY_TAPE
+    old_settings_tape = getattr(settings, "MERID_REPLAY_TAPE", None)
     settings.MERID_REPLAY_TAPE = None
     reset_replay_dispatcher_for_tests(None)
     # Prevent .env or earlier replay tests from leaving the tape active.
@@ -1341,7 +1341,7 @@ def _reset_global_slot_allocator_between_tests():
         _pc = get_position_cache()
         _pc.clear_sync()
         _pc._applied_fill_ids.clear()
-    except (ImportError, AttributeError):
+    except (ImportError, AttributeError, OSError):
         pass
     yield
     try:
@@ -1351,7 +1351,10 @@ def _reset_global_slot_allocator_between_tests():
         _pc = get_position_cache()
         _pc.clear_sync()
         _pc._applied_fill_ids.clear()
-    except (ImportError, AttributeError):
+    except (ImportError, AttributeError, OSError):
+        # Some tests intentionally monkeypatch get_position_cache to raise
+        # OSError.  Cleanup must not turn that intentional fault injection
+        # into a teardown error after the behavior assertion already passed.
         pass
 
 

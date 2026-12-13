@@ -14,7 +14,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_UP, ROUND_FLOOR
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
 
 from merid.data.ingress_replay import replay_start_time, replay_time
@@ -44,6 +44,24 @@ except Exception as _ep_import_err:
 logger = get_logger("merid.event_venues.kalshi.position_cache")
 
 
+def _contracts_to_quantity_cc_floor(value) -> int:
+    """Convert legacy/display contract counts to the centi-contract grid.
+
+    ``contracts``/``count`` are compatibility fields and may carry fractional
+    quantities in older fills or tests.  Truncating the contract count before
+    multiplying destroys 0.01-0.99ct inventory; rounding can invent inventory.
+    Conversion therefore happens before quantization and always floors to the
+    venue's 0.01-contract grid.
+    """
+    try:
+        scaled = Decimal(str(value)) * Decimal("100")
+        if scaled.is_nan() or scaled.is_infinite():
+            return 0
+        return int(scaled.to_integral_value(rounding=ROUND_FLOOR))
+    except Exception:
+        return 0
+
+
 def _env_int(name: str, default: int) -> int:
     try:
         return int(os.environ.get(name, default))
@@ -51,34 +69,26 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-def _price_to_cents(value: Any) -> Optional[int]:
-    """Convert a price value (int/float/Decimal/string) to integer cents."""
-    if value is None:
+def _price_to_cents(value: Any) -> Optional[float]:
+    """Convert a cents-or-dollars price to exact decimal cents.
+
+    Values at or below 1 are dollar prices; larger values are already cents.
+    Only binary-float noise is normalized (to 0.0001c), never to whole cents.
+    """
+    if value is None or isinstance(value, bool):
         return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        try:
-            return int((Decimal(str(value)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-        except Exception:
+    try:
+        d = Decimal(str(value))
+        if not d.is_finite():
             return None
-    if isinstance(value, Decimal):
-        try:
-            return int((value * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-        except Exception:
-            return None
-    if isinstance(value, str):
-        try:
-            d = Decimal(value)
-            if 1 <= d <= 100:
-                return int(d.to_integral_value(rounding=ROUND_HALF_UP))
-            return int((d * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-        except Exception:
-            return None
-    return None
+        cents_value = d * Decimal("100") if abs(d) < Decimal("1") else d
+        quantized = _quantize_position_price_cents(cents_value)
+        return quantized if quantized != 0 else None
+    except Exception:
+        return None
 
 
-def _fill_position_side_price_cents(fill: Any, side: str) -> Optional[int]:
+def _fill_position_side_price_cents(fill: Any, side: str) -> Optional[float]:
     """Return the price for ``side`` from a fill's stored leg prices.
 
     Prefers the explicit ``yes_price_dollars`` / ``no_price_dollars`` fields,
@@ -125,11 +135,11 @@ def _fill_position_side_price_cents(fill: Any, side: str) -> Optional[int]:
     can_side = getattr(fill, "canonical_position_side", None) or getattr(fill, "side", None)
     if can_side and can_side.lower() == side:
         if canon is not None:
-            return int(canon)
+            return float(canon)
         prop = getattr(fill, "price_cents", None)
         if prop is not None:
             try:
-                return int(prop)
+                return float(prop)
             except Exception:
                 return None
     return None
@@ -731,7 +741,7 @@ def _trusted_fill_yes_delta_cc(fill: Any) -> Optional[int]:
     return None
 
 
-def _get_market_price_fallback(ticker: str) -> int:
+def _get_market_price_fallback(ticker: str) -> float:
     """Get market price from KalshiMarketStateStore as fallback for avg_price_cents.
 
     Used when REST API doesn't provide avg_price_cents in position data.
@@ -747,7 +757,7 @@ def _get_market_price_fallback(ticker: str) -> int:
     return 50
 
 
-def _position_current_price_cents(position) -> Optional[int]:
+def _position_current_price_cents(position) -> Optional[float]:
     """Return the current executable price in the position's own side space.
 
     Kalshi ``UnifiedMarketState.mid_cents`` is the YES mid.  For a long NO
@@ -758,9 +768,10 @@ def _position_current_price_cents(position) -> Optional[int]:
         state = get_kalshi_market_state_store().get_unified(position.market_id)
         if state is None or state.mid_cents is None:
             return None
-        yes_mid = int(round(state.mid_cents))
+        yes_mid = _quantize_position_price_cents(state.mid_cents)
         if position.side == "no":
-            return 100 - yes_mid
+            from merid.event_venues.kalshi.binary_price_space import yes_to_no_price
+            return yes_to_no_price(yes_mid)
         return yes_mid
     except Exception as _exc:
         logger.debug("position_cache: failed to fetch market state for %s: %s", position.market_id, _exc)
@@ -831,22 +842,118 @@ def _stop_loss_enabled_default() -> bool:
 def _derive_proceeds_dollars(
     action: str,
     quantity_cc: int,
-    adjusted_price_cents: int,
-    fee_cents: int,
+    adjusted_price_cents: float,
+    fee_cents: Any,
 ) -> Decimal:
     """Derive signed cash proceeds from position-side price and fee.
 
     Buy: negative cash outflow of (price * count + fee).
     Sell: positive cash inflow of (price * count - fee).
     """
-    fee_dollars = Decimal(fee_cents) / Decimal("100")
-    gross_dollars = Decimal(quantity_cc * adjusted_price_cents) / Decimal("10000")
+    fee_dollars = Decimal(str(fee_cents or 0)) / Decimal("100")
+    gross_dollars = Decimal(int(quantity_cc)) * Decimal(str(adjusted_price_cents)) / Decimal("10000")
     action_norm = (action or "").lower()
     if action_norm == "buy":
         return -gross_dollars - fee_dollars
     if action_norm == "sell":
         return gross_dollars - fee_dollars
     raise ValueError(f"cannot derive proceeds for undetermined action={action!r}")
+
+
+def _fill_position_side_price_dollars(fill: Any, side: str) -> Optional[Decimal]:
+    """Return the exact dollar price for the held position side.
+
+    This mirrors ``_fill_position_side_price_cents``: stored YES/NO legs are
+    oriented against the canonical execution-side price because older/venue
+    payload variants may carry swapped labels.  A missing leg is never
+    synthesized via binary complement; the caller may fall back to integer-cent
+    evidence, but exact cost accounting must not invent a price the venue did
+    not report.
+    """
+    if fill is None:
+        return None
+    side_norm = (side or "").lower()
+    if side_norm not in ("yes", "no"):
+        return None
+
+    def _valid(value: Any) -> Optional[Decimal]:
+        if value is None:
+            return None
+        try:
+            dec = value if isinstance(value, Decimal) else Decimal(str(value))
+        except Exception:
+            return None
+        if dec.is_finite() and Decimal("0") < dec < Decimal("1"):
+            return dec
+        return None
+
+    yes_px = _valid(getattr(fill, "yes_price_dollars", None))
+    no_px = _valid(getattr(fill, "no_price_dollars", None))
+    yes_cents = _price_to_cents(yes_px)
+    no_cents = _price_to_cents(no_px)
+    canon = getattr(fill, "canonical_leg_price_cents", None)
+    exec_side = (
+        getattr(fill, "canonical_position_side", None)
+        or getattr(fill, "side", None)
+        or ""
+    ).lower()
+
+    if (
+        yes_px is not None and no_px is not None
+        and yes_cents is not None and no_cents is not None
+        and canon is not None and exec_side in ("yes", "no")
+    ):
+        if exec_side == "yes":
+            if abs(yes_cents - canon) <= 1:
+                actual_yes, actual_no = yes_px, no_px
+            elif abs(no_cents - canon) <= 1:
+                actual_yes, actual_no = no_px, yes_px
+            else:
+                actual_yes, actual_no = yes_px, no_px
+        else:
+            if abs(no_cents - canon) <= 1:
+                actual_yes, actual_no = yes_px, no_px
+            elif abs(yes_cents - canon) <= 1:
+                actual_yes, actual_no = no_px, yes_px
+            else:
+                actual_yes, actual_no = yes_px, no_px
+        return actual_yes if side_norm == "yes" else actual_no
+
+    if side_norm == "yes":
+        return yes_px
+    return no_px
+
+
+def _exact_price_cost_usd(
+    quantity_cc: int,
+    price_cents: float,
+    price_dollars: Optional[Decimal] = None,
+) -> Decimal:
+    """Gross acquisition cost excluding fees, exact when a dollar price exists."""
+    if price_dollars is not None:
+        try:
+            px = price_dollars if isinstance(price_dollars, Decimal) else Decimal(str(price_dollars))
+            if px.is_finite() and Decimal("0") < px < Decimal("1"):
+                return Decimal(int(quantity_cc)) * px / Decimal("100")
+        except Exception:
+            pass
+    try:
+        return Decimal(int(quantity_cc)) * Decimal(str(price_cents)) / Decimal("10000")
+    except Exception:
+        return Decimal("0")
+
+
+def _quantize_position_price_cents(value: Any) -> float:
+    """Normalize cached position prices without dropping sub-cent precision."""
+    try:
+        from merid.event_venues.kalshi.price_grid import quantize_cents_noise
+
+        quantized = quantize_cents_noise(value)
+        if quantized is None:
+            return float(value or 0)
+        return int(quantized) if quantized == quantized.to_integral_value() else float(quantized)
+    except Exception:
+        return float(value or 0)
 
 
 @dataclass
@@ -867,21 +974,26 @@ class CachedPosition:
     contracts: Decimal = Decimal("0")  # Display contracts (fractional aware)
     side: str = "yes"  # "yes" or "no" - derived from thesis_side, may be refreshed from REST
     thesis_side: str = "yes"  # "yes" or "no" - immutable strategy thesis set from entry intent
-    avg_price_cents: Optional[int] = None  # None = unknown/missing, 0 = invalid (real prices are 10-75c)
+    avg_price_cents: Optional[float] = None  # None = unknown/missing, 0 = invalid (decimal cents valid)
     realized_pnl_usd: Decimal = Decimal("0")
     # Sum of signed cash proceeds from entry fills (negative for buys, positive for sells).
     # Used with authoritative close proceeds to compute realized PnL without relying on
     # leg-price conversion.
     entry_cash_proceeds_usd: Decimal = Decimal("0")
+    # Gross entry acquisition cost excluding fees.  This is proportional
+    # average-cost basis used to keep fixed-exposure slot reservations exact
+    # after fractional partial exits; entry_cash_proceeds_usd remains the
+    # signed cash/PnL basis and includes entry fees.
+    entry_price_cost_usd: Decimal = Decimal("0")
     # Canonical exposure as confirmed by fills / Kalshi positions.
     outcome_side: str = ""  # canonical outcome the position is long (yes/no); from fills if available
     book_side: str = "ask"  # canonical resting book side (ask for a long position)
     unrealized_pnl_usd: Decimal = Decimal("0")
     last_updated: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     # Take-profit targets from dynamic TP computation (R-multiple based)
-    take_profit_price_cents: Optional[int] = None  # TP price level in cents
+    take_profit_price_cents: Optional[float] = None  # TP price level in decimal cents
     take_profit_r_multiple: Optional[float] = None  # R-multiple target (e.g., 1.5R, 2.0R)
-    stop_loss_price_cents: Optional[int] = None  # Protective stop in cents
+    stop_loss_price_cents: Optional[float] = None  # Protective stop in decimal cents
     stop_loss_enabled: bool = field(default_factory=_stop_loss_enabled_default)  # CRITICAL FIX (2026-08-10): upstream/midstream/downstream SL kill switch
     # P1 FIX: Scale-out tracking for partial profit taking
     scale_out_complete: bool = False  # True if partial exit already executed
@@ -900,7 +1012,7 @@ class CachedPosition:
     sl_bracket_client_tag: Optional[str] = None  # client_tag of resting SL order
     # Ratchet profit floor tracking (research-backed profit locking mechanism)
     ratchet_activated: bool = False  # True when price has crossed activation threshold
-    ratchet_floor_price_cents: Optional[int] = None  # Hard floor price (never lowers once set)
+    ratchet_floor_price_cents: Optional[float] = None  # Hard floor price (never lowers once set)
     ratchet_activation_timestamp: Optional[datetime] = None  # When ratchet was activated
     # CRITICAL FIX (2026-07-23): Entry price state tracking
     entry_price_state: str = "unknown"  # "known", "unknown", "invalid" - tracks avg_price_cents data quality
@@ -1033,7 +1145,7 @@ class CachedPosition:
             if _outcome_side is not None:
                 try:
                     _validation = validate_exit_policy_targets(
-                        entry_price_cents=int(_entry_basis),
+                        entry_price_cents=float(_entry_basis),
                         take_profit_price_cents=self.take_profit_price_cents,
                         stop_loss_price_cents=self.stop_loss_price_cents,
                         side=_outcome_side,
@@ -1046,7 +1158,7 @@ class CachedPosition:
                                 "invalid_tp=%s reasons=%s - clearing",
                                 self.market_id,
                                 _outcome_side,
-                                int(_entry_basis),
+                                float(_entry_basis),
                                 self.take_profit_price_cents,
                                 _validation.reason,
                             )
@@ -1058,7 +1170,7 @@ class CachedPosition:
                                 "invalid_sl=%s reasons=%s - clearing",
                                 self.market_id,
                                 _outcome_side,
-                                int(_entry_basis),
+                                float(_entry_basis),
                                 self.stop_loss_price_cents,
                                 _validation.reason,
                             )
@@ -1081,6 +1193,12 @@ class CachedPosition:
         qty = self.quantity_cc if self.quantity_cc else self.contracts * 100
         if qty <= 0:
             return Decimal("0")
+        try:
+            exact_cost = Decimal(str(self.entry_price_cost_usd or 0))
+        except Exception:
+            exact_cost = Decimal("0")
+        if exact_cost > 0:
+            return exact_cost
         if self.avg_price_cents is None or self.avg_price_cents == 0:
             # CRITICAL FIX: Use fallback price from market state to prevent 0 exposure bug
             fallback_price = _get_market_price_fallback(self.market_id)
@@ -1089,8 +1207,8 @@ class CachedPosition:
                 "using fallback=%dc for notional calculation (prevents 0 exposure bug)",
                 self.market_id, self.avg_price_cents, qty, fallback_price
             )
-            return Decimal(qty) * Decimal(fallback_price) / Decimal("10000")
-        return Decimal(qty) * Decimal(self.avg_price_cents) / Decimal("10000")
+            return Decimal(str(qty)) * Decimal(str(fallback_price)) / Decimal("10000")
+        return Decimal(str(qty)) * Decimal(str(self.avg_price_cents)) / Decimal("10000")
 
     @property
     def notional_value(self) -> Decimal:
@@ -1107,16 +1225,17 @@ class CachedPosition:
     def apply_fill(
         self,
         contracts: int,
-        price_cents: int,
-        fee_cents: int,
+        price_cents: float,
+        fee_cents: Any,
         side: str,
         action: str = "",
         expected_post_size: Optional[int] = None,
         is_exit: Optional[bool] = None,
         quantity_cc: Optional[int] = None,
-        yes_price_cents: Optional[int] = None,
-        no_price_cents: Optional[int] = None,
+        yes_price_cents: Optional[float] = None,
+        no_price_cents: Optional[float] = None,
         proceeds_dollars: Optional[Decimal] = None,
+        position_price_dollars: Optional[Decimal] = None,
     ) -> None:
         """Update position with a new fill using signed YES exposure.
 
@@ -1152,7 +1271,7 @@ class CachedPosition:
                 self.market_id, side, action, contracts,
             )
             return
-        price_cents = int(price_cents)
+        price_cents = _quantize_position_price_cents(price_cents)
 
         # CRITICAL (2026-08-09): Removed the 2026-08-07 direction policy guards.
         # They rejected economically equivalent cross-leg fills (e.g. SELL_YES
@@ -1166,7 +1285,7 @@ class CachedPosition:
             try:
                 quantity_cc = int(Decimal(str(contracts)) * Decimal("100"))
             except Exception:
-                quantity_cc = int(contracts) * 100
+                quantity_cc = _contracts_to_quantity_cc_floor(contracts)
         else:
             quantity_cc = int(quantity_cc)
 
@@ -1316,11 +1435,11 @@ class CachedPosition:
                 # same (position) side space.
                 avg_price_old = self.avg_price_cents if self.avg_price_cents is not None else adjusted_price_cents
                 # Cost in cents: (centi-contracts * cents) / 100 -> contract*cents
-                total_cost_old = Decimal(self.quantity_cc * avg_price_old) / Decimal("100")
-                total_cost_new = Decimal(quantity_cc * adjusted_price_cents) / Decimal("100")
+                total_cost_old = Decimal(str(self.quantity_cc)) * Decimal(str(avg_price_old)) / Decimal("100")
+                total_cost_new = Decimal(str(quantity_cc)) * Decimal(str(adjusted_price_cents)) / Decimal("100")
                 new_total_cc = self.quantity_cc + quantity_cc
                 new_avg = (total_cost_old + total_cost_new) * Decimal("100") / Decimal(new_total_cc)
-                self.avg_price_cents = int(new_avg.to_integral_value(rounding=ROUND_HALF_UP)) if new_total_cc > 0 else adjusted_price_cents
+                self.avg_price_cents = _quantize_position_price_cents(new_avg) if new_total_cc > 0 else adjusted_price_cents
                 if new_side != self.side:
                     logger.critical(
                         "[POSITION-SIDE-FLIP-ON-ADD] market=%s raw_side=%s action=%s - "
@@ -1338,14 +1457,26 @@ class CachedPosition:
             # (cash out), positive for sells (cash in), net of fee.
             _fill_proceeds = (
                 proceeds_dollars if proceeds_dollars is not None
-                else _derive_proceeds_dollars(action, quantity_cc, adjusted_price_cents, fee_cents)
+                # Every exposure-increasing fill economically acquires the
+                # held leg at its position-side cost.  In particular SELL_YES
+                # opening long NO is a pair-mint cash outflow at the NO price,
+                # not a positive sale at that price.  Authoritative ledger
+                # proceeds remain preferred because they also reflect partial
+                # pair-cancel coverage; this fallback is the zero-prior/
+                # same-side entry case handled here.
+                else _derive_proceeds_dollars("buy", quantity_cc, adjusted_price_cents, fee_cents)
+            )
+            _fill_price_cost = _exact_price_cost_usd(
+                quantity_cc, adjusted_price_cents, position_price_dollars,
             )
             if pre_quantity_cc == 0:
                 # Fresh position
                 self.entry_cash_proceeds_usd = _fill_proceeds
+                self.entry_price_cost_usd = _fill_price_cost
             else:
                 # Add to existing (rare; still accumulate cost basis)
                 self.entry_cash_proceeds_usd += _fill_proceeds
+                self.entry_price_cost_usd += _fill_price_cost
 
             if self.quantity_cc < pre_quantity_cc:
                 logger.critical(
@@ -1408,6 +1539,20 @@ class CachedPosition:
                 # Positions built before the basis was populated (or by paths
                 # that never set it) would otherwise book only the gross exit
                 # proceeds with _cost_basis=0, inverting PnL.
+                if pre_quantity_cc > 0:
+                    # Gross price basis is average-cost inventory independent
+                    # of fee-inclusive cash proceeds.  Release the same
+                    # fraction that the close removes; the residual is the
+                    # exact worst-case entry cost still at risk.
+                    _price_closed_fraction = (
+                        Decimal(closed_quantity_cc) / Decimal(pre_quantity_cc)
+                    )
+                    self.entry_price_cost_usd -= (
+                        self.entry_price_cost_usd * _price_closed_fraction
+                    )
+                    if new_quantity_cc == 0:
+                        self.entry_price_cost_usd = Decimal("0")
+
                 if proceeds_dollars is not None and pre_quantity_cc > 0 and self.entry_cash_proceeds_usd != 0:
                     _closed_fraction = Decimal(closed_quantity_cc) / Decimal(pre_quantity_cc)
                     _cost_basis = self.entry_cash_proceeds_usd * _closed_fraction
@@ -1417,8 +1562,8 @@ class CachedPosition:
                 else:
                     # Fallback to price-difference PnL when proceeds are unavailable.
                     pnl_per = adjusted_price_cents - self.avg_price_cents
-                    pnl_cents = Decimal(closed_quantity_cc * pnl_per) / Decimal("100")
-                    self.realized_pnl_usd += Decimal(pnl_cents) / Decimal("100") - Decimal(fee_cents) / Decimal("100")
+                    pnl_cents = Decimal(int(closed_quantity_cc)) * Decimal(str(pnl_per)) / Decimal("100")
+                    self.realized_pnl_usd += Decimal(pnl_cents) / Decimal("100") - Decimal(str(fee_cents or 0)) / Decimal("100")
 
                 self.quantity_cc = int(new_quantity_cc)
                 self.contracts = Decimal(new_quantity_cc) / Decimal("100")
@@ -1462,7 +1607,7 @@ class CachedPosition:
 
         self.last_updated = datetime.now(timezone.utc)
 
-    def update_unrealized_pnl(self, current_price_cents: int) -> None:
+    def update_unrealized_pnl(self, current_price_cents: float) -> None:
         """Recalculate unrealized PnL based on current market price.
 
         CRITICAL FIX (2026-07-23): Handle None avg_price_cents (unknown entry price).
@@ -1471,7 +1616,7 @@ class CachedPosition:
         qty = self.quantity_cc if self.quantity_cc else self.contracts * 100
         if qty > 0 and self.avg_price_cents is not None:
             # Long position unrealized PnL: (current - avg) in own-side cents.
-            pnl_cents = Decimal(qty * (current_price_cents - self.avg_price_cents)) / Decimal("100")
+            pnl_cents = Decimal(str(qty)) * (Decimal(str(current_price_cents)) - Decimal(str(self.avg_price_cents))) / Decimal("100")
             self.unrealized_pnl_usd = Decimal(pnl_cents) / Decimal("100")
         else:
             self.unrealized_pnl_usd = Decimal("0")
@@ -2162,7 +2307,7 @@ class KalshiPositionCache:
                             profit_pct = getattr(profile, "mandatory_profit_exit_target_pct_mid", 0.25)
                         else:
                             profit_pct = getattr(profile, "mandatory_profit_exit_target_pct_high", 0.20)
-                        mandatory_tp_price = price_cents + int((100 - price_cents) * profit_pct)
+                        mandatory_tp_price = price_cents + ((100 - price_cents) * profit_pct)
             except Exception:
                 pass
 
@@ -2180,19 +2325,20 @@ class KalshiPositionCache:
                         MERID_TAKE_PROFIT_MIN_GROSS_PROFIT_CENTS,
                     )
                     from merid.position_management.position import TAKE_PROFIT_MIN_PROFIT_CENTS
-                    entry_ref = int(price_cents)
+                    entry_ref = float(price_cents)
                     size_fp = Decimal(cached_position.quantity_cc) / Decimal("100") if cached_position.quantity_cc else Decimal("0")
                     fee_aware_floor = min_profitable_exit_price_cents(
                         entry_ref,
                         size_fp,
                         gross_min_cents=TAKE_PROFIT_MIN_PROFIT_CENTS,
+                        ticker=market_id,
                     )
                     if fee_aware_floor is None:
                         raise ValueError("fee_aware_floor is None")
                     # Side-space: a position is long its own side and profit means the
                     # own-side price rises.  The fee-aware floor is already in the same
                     # price space as entry_ref, so it is the correct TP for both YES and NO.
-                    tp_price = int(min(99, fee_aware_floor))
+                    tp_price = fee_aware_floor
                     tp_r = tp_r or 1.5
                     logger.warning(
                         "[POSITION-CACHE-TP-FALLBACK] market=%s side=%s entry=%dc - "
@@ -2246,9 +2392,9 @@ class KalshiPositionCache:
             # taker fees and the configured minimum profit margin.
             risk_cents = abs(price_cents - final_sl_price) if final_sl_price is not None else 0
             if final_sl_price is not None and risk_cents > 0:
-                scale_out_price = price_cents + int(risk_cents * 1.5)
+                scale_out_price = price_cents + (risk_cents * 1.5)
             elif final_tp_price and final_tp_price > price_cents and side.lower() == "yes":
-                scale_out_price = price_cents + int((final_tp_price - price_cents) * 0.75)
+                scale_out_price = price_cents + ((final_tp_price - price_cents) * 0.75)
             else:
                 scale_out_price = None
 
@@ -2264,15 +2410,36 @@ class KalshiPositionCache:
                         size_fp,
                         gross_min_cents=0,
                         net_min_cents=MERID_EXIT_MIN_PROFIT_CENTS,
+                        ticker=market_id,
                     )
                     if _min_scale_out is None:
                         scale_out_price = None
                     else:
-                        _max_scale_out = final_tp_price - 1 if final_tp_price else 99
+                        if final_tp_price:
+                            from merid.event_venues.kalshi.price_grid import adjacent_grid_price_cents
+                            _one_below_tp = adjacent_grid_price_cents(
+                                final_tp_price, direction="down", ticker=market_id,
+                            )
+                            _max_scale_out = (
+                                float(_one_below_tp) if _one_below_tp is not None else final_tp_price
+                            )
+                        else:
+                            _max_scale_out = 99.9
                         if _min_scale_out > _max_scale_out:
                             scale_out_price = None
                         else:
-                            scale_out_price = max(_min_scale_out, min(scale_out_price, _max_scale_out, 99))
+                            from merid.event_venues.kalshi.price_grid import quantize_price_to_grid_cents
+                            _continuous_scale = max(
+                                float(_min_scale_out),
+                                min(float(scale_out_price), float(_max_scale_out), 99.9),
+                            )
+                            _scale_q = quantize_price_to_grid_cents(
+                                _continuous_scale, direction="up", ticker=market_id,
+                            )
+                            scale_out_price = (
+                                int(_scale_q) if _scale_q is not None and _scale_q == _scale_q.to_integral_value()
+                                else float(_scale_q) if _scale_q is not None else None
+                            )
                 except Exception:
                     pass
 
@@ -2452,7 +2619,7 @@ class KalshiPositionCache:
                 _delta = getattr(fill, 'canonical_yes_delta_cc', None)
                 if _delta is None and action in ('buy', 'sell') and side in ('yes', 'no'):
                     try:
-                        _q = getattr(fill, 'quantity_cc', None) or int((getattr(fill, 'count_fp', 0) or 0) * 100)
+                        _q = getattr(fill, 'quantity_cc', None) or int(Decimal(str(getattr(fill, 'count_fp', 0) or 0)) * Decimal("100"))
                         _delta = yes_delta(action, side, _q) if BINARY_PRICE_SPACE_AVAILABLE else None
                     except Exception:
                         _delta = None
@@ -2799,7 +2966,7 @@ class KalshiPositionCache:
         market_id: str,
         contracts: int,
         price_cents: int,
-        fee_cents: int,
+        fee_cents: Any,
         side: str,
         client_order_id: Optional[str] = None,
         fill_id: Optional[str] = None,
@@ -2969,7 +3136,7 @@ class KalshiPositionCache:
                 try:
                     quantity_cc = int(Decimal(str(contracts)) * Decimal("100"))
                 except Exception:
-                    quantity_cc = int(contracts) * 100
+                    quantity_cc = _contracts_to_quantity_cc_floor(contracts)
             raw_quantity_cc = quantity_cc
 
             pre_position = self._positions.get(market_id)
@@ -3211,10 +3378,28 @@ class KalshiPositionCache:
                 # for exposure accounting purposes. This is now handled by exit_order_utils.py
                 # which includes "hedge" and "hedge_engine" in EXIT_ORDER_MARKERS.
                 if agent_id and not is_exit:
+                    # Compute before the envelope lookup: the audit log below
+                    # must remain well-formed even when bankroll state is not
+                    # yet available and the envelope constructor raises.
+                    # Prefer the exact fixed-point held-leg price from the
+                    # canonical fill record; integer ``price_cents`` is only a
+                    # display/fallback quantity and requantizes mixed/sub-cent
+                    # executions.
+                    order_notional_usd = Decimal(quantity_cc) * Decimal(price_cents) / Decimal("10000")
+                    if fill_record is not None and side in ("yes", "no"):
+                        try:
+                            exact_leg_price = _fill_position_side_price_dollars(fill_record, side)
+                            if (
+                                exact_leg_price is not None
+                                and Decimal("0") < Decimal(str(exact_leg_price)) < Decimal("1")
+                            ):
+                                order_notional_usd = (
+                                    Decimal(quantity_cc) / Decimal("100")
+                                ) * Decimal(str(exact_leg_price))
+                        except Exception:
+                            pass
                     try:
                         envelope = get_kalshi_crypto_15m_risk_envelope()
-                        # Use canonical quantity_cc and Decimal arithmetic to avoid float/lossy rounding.
-                        order_notional_usd = Decimal(quantity_cc) * Decimal(price_cents) / Decimal("10000")
 
                         # CRITICAL FIX (2026-07-08): Release resting exposure and record execution exposure
                         # Resting exposure was recorded at placement time (order_gate, top3 gate)
@@ -3260,8 +3445,39 @@ class KalshiPositionCache:
                 if agent_id and is_exit:
                     try:
                         envelope = get_kalshi_crypto_15m_risk_envelope()
-                        # Calculate notional to release based on canonical centi-contracts closed.
-                        position_notional_usd = Decimal(quantity_cc) * Decimal(price_cents) / Decimal("10000")
+                        # Release acquisition cost basis, not exit-sale proceeds.
+                        # Window exposure was reserved at entry cost; releasing the
+                        # exit execution price over-releases profitable exits and
+                        # under-releases losing exits, especially after partial
+                        # closes.  ``pre_position`` is the cache state before this
+                        # fill is applied, so exact mixed-price cost can be
+                        # prorated by the fraction actually closed.
+                        close_qty_cc = int(
+                            quantity_cc
+                            if quantity_cc is not None
+                            else (Decimal(str(contracts or 0)) * Decimal("100"))
+                        )
+                        fallback_notional_usd = Decimal(close_qty_cc) * Decimal(price_cents) / Decimal("10000")
+                        position_notional_usd = fallback_notional_usd
+                        try:
+                            pre_qty_cc = int(getattr(pre_position, "quantity_cc", 0) or 0) if pre_position is not None else 0
+                        except Exception:
+                            pre_qty_cc = 0
+                        if pre_position is not None and pre_qty_cc > 0 and close_qty_cc > 0:
+                            released_cc = min(close_qty_cc, pre_qty_cc)
+                            close_fraction = Decimal(released_cc) / Decimal(pre_qty_cc)
+                            exact_basis = getattr(pre_position, "entry_price_cost_usd", None)
+                            if exact_basis is not None:
+                                try:
+                                    position_notional_usd = Decimal(str(exact_basis)) * close_fraction
+                                except Exception:
+                                    position_notional_usd = fallback_notional_usd
+                            else:
+                                avg_price = getattr(pre_position, "avg_price_cents", None)
+                                if avg_price:
+                                    position_notional_usd = (
+                                        Decimal(released_cc) * Decimal(str(avg_price)) / Decimal("10000")
+                                    )
                         # CRITICAL FIX 2026-07-08: Extract asset for per-asset exposure release
                         from config.kalshi_crypto_config import kalshi_ticker_to_asset
                         asset = kalshi_ticker_to_asset(market_id) if market_id else None
@@ -3799,6 +4015,7 @@ class KalshiPositionCache:
                             entry_ref,
                             size_fp,
                             gross_min_cents=TAKE_PROFIT_MIN_PROFIT_CENTS,
+                            ticker=market_id,
                         )
                         if fee_aware_floor is None:
                             raise ValueError("fee_aware_floor is None")
@@ -3808,7 +4025,7 @@ class KalshiPositionCache:
                         # correct TP for both sides.  The old NO branch subtracted
                         # the margin and produced a loss target (e.g., 40c TP on a
                         # 55c NO entry), which the Position validator now rejects.
-                        tp_price = int(min(99, fee_aware_floor))
+                        tp_price = fee_aware_floor
                         tp_r = tp_r or 1.5
                         logger.warning(
                             "[POSITION-CACHE-TP-FALLBACK] market=%s side=%s entry=%dc - "
@@ -3869,6 +4086,15 @@ class KalshiPositionCache:
                     except Exception as ep_lookup_err:
                         logger.debug("[POSITION-CACHE] Provenance snapshot lookup failed: %s", ep_lookup_err)
 
+                _entry_exact_price_dollars = _fill_position_side_price_dollars(
+                    fill_record, thesis_side_from_intent,
+                )
+                _entry_price_cost = _exact_price_cost_usd(
+                    quantity_cc,
+                    position_side_price or 0,
+                    _entry_exact_price_dollars,
+                )
+
                 # CRITICAL FIX (2026-09-28): Seed entry_cash_proceeds_usd so the
                 # proceeds-based realized-PnL path in apply_fill can subtract the
                 # released cost basis.  Without it the basis stays 0 and every
@@ -3921,6 +4147,7 @@ class KalshiPositionCache:
                     quantity_cc=quantity_cc,
                     side=thesis_side_from_intent,
                     entry_cash_proceeds_usd=_entry_cash_proceeds,
+                    entry_price_cost_usd=_entry_price_cost,
                     thesis_side=thesis_side_from_intent,  # Immutable strategy thesis
                     outcome_side=thesis_side_from_intent,
                     book_side="ask",
@@ -4087,9 +4314,13 @@ class KalshiPositionCache:
                                 fill_id, market_id, side, edge_pct, price_cents
                             )
 
-                        # Trigger hedging check (fire and forget - don't block position update)
+                        # Trigger hedging check (fire and forget - don't block position update).
+                        # Use canonical centi-contract quantity; the compatibility
+                        # ``contracts`` argument can be a whole/display count when
+                        # the fill actually executed fractionally.
+                        hedge_fill_count = quantity_cc / 100.0
                         asyncio.create_task(handle_fill_for_hedging(
-                            market_id, side, edge_pct, price_cents, contracts, bankroll_usd
+                            market_id, side, edge_pct, price_cents, hedge_fill_count, bankroll_usd
                         ))
                         logger.info(
                             "[OFFSET-HEDGING] Hedging check triggered: ticker=%s side=%s edge=%.4f count=%.2f",
@@ -4248,10 +4479,11 @@ class KalshiPositionCache:
                                 intent_action = payload.get('action', action)
                                 if intent_side and intent_action and intent_side.lower() in ("yes", "no"):
                                     try:
-                                        intent_count = int(payload.get('count', payload.get('count_fp', contracts)))
+                                        _intent_count_raw = payload.get('count_fp', payload.get('count', contracts))
+                                        intent_qty_cc = int(Decimal(str(_intent_count_raw)) * Decimal("100"))
                                     except Exception:
-                                        intent_count = contracts
-                                    fill_qty_cc = fill_record.quantity_cc or (intent_count * 100)
+                                        intent_qty_cc = int(Decimal(str(contracts)) * Decimal("100"))
+                                    fill_qty_cc = fill_record.quantity_cc or intent_qty_cc
                                     fill_action = fill_record.canonical_position_action or intent_action
                                     fill_side = fill_record.canonical_position_side or intent_side
                                     fill_yes = fill_record.canonical_yes_delta_cc or yes_delta(fill_action, fill_side, fill_qty_cc)
@@ -4305,6 +4537,9 @@ class KalshiPositionCache:
                     yes_price_cents=fill_yes_price_cents,
                     no_price_cents=fill_no_price_cents,
                     proceeds_dollars=_fill_proceeds_dollars,
+                    position_price_dollars=_fill_position_side_price_dollars(
+                        fill_record, position.side,
+                    ),
                 )
                 logger.debug(
                     f"Position cache: updated {market_id}: action={action} side={side} "
@@ -4336,6 +4571,44 @@ class KalshiPositionCache:
                         is_exit=bool(is_exit),
                         price_cents=price_cents,
                     )
+
+                # A partial close leaves a residual position.  Keep the fixed
+                # exposure slot aligned with that residual at its entry basis;
+                # otherwise the pre-submit reservation still reflects the
+                # pre-exit quantity and understates capacity available to Kelly
+                # sizing (or, if mutated downstream to the exit quantity,
+                # overstates it).  Full closure releases the slot below.
+                # Use the observed quantity transition rather than the optional
+                # ``is_exit`` hint: sign-based exposure math is authoritative,
+                # and a close fill with a missing/incorrect hint must still
+                # release only the closed portion of the reservation.
+                if 0 < position.quantity_cc < pre_quantity_cc:
+                    try:
+                        from merid.risk.global_slot_allocator import get_global_slot_allocator
+
+                        _slot_px = getattr(position, "avg_price_cents", None)
+                        if _slot_px is not None and float(_slot_px) > 0:
+                            _residual_contracts = float(position.quantity_cc) / 100.0
+                            _residual_exact_cost = (
+                                float(position.entry_price_cost_usd)
+                                if getattr(position, "entry_price_cost_usd", Decimal("0")) > 0
+                                else None
+                            )
+                            if get_global_slot_allocator().update_slot_by_ticker(
+                                market_id,
+                                int(round(float(_slot_px))),
+                                _residual_contracts,
+                                exact_cost_usd=_residual_exact_cost,
+                            ):
+                                logger.info(
+                                    "[SLOT-ALLOCATOR-RESIDUAL] shrunk slot after partial exit: market=%s residual=%.2f avg_price=%s",
+                                    market_id, _residual_contracts, _slot_px,
+                                )
+                    except Exception as _slot_residual_exc:
+                        logger.debug(
+                            "[SLOT-ALLOCATOR-RESIDUAL] failed for %s: %s",
+                            market_id, _slot_residual_exc,
+                        )
 
                 # P0 Task 2: cancel resting brackets when position is fully closed
                 # so stale TP/SL orders don't keep sitting on the book and trigger
@@ -4982,13 +5255,11 @@ class KalshiPositionCache:
         Returns:
             Total exposure in USD (sum of contracts * price for all open positions)
         """
-        total_exposure = 0.0
+        total_exposure = Decimal("0")
         for position in self._positions.values():
-            if position.quantity_cc > 0 and position.avg_price_cents is not None:
-                # Exposure = quantity_cc * price_cents / 10000
-                position_exposure = (position.quantity_cc * position.avg_price_cents) / 10000.0
-                total_exposure += position_exposure
-        return total_exposure
+            if position.quantity_cc > 0:
+                total_exposure += position.notional_usd
+        return float(total_exposure)
 
     async def _auto_resync_callback(self, context: Dict[str, Any]) -> None:
         """Callback for active reconciliation auto-resync action.
@@ -5140,6 +5411,7 @@ class KalshiPositionCache:
         avg_price_cents = None
         realized_pnl_usd = Decimal("0")
         entry_cash_proceeds_usd = Decimal("0")
+        entry_price_cost_usd = Decimal("0")
         thesis_side = None
         entry_intent_id = None
         fill_source = "alpha"
@@ -5149,7 +5421,7 @@ class KalshiPositionCache:
         # (e.g. the YES leg of a SELL_YES fill that economically opens long NO);
         # storing it as entry_fill_price_cents would leave the record in the
         # wrong side space and trip complement guards downstream.
-        entry_anchor_price_cents: Optional[int] = None
+        entry_anchor_price_cents: Optional[float] = None
         _recompute_contributed_fill_ids: List[str] = []
 
         for fill in sorted_fills:
@@ -5161,7 +5433,7 @@ class KalshiPositionCache:
                 try:
                     fill_quantity_cc = int(Decimal(str(fill.count_fp)) * Decimal("100"))
                 except Exception:
-                    fill_quantity_cc = int(fill.count_fp) * 100
+                    fill_quantity_cc = _contracts_to_quantity_cc_floor(fill.count_fp)
             if not fill_quantity_cc:
                 continue
             fill_price_cents = fill.price_cents or 0
@@ -5226,17 +5498,45 @@ class KalshiPositionCache:
                 fill_price_cents = converted
 
             # Signed cash proceeds for this fill.  ``proceeds_dollars`` is
-            # authoritative; derive it from the canonical action and the
-            # position-side price only as a fallback.
+            # authoritative because only the ledger can split pair-cancel vs
+            # pair-mint cash exactly.  The fallback must follow position effect,
+            # not raw execution form: a sell-form entry still acquires the held
+            # complement (cash out), while a buy-form close still realizes the
+            # held-side close value (cash in).  A flip mixes both effects in one
+            # fill and cannot be reconstructed from a single position-side price,
+            # so fail closed rather than fabricate signed cash.
             fill_proceeds = getattr(fill, 'proceeds_dollars', None)
             if fill_proceeds is None:
                 try:
-                    fill_proceeds = _derive_proceeds_dollars(
-                        fill_action.lower(), fill_quantity_cc, fill_price_cents,
-                        getattr(fill, 'fee_cost_cents', 0) or 0,
-                    )
+                    if is_increase:
+                        _proceeds_action = "buy"
+                    elif not is_flip:
+                        _proceeds_action = "sell"
+                    else:
+                        logger.warning(
+                            "[POSITION-RECOMPUTE-PROCEEDS-UNKNOWN] market=%s fill_id=%s - "
+                            "flip fill lacks authoritative signed proceeds; cash basis left zero",
+                            market_id, getattr(fill, 'fill_id', 'unknown'),
+                        )
+                        fill_proceeds = Decimal("0")
+                        _proceeds_action = None
+                    if _proceeds_action is not None:
+                        fill_proceeds = _derive_proceeds_dollars(
+                            _proceeds_action, fill_quantity_cc, fill_price_cents,
+                            getattr(
+                                fill,
+                                'fee_cost_cents_exact',
+                                getattr(fill, 'fee_cost_cents', 0) or 0,
+                            ) or 0,
+                        )
                 except Exception:
                     fill_proceeds = Decimal("0")
+
+            fill_price_cost = _exact_price_cost_usd(
+                fill_quantity_cc,
+                fill_price_cents,
+                _fill_position_side_price_dollars(fill, price_side),
+            )
 
             if is_increase:
                 # Weighted average price update for the new exposure.  Only
@@ -5247,15 +5547,17 @@ class KalshiPositionCache:
                     entry_anchor_price_cents = fill_price_cents
                 else:
                     pre_contracts = abs(pre_yes_exposure)
-                    total_cost = pre_contracts * (avg_price_cents or 0) + fill_quantity_cc * fill_price_cents
-                    avg_price_cents = total_cost // (pre_contracts + fill_quantity_cc)
+                    total_cost = Decimal(str(pre_contracts)) * Decimal(str(avg_price_cents or 0)) + Decimal(str(fill_quantity_cc)) * Decimal(str(fill_price_cents))
+                    avg_price_cents = _quantize_position_price_cents(total_cost / Decimal(str(pre_contracts + fill_quantity_cc)))
                 entry_cash_proceeds_usd += fill_proceeds
+                entry_price_cost_usd += fill_price_cost
             else:
                 # Reduce/close: release the proportional entry basis into
                 # realized PnL (same model as CachedPosition.apply_fill).
                 closed_cc = min(abs(fill_yes), abs(pre_yes_exposure))
                 closed_fraction = Decimal(closed_cc) / Decimal(abs(pre_yes_exposure))
                 released_basis = entry_cash_proceeds_usd * closed_fraction
+                released_price_cost = entry_price_cost_usd * closed_fraction
                 if abs(fill_yes) > abs(pre_yes_exposure):
                     # Over-close (flip): attribute cash pro-rata; the remainder
                     # seeds the basis of the reversed residual.  The residual is
@@ -5263,13 +5565,17 @@ class KalshiPositionCache:
                     # held-side price instead of carrying the old epoch's avg.
                     closed_cash = fill_proceeds * (Decimal(closed_cc) / Decimal(abs(fill_yes)))
                     remainder_cash = fill_proceeds - closed_cash
+                    closed_flip_price_cost = fill_price_cost * (Decimal(closed_cc) / Decimal(abs(fill_yes)))
+                    remainder_price_cost = fill_price_cost - closed_flip_price_cost
                     avg_price_cents = fill_price_cents
                     entry_anchor_price_cents = fill_price_cents
                 else:
                     closed_cash = fill_proceeds
                     remainder_cash = Decimal("0")
+                    remainder_price_cost = Decimal("0")
                 realized_pnl_usd += closed_cash + released_basis
                 entry_cash_proceeds_usd = entry_cash_proceeds_usd - released_basis + remainder_cash
+                entry_price_cost_usd = entry_price_cost_usd - released_price_cost + remainder_price_cost
 
             yes_exposure += fill_yes
             _replayed_fid = getattr(fill, 'fill_id', None)
@@ -5303,7 +5609,7 @@ class KalshiPositionCache:
             return None
 
         thesis_side, quantity_cc = from_signed_yes_exposure(yes_exposure)
-        contracts = int(quantity_cc / 100)
+        contracts = Decimal(quantity_cc) / Decimal("100")
 
         # CRITICAL FIX (2026-08-22): Recover full entry provenance from the first
         # entry fill and the persisted TP-target registry.  This allows a position
@@ -5372,6 +5678,7 @@ class KalshiPositionCache:
             entry_price_state="known" if avg_price_cents and 0 < avg_price_cents < 100 else "unknown",
             realized_pnl_usd=realized_pnl_usd,
             entry_cash_proceeds_usd=entry_cash_proceeds_usd,
+            entry_price_cost_usd=entry_price_cost_usd,
             unrealized_pnl_usd=Decimal("0"),  # Would need current market price
             last_updated=datetime.now(timezone.utc),
             entry_intent_id=entry_intent_id or tp_targets.get("entry_signal_id") or client_order_id,
@@ -5572,7 +5879,7 @@ class KalshiPositionCache:
         if (
             position.avg_price_cents is None or position.avg_price_cents == 0
         ) and _snap_entry_price:
-            position.avg_price_cents = int(_snap_entry_price)
+            position.avg_price_cents = float(_snap_entry_price)
             position.entry_price_state = "provenance"
 
         return position
@@ -6304,7 +6611,7 @@ class KalshiPositionCache:
                         # Kalshi's current MarketPosition / VenuePosition reports the
                         # average in the position's own outcome space (NO price for a NO
                         # position, YES price for a YES position), so do NOT convert.
-                        avg_price_cents = int(avg_price_from_rest)
+                        avg_price_cents = _quantize_position_price_cents(avg_price_from_rest)
                         if 0 < avg_price_cents < 100:
                             entry_price_state = "known"
                             avg_price_source = "rest_avg_price_cents"
@@ -6317,7 +6624,7 @@ class KalshiPositionCache:
                             entry_price_state = "invalid"
                             logger.warning(
                                 "[POSITION-CACHE] REST avg_price_cents=%d out of range (1-99) for %s - using fallback",
-                                int(avg_price_from_rest), market_id
+                                avg_price_from_rest, market_id
                             )
                     elif market_exposure_dollars is not None and position_fp is not None:
                         # Calculate avg_price_cents from market_exposure_dollars / |position_fp|.
@@ -6331,7 +6638,7 @@ class KalshiPositionCache:
 
                             if position_count != 0:
                                 avg_price_dollars = market_exposure / abs(position_count)
-                                avg_price_cents = int(avg_price_dollars * 100)
+                                avg_price_cents = _quantize_position_price_cents(Decimal(str(avg_price_dollars)) * Decimal("100"))
 
                                 if 0 < avg_price_cents < 100:
                                     entry_price_state = "known"
@@ -6383,7 +6690,7 @@ class KalshiPositionCache:
                                         if _delta is None:
                                             _a = (getattr(fill, 'canonical_position_action', None) or getattr(fill, 'action', '')).lower()
                                             _s = (getattr(fill, 'canonical_position_side', None) or getattr(fill, 'side', '')).lower()
-                                            _q = getattr(fill, 'quantity_cc', None) or int((getattr(fill, 'count_fp', 0) or 0) * 100)
+                                            _q = getattr(fill, 'quantity_cc', None) or int(Decimal(str(getattr(fill, 'count_fp', 0) or 0)) * Decimal("100"))
                                             try:
                                                 _delta = yes_delta(_a, _s, _q) if BINARY_PRICE_SPACE_AVAILABLE else None
                                             except Exception:
@@ -6395,7 +6702,7 @@ class KalshiPositionCache:
                                             continue
                                         fill_price = _fill_position_side_price_cents(fill, validated_rest_side)
                                         if fill_price and fill_price > 0:
-                                            avg_price_cents = int(fill_price)
+                                            avg_price_cents = float(fill_price)
                                             entry_price_state = "fills_ledger"
                                             avg_price_source = "fills_ledger"
                                             logger.info(
@@ -7421,21 +7728,21 @@ class KalshiPositionCache:
                         count = getattr(fill, 'count', None)
                         if count:
                             try:
-                                quantity_cc = int(count) * 100
+                                quantity_cc = _contracts_to_quantity_cc_floor(count)
                             except Exception:
                                 quantity_cc = 0
                     if not quantity_cc:
                         contracts = getattr(fill, 'contracts', None)
                         if contracts:
                             try:
-                                quantity_cc = int(contracts) * 100
+                                quantity_cc = _contracts_to_quantity_cc_floor(contracts)
                             except Exception:
                                 quantity_cc = 0
                     if not quantity_cc:
                         filled_count = getattr(fill, 'filled_count', None)
                         if filled_count:
                             try:
-                                quantity_cc = int(filled_count) * 100
+                                quantity_cc = _contracts_to_quantity_cc_floor(filled_count)
                             except Exception:
                                 quantity_cc = 0
                     if quantity_cc == 0:
@@ -7547,7 +7854,9 @@ class KalshiPositionCache:
                     # Compute average entry price in cents from contract*cents and cc.
                     if total_quantity_cc > 0 and total_cost_cents > 0:
                         avg = (total_cost_cents * Decimal("100")) / Decimal(total_quantity_cc)
-                        avg_price_cents = int(avg.to_integral_value(rounding=ROUND_HALF_UP))
+                        avg_price_cents = (
+                            int(avg) if avg == avg.to_integral_value() else float(avg)
+                        )
                     else:
                         avg_price_cents = None
                     thesis_side, _ = from_signed_yes_exposure(net_yes_cc)
@@ -7711,7 +8020,7 @@ class KalshiPositionCache:
                                 from decimal import Decimal, ROUND_HALF_UP
                                 qty_cc = int(Decimal(str(contracts)) * Decimal("100"))
                             except Exception:
-                                qty_cc = int(contracts) * 100
+                                qty_cc = _contracts_to_quantity_cc_floor(contracts)
                         action = getattr(fill, 'action', 'buy')
                         if action == 'buy':
                             net_contracts += qty_cc
@@ -8422,7 +8731,7 @@ class KalshiPositionCache:
             ticker=position.market_id,
             side=kalshi_side,
             action="sell",
-            price_cents=int(tp_price),
+            price_cents=float(tp_price),
             count=display_count,
             count_fp=close_count_fp,
             source="resting_bracket_take_profit",

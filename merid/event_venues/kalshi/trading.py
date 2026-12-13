@@ -65,13 +65,14 @@ class KalshiTrader:
             logger.warning("[KalshiTrader] Failed to read settings: %s", exc)
         # CRITICAL FIX: 2026-07-09 - Enforce max 2 contracts per order
         # This prevents multi-contract orders from bypassing the global $2 exposure cap
-        from merid.risk.global_slot_allocator import MAX_CONTRACTS_PER_ORDER
-        if count > MAX_CONTRACTS_PER_ORDER:
+        from merid.risk.global_slot_allocator import get_max_contracts_per_order
+        max_contracts_per_order = get_max_contracts_per_order()
+        if count > max_contracts_per_order:
             logger.error(
                 "[KalshiTrader] Order rejected: count=%d exceeds max %d contracts per order | ticker=%s",
-                count, MAX_CONTRACTS_PER_ORDER, ticker
+                count, max_contracts_per_order, ticker
             )
-            return False, f"max_contracts_exceeded:count={count}>1"
+            return False, f"max_contracts_exceeded:count={count}>{max_contracts_per_order}"
 
         # 2026-07-05 FIX: REMOVED price range validation [50, 70]
         # This check was preventing orders from filling at actual market prices

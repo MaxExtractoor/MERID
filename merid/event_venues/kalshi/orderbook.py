@@ -35,6 +35,8 @@ from utils.logger import get_logger
 from merid.event_venues.kalshi.binary_price_space import (
     require_consistent_outcome_side,
     SideValidationError,
+    yes_to_no_price,
+    no_to_yes_price,
 )
 
 # Import threshold config for dynamic thresholds
@@ -255,7 +257,7 @@ class LocalOrderbook:
             # documented 0.01-cent grid rather than flooring to whole cents.
             price_cents = round(float(price) * 100, 4)
             if convert_from_yes_space:
-                price_cents = 100 - price_cents
+                price_cents = float(yes_to_no_price(price_cents))
             return price_cents
 
         snap_seq = snapshot.get("seq") or snapshot.get("sequence") or 0
@@ -352,7 +354,7 @@ class LocalOrderbook:
 
         # If NO-side prices are quoted in YES-space, convert to NO-space.
         if side == "no" and self._use_yes_price:
-            price = 100 - price
+            price = float(yes_to_no_price(price))
 
         # Subpenny prices are valid; only drop levels outside (0, 100).
         if price <= 0 or price >= 100:
@@ -452,7 +454,7 @@ class LocalOrderbook:
         # Only alert on significant crosses (<97c) that indicate actual data corruption
         if best_ask is not None and best_bid is not None:
             # NO ask is the complement of the best YES bid.
-            best_no_ask = 100 - best_bid[0]
+            best_no_ask = float(yes_to_no_price(best_bid[0]))
             yes_ask_equiv = best_ask[0]  # already in yes-equivalent cents
             if yes_ask_equiv + best_no_ask < 97:
                 msg = (
@@ -518,7 +520,7 @@ class LocalOrderbook:
                     self.ticker, no_best, no_seq, yes_seq,
                 )
 
-    def get_best_bid(self) -> Optional[Tuple[int, int]]:
+    def get_best_bid(self) -> Optional[Tuple[float, float]]:
         """Get best bid (highest yes price with size).
 
         Kalshi YES/NO Symmetry:
@@ -534,7 +536,7 @@ class LocalOrderbook:
         best_price = max(self.yes_levels.keys())
         return (best_price, self.yes_levels[best_price])
 
-    def get_best_ask(self) -> Optional[Tuple[int, int]]:
+    def get_best_ask(self) -> Optional[Tuple[float, float]]:
         """Get best YES ask from the best NO bid.
 
         Kalshi's ``orderbook_fp`` carries YES bids and NO bids.  The best YES
@@ -558,7 +560,7 @@ class LocalOrderbook:
             return None
         
         # Convert to YES-equivalent ask
-        yes_equivalent = 100 - best_no_price
+        yes_equivalent = float(no_to_yes_price(best_no_price))
 
         # Validate the derived price is in valid range (subpenny-aware)
         if not (0 < yes_equivalent < 100):
@@ -570,7 +572,7 @@ class LocalOrderbook:
         
         return (yes_equivalent, self.no_levels[best_no_price])
 
-    def get_spread(self) -> Optional[int]:
+    def get_spread(self) -> Optional[float]:
         """Get bid-ask spread in cents.
 
         Returns:
@@ -616,7 +618,7 @@ class LocalOrderbook:
             # For no, sum levels at or above price_limit
             return sum(size for price, size in levels.items() if price >= price_limit)
 
-    def get_book(self, side: str, top_n: int = 10) -> List[Tuple[int, int]]:
+    def get_book(self, side: str, top_n: int = 10) -> List[Tuple[float, float]]:
         """Get sorted book levels.
 
         Args:
@@ -645,7 +647,7 @@ class LocalOrderbook:
             List of (price_dollars, size) tuples
         """
         book = self.get_book("yes", top_n)
-        return [(Decimal(p) / 100, s) for p, s in book]
+        return [(Decimal(str(p)) / Decimal("100"), s) for p, s in book]
 
     def get_no_book_dollars(self, top_n: int = 10) -> List[Tuple[Decimal, int]]:
         """Get no side book in dollar prices (complement).
@@ -657,7 +659,7 @@ class LocalOrderbook:
             List of (price_dollars, size) tuples
         """
         book = self.get_book("no", top_n)
-        return [(Decimal(100 - p) / 100, s) for p, s in book]
+        return [(Decimal(str(yes_to_no_price(p))) / Decimal("100"), s) for p, s in book]
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize orderbook to dict.

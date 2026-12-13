@@ -334,6 +334,7 @@ def finalize_order_identity(
             )
             record = _build_record(existing_attempt_id, existing_coid, intent, fingerprint)
             store.persist_attempt(record)
+            intent._order_attempt_reused = False
             return intent
         if record.order_attempt_id != existing_attempt_id:
             logger.critical(
@@ -346,6 +347,9 @@ def finalize_order_identity(
         # NOTE: We intentionally do NOT re-verify the fingerprint on re-entry.
         # The router may reprice an order within the same attempt; that does not
         # create a new coid. A true replacement must call create_replacement_attempt.
+        # This branch re-entered with an identity the durable store already owns,
+        # so duplicate suppression must not finalize/mutate the owner row.
+        intent._order_attempt_reused = True
         return intent
 
     if existing_coid and not existing_attempt_id:
@@ -388,6 +392,7 @@ def finalize_order_identity(
                         caller_intent_id,
                     )
                     intent.order_attempt_id = record.order_attempt_id
+                    intent._order_attempt_reused = True
                     return intent
             if (
                 record.fingerprint == fingerprint
@@ -399,6 +404,7 @@ def finalize_order_identity(
                     existing_coid,
                 )
                 intent.order_attempt_id = record.order_attempt_id
+                intent._order_attempt_reused = True
                 return intent
             # The coid already belongs to a different order (different intent_id
             # and different economic fingerprint), or its attempt is terminal
@@ -426,6 +432,7 @@ def finalize_order_identity(
             intent.client_order_id = existing_coid
             intent.order_attempt_id = order_attempt_id
             intent.client_tag = existing_coid
+            intent._order_attempt_reused = False
             return intent
 
     # Normal path: fresh intent with no coid. Look for an unresolved in-flight
@@ -450,6 +457,7 @@ def finalize_order_identity(
         intent.client_order_id = pending.client_order_id
         intent.order_attempt_id = pending.order_attempt_id
         intent.client_tag = pending.client_order_id
+        intent._order_attempt_reused = True
         return intent
 
     order_attempt_id, client_order_id = _new_ids()
@@ -458,6 +466,7 @@ def finalize_order_identity(
 
     intent.client_order_id = client_order_id
     intent.order_attempt_id = order_attempt_id
+    intent._order_attempt_reused = False
     # During the transition, client_tag is kept in lock-step with the canonical
     # client_order_id so downstream code that predates order_attempt_id still uses
     # the durable idempotency key. It remains mutable metadata and may be

@@ -145,8 +145,8 @@ class GlobalExecutionGuard:
             - allowed = True: Order may proceed
             - allowed = False: Order MUST be rejected
         """
-        contracts = int(contracts) if contracts is not None else 0
-        price_cents = int(price_cents) if price_cents is not None else 0
+        contracts = float(contracts) if contracts is not None else 0
+        price_cents = float(price_cents) if price_cents is not None else 0
 
         with self._lock:
             # 0. Emergency halt check
@@ -442,8 +442,8 @@ class GlobalExecutionGuard:
         
         This should be called when an order actually fills (not just submits).
         """
-        contracts = int(contracts) if contracts is not None else 0
-        price_cents = int(price_cents) if price_cents is not None else 0
+        contracts = float(contracts) if contracts is not None else 0
+        price_cents = float(price_cents) if price_cents is not None else 0
 
         with self._lock:
             notional_usd = (contracts * price_cents) / 100.0

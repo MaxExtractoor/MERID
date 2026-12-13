@@ -16,7 +16,7 @@ import json
 import random
 import time as _time
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_FLOOR
 
 try:
     from merid.prediction.unified_sizing import compute_fee_cents
@@ -63,6 +63,7 @@ from merid.data.ingress_replay import (
 from merid.event_venues.kalshi.api_metrics import emit_api_metrics
 from merid.event_venues.kalshi.binary_price_space import legacy_to_v2, require_consistent_outcome_side, SideValidationError
 from merid.event_venues.kalshi.canonical_portfolio import PaginationIncomplete
+from merid.event_venues.kalshi.price_grid import quantize_cents_noise, quantize_price_to_grid_cents
 from merid.resilience import (
     CircuitBreaker,
     CircuitOpenError,
@@ -315,9 +316,11 @@ def _format_count_fp(size) -> str:
     """Format a Decimal/float size as a fixed-point string with 0-2 decimals.
 
     V2 ``count_fp`` must be a fixed-point decimal string with 0-2 decimal places.
+    If a legacy caller carries sub-centi dust, floor it rather than rounding up
+    and inventing exposure the sizing/risk stack never authorized.
     """
     try:
-        size_decimal = Decimal(str(size))
+        size_decimal = Decimal(str(size)).quantize(Decimal("0.01"), rounding=ROUND_FLOOR)
     except Exception:
         size_decimal = Decimal(0)
     if size_decimal == size_decimal.to_integral_value():
@@ -641,6 +644,124 @@ class KalshiVenueClient(EventVenueClient):
         # hit an open circuit simultaneously (e.g. 20+ agents per tick)
         self._circuit_open_log_count: int = 0
         self._circuit_open_first_ts: float = 0.0
+
+        # Order-id -> market-ticker hints for shard-aware mutations.  Kalshi
+        # cancel/amend/decrease writes cannot infer the exchange shard from an
+        # order id alone; create/order reads often can.  Keep a small bounded
+        # local hint cache so a read-after-write lag does not silently route a
+        # shard-2 (15m) cancel to shard 0.
+        self._order_market_hints: Dict[str, str] = {}
+        self._order_market_hints_lock = threading.Lock()
+        self._order_market_hints_max = 10000
+
+        # Order-group-id -> exchange-index hints for shard-aware group mutations.
+        # Group ids do not encode their shard; current REST reads do return
+        # exchange_index, so cache it for the subsequent limit/reset/trigger/
+        # delete write, which otherwise defaults to shard 0.
+        self._order_group_exchange_hints: Dict[str, int] = {}
+        self._order_group_exchange_hints_lock = threading.Lock()
+        self._order_group_exchange_hints_max = 10000
+
+    def _remember_order_group_exchange(self, group_id: Optional[str], exchange_index: Optional[Any]) -> None:
+        """Remember which exchange shard an order group belongs to."""
+        gid = str(group_id or "").strip()
+        if not gid or exchange_index is None:
+            return
+        try:
+            shard = int(exchange_index)
+        except (TypeError, ValueError):
+            return
+        lock = getattr(self, "_order_group_exchange_hints_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._order_group_exchange_hints_lock = lock
+        hints = getattr(self, "_order_group_exchange_hints", None)
+        if hints is None:
+            hints = {}
+            self._order_group_exchange_hints = hints
+        max_hints = int(getattr(self, "_order_group_exchange_hints_max", 10000) or 10000)
+        with lock:
+            hints[gid] = shard
+            while len(hints) > max_hints:
+                hints.pop(next(iter(hints)))
+
+    def _order_group_exchange_hint(self, group_id: Optional[str]) -> Optional[int]:
+        """Return a locally cached exchange shard for an order group id."""
+        gid = str(group_id or "").strip()
+        if not gid:
+            return None
+        lock = getattr(self, "_order_group_exchange_hints_lock", None)
+        hints = getattr(self, "_order_group_exchange_hints", None) or {}
+        if lock is None:
+            return hints.get(gid)
+        with lock:
+            return hints.get(gid)
+
+    async def _resolve_order_group_exchange_index(self, group_id: str) -> Optional[int]:
+        """Resolve a group's shard from cache or a global group read.
+
+        Mutating group endpoints accept ``exchange_index`` as a query parameter
+        and default to shard 0 when omitted.  A wrong-shard write can miss the
+        target group, so use the group read (which is global and returns the
+        shard) before falling back to Kalshi's default.
+        """
+        hint = self._order_group_exchange_hint(group_id)
+        if hint is not None:
+            return hint
+        try:
+            result = await self.get_order_group(group_id)
+            if result.success and isinstance(result.data, dict):
+                exchange_index = result.data.get("exchange_index")
+                if exchange_index is not None:
+                    shard = int(exchange_index)
+                    self._remember_order_group_exchange(group_id, shard)
+                    return shard
+        except Exception as exc:
+            logger.debug("Order-group shard lookup failed for %s: %s", group_id, exc)
+        return None
+
+    async def _order_group_mutation_params(self, group_id: str) -> Dict[str, Any]:
+        """Build shard-aware query params for an order-group mutation."""
+        shard = await self._resolve_order_group_exchange_index(group_id)
+        if shard is None:
+            logger.warning(
+                "Order-group shard routing unavailable: group %s has no exchange_index hint; "
+                "request will use Kalshi's shard-0 default",
+                group_id,
+            )
+            return {}
+        return {"exchange_index": shard}
+
+    def _remember_order_market(self, order_id: Optional[str], market_id: Optional[str]) -> None:
+        """Remember which market an order belongs to for shard auto-routing."""
+        oid = str(order_id or "").strip()
+        ticker = str(market_id or "").strip()
+        if not oid or not ticker:
+            return
+        lock = getattr(self, "_order_market_hints_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._order_market_hints_lock = lock
+        hints = getattr(self, "_order_market_hints", None)
+        if hints is None:
+            hints = {}
+            self._order_market_hints = hints
+        max_hints = int(getattr(self, "_order_market_hints_max", 10000) or 10000)
+        with lock:
+            hints[oid] = ticker
+            while len(hints) > max_hints:
+                hints.pop(next(iter(hints)))
+
+    def _order_market_hint(self, order_id: Optional[str]) -> Optional[str]:
+        """Return a locally known market ticker for an order id, if any."""
+        oid = str(order_id or "").strip()
+        if not oid:
+            return None
+        lock = getattr(self, "_order_market_hints_lock", None)
+        if lock is None:
+            return (getattr(self, "_order_market_hints", None) or {}).get(oid)
+        with lock:
+            return (getattr(self, "_order_market_hints", None) or {}).get(oid)
         
     @property
     def is_demo(self) -> bool:
@@ -2619,7 +2740,40 @@ class KalshiVenueClient(EventVenueClient):
         # noise from earlier paths (e.g. sweet-spot math) would otherwise produce
         # wire prices like 0.49060000000000004.
         if order.price is not None:
-            raw_price_cents = int(round(float(order.price) * 100))
+            _raw_price_decimal = quantize_cents_noise(Decimal(str(order.price)) * Decimal("100"))
+            if _raw_price_decimal is None:
+                logger.error(
+                    "[KALSHI_ORDER_VALIDATION] Non-numeric price for order: %r | ticker=%s outcome=%s type=%s",
+                    order.price, ticker, outcome, order.order_type,
+                )
+                return OperationResult.fail(
+                    f"Invalid order price: {order.price!r} (not numeric)",
+                    latency_ms=0.0,
+                    retries=0,
+                )
+            _price_direction = "buy_cap" if action == "buy" else "sell_floor"
+            _grid_price_decimal = quantize_price_to_grid_cents(
+                _raw_price_decimal,
+                direction=_price_direction,
+                ticker=ticker,
+            )
+            if _grid_price_decimal is None:
+                logger.error(
+                    "[KALSHI_ORDER_VALIDATION] Off-grid/out-of-range price for order: %s cents | "
+                    "ticker=%s outcome=%s type=%s",
+                    _raw_price_decimal, ticker, outcome, order.order_type,
+                )
+                return OperationResult.fail(
+                    f"Invalid order price: {_raw_price_decimal} cents (off executable grid)",
+                    latency_ms=0.0,
+                    retries=0,
+                )
+            if _grid_price_decimal != _raw_price_decimal:
+                logger.info(
+                    "[KALSHI-CLIENT-PRICE-GRID] ticker=%s action=%s outcome=%s price_cents %s -> %s direction=%s",
+                    ticker, action, outcome, _raw_price_decimal, _grid_price_decimal, _price_direction,
+                )
+            raw_price_cents = float(_grid_price_decimal)
             price_source = "order.price"
         else:
             # CRITICAL FIX (2026-09-21): A missing limit price is a missing
@@ -2689,24 +2843,31 @@ class KalshiVenueClient(EventVenueClient):
 
         # Decisive invariant: the only allowed transformation is the 100-p complement
         # for NO-side orders.  Log the full intent-to-wire audit record here.
-        if outcome == "no":
-            expected_yes_price = 100 - raw_price_cents
+        _raw_price_decimal_exact = quantize_cents_noise(raw_price_cents)
+        if outcome == "no" and _raw_price_decimal_exact is not None:
+            expected_yes_price_decimal = Decimal("100") - _raw_price_decimal_exact
         else:
-            expected_yes_price = raw_price_cents
-        if yes_space_price_cents != expected_yes_price:
+            expected_yes_price_decimal = _raw_price_decimal_exact
+        yes_space_price_decimal = quantize_cents_noise(yes_space_price_cents)
+        if (
+            yes_space_price_decimal is None
+            or expected_yes_price_decimal is None
+            or yes_space_price_decimal != expected_yes_price_decimal
+        ):
             logger.critical(
                 "[KALSHI-PRICE-SPACE-INVARIANT] ticker=%s action=%s outcome=%s "
-                "raw_price=%dc yes_space_price=%dc expected=%dc",
-                ticker, action, outcome, raw_price_cents, yes_space_price_cents, expected_yes_price
+                "raw_price=%sc yes_space_price=%sc expected=%sc",
+                ticker, action, outcome, raw_price_cents, yes_space_price_cents, expected_yes_price_decimal
             )
             return OperationResult.fail(
                 f"Price-space invariant violation: yes_space_price={yes_space_price_cents} "
-                f"expected={expected_yes_price}",
+                f"expected={expected_yes_price_decimal}",
                 latency_ms=0.0,
                 retries=0,
             )
 
-        _price_dollars = yes_space_price_cents / 100.0
+        yes_space_price_cents = float(yes_space_price_decimal)
+        _price_dollars = yes_space_price_decimal / Decimal("100")
         wire_price = f"{_price_dollars:.4f}"
 
         canonical_coid = getattr(order, "client_order_id", None) or getattr(order, "idempotency_key", None)
@@ -2907,11 +3068,21 @@ class KalshiVenueClient(EventVenueClient):
         }
         # Invariant: for every BUY_NO / SELL_NO the YES-space price is the 100-p complement.
         if outcome == "no":
-            expected = 100 - raw_price_cents
-            if yes_space_price_cents != expected:
+            _raw_exact = quantize_cents_noise(raw_price_cents)
+            _yes_exact = quantize_cents_noise(yes_space_price_cents)
+            expected = (
+                Decimal("100") - _raw_exact
+                if _raw_exact is not None else None
+            )
+            if (
+                _raw_exact is None
+                or _yes_exact is None
+                or expected is None
+                or _yes_exact != expected
+            ):
                 logger.critical(
                     "[ORDER-TRACE-INVARIANT-FAIL] client_order_id=%s outcome=no "
-                    "legacy_price=%dc v2_yes_price=%dc expected=%dc",
+                    "legacy_price=%sc v2_yes_price=%sc expected=%sc",
                     kalshi_order["client_order_id"], raw_price_cents,
                     yes_space_price_cents, expected
                 )
@@ -3041,9 +3212,12 @@ class KalshiVenueClient(EventVenueClient):
         _resp_order = result.data.get("order", result.data)
         if isinstance(_resp_order, dict):
             _resp_order = dict(_resp_order)
+            _resp_order.setdefault("ticker", ticker)
             _resp_order.setdefault("book_side", kalshi_side)
             _resp_order.setdefault("action", action)
         placed = self._to_placed_order(_resp_order)
+        if placed is not None:
+            self._remember_order_market(placed.order_id, ticker)
 
         # ── Decisive audit trace (fill/response-time fields) ────────────────────
         response_data = result.data.get("order", result.data) or {}
@@ -3052,9 +3226,18 @@ class KalshiVenueClient(EventVenueClient):
             avg_fill_price = Decimal(str(_avg_fill_price_raw)) if _avg_fill_price_raw not in (None, "") else None
         except (ValueError, TypeError):
             avg_fill_price = None
-        avg_fill_yes_price_cents = (
-            int(round(float(avg_fill_price) * 100)) if avg_fill_price is not None else None
-        )
+        if avg_fill_price is not None:
+            try:
+                from merid.event_venues.kalshi.price_grid import quantize_cents_noise as _qcn_afp
+                _afp_q = _qcn_afp(avg_fill_price * Decimal("100"))
+                avg_fill_yes_price_cents = (
+                    int(_afp_q) if _afp_q is not None and _afp_q == _afp_q.to_integral_value()
+                    else float(_afp_q) if _afp_q is not None else None
+                )
+            except Exception:
+                avg_fill_yes_price_cents = float(avg_fill_price) * 100.0
+        else:
+            avg_fill_yes_price_cents = None
         fill_count = (
             response_data.get("fill_count_fp")
             or response_data.get("fill_count")
@@ -3236,18 +3419,31 @@ class KalshiVenueClient(EventVenueClient):
         if order.price is not None:
             # CRITICAL: V1 uses side-appropriate *_price_dollars fields. The
             # internal order.price is already in the selected outcome's own
-            # price space, so no YES-space inversion is required.
-            _price_cents = int(round(float(order.price) * 100))
-            if _price_cents <= 0:
+            # price space, so no YES-space inversion is required.  Preserve
+            # tapered deci-cent tail prices and quantize only in the economic-
+            # limit-safe direction.
+            _raw_price_decimal = quantize_cents_noise(Decimal(str(order.price)) * Decimal("100"))
+            _price_direction = "buy_cap" if action == "buy" else "sell_floor"
+            _grid_price_decimal = (
+                quantize_price_to_grid_cents(
+                    _raw_price_decimal,
+                    direction=_price_direction,
+                    ticker=ticker,
+                )
+                if _raw_price_decimal is not None
+                else None
+            )
+            if _grid_price_decimal is None:
                 logger.error(
-                    "[KALSHI_ORDER_VALIDATION] Invalid price for order: %s cents | ticker=%s outcome=%s type=%s",
-                    _price_cents, ticker, outcome, order.order_type,
+                    "[KALSHI_ORDER_VALIDATION] Invalid/off-grid price for order: %r | ticker=%s outcome=%s type=%s",
+                    order.price, ticker, outcome, order.order_type,
                 )
                 return OperationResult.fail(
-                    f"Invalid order price: {_price_cents} cents (must be > 0)",
+                    f"Invalid order price: {order.price!r} (off executable grid)",
                     latency_ms=0.0,
                     retries=0,
                 )
+            _price_cents = float(_grid_price_decimal)
 
             # CRITICAL: Price guard - side-aware canonical entry range (entries only).
             # Exits/reduce-only orders may cross the book at any valid 1c-99c
@@ -3266,7 +3462,7 @@ class KalshiVenueClient(EventVenueClient):
                         retries=0,
                     )
 
-            _price_dollars = _price_cents / 100.0
+            _price_dollars = _grid_price_decimal / Decimal("100")
             # Kalshi V1 limit payload uses the {outcome}_price field (yes_price / no_price).
             if outcome == "yes":
                 kalshi_order["yes_price_dollars"] = f"{_price_dollars:.4f}"
@@ -3314,7 +3510,7 @@ class KalshiVenueClient(EventVenueClient):
                     json.dumps(kalshi_order, sort_keys=True, default=str).encode()
                 ).hexdigest(),
                 "request_sent_at": _request_sent_at,
-                "resolved_limit_cents": int(round(float(order.price) * 100))
+                "resolved_limit_cents": _price_cents
                 if order.price is not None else None,
                 "serialized_price": kalshi_order.get(price_field),
                 "serialized_side": outcome,
@@ -3362,10 +3558,14 @@ class KalshiVenueClient(EventVenueClient):
         _resp_order = result.data.get("order", result.data)
         if isinstance(_resp_order, dict):
             _resp_order = dict(_resp_order)
+            _resp_order.setdefault("ticker", ticker)
             _resp_order.setdefault("action", action)
             _resp_order.setdefault("side", outcome)
+        placed_legacy = self._to_placed_order(_resp_order)
+        if placed_legacy is not None:
+            self._remember_order_market(placed_legacy.order_id, ticker)
         return OperationResult.ok(
-            self._to_placed_order(_resp_order),
+            placed_legacy,
             latency_ms=result.latency_ms,
             retries=result.retries,
         )
@@ -3392,8 +3592,11 @@ class KalshiVenueClient(EventVenueClient):
         - Returns specific error if order already filled
         - Returns specific error if order not found
         """
-        # Step 1: Query order status for idempotency check
+        # Step 1: Query order status for idempotency check.  Order reads are
+        # asynchronous after writes, so a read-time 404 is not conclusive
+        # evidence that a just-created order cannot be cancelled.
         order_result = await self.get_order_result(order_id, market_id)
+        precheck_market_id = market_id or self._order_market_hint(order_id)
         
         if order_result.success and order_result.data:
             order = order_result.data
@@ -3433,15 +3636,22 @@ class KalshiVenueClient(EventVenueClient):
             # If get_order failed, check if it's a "not found" error
             error_str = str(order_result.error).lower()
             if "not found" in error_str or "does not exist" in error_str:
-                logger.warning(
-                    "Cancel failed: order %s not found (error=%s)",
-                    order_id, order_result.error
-                )
-                return OperationResult.fail(
-                    f"Order not found: {order_result.error}",
-                    latency_ms=order_result.latency_ms,
-                    retries=order_result.retries,
-                )
+                if precheck_market_id:
+                    logger.info(
+                        "Cancel precheck read miss for order %s; proceeding because "
+                        "market_ticker=%s is known and order reads are asynchronous",
+                        order_id, precheck_market_id,
+                    )
+                else:
+                    logger.warning(
+                        "Cancel failed: order %s not found (error=%s)",
+                        order_id, order_result.error
+                    )
+                    return OperationResult.fail(
+                        f"Order not found: {order_result.error}",
+                        latency_ms=order_result.latency_ms,
+                        retries=order_result.retries,
+                    )
             # For other errors, proceed with cancel attempt (may be transient)
             logger.debug(
                 "Cancel: order status check failed, proceeding with cancel (error=%s)",
@@ -3450,8 +3660,24 @@ class KalshiVenueClient(EventVenueClient):
         
         # Step 2: Attempt cancel — V2 (DELETE /portfolio/events/orders/{id}).
         # market_ticker is required for shard auto-routing (15m markets are on
-        # shard 2; omitting it defaults to shard 0 and 404s).
-        params = {"market_ticker": market_id} if market_id else {"exchange_index": -1}
+        # shard 2; omitting it defaults to shard 0 and 404s).  Callers often
+        # know only the order id, so recover the ticker from the order read or
+        # the local placement/read hint cache before falling back to Kalshi's
+        # shard-0 default for truly unknown shard-0 orders.
+        cancel_market_id = market_id
+        if not cancel_market_id and order_result.success and order_result.data:
+            cancel_market_id = getattr(order_result.data, "market_id", None)
+        if not cancel_market_id:
+            cancel_market_id = self._order_market_hint(order_id)
+        if cancel_market_id:
+            params = {"market_ticker": cancel_market_id, "exchange_index": -1}
+        else:
+            logger.warning(
+                "Cancel shard routing unavailable: order %s has no market_ticker hint; "
+                "request will use Kalshi's shard-0 default",
+                order_id,
+            )
+            params = {}
         result = await self._request_with_resilience(
             "DELETE",
             f"/portfolio/events/orders/{order_id}",
@@ -3510,14 +3736,16 @@ class KalshiVenueClient(EventVenueClient):
         order_ids: List[str],
         market_tickers: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
-        """Batch cancel up to 20 orders in a single API call.
+        """Batch cancel orders in Kalshi-sized chunks of at most 20.
 
         Kalshi V2 batch cancel: DELETE /portfolio/events/orders/batched with
         per-item {order_id, market_ticker?}.  market_ticker enables shard
         auto-routing — required for non-shard-0 (e.g. 15m shard-2) orders.
+        Inputs larger than one batch are chunked rather than truncated so an
+        emergency flatten cannot silently leave the tail resting.
 
         Args:
-            order_ids: List of order IDs to cancel (max 20 per Kalshi limits)
+            order_ids: List of order IDs to cancel
             market_tickers: Optional {order_id: ticker} map for shard routing
 
         Returns:
@@ -3527,71 +3755,87 @@ class KalshiVenueClient(EventVenueClient):
             return {"canceled": [], "failed": [], "not_found": [], "message": "No orders provided"}
 
         if len(order_ids) > 20:
-            logger.warning(f"batch_cancel_orders: Truncating to 20 orders (received {len(order_ids)})")
-            order_ids = order_ids[:20]
+            logger.info(
+                "batch_cancel_orders: chunking %d orders into batches of 20",
+                len(order_ids),
+            )
 
-        # V2: DELETE /portfolio/events/orders/batched with per-item
-        # {order_id, market_ticker?}.  market_ticker drives shard auto-routing;
-        # callers may pass market_tickers={order_id: ticker} — without it the
-        # cancel defaults to shard 0 and cannot reach shard-2 (15m) orders.
-        items = []
-        for oid in order_ids:
-            item = {"order_id": oid}
-            tkr = (market_tickers or {}).get(oid) if market_tickers else None
-            if tkr:
-                item["market_ticker"] = tkr
-            items.append(item)
-        result = await self._request_with_resilience(
-            "DELETE",
-            "/portfolio/events/orders/batched",
-            json_data={"orders": items},
-            operation_name=f"batch_cancel_orders({len(order_ids)})",
-        )
-
-        if not result.success:
-            logger.warning(f"Batch cancel failed: {result.error}")
-            return {
-                "canceled": [],
-                "failed": order_ids,
-                "not_found": [],
-                "error": str(result.error),
-            }
-
-        # V2 response: {orders: [{order_id, client_order_id?, reduced_by,
-        # ts_ms?, error?}]} — per-item error entries fail individually.
-        data = result.data or {}
-        resp_orders = data.get("orders", [])
         canceled: List[str] = []
         failed: List[str] = []
         not_found: List[str] = []
-        for o in resp_orders:
-            oid = o.get("order_id")
-            if not oid:
-                continue
-            err = o.get("error")
-            if err:
-                if "not found" in str(err).lower() or "does not exist" in str(err).lower():
-                    not_found.append(oid)
+        batches = 0
+
+        for start in range(0, len(order_ids), 20):
+            chunk = order_ids[start:start + 20]
+            batches += 1
+            items = []
+            for oid in chunk:
+                item = {"order_id": oid}
+                tkr = (market_tickers or {}).get(oid) if market_tickers else None
+                if not tkr:
+                    tkr = self._order_market_hint(oid)
+                if tkr:
+                    item["market_ticker"] = tkr
                 else:
-                    failed.append(oid)
-            else:
-                canceled.append(oid)
+                    logger.warning(
+                        "Batch cancel shard routing unavailable: order %s has no "
+                        "market_ticker hint; item will use Kalshi's shard-0 default",
+                        oid,
+                    )
+                items.append(item)
 
-        # Determine which orders weren't in the response
-        canceled_set = set(canceled)
-        failed_set = set(failed)
-        not_found_set = set(not_found)
+            result = await self._request_with_resilience(
+                "DELETE",
+                "/portfolio/events/orders/batched",
+                json_data={"orders": items},
+                operation_name=f"batch_cancel_orders({len(chunk)})",
+            )
 
-        # Any input order not in response is considered failed
-        missing = set(order_ids) - canceled_set - failed_set - not_found_set
-        if missing:
-            failed.extend(list(missing))
+            if not result.success:
+                logger.warning(f"Batch cancel failed: {result.error}")
+                failed.extend(chunk)
+                continue
+
+            # V2 response: {orders: [{order_id, client_order_id?, reduced_by,
+            # ts_ms?, error?}]} — per-item error entries fail individually.
+            data = result.data or {}
+            resp_orders = data.get("orders", [])
+            chunk_canceled: List[str] = []
+            chunk_failed: List[str] = []
+            chunk_not_found: List[str] = []
+            for o in resp_orders:
+                oid = o.get("order_id")
+                if not oid:
+                    continue
+                err = o.get("error")
+                if err:
+                    if "not found" in str(err).lower() or "does not exist" in str(err).lower():
+                        chunk_not_found.append(oid)
+                    else:
+                        chunk_failed.append(oid)
+                else:
+                    chunk_canceled.append(oid)
+
+            canceled.extend(chunk_canceled)
+            failed.extend(chunk_failed)
+            not_found.extend(chunk_not_found)
+
+            # Any input order not in this chunk's response is considered failed.
+            missing = (
+                set(chunk)
+                - set(chunk_canceled)
+                - set(chunk_failed)
+                - set(chunk_not_found)
+            )
+            if missing:
+                failed.extend(list(missing))
 
         return {
             "canceled": canceled,
             "failed": failed,
             "not_found": not_found,
             "count": len(canceled),
+            "batches": batches,
         }
 
     async def cancel_all_open_orders(self, dry_run: bool = True) -> Dict[str, Any]:
@@ -3687,7 +3931,7 @@ class KalshiVenueClient(EventVenueClient):
                 continue
             try:
                 kalshi_side, yes_space_cents = legacy_to_v2(
-                    _spec_action, _spec_side, int(_price_cents)
+                    _spec_action, _spec_side, float(_price_cents)
                 )
             except ValueError as exc:
                 logger.error(
@@ -3747,9 +3991,10 @@ class KalshiVenueClient(EventVenueClient):
     async def amend_order(
         self,
         order_id: str,
-        yes_price: Optional[int] = None,
-        no_price: Optional[int] = None,
+        yes_price: Optional[float] = None,
+        no_price: Optional[float] = None,
         new_count: Optional[int] = None,
+        market_id: Optional[str] = None,
     ) -> OperationResult[Dict[str, Any]]:
         """Amend an existing order's price and/or quantity.
 
@@ -3791,11 +4036,16 @@ class KalshiVenueClient(EventVenueClient):
         price_cents = yes_price if outcome == "yes" else no_price
         if price_cents is None:
             price_cents = yes_price if yes_price is not None else no_price
-        ticker = order_d.get("ticker") or order_d.get("market_ticker")
+        ticker = (
+            market_id
+            or order_d.get("ticker")
+            or order_d.get("market_ticker")
+            or self._order_market_hint(order_id)
+        )
 
         body: Dict[str, Any] = {}
         if price_cents is not None:
-            kalshi_side, yes_space_cents = legacy_to_v2(action, outcome, int(price_cents))
+            kalshi_side, yes_space_cents = legacy_to_v2(action, outcome, float(price_cents))
             body["side"] = kalshi_side
             body["price"] = f"{yes_space_cents / 100.0:.4f}"
         if new_count is not None:
@@ -3810,6 +4060,7 @@ class KalshiVenueClient(EventVenueClient):
                 body["count"] = f"{_filled + _resting:.2f}"
         if ticker:
             body["ticker"] = ticker
+            body["exchange_index"] = -1
         if order_d.get("client_order_id"):
             body["client_order_id"] = order_d["client_order_id"]
 
@@ -3847,8 +4098,8 @@ class KalshiVenueClient(EventVenueClient):
         self,
         order_id: str,
         expected_ticker: str,
-        yes_price: Optional[int] = None,
-        no_price: Optional[int] = None,
+        yes_price: Optional[float] = None,
+        no_price: Optional[float] = None,
         new_count: Optional[int] = None,
         validate_status: bool = True,
     ) -> Dict[str, Any]:
@@ -3879,6 +4130,7 @@ class KalshiVenueClient(EventVenueClient):
             yes_price=yes_price,
             no_price=no_price,
             new_count=new_count,
+            market_id=expected_ticker,
         )
 
         if not result.success:
@@ -4091,6 +4343,7 @@ class KalshiVenueClient(EventVenueClient):
                 order_id=order_id,
                 reduce_by=reduce_by,
                 reduce_to=reduce_to,
+                market_id=order.get("ticker") or order.get("market_ticker"),
             )
 
             if not result.success:
@@ -4123,6 +4376,7 @@ class KalshiVenueClient(EventVenueClient):
         order_id: str,
         reduce_by: Optional[int] = None,
         reduce_to: Optional[int] = None,
+        market_id: Optional[str] = None,
     ) -> OperationResult[Dict[str, Any]]:
         """Decrease a resting order's contract count.
 
@@ -4151,6 +4405,17 @@ class KalshiVenueClient(EventVenueClient):
         if reduce_to is not None:
             body["reduce_to"] = reduce_to
 
+        decrease_market_id = market_id or self._order_market_hint(order_id)
+        if decrease_market_id:
+            body["market_ticker"] = decrease_market_id
+            body["exchange_index"] = -1
+        else:
+            logger.warning(
+                "Decrease shard routing unavailable: order %s has no market_ticker hint; "
+                "request will use Kalshi's shard-0 default",
+                order_id,
+            )
+
         result = await self._request_with_resilience(
             "POST",
             f"/portfolio/events/orders/{order_id}/decrease",
@@ -4178,27 +4443,47 @@ class KalshiVenueClient(EventVenueClient):
         self,
         name: str,
         max_cost_cents: int,
+        contracts_limit: Optional[int] = None,
+        contracts_limit_fp: Optional[str] = None,
+        exchange_index: Optional[int] = None,
+        subaccount: Optional[int] = None,
     ) -> OperationResult[str]:
-        """Create an order group for aggregate risk management.
+        """Create an order group using Kalshi's current rolling-limit API.
 
-        Order groups allow setting aggregate limits and triggers across
-        multiple orders. Assign orders via order_group_id field.
+        ``name``/``max_cost_cents`` are retained for legacy callers but are not
+        fields in the current venue schema.  When no explicit contracts limit is
+        supplied, the legacy cost ceiling is converted conservatively at the
+        worst-case $1/contract boundary (100 cents per contract).
 
         Args:
-            name: Group name
-            max_cost_cents: Maximum cost in cents for this group
+            name: Legacy local label (not sent to Kalshi)
+            max_cost_cents: Legacy cost ceiling used only as a fallback
+            contracts_limit: Whole-contract rolling-window limit
+            contracts_limit_fp: Fixed-point whole-contract limit (e.g. "100.00")
+            exchange_index: Exchange shard that owns the group
+            subaccount: Optional subaccount number
 
         Returns:
             OperationResult containing the new order_group_id
         """
-        body = {
-            "name": name,
-            "max_cost": max_cost_cents,
-        }
+        if contracts_limit is None and contracts_limit_fp is None:
+            contracts_limit = max(1, int(max_cost_cents or 0) // 100)
+        if contracts_limit is not None and contracts_limit < 1:
+            raise ValueError("contracts_limit must be >= 1")
+
+        body: Dict[str, Any] = {}
+        if contracts_limit is not None:
+            body["contracts_limit"] = int(contracts_limit)
+        if contracts_limit_fp is not None:
+            body["contracts_limit_fp"] = str(contracts_limit_fp)
+        if exchange_index is not None:
+            body["exchange_index"] = int(exchange_index)
+        if subaccount is not None:
+            body["subaccount"] = int(subaccount)
 
         result = await self._request_with_resilience(
             "POST",
-            "/portfolio/order_groups",
+            "/portfolio/order_groups/create",
             json_data=body,
             operation_name=f"create_order_group({name})",
         )
@@ -4212,6 +4497,10 @@ class KalshiVenueClient(EventVenueClient):
 
         data = result.data or {}
         group_id = data.get("order_group_id", data.get("id", ""))
+        self._remember_order_group_exchange(
+            group_id,
+            data.get("exchange_index", exchange_index),
+        )
 
         return OperationResult.ok(
             group_id,
@@ -4252,10 +4541,16 @@ class KalshiVenueClient(EventVenueClient):
             if contracts_limit > 1_000_000:
                 raise ValueError("contracts_limit must be <= 1,000,000")
 
-        # Build request body
+        # Build request body.  Current Kalshi accepts only contracts_limit /
+        # contracts_limit_fp.  Convert the legacy cost ceiling conservatively
+        # at the worst-case $1/contract boundary rather than sending a stale
+        # schema field that the venue now rejects.
+        if max_cost_cents is not None and contracts_limit is None and contracts_limit_fp is None:
+            contracts_limit = max(1, int(max_cost_cents) // 100)
+            if contracts_limit > 1_000_000:
+                contracts_limit = 1_000_000
+
         body: Dict[str, Any] = {}
-        if max_cost_cents is not None:
-            body["max_cost"] = max_cost_cents
         if contracts_limit is not None:
             body["contracts_limit"] = contracts_limit
         if contracts_limit_fp is not None:
@@ -4264,6 +4559,7 @@ class KalshiVenueClient(EventVenueClient):
         result = await self._request_with_resilience(
             "PUT",
             f"/portfolio/order_groups/{group_id}/limit",
+            params=await self._order_group_mutation_params(group_id),
             json_data=body,
             operation_name=f"set_order_group_limit({group_id})",
         )
@@ -4322,6 +4618,7 @@ class KalshiVenueClient(EventVenueClient):
         result = await self._request_with_resilience(
             "PUT",
             f"/portfolio/order_groups/{group_id}/trigger",
+            params=await self._order_group_mutation_params(group_id),
             operation_name=f"trigger_order_group({group_id})",
         )
 
@@ -4383,6 +4680,12 @@ class KalshiVenueClient(EventVenueClient):
 
             data = result.data or {}
             groups = data.get("order_groups", [])
+            for group in groups:
+                if isinstance(group, dict):
+                    self._remember_order_group_exchange(
+                        group.get("order_group_id") or group.get("id"),
+                        group.get("exchange_index"),
+                    )
             all_groups.extend(groups)
 
             cursor = data.get("cursor")
@@ -4424,8 +4727,15 @@ class KalshiVenueClient(EventVenueClient):
                 retries=result.retries,
             )
 
+        data = result.data or {}
+        if isinstance(data, dict):
+            self._remember_order_group_exchange(
+                data.get("order_group_id") or data.get("id") or group_id,
+                data.get("exchange_index"),
+            )
+
         return OperationResult.ok(
-            result.data or {},
+            data,
             latency_ms=result.latency_ms,
             retries=result.retries,
         )
@@ -4451,6 +4761,7 @@ class KalshiVenueClient(EventVenueClient):
         result = await self._request_with_resilience(
             "DELETE",
             f"/portfolio/order_groups/{group_id}",
+            params=await self._order_group_mutation_params(group_id),
             operation_name=f"delete_order_group({group_id})",
         )
 
@@ -4519,6 +4830,7 @@ class KalshiVenueClient(EventVenueClient):
         result = await self._request_with_resilience(
             "PUT",
             f"/portfolio/order_groups/{group_id}/reset",
+            params=await self._order_group_mutation_params(group_id),
             operation_name=f"reset_order_group_endpoint({group_id})",
         )
 
@@ -6065,6 +6377,21 @@ class KalshiVenueClient(EventVenueClient):
                         return dec
             return Decimal("0")
 
+        def _fp_count_or_none(*keys: str) -> Optional[Decimal]:
+            """Parse a quantity while preserving 'field absent' from explicit zero.
+
+            Terminality depends on this distinction: an absent remainder is
+            unknown evidence and must fall back to requested-minus-filled;
+            an explicit zero remainder is terminal evidence.
+            """
+            for key in keys:
+                value = data.get(key)
+                if value is not None and value != "":
+                    dec = _safe_decimal(value)
+                    if dec is not None:
+                        return dec
+            return None
+
         def _derive_user_outcome() -> Optional[str]:
             """Return the user's held outcome (yes/no) from V1/V2 fields."""
             book_side = (data.get("book_side") or "").lower()
@@ -6218,7 +6545,7 @@ class KalshiVenueClient(EventVenueClient):
                 size = filled + remaining
 
             filled_size = _fp_count("fill_count_fp", "fill_count", "filled_count")
-            remaining_size = _fp_count("remaining_count_fp", "remaining_count", "initial_count_fp", "count_fp", "count")
+            remaining_size = _fp_count_or_none("remaining_count_fp", "remaining_count", "initial_count_fp", "count_fp", "count")
 
             outcome_id = _derive_user_outcome()
             side = _derive_user_action(outcome_id)
@@ -6245,7 +6572,7 @@ class KalshiVenueClient(EventVenueClient):
             if no_price is not None:
                 annotated["merid_no_price_dollars"] = str(no_price)
 
-            return PlacedOrder(
+            placed = PlacedOrder(
                 order_id=data.get("order_id", data.get("id", "")),
                 market_id=data.get("ticker", ""),
                 side=side,
@@ -6259,6 +6586,8 @@ class KalshiVenueClient(EventVenueClient):
                 created_at=self._parse_datetime(data.get("created_at")),
                 raw_data=annotated,
             )
+            self._remember_order_market(placed.order_id, placed.market_id)
+            return placed
         except (ValueError, TypeError, KeyError) as e:
             logger.warning("Failed to parse Kalshi order: %s", e)
             return None

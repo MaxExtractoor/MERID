@@ -17,6 +17,7 @@ from merid.event_venues.kalshi.position_cache import (
     _is_expired_ticker,
     _is_test_ticker,
     _fill_position_side_price_cents,
+    _fill_position_side_price_dollars,
 )
 
 
@@ -116,6 +117,37 @@ class TestFillPositionSidePrice:
         # No NO price is stored and we must not synthesize one.
         assert _fill_position_side_price_cents(fill, "no") is None
 
+
+
+
+class TestFillPositionSideExactPrice:
+    """Exact dollar cost uses the same leg-orientation truth as integer display."""
+
+    def test_exact_price_orients_swapped_labels_with_canonical_leg(self):
+        fill = SimpleNamespace(
+            # Labels are swapped: the NO execution price is 41c, but it is
+            # stored in the YES field.  Canonical evidence must orient them.
+            yes_price_dollars=Decimal("0.4123"),
+            no_price_dollars=Decimal("0.5877"),
+            canonical_position_side="no",
+            canonical_leg_price_cents=41,
+            side="no",
+            price_cents=41,
+        )
+        assert _fill_position_side_price_dollars(fill, "no") == Decimal("0.4123")
+        assert _fill_position_side_price_dollars(fill, "yes") == Decimal("0.5877")
+
+    def test_exact_price_does_not_complement_missing_leg(self):
+        fill = SimpleNamespace(
+            yes_price_dollars=Decimal("0.59"),
+            no_price_dollars=None,
+            canonical_position_side="yes",
+            canonical_leg_price_cents=59,
+            side="yes",
+            price_cents=59,
+        )
+        assert _fill_position_side_price_dollars(fill, "yes") == Decimal("0.59")
+        assert _fill_position_side_price_dollars(fill, "no") is None
 
 class TestCachedPositionApplyFillCrossLeg:
     """Cross-leg fills use the stored opposite-leg price, not 100 - side."""
@@ -373,3 +405,150 @@ class TestHeldSideEntryPriceInvariant:
             pos, self._snapshot(entry_fill_price_cents=70), complete=True
         )
         assert pos.entry_fill_price_cents == 70
+
+
+def test_legacy_fractional_contract_fill_floors_to_centi_grid_without_truncating_to_zero():
+    """Compatibility fills must convert fractional contracts before centi quantization."""
+    pos = CachedPosition(
+        market_id="KXBTC15M-FRACTIONAL-LEGACY",
+        agent_id="test",
+        thesis_side="yes",
+        contracts=0,
+        side="yes",
+        avg_price_cents=0,
+        realized_pnl_usd=Decimal("0"),
+        unrealized_pnl_usd=Decimal("0"),
+    )
+    pos.apply_fill(
+        contracts=0.755,
+        price_cents=60,
+        fee_cents=0,
+        side="yes",
+        action="buy",
+        quantity_cc=None,
+    )
+    assert pos.quantity_cc == 75
+    assert float(pos.contracts) == pytest.approx(0.75)
+
+
+class TestFallbackProceedsPositionEffect:
+    """Fallback cash proceeds follow position effect, not raw execution form."""
+
+    def test_cross_leg_entry_fallback_is_acquisition_cost_not_positive_sale(self):
+        pos = CachedPosition(
+            market_id="KXBTC15M-FB-ENTRY",
+            agent_id="test",
+            thesis_side="no",
+            contracts=0,
+            side="no",
+            avg_price_cents=0,
+            realized_pnl_usd=Decimal("0"),
+            unrealized_pnl_usd=Decimal("0"),
+        )
+        pos.apply_fill(
+            contracts=1,
+            price_cents=59,
+            fee_cents=0,
+            side="yes",
+            action="sell",
+            yes_price_cents=59,
+            no_price_cents=41,
+            proceeds_dollars=None,
+        )
+        assert pos.entry_cash_proceeds_usd == Decimal("-0.41")
+
+    def test_cross_leg_exit_fallback_is_close_proceeds_not_negative_buy(self):
+        pos = CachedPosition(
+            market_id="KXBTC15M-FB-EXIT",
+            agent_id="test",
+            thesis_side="no",
+            contracts=1,
+            side="no",
+            avg_price_cents=41,
+            entry_cash_proceeds_usd=Decimal("-0.41"),
+            entry_price_cost_usd=Decimal("0.41"),
+            realized_pnl_usd=Decimal("0"),
+            unrealized_pnl_usd=Decimal("0"),
+        )
+        pos.apply_fill(
+            contracts=1,
+            price_cents=65,
+            fee_cents=0,
+            side="yes",
+            action="buy",
+            yes_price_cents=65,
+            no_price_cents=35,
+            proceeds_dollars=None,
+        )
+        assert pos.contracts == 0
+        assert pos.realized_pnl_usd == Decimal("-0.06")
+
+
+class TestFractionalTailPositionAccounting:
+    """Cached positions preserve decimal executable prices and exact cost basis."""
+
+    def test_fractional_yes_entry_and_partial_close_release_exact_cost(self):
+        pos = CachedPosition(
+            market_id="KXBTC15M-TAIL",
+            agent_id="test",
+            thesis_side="yes",
+            contracts=Decimal("0"),
+            side="yes",
+            avg_price_cents=None,
+        )
+        pos.apply_fill(
+            contracts=1.5,
+            quantity_cc=150,
+            price_cents=95.3,
+            fee_cents=0,
+            side="yes",
+            action="buy",
+            yes_price_cents=95.3,
+            no_price_cents=4.7,
+            proceeds_dollars=Decimal("-1.4295"),
+            position_price_dollars=Decimal("0.9530"),
+        )
+        assert pos.quantity_cc == 150
+        assert pos.avg_price_cents == pytest.approx(95.3)
+        assert pos.entry_price_cost_usd == Decimal("1.4295")
+
+        pos.apply_fill(
+            contracts=0.5,
+            quantity_cc=50,
+            price_cents=97.4,
+            fee_cents=0,
+            side="yes",
+            action="sell",
+            yes_price_cents=97.4,
+            no_price_cents=2.6,
+            proceeds_dollars=Decimal("0.487"),
+            position_price_dollars=Decimal("0.9740"),
+        )
+        assert pos.quantity_cc == 100
+        assert pos.avg_price_cents == pytest.approx(95.3)
+        assert pos.entry_price_cost_usd == pytest.approx(Decimal("0.953"))
+
+    def test_fractional_no_entry_uses_exact_complement_leg_price(self):
+        pos = CachedPosition(
+            market_id="KXBTC15M-TAIL-NO",
+            agent_id="test",
+            thesis_side="no",
+            contracts=Decimal("0"),
+            side="no",
+            avg_price_cents=None,
+        )
+        pos.apply_fill(
+            contracts=1,
+            quantity_cc=100,
+            price_cents=4.7,
+            fee_cents=0,
+            side="no",
+            action="buy",
+            yes_price_cents=95.3,
+            no_price_cents=4.7,
+            proceeds_dollars=Decimal("-0.047"),
+            position_price_dollars=Decimal("0.0470"),
+        )
+        assert pos.side == "no"
+        assert pos.avg_price_cents == pytest.approx(4.7)
+        assert pos.entry_price_cost_usd == Decimal("0.047")

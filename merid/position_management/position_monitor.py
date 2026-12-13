@@ -49,6 +49,7 @@ from merid.event_venues.kalshi.stop_candidate import (
     evaluate_edge_stop,
     loss_sell_blocked,
     loss_exits_enabled,
+    profit_only_exits_enabled,
     model_edge_tail_floor_salvage_enabled,
     no_edge_loss_salvage_enabled,
     maybe_submit_stop_candidate_sync,
@@ -76,6 +77,22 @@ logger = get_logger(__name__)
 import os
 print(f"[POSITION-MONITOR-MODULE] Module loaded from {__file__}, thesis side inference fix applied (2026-08-01)")
 logger.info(f"[POSITION-MONITOR-MODULE] Module loaded from {__file__}, thesis side inference fix applied (2026-08-01)")
+
+
+def _staged_exit_close_size(size: Any, percent: Any) -> Decimal:
+    """Fractional staged-exit close size floored to the centi-contract grid."""
+    try:
+        size_dec = Decimal(str(size))
+        pct = Decimal(str(percent))
+    except Exception:
+        return Decimal("0")
+    if size_dec <= 0 or pct <= 0:
+        return Decimal("0")
+    close = ((size_dec * pct) / Decimal("100")).quantize(
+        Decimal("0.01"), rounding=ROUND_DOWN
+    )
+    close = min(size_dec, close)
+    return close if close >= Decimal("0.01") else Decimal("0")
 
 
 def _is_expired_ticker(ticker: str) -> bool:
@@ -289,17 +306,17 @@ def _residual_runner_floor_price(
         or 0
     )
     try:
-        entry_basis = int(entry_basis)
+        entry_basis = float(entry_basis)
     except (TypeError, ValueError):
-        entry_basis = 0
+        entry_basis = 0.0
     if entry_basis <= 0:
         return None
     peak = getattr(position, "_residual_runner_peak_cents", None)
     if peak is None or current_price_cents > peak:
-        peak = int(current_price_cents)
+        peak = float(current_price_cents)
     position._residual_runner_peak_cents = peak
-    floor = max(entry_basis, int(peak) - _residual_runner_trail_cents())
-    if int(current_price_cents) <= floor:
+    floor = max(entry_basis, float(peak) - _residual_runner_trail_cents())
+    if float(current_price_cents) <= floor:
         return floor
     return None
 
@@ -656,10 +673,10 @@ def _pre_settlement_sell_allowed(
         if tail_max > 0 and snapshot is not None:
             _bid = getattr(snapshot, "own_side_bid_cents", None)
             try:
-                _bid_i = int(_bid) if _bid is not None else None
+                _bid_f = float(_bid) if _bid is not None else None
             except (TypeError, ValueError):
-                _bid_i = None
-            if _bid_i is not None and 0 < _bid_i <= tail_max:
+                _bid_f = None
+            if _bid_f is not None and 0 < _bid_f <= tail_max:
                 return True
     except Exception:
         pass
@@ -1352,7 +1369,7 @@ def _lock_threshold_for(position) -> int:
                 os.getenv("MERID_DRIFT_LOCK_GAIN_CENTS", "12")
             )
             if entry is not None:
-                return max(2, min(97, int(entry) + gain))
+                return max(2, min(97, float(entry) + gain))
         except Exception:
             pass
     # 2026-11-25 (entry/exit alignment): pinned_fav entries at 94-96c carry a
@@ -1365,7 +1382,7 @@ def _lock_threshold_for(position) -> int:
         try:
             pf_gain = int(os.getenv("MERID_PINNED_FAV_LOCK_GAIN_CENTS", "3"))
             if pf_gain > 0 and entry is not None:
-                return max(2, min(98, int(entry) + pf_gain))
+                return max(2, min(98, float(entry) + pf_gain))
         except Exception:
             pass
     # 2026-10-26: Dynamic profit lock for favorite entries (>=75c).
@@ -1373,7 +1390,7 @@ def _lock_threshold_for(position) -> int:
     # latching at entry + MERID_FAV_LOCK_GAIN_CENTS (default +5c, max 98c)
     # allows profitable positions to bank wins mid-window rather than holding
     # into unpredictable late settlement wicks.
-    if entry is not None and int(entry) >= 75:
+    if entry is not None and float(entry) >= 75:
         try:
             fav_gain = int(os.getenv("MERID_FAV_LOCK_GAIN_CENTS", "5"))
             if fav_gain > 0:
@@ -1384,7 +1401,7 @@ def _lock_threshold_for(position) -> int:
                 # threshold strictly above entry; for a >=98c entry that means
                 # 99-100c, which rarely trades, so deep favorites ride instead
                 # of locking a loss.
-                return max(int(entry) + 1, min(98, int(entry) + fav_gain))
+                return max(float(entry) + 1, min(98, float(entry) + fav_gain))
         except Exception:
             pass
     return _hard_profit_lock_threshold_cents()
@@ -1567,7 +1584,7 @@ def _hard_lock_chase_interval_s() -> float:
         return 2.0
 
 
-def _hard_lock_chase_floor_cents(position: "Position") -> int:
+def _hard_lock_chase_floor_cents(position: "Position") -> float:
     """Lowest bid at which a chase IOC may still be emitted.
 
     Model-edge entries chase only while the sale still realizes a profit
@@ -1579,7 +1596,7 @@ def _hard_lock_chase_floor_cents(position: "Position") -> int:
     no verifiable entry the chase is disabled (floor 100).
     """
     try:
-        entry = int(getattr(position, "avg_entry_price_cents", 0) or 0)
+        entry = float(getattr(position, "avg_entry_price_cents", 0) or 0)
     except (TypeError, ValueError):
         entry = 0
     if entry <= 0:
@@ -2503,7 +2520,7 @@ class PositionMonitor:
         # 2026-08-09: Decimal math for notional; never divide Decimal by float.
         try:
             notional_usd = (
-                Decimal(str(position.size)) * Decimal(position.avg_entry_price_cents)
+                Decimal(str(position.size)) * Decimal(str(position.avg_entry_price_cents))
             ) / Decimal("100")
         except Exception as e:
             self._record_cleanup_pending(position, "notional_calculation_failed", e)
@@ -5618,6 +5635,7 @@ class PositionMonitor:
                         _entry_ref,
                         position.size,
                         gross_min_cents=_gross_min,
+                        ticker=position.market_id,
                     )
                     if _fallback_tp is not None and _fallback_tp > _entry_ref:
                         position.take_profit_price_cents = _fallback_tp
@@ -5654,6 +5672,7 @@ class PositionMonitor:
                         entry_ref,
                         position.size,
                         gross_min_cents=TAKE_PROFIT_MIN_PROFIT_CENTS,
+                        ticker=position.market_id,
                     )
                     if fallback_tp is not None and fallback_tp > entry_ref:
                         position.take_profit_price_cents = fallback_tp
@@ -5877,7 +5896,7 @@ class PositionMonitor:
             ):
                 self._latch_hard_lock(
                     position,
-                    bid_cents=int(_lock_bid),
+                    bid_cents=float(_lock_bid),
                     threshold_cents=_lock_threshold,
                     trusted=bool(_quote_trusted),
                     via="poll_trusted" if _quote_trusted else "poll_untrusted",
@@ -6332,7 +6351,7 @@ class PositionMonitor:
                                 # CRITICAL FIX: 2026-07-07 - Add user communication for infeasible TP targets due to fees
                                 # Check if target is feasible after fees
                                 try:
-                                    from merid.event_venues.kalshi.fees import calculate_kalshi_fee_cents
+                                    from merid.event_venues.kalshi.fees import compute_taker_fee_total_cents
 
                                     # Calculate gross profit
                                     # CRITICAL FIX (2026-08-04): A position is long its own side. Profit is the
@@ -6340,8 +6359,8 @@ class PositionMonitor:
                                     gross_profit = (position.dynamic_tp_target_cents - entry_price) * position.size
 
                                     # Calculate round-trip fees
-                                    entry_fee = calculate_kalshi_fee_cents(position.size, entry_price)
-                                    exit_fee = calculate_kalshi_fee_cents(position.size, position.dynamic_tp_target_cents)
+                                    entry_fee = float(compute_taker_fee_total_cents(entry_price, position.size))
+                                    exit_fee = float(compute_taker_fee_total_cents(position.dynamic_tp_target_cents, position.size))
                                     total_fees = entry_fee + exit_fee
 
                                     # Calculate net profit per contract
@@ -6350,7 +6369,7 @@ class PositionMonitor:
 
                                     if net_edge < min_edge_threshold:
                                         logger.warning(
-                                            "[POSITION-MONITOR] DYNAMIC-TP target INFEASIBLE due to fees: position=%s entry=%dc target=%dc gross=%dc fees=%dc net=%.1fc < %.1fc threshold. "
+                                            "[POSITION-MONITOR] DYNAMIC-TP target INFEASIBLE due to fees: position=%s entry=%dc target=%dc gross=%.4fc fees=%.4fc net=%.4fc < %.1fc threshold. "
                                             "Target will be set but may not trigger profitable exit. Consider adjusting entry price or target zones.",
                                             position.position_id[:8],
                                             entry_price,
@@ -6470,7 +6489,7 @@ class PositionMonitor:
                                     .quantize(Decimal("0.01"), rounding=ROUND_DOWN)
                                 )
                                 logger.info(
-                                    "[POSITION-MONITOR] RATCHET-TRIM triggered: position=%s side=%s price=%dc size=%s -> trim to %d contracts (close %d)",
+                                    "[POSITION-MONITOR] RATCHET-TRIM triggered: position=%s side=%s price=%dc size=%s -> trim to %d contracts (close %s)",
                                     position.position_id[:8],
                                     position.side.value,
                                     current_price_cents,
@@ -6714,14 +6733,14 @@ class PositionMonitor:
                             # Calculate scale-out price: entry + (R * initial_risk)
                             # CRITICAL FIX (2026-07-16): Side-space — target above entry for BOTH sides
                             if position.side == PositionSide.YES:
-                                position.scale_out_price_cents = position.avg_entry_price_cents + int(scale_out_r_multiple * position.initial_risk_cents)
+                                position.scale_out_price_cents = position.avg_entry_price_cents + (scale_out_r_multiple * position.initial_risk_cents)
                             else:
-                                position.scale_out_price_cents = max(1, position.avg_entry_price_cents - int(scale_out_r_multiple * position.initial_risk_cents))
+                                position.scale_out_price_cents = max(1, position.avg_entry_price_cents - (scale_out_r_multiple * position.initial_risk_cents))
                         else:
                             # TP-only: scale out three-quarters of the way to TP.
                             tp_distance = position.take_profit_price_cents - position.avg_entry_price_cents
                             if tp_distance > 0:
-                                position.scale_out_price_cents = position.avg_entry_price_cents + int(tp_distance * 0.75)
+                                position.scale_out_price_cents = position.avg_entry_price_cents + (tp_distance * 0.75)
                                 position.scale_out_r_multiple = 0.75
                         logger.info(
                             "[POSITION-MONITOR] SCALE-OUT target set: position=%s entry=%dc scale_out_r=%.2f target=%dc",
@@ -6738,19 +6757,17 @@ class PositionMonitor:
                         if position.size >= min_contracts:
                             # Compute scale-out size without mutating position state.
                             # The resolver will call trigger_scale_out() if this candidate wins.
-                            half = (position.size / Decimal("2")).to_integral_value(rounding=ROUND_HALF_UP)
-                            if half < Decimal("1"):
-                                half = Decimal("1")
-                            contracts_to_close = int(min(position.size, half))
-                            logger.info(
-                                "[POSITION-MONITOR] SCALE-OUT triggered: position=%s price=%dc R=%.2f closing %d of %d contracts",
-                                position.position_id[:8],
-                                current_price_cents,
-                                position.r_multiple,
-                                contracts_to_close,
-                                position.size,
-                            )
-                            _add_candidate(ExitReason.SCALE_OUT, current_price_cents, contracts_to_close)
+                            contracts_to_close = position.scale_out_close_size()
+                            if contracts_to_close > 0:
+                                logger.info(
+                                    "[POSITION-MONITOR] SCALE-OUT triggered: position=%s price=%dc R=%.2f closing %s of %s contracts",
+                                    position.position_id[:8],
+                                    current_price_cents,
+                                    position.r_multiple,
+                                    contracts_to_close,
+                                    position.size,
+                                )
+                                _add_candidate(ExitReason.SCALE_OUT, current_price_cents, contracts_to_close)
                             # Continue monitoring; resolver will choose final exit.
                         else:
                             logger.debug(
@@ -7046,7 +7063,7 @@ class PositionMonitor:
 
         # Check staged exits
         staged_candidates = []  # type: List[str]
-        staged_contracts_total = 0
+        staged_contracts_total = Decimal("0")
         for stage_idx, stage in enumerate(staged_exit_stages):
             stage_minutes = stage.get("minutes", 0)
             stage_percent = stage.get("percent", 0)
@@ -7064,13 +7081,13 @@ class PositionMonitor:
 
                     # Calculate contracts to close for this stage
                     # CRITICAL FIX: Decimal position.size must not be multiplied by a float.
-                    contracts_to_close = int(
-                        position.size * Decimal(str(stage_percent)) / Decimal(100)
+                    contracts_to_close = _staged_exit_close_size(
+                        position.size, stage_percent
                     )
 
                     if contracts_to_close > 0 and contracts_to_close < position.size:
                         logger.info(
-                            "[POSITION-MONITOR] STAGED-EXIT triggered: position=%s stage=%d minutes=%d percent=%d contracts=%d/%d time_since_entry=%.1fmin pnl=%dc",
+                            "[POSITION-MONITOR] STAGED-EXIT triggered: position=%s stage=%d minutes=%d percent=%d contracts=%s/%s time_since_entry=%.1fmin pnl=%dc",
                             position.position_id[:8],
                             stage_idx,
                             stage_minutes,
@@ -7084,7 +7101,7 @@ class PositionMonitor:
                         staged_contracts_total += contracts_to_close
                         # Defer marking stage executed until the resolver selects this exit.
                         logger.info(
-                            "[POSITION-MONITOR] STAGED-EXIT candidate: position=%s stage=%s closing %d of %d contracts (fill callback will update size)",
+                            "[POSITION-MONITOR] STAGED-EXIT candidate: position=%s stage=%s closing %s of %s contracts (fill callback will update size)",
                             position.position_id[:8],
                             stage_key,
                             contracts_to_close,
@@ -7092,7 +7109,7 @@ class PositionMonitor:
                         )
 
         if staged_candidates and staged_contracts_total > 0:
-            if staged_contracts_total >= int(position.size):
+            if staged_contracts_total >= position.size:
                 _add_candidate(
                     ExitReason.TIME_STOP,
                     current_price_cents,
@@ -8156,7 +8173,7 @@ class PositionMonitor:
         backlog. It is emitted regardless of whether a trigger fired.
         """
         try:
-            from merid.event_venues.kalshi.fees import calculate_kalshi_fee_cents
+            from merid.event_venues.kalshi.fees import compute_taker_fee_total_cents
 
             executable_close_price = None
             book_age_ms = None
@@ -8170,9 +8187,9 @@ class PositionMonitor:
             estimated_exit_fee = 0
             if executable_close_price is not None:
                 try:
-                    estimated_exit_fee = calculate_kalshi_fee_cents(
-                        position.size, executable_close_price
-                    )
+                    estimated_exit_fee = float(compute_taker_fee_total_cents(
+                        executable_close_price, position.size
+                    ))
                     net_pnl = position.unrealized_pnl_cents - estimated_exit_fee
                 except Exception:
                     pass
@@ -8477,11 +8494,11 @@ class PositionMonitor:
             current_model_probability = (exit_price_cents / 100.0) + current_edge_pct
         net_executable_pnl_cents = position.unrealized_pnl_cents
         try:
-            from merid.event_venues.kalshi.fees import calculate_kalshi_fee_cents
-            exit_fee = calculate_kalshi_fee_cents(
-                position.size,
+            from merid.event_venues.kalshi.fees import compute_taker_fee_total_cents
+            exit_fee = float(compute_taker_fee_total_cents(
                 exit_price_cents,
-            )
+                position.size,
+            ))
             net_executable_pnl_cents = position.unrealized_pnl_cents - exit_fee
         except Exception as fee_err:
             logger.debug("[EXIT-TELEMETRY] Could not estimate exit fee: %s", fee_err)
@@ -8527,7 +8544,7 @@ class PositionMonitor:
             "[EXIT-EVALUATION-TELEMETRY] ticker=%s side=%s entry=%dc "
             "entry_model_prob=%s entry_market_prob=%s entry_edge=%s "
             "tp_target=%s current_own_bid=%dc current_own_ask=%s current_model_prob=%s current_edge=%s "
-            "net_executable_pnl=%dc exit_reason=%s confirmations=%d age=%.1fs",
+            "net_executable_pnl=%.4fc exit_reason=%s confirmations=%d age=%.1fs",
             position.market_id,
             position.side.value,
             position.avg_entry_price_cents,
@@ -8725,6 +8742,7 @@ class PositionMonitor:
                     entry_ref,
                     position.size,
                     gross_min_cents=TAKE_PROFIT_MIN_PROFIT_CENTS,
+                    ticker=position.market_id,
                 )
                 if min_exit is not None and exit_price_cents < min_exit:
                     # Raise the position's take-profit threshold to min_exit so
@@ -8733,9 +8751,9 @@ class PositionMonitor:
                     if (
                         exit_reason == ExitReason.TAKE_PROFIT
                         and getattr(position, "take_profit_price_cents", None) is not None
-                        and int(position.take_profit_price_cents) < int(min_exit)
+                        and float(position.take_profit_price_cents) < float(min_exit)
                     ):
-                        position.take_profit_price_cents = int(min_exit)
+                        position.take_profit_price_cents = min_exit
                     _bump_stop_counter(
                         "exit_stop_rejected_spread_only",
                         f"position={position.position_id[:8]} reason={exit_reason.value} exit={exit_price_cents}c entry={entry_ref}c min_exit={min_exit}c",
@@ -9008,8 +9026,8 @@ class PositionMonitor:
         self,
         position: "Position",
         *,
-        bid_cents: int,
-        threshold_cents: int,
+        bid_cents: float,
+        threshold_cents: float,
         trusted: bool,
         via: str,
         snapshot_id: Optional[str] = None,
@@ -9026,7 +9044,7 @@ class PositionMonitor:
             return False
         position.hard_lock_pending = {
             "state": "PENDING",
-            "trigger_bid_cents": int(bid_cents),
+            "trigger_bid_cents": float(bid_cents),
             "trigger_ts": time.time(),
             "trigger_snapshot_id": snapshot_id,
             "trigger_book_sequence": book_sequence,
@@ -9040,7 +9058,7 @@ class PositionMonitor:
         _hl_record_event(
             position,
             "HARD_LOCK_TRIGGERED",
-            bid_cents=int(bid_cents),
+            bid_cents=float(bid_cents),
             threshold_cents=threshold_cents,
             trusted_at_latch=bool(trusted),
             latched_via=via,
@@ -9049,7 +9067,7 @@ class PositionMonitor:
         )
         return True
 
-    def _raw_observed_lock_bid(self, position: "Position", state) -> Optional[int]:
+    def _raw_observed_lock_bid(self, position: "Position", state) -> Optional[float]:
         """Best witnessed held-side bid on the raw state, ignoring freshness.
 
         Used only to decide whether a lock-level price was *seen* on an
@@ -9134,9 +9152,13 @@ class PositionMonitor:
         # Mid for reference (YES-centric at the state layer -> own-side space).
         mid_cents = getattr(state, "mid_cents", None)
         if mid_cents is not None and 0 < mid_cents < 100:
-            mid = int(mid_cents) if position_side == PositionSide.YES else int(100 - mid_cents)
+            if position_side == PositionSide.YES:
+                mid = float(mid_cents)
+            else:
+                from merid.event_venues.kalshi.binary_price_space import yes_to_no_price as _y2n_pm
+                mid = float(_y2n_pm(mid_cents))
         elif own_ask is not None:
-            mid = (own_bid + own_ask) // 2
+            mid = (float(own_bid) + float(own_ask)) / 2.0
         else:
             mid = own_bid
 
@@ -9155,20 +9177,20 @@ class PositionMonitor:
             market_id=market_id,
             position_side=position_side,
             mid_cents=mid,
-            own_side_bid_cents=int(own_bid),
-            own_side_ask_cents=int(own_ask) if own_ask is not None else None,
-            opposite_bid_cents=int(opposite_bid) if opposite_bid is not None else None,
-            opposite_ask_cents=int(opposite_ask) if opposite_ask is not None else None,
+            own_side_bid_cents=own_bid,
+            own_side_ask_cents=own_ask,
+            opposite_bid_cents=opposite_bid,
+            opposite_ask_cents=opposite_ask,
             # CRITICAL FIX (2026-08-10): Full book provenance for exit attribution
             book_sequence=quote.book_sequence,
-            yes_bid_cents=int(yes_bid) if yes_bid is not None else None,
-            yes_ask_cents=int(yes_ask) if yes_ask is not None else None,
-            no_bid_cents=int(no_bid) if no_bid is not None else None,
-            no_ask_cents=int(no_ask) if no_ask is not None else None,
+            yes_bid_cents=yes_bid,
+            yes_ask_cents=yes_ask,
+            no_bid_cents=no_bid,
+            no_ask_cents=no_ask,
             yes_depth=yes_depth,
             no_depth=no_depth,
-            entry_side_executable_bid_cents=int(own_bid),
-            entry_side_executable_ask_cents=int(own_ask) if own_ask is not None else None,
+            entry_side_executable_bid_cents=own_bid,
+            entry_side_executable_ask_cents=own_ask,
             derived_from_reciprocal_book=(
                 quote.derived_from_reciprocal
                 or quote.corrected_to_rest
@@ -9331,7 +9353,7 @@ class PositionMonitor:
                 if _raw_bid is not None and _raw_bid >= threshold:
                     if self._latch_hard_lock(
                         position,
-                        bid_cents=int(_raw_bid),
+                        bid_cents=float(_raw_bid),
                         threshold_cents=threshold,
                         trusted=False,
                         via="market_state_event_untrusted",
@@ -9355,7 +9377,7 @@ class PositionMonitor:
                 # >= lock but fails the trust re-check.
                 self._latch_hard_lock(
                     position,
-                    bid_cents=int(bid),
+                    bid_cents=float(bid),
                     threshold_cents=threshold,
                     trusted=False,
                     via="market_state_event_untrusted",
@@ -9367,7 +9389,7 @@ class PositionMonitor:
             # in-flight dedupe, the exit guard, and venue submission.
             self._latch_hard_lock(
                 position,
-                bid_cents=int(bid),
+                bid_cents=float(bid),
                 threshold_cents=threshold,
                 trusted=True,
                 via="market_state_event",
@@ -9685,7 +9707,7 @@ class PositionMonitor:
                                 ):
                                     if self._latch_hard_lock(
                                         position,
-                                        bid_cents=int(_raw_bid),
+                                        bid_cents=float(_raw_bid),
                                         threshold_cents=_raw_lock_thr,
                                         trusted=False,
                                         via="poll_raw_observation",
@@ -10002,6 +10024,18 @@ class PositionMonitor:
                     )
                     sl_price = cached_pos.stop_loss_price_cents
                     tp_price = cached_pos.take_profit_price_cents
+                    loss_stops_disabled = os.environ.get("MERID_DISABLE_LOSS_STOPS", "0").strip().lower() in (
+                        "1", "true", "yes", "on"
+                    )
+                    if (profit_only_exits_enabled() or loss_stops_disabled) and (
+                        sl_price is not None or stop_loss_enabled
+                    ):
+                        logger.warning(
+                            "[POSITION-MONITOR-STARTUP] market=%s armed SL=%s stripped per profit_only_v1/loss-stop policy",
+                            market_id, sl_price,
+                        )
+                        sl_price = None
+                        stop_loss_enabled = False
                     if not is_original:
                         if sl_price is not None or tp_price is not None:
                             cached_risk_state = "fallback"

@@ -906,7 +906,17 @@ async def _kalshi_place_order(
                     allocator = get_global_allocator()
                     if allocator:
                         notional_usd = (count * _pc) / 100.0
-                        allocator.record_order_submitted(asset, result.order_id or intent.intent_id, notional_usd)
+                        allocator.record_order_submitted(
+                            asset,
+                            result.order_id or intent.intent_id,
+                            notional_usd,
+                            client_order_id=(
+                                getattr(result, "wire_client_order_id", None)
+                                or getattr(result, "client_order_id", None)
+                                or intent.client_order_id
+                                or intent.client_tag
+                            ),
+                        )
                 except Exception as cb_exc:
                     logger.debug("[kalshi_tools] Failed to record submission in GlobalAllocator: %s", cb_exc)
             

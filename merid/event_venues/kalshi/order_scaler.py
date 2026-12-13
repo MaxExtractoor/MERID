@@ -18,11 +18,62 @@ from dataclasses import dataclass, field
 from merid.data.ingress_replay import replay_random
 from enum import Enum
 from typing import List, Optional, Tuple
-from decimal import Decimal
+from decimal import Decimal, ROUND_FLOOR
 
 from utils.logger import get_logger
 
 logger = get_logger("merid.event_venues.kalshi.order_scaler")
+
+
+def _contracts_to_cc(value) -> int:
+    """Convert contracts to integer centi-contracts, flooring non-aligned dust.
+
+    Parent execution quantities should already be aligned to Kalshi's 0.01ct
+    grid.  If a legacy caller passes extra precision, scaling must drop the
+    dust rather than invent exposure by rounding upward.
+    """
+    try:
+        scaled = Decimal(str(value)) * Decimal("100")
+    except Exception:
+        return 0
+    if scaled <= 0:
+        return 0
+    return int(scaled.to_integral_value(rounding=ROUND_FLOOR))
+
+
+def _contracts_from_cc(quantity_cc: int) -> float:
+    return int(quantity_cc) / 100.0
+
+
+def _even_split_cc(total_cc: int, n_orders: int) -> List[int]:
+    base, remainder = divmod(int(total_cc), int(n_orders))
+    return [base + (1 if i < remainder else 0) for i in range(int(n_orders))]
+
+
+def _weighted_split_cc(total_cc: int, weights: List[float]) -> List[int]:
+    """Split integer centi-contracts by weights with exact conservation."""
+    if not weights:
+        return []
+    try:
+        weight_dec = [Decimal(str(w)) for w in weights]
+    except Exception:
+        return _even_split_cc(total_cc, len(weights))
+    weight_total = sum(weight_dec)
+    if weight_total <= 0:
+        return _even_split_cc(total_cc, len(weights))
+
+    raw = [(Decimal(int(total_cc)) * w) / weight_total for w in weight_dec]
+    counts = [int(x.to_integral_value(rounding=ROUND_FLOOR)) for x in raw]
+    remaining = int(total_cc) - sum(counts)
+    fractional_order = sorted(
+        range(len(weights)), key=lambda i: raw[i] - counts[i], reverse=True
+    )
+    idx = 0
+    while remaining > 0 and fractional_order:
+        counts[fractional_order[idx % len(fractional_order)]] += 1
+        remaining -= 1
+        idx += 1
+    return counts
 
 
 class ScalingStrategy(Enum):
@@ -56,11 +107,11 @@ class ChildOrder:
     side: str
     action: str
     price_cents: int
-    count: int
+    count: float
     delay_seconds: float  # Delay from parent order submission
     order_type: str = "limit"
     time_in_force: str = "gtc"
-    visible_count: Optional[int] = None  # For iceberg orders
+    visible_count: Optional[float] = None  # For iceberg orders
 
 
 @dataclass
@@ -68,7 +119,7 @@ class ScalingPlan:
     """Complete scaling plan for a parent order."""
     parent_intent_id: str
     strategy: ScalingStrategy
-    total_contracts: int
+    total_contracts: float
     child_orders: List[ChildOrder] = field(default_factory=list)
     expected_duration_seconds: float = 0.0
     rationale: str = ""
@@ -91,7 +142,7 @@ class OrderScaler:
     
     def should_scale(
         self,
-        contracts: int,
+        contracts: float,
         edge_pct: float,
         market_depth: int,
     ) -> bool:
@@ -111,8 +162,8 @@ class OrderScaler:
         # Scaling is only useful if we can actually place larger orders
         if contracts <= self.config.size_threshold_contracts:
             logger.debug(
-                "[ORDER-SCALER] Skip scaling: contracts=%d <= threshold=%d (too small to benefit)",
-                contracts, self.config.size_threshold_contracts
+                "[ORDER-SCALER] Skip scaling: contracts=%.2f <= threshold=%d (too small to benefit)",
+                float(contracts), self.config.size_threshold_contracts
             )
             return False
         
@@ -148,7 +199,7 @@ class OrderScaler:
         side: str,
         action: str,
         price_cents: int,
-        total_contracts: int,
+        total_contracts: float,
         edge_pct: float,
         market_depth: int,
         parent_intent_id: str,
@@ -193,7 +244,7 @@ class OrderScaler:
             )
         
         logger.info(
-            "[ORDER-SCALER] Created %s plan: %d contracts -> %d child orders over %.1fs",
+            "[ORDER-SCALER] Created %s plan: %.2f contracts -> %d child orders over %.1fs",
             strategy.value, total_contracts, len(plan.child_orders), plan.expected_duration_seconds
         )
         
@@ -205,74 +256,45 @@ class OrderScaler:
         side: str,
         action: str,
         price_cents: int,
-        total_contracts: int,
+        total_contracts: float,
         parent_intent_id: str,
     ) -> ScalingPlan:
         """Create TWAP scaling plan (equal-sized, time-distributed)."""
-        # Determine number of child orders
+        total_cc = _contracts_to_cc(total_contracts)
+        executable_total = _contracts_from_cc(total_cc)
+
+        # Determine number of child orders.  The historical heuristic scales
+        # the order count with whole-contract size; keep that shape while all
+        # actual quantity splitting happens in integer centi-contracts.
         n_orders = min(
             self.config.max_child_orders,
-            max(self.config.min_child_orders, total_contracts)
+            max(self.config.min_child_orders, int(executable_total))
         )
-        
-        # Equal-sized orders
-        contracts_per_order = total_contracts // n_orders
-        remainder = total_contracts % n_orders
+        n_orders = max(1, min(int(n_orders), total_cc))
+        count_ccs = _even_split_cc(total_cc, n_orders)
         
         # Time interval between orders
         interval = self.config.time_window_seconds / n_orders
         
         child_orders = []
-        allocated_contracts = 0
-        
-        for i in range(n_orders):
-            # Add remainder to first order
-            count = contracts_per_order + (1 if i < remainder else 0)
-            
-            # PRODUCTION SAFETY: Ensure each child order is at least 1 contract
-            count = max(1, count)
-            
+        for i, count_cc in enumerate(count_ccs):
             # Add timing jitter (±10%)
             jitter = interval * self.config.time_jitter_pct * (replay_random() * 2 - 1)
             delay = (i * interval) + jitter
-            
-            # PRODUCTION SAFETY: Apply size jitter but ensure total matches
-            # We apply jitter to the last order to absorb any differences
-            if i < n_orders - 1:
-                # For all but last order, use base count
-                final_count = count
-            else:
-                # Last order gets the remainder to ensure total matches
-                final_count = total_contracts - allocated_contracts
-                final_count = max(1, final_count)  # Ensure at least 1
-            
-            allocated_contracts += final_count
             
             child_orders.append(ChildOrder(
                 ticker=ticker,
                 side=side,
                 action=action,
                 price_cents=price_cents,
-                count=final_count,
+                count=_contracts_from_cc(count_cc),
                 delay_seconds=max(0, delay),
             ))
-        
-        # PRODUCTION SAFETY: Verify total matches
-        actual_total = sum(child.count for child in child_orders)
-        if actual_total != total_contracts:
-            logger.warning(
-                "[ORDER-SCALER] TWAP plan total mismatch: expected=%d actual=%d, correcting",
-                total_contracts, actual_total
-            )
-            # Adjust last order to match
-            if child_orders:
-                child_orders[-1].count += (total_contracts - actual_total)
-                child_orders[-1].count = max(1, child_orders[-1].count)
         
         return ScalingPlan(
             parent_intent_id=parent_intent_id,
             strategy=ScalingStrategy.TWAP,
-            total_contracts=total_contracts,
+            total_contracts=executable_total,
             child_orders=child_orders,
             expected_duration_seconds=self.config.time_window_seconds,
             rationale=f"TWAP: {n_orders} equal orders over {self.config.time_window_seconds}s"
@@ -284,22 +306,39 @@ class OrderScaler:
         side: str,
         action: str,
         price_cents: int,
-        total_contracts: int,
+        total_contracts: float,
         parent_intent_id: str,
     ) -> ScalingPlan:
         """Create iceberg scaling plan (hidden size, small visible tip)."""
-        # Visible portion (10% of total)
-        visible_count = max(1, int(total_contracts * self.config.visible_pct))
-        hidden_count = total_contracts - visible_count
-        
-        # Number of refreshes (hidden portion / visible portion)
-        n_refreshes = max(1, hidden_count // visible_count)
+        total_cc = _contracts_to_cc(total_contracts)
+        executable_total = _contracts_from_cc(total_cc)
+
+        # Visible portion on the executable centi-contract grid.  Child counts
+        # repeat that visible tip until the residual, so the plan always
+        # conserves the parent quantity exactly (including fractional totals).
+        try:
+            visible_cc = int(
+                (Decimal(total_cc) * Decimal(str(self.config.visible_pct))).to_integral_value(
+                    rounding=ROUND_FLOOR
+                )
+            )
+        except Exception:
+            visible_cc = 0
+        visible_cc = max(1, min(total_cc, visible_cc or 1))
+
+        count_ccs = []
+        remaining_cc = total_cc
+        while remaining_cc > 0:
+            count_cc = min(visible_cc, remaining_cc)
+            count_ccs.append(count_cc)
+            remaining_cc -= count_cc
+
+        visible_count = _contracts_from_cc(visible_cc)
+        hidden_count = max(0.0, executable_total - visible_count)
+        n_refreshes = max(1, len(count_ccs) - 1)
         
         child_orders = []
-        for i in range(n_refreshes + 1):  # +1 for initial visible
-            # Each refresh shows visible_count
-            count = visible_count
-            
+        for i, count_cc in enumerate(count_ccs):
             # Randomize timing between refreshes
             if i == 0:
                 delay = 0.0
@@ -313,7 +352,7 @@ class OrderScaler:
                 side=side,
                 action=action,
                 price_cents=price_cents,
-                count=count,
+                count=_contracts_from_cc(count_cc),
                 delay_seconds=max(0, delay),
                 visible_count=visible_count,  # Iceberg: visible tip
             ))
@@ -321,10 +360,10 @@ class OrderScaler:
         return ScalingPlan(
             parent_intent_id=parent_intent_id,
             strategy=ScalingStrategy.ICEBERG,
-            total_contracts=total_contracts,
+            total_contracts=executable_total,
             child_orders=child_orders,
             expected_duration_seconds=self.config.time_window_seconds,
-            rationale=f"Iceberg: {visible_count} visible, {hidden_count} hidden over {n_refreshes} refreshes"
+            rationale=f"Iceberg: {visible_count:.2f} visible, {hidden_count:.2f} hidden over {n_refreshes} refreshes"
         )
     
     def _create_adaptive_plan(
@@ -333,7 +372,7 @@ class OrderScaler:
         side: str,
         action: str,
         price_cents: int,
-        total_contracts: int,
+        total_contracts: float,
         edge_pct: float,
         parent_intent_id: str,
     ) -> ScalingPlan:
@@ -350,40 +389,24 @@ class OrderScaler:
         else:  # 1-2% edge: conservative
             n_orders = 5
         
+        total_cc = _contracts_to_cc(total_contracts)
+        executable_total = _contracts_from_cc(total_cc)
         n_orders = min(n_orders, self.config.max_child_orders)
         n_orders = max(n_orders, self.config.min_child_orders)
+        n_orders = max(1, min(int(n_orders), total_cc))
         
         # Front-load orders for high edge (capture quickly)
-        if edge_pct >= 0.03:
+        if edge_pct >= 0.03 and n_orders > 1:
             # 60% in first order, 40% spread over rest
-            first_order_pct = 0.60
+            weights = [0.60] + [(0.40 / (n_orders - 1)) for _ in range(n_orders - 1)]
         else:
-            # Equal distribution for lower edge
-            first_order_pct = 1.0 / n_orders
+            weights = [1.0 / n_orders for _ in range(n_orders)]
+        count_ccs = _weighted_split_cc(total_cc, weights)
         
         child_orders = []
         interval = self.config.time_window_seconds / n_orders
-        allocated_contracts = 0
         
-        for i in range(n_orders):
-            if i == 0:
-                count = int(total_contracts * first_order_pct)
-            else:
-                remaining_pct = (1.0 - first_order_pct) / (n_orders - 1)
-                count = int(total_contracts * remaining_pct)
-            
-            # PRODUCTION SAFETY: Ensure each child order is at least 1 contract
-            count = max(1, count)
-            
-            # PRODUCTION SAFETY: Ensure total matches by adjusting last order
-            if i < n_orders - 1:
-                final_count = count
-            else:
-                final_count = total_contracts - allocated_contracts
-                final_count = max(1, final_count)
-            
-            allocated_contracts += final_count
-            
+        for i, count_cc in enumerate(count_ccs):
             # Add timing jitter
             jitter = interval * self.config.time_jitter_pct * (replay_random() * 2 - 1)
             delay = (i * interval) + jitter
@@ -393,26 +416,14 @@ class OrderScaler:
                 side=side,
                 action=action,
                 price_cents=price_cents,
-                count=final_count,
+                count=_contracts_from_cc(count_cc),
                 delay_seconds=max(0, delay),
             ))
-        
-        # PRODUCTION SAFETY: Verify total matches
-        actual_total = sum(child.count for child in child_orders)
-        if actual_total != total_contracts:
-            logger.warning(
-                "[ORDER-SCALER] Adaptive plan total mismatch: expected=%d actual=%d, correcting",
-                total_contracts, actual_total
-            )
-            # Adjust last order to match
-            if child_orders:
-                child_orders[-1].count += (total_contracts - actual_total)
-                child_orders[-1].count = max(1, child_orders[-1].count)
         
         return ScalingPlan(
             parent_intent_id=parent_intent_id,
             strategy=ScalingStrategy.ADAPTIVE,
-            total_contracts=total_contracts,
+            total_contracts=executable_total,
             child_orders=child_orders,
             expected_duration_seconds=self.config.time_window_seconds,
             rationale=f"Adaptive: {n_orders} orders based on edge={edge_pct:.2%}"

@@ -45,6 +45,7 @@ from merid.event_venues.kalshi.binary_price_space import (
     to_kalshi_side,
     to_signed_yes_exposure,
     yes_delta,
+    yes_to_no_price,
 )
 from utils.logger import get_logger
 
@@ -434,10 +435,23 @@ def mark_entry_idempotency_submitted(
             if rec.get("client_order_id") is not None:
                 return
             rec["client_order_id"] = client_order_id
+        if not order_id:
+            # Submitted means a venue order object is confirmed in flight.
+            # Without the venue order id we cannot prove that state, cancel the
+            # order, reconcile it, or distinguish it from a no-wire synthetic
+            # duplicate.  Marking it submitted anyway turns a phantom into the
+            # canonical original and blocks every later entry in the window.
+            rec["status"] = "reconciliation_required"
+            rec["submitted_ts"] = time.time()
+            logger.critical(
+                "[ENTRY-IDEMPOTENCY-SUBMITTED-WITHOUT-ORDER-ID] ticker=%s contract=%s "
+                "intent=%s client_order_id=%s - marking reconciliation_required instead",
+                market_ticker, contract, rec.get("intent_id"), rec.get("client_order_id"),
+            )
+            return
         rec["submitted"] = True
         rec["submitted_ts"] = time.time()
-        if order_id:
-            rec["order_id"] = order_id
+        rec["order_id"] = order_id
         rec["status"] = "submitted"
         logger.info(
             "[ENTRY-IDEMPOTENCY-SUBMITTED] ticker=%s contract=%s intent=%s "
@@ -568,11 +582,11 @@ class CanonicalOrderIntent:
     action: Literal["buy", "sell"]
     purpose: Literal["open", "close"]
     qty_cc: int
-    limit_cents: int
+    limit_cents: float
     strategy_signal: Literal["up", "down"]
     expected_position_before: int
     expected_position_after: int
-    expected_realized_pnl_cents: int | None
+    expected_realized_pnl_cents: float | None
     reason: str
     allow_short: bool = False
     intent_id: str | None = None
@@ -580,7 +594,7 @@ class CanonicalOrderIntent:
     decision_id: str | None = None
     client_order_id: str | None = None
     kalshi_side: str | None = None
-    fee_cents: int = 0
+    fee_cents: float = 0.0
     reduce_only: bool = False
     time_in_force: str = "gtc"
     # 2026-08-11: Signal economics and settlement telemetry.
@@ -616,7 +630,7 @@ class CanonicalOrderIntent:
     regime_probability: float | None = None
     gross_edge: float | None = None
     net_edge_pretrade: float | None = None
-    selected_outcome_price_cents: int | None = None
+    selected_outcome_price_cents: float | None = None
     # 2026-08-26: Immutable intent/position-effect/economic-side provenance for
     # clean entry/exit audit and model-sign attribution.
     intent: Literal["OPEN", "CLOSE", "REDUCE", "CANCEL_REPLACE"] | None = None
@@ -847,20 +861,28 @@ def _resolve_allow_short(intent: Any) -> bool:
     return os.getenv("MERID_ALLOW_SHORT_YES", "false").lower() in ("1", "true", "yes")
 
 
-def _safe_int_cents(value: Any, field: str) -> int:
-    """Coerce a value to integer cents, raising a clear validation error."""
+def _safe_price_cents(value: Any, field: str) -> float:
+    """Coerce a decimal-cent price without discarding valid sub-cent precision.
+
+    Kalshi crypto 15m tail prices are denominated in tenths of a cent.  The
+    legacy integer-only coercion predates that venue grid and made executable
+    prices such as 95.3c invalid before risk or wire validation could inspect
+    them.  Floating noise is normalized to the canonical 0.0001c internal
+    quantum; off-grid prices are rejected separately against the market grid.
+    """
     if isinstance(value, bool) or not isinstance(value, (int, float, Decimal, str)):
-        raise OrderIntentValidationError("invalid_price:price_not_integer")
+        raise OrderIntentValidationError(f"invalid_price:{field}_not_numeric")
     try:
-        # Reject floats that are not integral (the existing tests expect this).
-        if isinstance(value, float) and not value.is_integer():
-            raise OrderIntentValidationError("invalid_price:price_not_integer")
-        as_decimal = Decimal(str(value))
-        if as_decimal != as_decimal.to_integral_value():
-            raise OrderIntentValidationError("invalid_price:price_not_integer")
-        return int(as_decimal)
+        from merid.event_venues.kalshi.price_grid import quantize_cents_noise
+
+        quantized = quantize_cents_noise(value)
+        if quantized is None or not quantized.is_finite():
+            raise OrderIntentValidationError(f"invalid_price:{field}_not_numeric")
+        return float(quantized)
+    except OrderIntentValidationError:
+        raise
     except (InvalidOperation, ValueError, TypeError):
-        raise OrderIntentValidationError("invalid_price:price_not_integer")
+        raise OrderIntentValidationError(f"invalid_price:{field}_not_numeric")
 
 
 def _safe_count(value: Any) -> Decimal:
@@ -877,7 +899,15 @@ def _safe_count(value: Any) -> Decimal:
         raise OrderIntentValidationError(f"invalid_count:{value}")
     if count <= Decimal("0"):
         raise OrderIntentValidationError("non_positive_size")
-    count = count.quantize(Decimal("0.01"))
+    if count.is_nan() or count.is_infinite():
+        raise OrderIntentValidationError(f"invalid_count_nan_or_infinite:{count}")
+    # Execution-bound fallback quantities must already be venue-grid exact.
+    # Quantizing here can round a sub-centi input upward (0.005 -> 0.01) and
+    # silently invent exposure; sizing clamps may floor, but execution truth
+    # must reject corrupt/non-aligned counts instead.
+    scaled = count * Decimal("100")
+    if scaled != scaled.to_integral_value():
+        raise OrderIntentValidationError(f"invalid_count_not_aligned_to_0.01:{count}")
     return count
 
 
@@ -919,13 +949,13 @@ def _resolve_count_fp(value: Any) -> Decimal:
 def compute_expected_realized_pnl_cents(
     purpose: Literal["open", "close"],
     qty_cc: int,
-    limit_cents: int,
+    limit_cents: float,
     contract: Literal["yes", "no"],
     position_before: int,
-    position_avg_price_cents: int | None,
+    position_avg_price_cents: float | None,
     position_side: str | None,
-    fee_cents: int,
-) -> int | None:
+    fee_cents: float,
+) -> float | None:
     """Predict realized PnL in cents for a close order.
 
     - ``position_before`` and the returned value use signed-YES centi-contracts.
@@ -947,11 +977,11 @@ def compute_expected_realized_pnl_cents(
     if contract == pos_side:
         adjusted_price_cents = limit_cents
     else:
-        adjusted_price_cents = 100 - limit_cents
+        adjusted_price_cents = yes_to_no_price(limit_cents)
 
     pnl_per = adjusted_price_cents - position_avg_price_cents
-    pnl_cents = (closed_qty_cc * pnl_per) // 100
-    return pnl_cents - fee_cents
+    pnl_cents = (closed_qty_cc * pnl_per) / 100.0
+    return pnl_cents - float(fee_cents)
 
 
 # Canonical exit-reason -> emergency authorization type.  Only reasons in
@@ -988,9 +1018,9 @@ def normalize_order(
     intent: Any,
     *,
     exchange_position_cc: int | None = None,
-    position_avg_price_cents: int | None = None,
+    position_avg_price_cents: float | None = None,
     position_side: str | None = None,
-    fee_cents: int | None = None,
+    fee_cents: float | None = None,
 ) -> CanonicalOrderIntent:
     """Normalize any order intent object into the immutable canonical contract.
 
@@ -1014,7 +1044,20 @@ def normalize_order(
     if action not in ("buy", "sell"):
         raise OrderIntentValidationError(f"invalid_action:{action}")
 
-    price_cents = _safe_int_cents(getattr(intent, "price_cents", None), "price_cents")
+    price_cents = _safe_price_cents(getattr(intent, "price_cents", None), "price_cents")
+    try:
+        from merid.event_venues.kalshi.price_grid import price_is_on_grid
+
+        if not price_is_on_grid(price_cents, ticker=market_ticker):
+            raise OrderIntentValidationError(
+                f"invalid_price:off_executable_grid:price_cents={price_cents}"
+            )
+    except OrderIntentValidationError:
+        raise
+    except Exception:
+        # Grid metadata is fail-closed in the router; here preserve legacy
+        # contract validation if an unusual import/runtime failure occurs.
+        pass
     from merid.event_venues.kalshi.binary_price_space import is_price_in_canonical_range
     is_exit = (
         getattr(intent, "reduce_only", False)
@@ -1024,7 +1067,7 @@ def normalize_order(
     # Entries are constrained to the side-aware canonical range; exits can cross
     # the book at any valid 1c-99c price to close a position.
     if is_exit:
-        if not (1 <= price_cents <= 99):
+        if not (0 < float(price_cents) < 100):
             raise OrderIntentValidationError(f"invalid_price:price_cents={price_cents}")
     else:
         _in_canon = is_price_in_canonical_range(price_cents, contract)
@@ -1050,7 +1093,7 @@ def normalize_order(
                 )
                 _oic_band = _oic_lane_band(getattr(intent, "decision_lane", None))
                 if _oic_band is not None:
-                    _in_canon = int(_oic_band[0]) <= int(price_cents) <= int(_oic_band[1])
+                    _in_canon = float(_oic_band[0]) <= float(price_cents) <= float(_oic_band[1])
             except Exception:
                 pass
         if not _in_canon:
@@ -1130,7 +1173,7 @@ def normalize_order(
     # If the intent already carried an expected PnL, trust it.
     if getattr(intent, "expected_realized_pnl_cents", None) is not None:
         try:
-            expected_pnl = int(intent.expected_realized_pnl_cents)
+            expected_pnl = float(intent.expected_realized_pnl_cents)
         except (TypeError, ValueError):
             expected_pnl = None
 
@@ -1322,7 +1365,7 @@ def validate_canonical_intent(
     i: CanonicalOrderIntent,
     *,
     exchange_position_cc: int | None = None,
-    position_avg_price_cents: int | None = None,
+    position_avg_price_cents: float | None = None,
     max_adverse_pnl_cents: int | None = None,
 ) -> None:
     """Hard-reject an order intent that violates execution invariants.
@@ -1341,7 +1384,11 @@ def validate_canonical_intent(
         CANONICAL_MAX_CENTS,
         CANONICAL_MIN_CENTS,
     )
-    if not isinstance(i.limit_cents, int):
+    try:
+        _limit_cents = float(i.limit_cents)
+        if not math.isfinite(_limit_cents):
+            raise ValueError("non_finite")
+    except (TypeError, ValueError):
         raise OrderIntentValidationError(f"invalid_price:price_cents={i.limit_cents}")
     # Entries are constrained to the canonical 10c-75c range; exits can cross
     # the book at any valid 1c-99c price to close a position.
@@ -1366,12 +1413,12 @@ def validate_canonical_intent(
         try:
             from merid.prediction import directional_regime as _dr_vci
             if _dr_vci.pinned_fav_band_match(float(i.limit_cents)):
-                _open_max_cents = max(_open_max_cents, int(i.limit_cents))
+                _open_max_cents = max(float(_open_max_cents), float(i.limit_cents))
         except Exception:
             pass
     if i.purpose == "open" and not (CANONICAL_MIN_CENTS <= i.limit_cents <= _open_max_cents):
         raise OrderIntentValidationError(f"invalid_price:price_cents={i.limit_cents}")
-    if i.purpose == "close" and not (1 <= i.limit_cents <= 99):
+    if i.purpose == "close" and not (0 < float(i.limit_cents) < 100):
         raise OrderIntentValidationError(f"invalid_price:price_cents={i.limit_cents}")
     if i.qty_cc <= 0:
         raise OrderIntentValidationError("non_positive_size")
@@ -1642,7 +1689,7 @@ async def fetch_fresh_signed_yes_exposure(
                         size = pos.size or Decimal("0")
                         qty_cc = int(Decimal(size) * Decimal("100"))
                         signed = normalize_rest_position(qty_cc, side, ticker)
-                        avg = int(pos.average_entry_price * Decimal("100")) if pos.average_entry_price is not None else None
+                        avg = float(pos.average_entry_price * Decimal("100")) if pos.average_entry_price is not None else None
                         return signed, avg, side
                 # Complete position list, ticker absent → verified flat.
                 return 0, None, None

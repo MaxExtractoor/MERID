@@ -96,12 +96,24 @@ class TestNormalizeOrder:
         assert c.action == "buy"
 
     def test_price_validation(self):
-        with pytest.raises(OrderIntentValidationError, match="invalid_price:price_cents=0"):
+        with pytest.raises(OrderIntentValidationError, match="invalid_price"):
             normalize_order(_make_intent(price_cents=0), exchange_position_cc=0)
 
-    def test_price_validation_non_integer(self):
-        with pytest.raises(OrderIntentValidationError, match="invalid_price:price_not_integer"):
+    def test_price_validation_off_executable_grid(self):
+        with pytest.raises(OrderIntentValidationError, match="off_executable_grid"):
             normalize_order(_make_intent(price_cents=55.5), exchange_position_cc=0)
+
+    def test_fractional_tail_price_is_preserved(self, monkeypatch):
+        monkeypatch.setenv("MERID_PINNED_FAV_PRICE_LO", "90")
+        monkeypatch.setenv("MERID_PINNED_FAV_PRICE_HI", "96")
+        monkeypatch.setenv("MERID_PINNED_FAV_MAKER_LO", "90")
+        monkeypatch.setenv("MERID_PINNED_FAV_MAKER_HI", "96")
+        intent = _make_intent(
+            price_cents=95.3,
+            decision_lane="pinned_fav",
+        )
+        c = normalize_order(intent, exchange_position_cc=0)
+        assert c.limit_cents == 95.3
 
     def test_non_positive_size(self):
         with pytest.raises(OrderIntentValidationError, match="non_positive_size"):
@@ -286,6 +298,16 @@ class TestHelpers:
         record = {"ticker": "TEST", "allowed": True}
         persist_order_decision(record)
         assert (Path(__file__).resolve().parents[1] / "logs" / "order_decisions.jsonl").exists()
+
+
+    def test_fractional_close_pnl_preserves_fractional_cents(self):
+        # 0.75ct closing 1c in profit earns exactly 0.75c before fees;
+        # integer-cent floor division must not erase the fractional PnL.
+        assert compute_expected_realized_pnl_cents(
+            purpose="close", qty_cc=75, limit_cents=61, contract="yes",
+            position_before=100, position_avg_price_cents=60, position_side="yes",
+            fee_cents=0,
+        ) == pytest.approx(0.75)
 
     def test_compute_expected_realized_pnl_no_position(self):
         assert compute_expected_realized_pnl_cents(
@@ -494,6 +516,23 @@ class TestEntryIdempotencyTerminalRelease:
         with pytest.raises(OrderIntentValidationError, match="duplicate_entry"):
             _enforce_entry_idempotency(self._canonical("coid-2", "intent-2"))
 
+    def test_mark_submitted_without_order_id_is_not_submitted(self):
+        from merid.event_venues.kalshi.order_intent_contract import (
+            _accepted_entry_intents,
+            _enforce_entry_idempotency,
+            mark_entry_idempotency_submitted,
+        )
+
+        c1 = self._canonical("coid-1", "intent-1")
+        _enforce_entry_idempotency(c1)
+        mark_entry_idempotency_submitted("KXBTC15M-TEST", "yes", "coid-1", None)
+
+        rec = _accepted_entry_intents[("KXBTC15M-TEST", "yes")]
+        assert rec["submitted"] is False
+        assert rec["order_id"] is None
+        assert rec["status"] == "reconciliation_required"
+
+
     def test_unsubmitted_release_does_not_consume_budget(self):
         from merid.event_venues.kalshi.order_intent_contract import (
             _enforce_entry_idempotency,
@@ -510,3 +549,9 @@ class TestEntryIdempotencyTerminalRelease:
         for n in (2, 3, 4):
             _enforce_entry_idempotency(self._canonical(f"coid-{n}", f"intent-{n}"))
             release_entry_idempotency("KXBTC15M-TEST", "yes")
+
+
+def test_legacy_count_not_aligned_to_centi_grid_is_rejected_not_rounded_up():
+    """A 0.005ct legacy count must not silently become an executable 0.01ct order."""
+    with pytest.raises(OrderIntentValidationError, match="invalid_count_not_aligned_to_0.01"):
+        normalize_order(_make_intent(count=0.005), exchange_position_cc=0)

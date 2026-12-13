@@ -136,7 +136,7 @@ class EdgeBasedExitEvaluator:
                 asset=asset,
                 spot_ref=spot_ref,
                 contract=contract_state,
-                order_size=1,
+                order_size=getattr(position, "size", 1) or 1,
                 order_side="taker"
             )
 

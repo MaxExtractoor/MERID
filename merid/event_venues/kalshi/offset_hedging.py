@@ -14,12 +14,30 @@ from __future__ import annotations
 
 import asyncio
 import time as _time
-from decimal import Decimal
+from decimal import Decimal, ROUND_FLOOR
 from typing import Optional, Tuple
 
 from utils.logger import get_logger
 
 logger = get_logger("merid.event_venues.kalshi.offset_hedging")
+
+_CENTI_CONTRACT = Decimal("0.01")
+
+
+def _decimal(value, default: str = "0") -> Decimal:
+    try:
+        return Decimal(str(value))
+    except Exception:
+        return Decimal(default)
+
+
+def _floor_contracts(value) -> Decimal:
+    """Floor a positive contract quantity to Kalshi's 0.01-contract grid."""
+    qty = _decimal(value)
+    if qty <= 0:
+        return Decimal("0.00")
+    return qty.quantize(_CENTI_CONTRACT, rounding=ROUND_FLOOR)
+
 
 # Profile integration
 try:
@@ -131,21 +149,15 @@ async def should_hedge_position(
     side: str,
     edge_pct: float,
     fill_price_cents: int,
-    fill_count: int,
+    fill_count: float,
     bankroll_usd: float,
-) -> Tuple[bool, Optional[int], Optional[str]]:
+) -> Tuple[bool, Optional[float], Optional[str]]:
     """Determine if a position should be hedged and calculate hedge size.
-    
-    Args:
-        ticker: Market ticker (e.g., KXBTC15M-26JUL020700-00)
-        side: Side of the filled order ("yes" or "no")
-        edge_pct: Edge percentage of the original trade
-        fill_price_cents: Fill price in cents
-        fill_count: Number of contracts filled
-        bankroll_usd: Current bankroll in USD
-        
-    Returns:
-        Tuple of (should_hedge, hedge_contracts, reason)
+
+    Contract quantities are fractional on Kalshi's centi-contract grid.  Ratio,
+    max-count, and notional caps are ceilings and are always floored to the
+    executable grid.  ``min_hedge_contracts`` is a no-trade threshold: it must
+    never floor a smaller hedge upward into extra opposite-side exposure.
     """
     # Check if offset hedging is enabled
     if not _is_offset_hedging_enabled():
@@ -155,48 +167,82 @@ async def should_hedge_position(
     min_edge = _get_min_edge_for_hedge()
     if edge_pct < min_edge:
         return False, None, f"edge_below_threshold:{edge_pct:.4f}<{min_edge:.4f}"
+
+    fill_count_fp = _decimal(fill_count)
+    if fill_count_fp <= 0 or not (0 < float(fill_price_cents) < 100):
+        return False, None, f"invalid_fill_economics:count={fill_count}:price={fill_price_cents}"
     
     # Calculate hedge notional cap
     max_hedge_notional_pct = _get_max_hedge_notional_pct()
     max_hedge_notional_usd = bankroll_usd * max_hedge_notional_pct
     
-    # Calculate hedge ratio
+    # Calculate hedge ratio and floor the resulting quantity to centi-contracts.
     hedge_ratio = _get_hedge_ratio()
+    hedge_count_fp = _floor_contracts(fill_count_fp * _decimal(hedge_ratio))
+    uncapped_count_fp = hedge_count_fp
     
-    # Calculate hedge contracts based on hedge ratio
-    hedge_contracts = int(fill_count * hedge_ratio)
-    
-    # Clamp to min/max contracts
-    min_contracts = _get_min_hedge_contracts()
-    max_contracts = _get_max_hedge_contracts()
-    hedge_contracts = max(min_contracts, min(max_contracts, hedge_contracts))
-    
-    # Calculate hedge notional
-    hedge_notional_usd = (hedge_contracts * fill_price_cents) / 100.0
-    
-    # Check if hedge notional exceeds cap
+    # Max count and max notional are ceilings.  Never clamp upward.
+    min_contracts_fp = _decimal(_get_min_hedge_contracts())
+    max_contracts_fp = _floor_contracts(_get_max_hedge_contracts())
+    if hedge_count_fp > max_contracts_fp:
+        hedge_count_fp = max_contracts_fp
+
+    # Cap the cash cost of the opposite leg actually purchased.  If a YES
+    # contract filled at 10c, the offsetting NO leg is priced near 90c; using
+    # the original 10c fill price understates hedge cash consumption by 9x.
+    from merid.event_venues.kalshi.binary_price_space import yes_to_no_price as _y2n_hedge
+    _hedge_px_exact = _y2n_hedge(fill_price_cents)
+    hedge_price_dec = Decimal(str(_hedge_px_exact))
+    hedge_notional_usd = float((hedge_count_fp * hedge_price_dec) / Decimal("100"))
     if hedge_notional_usd > max_hedge_notional_usd:
-        # Reduce contracts to fit within cap
-        hedge_contracts = int((max_hedge_notional_usd * 100.0) / fill_price_cents)
-        hedge_contracts = max(min_contracts, min(max_contracts, hedge_contracts))
+        notional_cap_fp = _floor_contracts(
+            (_decimal(max_hedge_notional_usd) * Decimal("100")) / hedge_price_dec
+        )
+        hedge_count_fp = min(hedge_count_fp, notional_cap_fp)
+        hedge_notional_usd = float((hedge_count_fp * hedge_price_dec) / Decimal("100"))
         logger.info(
-            "[OFFSET-HEDGING] Hedge notional capped: original=%.2f capped=%.2f contracts=%d",
-            hedge_notional_usd, max_hedge_notional_usd, hedge_contracts
+            "[OFFSET-HEDGING] Hedge notional capped: original=$%.2f cap=$%.2f contracts=%.2f",
+            float((uncapped_count_fp * hedge_price_dec) / Decimal("100")),
+            max_hedge_notional_usd,
+            float(hedge_count_fp),
+        )
+
+    if hedge_count_fp < _CENTI_CONTRACT or hedge_count_fp < min_contracts_fp:
+        return False, None, (
+            f"below_min_executable:hedge={hedge_count_fp}:min={min_contracts_fp}"
         )
     
     logger.info(
-        "[OFFSET-HEDGING] Hedge check: ticker=%s side=%s edge=%.4f fill_count=%d "
-        "hedge_contracts=%d hedge_notional=%.2f bankroll=%.2f",
-        ticker, side, edge_pct, fill_count, hedge_contracts, hedge_notional_usd, bankroll_usd
+        "[OFFSET-HEDGING] Hedge check: ticker=%s side=%s edge=%.4f fill_count=%.4f "
+        "hedge_contracts=%.2f hedge_notional=%.4f bankroll=%.2f",
+        ticker, side, edge_pct, float(fill_count_fp), float(hedge_count_fp),
+        hedge_notional_usd, bankroll_usd
     )
     
-    return True, hedge_contracts, "hedge_approved"
+    return True, float(hedge_count_fp), "hedge_approved"
+
+
+def _is_master_hedge_entries_enabled() -> bool:
+    """Return True only when the shared hedge-entry gate explicitly allows entries.
+
+    Offset hedging is a risk-increasing opposite-side buy producer, so it is
+    subject to the same master ``entries_enabled`` gate as CryptoHedgeEngine.
+    Fail closed when the hedge config cannot be read.
+    """
+    try:
+        from merid.hedging.config import get_hedge_config
+
+        cfg = get_hedge_config()
+        return bool(cfg.enabled and cfg.entries_enabled)
+    except Exception as exc:
+        logger.warning("[OFFSET-HEDGING] hedge-entry gate unreadable, fail closed: %s", exc)
+        return False
 
 
 async def place_hedge_order(
     ticker: str,
     hedge_side: str,
-    hedge_contracts: int,
+    hedge_contracts: float,
     fill_price_cents: int,
 ) -> bool:
     """Place a hedge order in the opposite side.
@@ -210,6 +256,21 @@ async def place_hedge_order(
     Returns:
         True if hedge order placed successfully, False otherwise
     """
+    hedge_count_fp = _floor_contracts(hedge_contracts)
+    if hedge_count_fp < _CENTI_CONTRACT:
+        logger.warning(
+            "[OFFSET-HEDGING] Hedge entry rejected below executable centi-contract: ticker=%s side=%s count=%s",
+            ticker, hedge_side, hedge_contracts,
+        )
+        return False
+
+    if not _is_master_hedge_entries_enabled():
+        logger.warning(
+            "[OFFSET-HEDGING] Hedge entry blocked by master entries gate: ticker=%s side=%s count=%s",
+            ticker, hedge_side, hedge_count_fp,
+        )
+        return False
+
     try:
         from merid.event_venues.kalshi.order_router import OrderIntent, route_order_async
         from merid.prediction.trading_mode import TradingMode
@@ -217,10 +278,17 @@ async def place_hedge_order(
         # Determine hedge action (always buy for hedge)
         hedge_action = "buy"
         
-        # Set limit price slightly better than fill price to increase fill probability
-        # For NO hedge when YES was bought: buy NO at current NO bid
-        # For YES hedge when NO was bought: buy YES at current YES bid
-        hedge_price_cents = fill_price_cents  # Simplified: use same price
+        # Price the opposite leg on its own side.  If a YES contract filled at
+        # 10c, the economically corresponding NO leg is near 90c, not 10c.
+        # Reusing the original numeric price either creates an impossible cheap
+        # bid or crosses catastrophically depending on which side filled.  This
+        # complement is only a fallback approximation because this dormant
+        # producer does not currently receive book state.
+        hedge_price_cents = (
+            int(_hedge_px_exact)
+            if Decimal(str(_hedge_px_exact)) == Decimal(str(_hedge_px_exact)).to_integral_value()
+            else float(_hedge_px_exact)
+        )
         
         # Create hedge intent
         hedge_intent = OrderIntent(
@@ -228,7 +296,8 @@ async def place_hedge_order(
             side=hedge_side,
             action=hedge_action,
             price_cents=hedge_price_cents,
-            count=hedge_contracts,
+            count=float(hedge_count_fp),
+            count_fp=hedge_count_fp,
             mode=TradingMode.LIVE,
             edge_pct=0.0,  # Hedge orders have no edge requirement
             source="offset_hedging",
@@ -240,8 +309,8 @@ async def place_hedge_order(
         )
         
         logger.info(
-            "[OFFSET-HEDGING] Placing hedge order: ticker=%s side=%s count=%d price=%dc",
-            ticker, hedge_side, hedge_contracts, hedge_price_cents
+            "[OFFSET-HEDGING] Placing hedge order: ticker=%s side=%s count=%.2f price=%dc",
+            ticker, hedge_side, float(hedge_count_fp), hedge_price_cents
         )
         
         # Route hedge order
@@ -249,14 +318,14 @@ async def place_hedge_order(
         
         if result.has_execution or (result.request_completed and not result.is_terminal):
             logger.info(
-                "[OFFSET-HEDGING] Hedge order placed successfully: ticker=%s side=%s count=%d status=%s",
-                ticker, hedge_side, hedge_contracts, result.status
+                "[OFFSET-HEDGING] Hedge order placed successfully: ticker=%s side=%s count=%.2f status=%s",
+                ticker, hedge_side, float(hedge_count_fp), result.status
             )
             return True
         else:
             logger.warning(
-                "[OFFSET-HEDGING] Hedge order failed: ticker=%s side=%s count=%d status=%s reason=%s",
-                ticker, hedge_side, hedge_contracts, result.status, result.reason
+                "[OFFSET-HEDGING] Hedge order failed: ticker=%s side=%s count=%.2f status=%s reason=%s",
+                ticker, hedge_side, float(hedge_count_fp), result.status, result.reason
             )
             return False
             
@@ -270,7 +339,7 @@ async def handle_fill_for_hedging(
     side: str,
     edge_pct: float,
     fill_price_cents: int,
-    fill_count: int,
+    fill_count: float,
     bankroll_usd: float,
 ) -> bool:
     """Handle a fill and potentially place a hedge order.
@@ -308,12 +377,12 @@ async def handle_fill_for_hedging(
     
     if hedge_success:
         logger.info(
-            "[OFFSET-HEDGING] Hedge placed successfully: ticker=%s original_side=%s hedge_side=%s contracts=%d",
+            "[OFFSET-HEDGING] Hedge placed successfully: ticker=%s original_side=%s hedge_side=%s contracts=%.2f",
             ticker, side, hedge_side, hedge_contracts
         )
     else:
         logger.warning(
-            "[OFFSET-HEDGING] Hedge placement failed: ticker=%s original_side=%s hedge_side=%s contracts=%d",
+            "[OFFSET-HEDGING] Hedge placement failed: ticker=%s original_side=%s hedge_side=%s contracts=%.2f",
             ticker, side, hedge_side, hedge_contracts
         )
     

@@ -13,13 +13,61 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
+def _pin_allocator_test_policy(testcase):
+    """Pin the allocator policy values these arithmetic tests were written against.
+
+    The production .env intentionally moved to an $11 / 1-99c / 6-contract /
+    3-position operator configuration.  These tests are not assertions about
+    that deployment value; they exercise cap arithmetic and lane-vs-generic
+    scoping.  Pin a controlled $3 / 25-80c / 11-contract / 1-position policy
+    and bypass live-config resolution so the tests remain deterministic without
+    weakening or rewriting the operator configuration.
+    """
+    from merid.risk.global_slot_allocator import GlobalSlotAllocator
+
+    testcase._allocator_policy_patch = patch.multiple(
+        GlobalSlotAllocator,
+        MAX_EXPOSURE_USD=3.0,
+        MIN_ENTRY_CENTS=25,
+        MAX_ENTRY_CENTS=80,
+        MAX_CONTRACTS_PER_ORDER=11,
+        MAX_POSITIONS_PER_ASSET=1,
+    )
+    testcase._allocator_policy_patch.start()
+    testcase._allocator_resolved_patch = patch(
+        "merid.risk.global_slot_allocator._get_resolved_or_default",
+        return_value=None,
+    )
+    testcase._allocator_resolved_patch.start()
+    # Central runtime cap resolution reads env before class defaults.  Pin the
+    # same controlled $3 policy here; otherwise the production .env's $11 cap
+    # leaks through even though the arithmetic fixture patched MAX_EXPOSURE_USD.
+    testcase._allocator_env_patch = patch.dict(os.environ, {
+        "MERID_FIXED_EXPOSURE_CAP_USD": "3.0",
+        "MERID_MAX_EXPOSURE_USD": "3.0",
+    })
+    testcase._allocator_env_patch.start()
+
+
+def _unpin_allocator_test_policy(testcase):
+    testcase._allocator_env_patch.stop()
+    testcase._allocator_resolved_patch.stop()
+    testcase._allocator_policy_patch.stop()
+
+
 class TestGlobalSlotAllocator:
     """Test suite for GlobalSlotAllocator."""
     
     def setup_method(self):
         """Reset allocator before each test."""
         from merid.risk.global_slot_allocator import reset_global_slot_allocator
+        _pin_allocator_test_policy(self)
         reset_global_slot_allocator()
+
+    def teardown_method(self):
+        from merid.risk.global_slot_allocator import reset_global_slot_allocator
+        reset_global_slot_allocator()
+        _unpin_allocator_test_policy(self)
     
     def test_basic_import(self):
         """Test that the module can be imported."""
@@ -465,14 +513,86 @@ class TestGlobalSlotAllocator:
             mock_cache.get_all_positions.return_value = []  # No positions
             mock_get_cache.return_value = mock_cache
             
-            # Sync should remove the orphaned slot
+            # Sync must retain the pre-fill/working reservation; missing
+            # position evidence is not terminal zero-fill evidence.
             removed = allocator.sync_with_position_cache()
-            assert removed == 1
-            assert allocator.get_total_exposure() == 0.0
-            assert allocator.get_slot_count() == 0
+            assert removed == 0
+            assert allocator.get_total_exposure() == 0.35
+            assert allocator.get_slot_count() == 1
         
         print("✓ Sync with position cache test passed")
     
+    def test_sync_preserves_working_partial_residual_reservation(self):
+        """A partial position is not proof that the order's remainder died."""
+        from merid.risk.global_slot_allocator import (
+            get_global_slot_allocator,
+            AllocationRequest,
+        )
+        allocator = get_global_slot_allocator()
+
+        allocated, _, slot_id = allocator.request_allocation(AllocationRequest(
+            agent_id="BTC_15M",
+            asset="BTC",
+            ticker="KXBTC15M-TEST-WORKING-PARTIAL",
+            entry_price_cents=50,
+            edge_pct=2.0,
+            spread_cents=5,
+            count=1.50,
+        ))
+        assert allocated
+        assert allocator.get_total_exposure() == pytest.approx(0.75)
+
+        with patch('merid.event_venues.kalshi.position_cache.get_position_cache') as mock_get_cache:
+            mock_cache = MagicMock()
+            mock_position = MagicMock()
+            mock_position.market_id = "KXBTC15M-TEST-WORKING-PARTIAL"
+            mock_position.contracts = 0.40
+            mock_position.avg_price_cents = 45
+            mock_position.notional_usd = 0.18
+            mock_cache.get_all_positions.return_value = [mock_position]
+            mock_get_cache.return_value = mock_cache
+
+            allocator.sync_with_position_cache()
+            slot = allocator._slots[slot_id]
+            assert slot.count == pytest.approx(1.50)
+            assert slot.entry_price_cents == 50
+            assert allocator.get_total_exposure() == pytest.approx(0.75)
+
+    def test_sync_full_position_can_move_slot_to_actual_fill_economics(self):
+        """Once position size covers the reservation, actual fill cost is safe."""
+        from merid.risk.global_slot_allocator import (
+            get_global_slot_allocator,
+            AllocationRequest,
+        )
+        allocator = get_global_slot_allocator()
+
+        allocated, _, slot_id = allocator.request_allocation(AllocationRequest(
+            agent_id="BTC_15M",
+            asset="BTC",
+            ticker="KXBTC15M-TEST-FULL-FILL",
+            entry_price_cents=50,
+            edge_pct=2.0,
+            spread_cents=5,
+            count=1.50,
+        ))
+        assert allocated
+
+        with patch('merid.event_venues.kalshi.position_cache.get_position_cache') as mock_get_cache:
+            mock_cache = MagicMock()
+            mock_position = MagicMock()
+            mock_position.market_id = "KXBTC15M-TEST-FULL-FILL"
+            mock_position.contracts = 1.50
+            mock_position.avg_price_cents = 45
+            mock_position.notional_usd = 0.675
+            mock_cache.get_all_positions.return_value = [mock_position]
+            mock_get_cache.return_value = mock_cache
+
+            allocator.sync_with_position_cache()
+            slot = allocator._slots[slot_id]
+            assert slot.count == pytest.approx(1.50)
+            assert slot.entry_price_cents == 45
+            assert allocator.get_total_exposure() == pytest.approx(0.675)
+
     def test_sync_with_position_cache_no_orphans(self):
         """Test sync when all slots have corresponding positions."""
         from merid.risk.global_slot_allocator import (
@@ -556,6 +676,121 @@ class TestGlobalSlotAllocator:
 
         print("✓ Sync with position cache (expired market) test passed")
 
+    def test_sync_with_open_orders_restores_fractional_working_buy(self):
+        """A restart must not forget a working entry that has no fill yet."""
+        from merid.risk.global_slot_allocator import get_global_slot_allocator
+
+        allocator = get_global_slot_allocator()
+        changed = allocator.sync_with_open_orders([
+            {
+                "market_id": "KXBTC15M-TEST-OPEN",
+                "action": "buy",
+                "contracts": "1.37",
+                "initial_contracts": "1.37",
+                "remaining_contracts": "1.37",
+                "quantity_cc": 137,
+                "remaining_quantity_cc": 137,
+                "price_cents": 64,
+                "order_id": "restore-order-1",
+            }
+        ])
+
+        assert changed == 1
+        assert allocator.get_slot_count() == 1
+        assert allocator.get_total_exposure() == pytest.approx(0.8768)
+        slot = next(iter(allocator._slots.values()))
+        assert slot.count == pytest.approx(1.37)
+        assert slot.entry_price_cents == 64
+
+    def test_sync_with_open_orders_skips_exits_and_never_shrinks_existing(self):
+        """Open-order reconstruction is conservative, not terminal evidence."""
+        from merid.risk.global_slot_allocator import (
+            get_global_slot_allocator,
+            AllocationRequest,
+        )
+
+        allocator = get_global_slot_allocator()
+        allocated, _, slot_id = allocator.request_allocation(AllocationRequest(
+            agent_id="BTC_15M",
+            asset="BTC",
+            ticker="KXBTC15M-TEST-EXISTING",
+            entry_price_cents=60,
+            edge_pct=2.0,
+            spread_cents=5,
+            count=1.50,
+        ))
+        assert allocated
+
+        changed = allocator.sync_with_open_orders([
+            {
+                "market_id": "KXBTC15M-TEST-EXISTING",
+                "action": "buy",
+                "contracts": "1.00",
+                "quantity_cc": 100,
+                "remaining_quantity_cc": 40,
+                "price_cents": 50,
+                "order_id": "same-order",
+            },
+            {
+                "market_id": "KXETH15M-TEST-EXIT",
+                "action": "sell",
+                "contracts": "2.00",
+                "quantity_cc": 200,
+                "remaining_quantity_cc": 200,
+                "price_cents": 70,
+                "order_id": "exit-order",
+            },
+        ])
+
+        assert changed == 0
+        assert allocator.get_slot_count() == 1
+        slot = allocator._slots[slot_id]
+        assert slot.count == pytest.approx(1.50)
+        assert slot.entry_price_cents == 60
+        assert allocator.get_total_exposure() == pytest.approx(0.90)
+
+    def test_sync_with_open_orders_discards_terminal_cost_basis_conservatively(self):
+        """A still-working residual must not be exposure-accounted as terminal."""
+        from merid.risk.global_slot_allocator import (
+            get_global_slot_allocator,
+            AllocationRequest,
+        )
+
+        allocator = get_global_slot_allocator()
+        allocated, reason, slot_id = allocator.request_allocation(AllocationRequest(
+            agent_id="BTC_15M",
+            asset="BTC",
+            ticker="KXBTC15M-TEST-STILLWORKING",
+            entry_price_cents=60,
+            edge_pct=2.0,
+            spread_cents=5,
+            count=2.00,
+        ))
+        assert allocated, reason
+        assert allocator.update_slot_fill_price(
+            slot_id, 50, 1.0, exact_cost_usd=0.50,
+        )
+        assert allocator.get_total_exposure() == pytest.approx(0.50)
+
+        changed = allocator.sync_with_open_orders([
+            {
+                "market_id": "KXBTC15M-TEST-STILLWORKING",
+                "action": "buy",
+                "contracts": "2.00",
+                "quantity_cc": 200,
+                "remaining_quantity_cc": 100,
+                "price_cents": "60",
+                "order_id": "still-working-order",
+            }
+        ])
+
+        assert changed >= 1
+        slot = allocator._slots[slot_id]
+        assert slot.cost_basis_usd is None
+        assert slot.count == pytest.approx(2.0)
+        assert slot.entry_price_cents == 60
+        assert allocator.get_total_exposure() == pytest.approx(1.20)
+
 
 class TestLaneAwareEntryBand:
     """Bounded admission lanes carry their own verified price band.
@@ -569,13 +804,25 @@ class TestLaneAwareEntryBand:
 
     def setup_method(self):
         from merid.risk.global_slot_allocator import reset_global_slot_allocator
+        _pin_allocator_test_policy(self)
         reset_global_slot_allocator()
-        # The repo .env arms maker mode for live (lane band 82-91c); this
-        # class pins the taker-mode 92-98c band it was written against.
-        os.environ["MERID_PINNED_FAV_MAKER_MODE"] = "0"
+        # These lane-scoping tests exercise whether the allocator honors the
+        # stamped lane band, not the current operator's pinned-fav deployment
+        # band.  Pin the historical taker/maker test bands explicitly.
+        self._lane_env_patch = patch.dict(os.environ, {
+            "MERID_PINNED_FAV_MAKER_MODE": "0",
+            "MERID_PINNED_FAV_PRICE_LO": "92",
+            "MERID_PINNED_FAV_PRICE_HI": "98",
+            "MERID_PINNED_FAV_MAKER_LO": "82",
+            "MERID_PINNED_FAV_MAKER_HI": "91",
+        })
+        self._lane_env_patch.start()
 
     def teardown_method(self):
-        os.environ.pop("MERID_PINNED_FAV_MAKER_MODE", None)
+        self._lane_env_patch.stop()
+        from merid.risk.global_slot_allocator import reset_global_slot_allocator
+        reset_global_slot_allocator()
+        _unpin_allocator_test_policy(self)
 
     def _req(self, price_cents, lane, ticker="KXXRP15M-TEST", asset="XRP"):
         from merid.risk.global_slot_allocator import AllocationRequest
@@ -666,3 +913,298 @@ class TestLaneAwareEntryBand:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-x", "-s"])
+
+
+def test_fractional_slot_exposure_preserves_half_cent_notional():
+    """0.75ct @ 90c consumes exactly $0.675, not a rounded whole cent."""
+    from merid.risk.global_slot_allocator import (
+        AllocationRequest,
+        get_global_slot_allocator,
+    )
+
+    allocator = get_global_slot_allocator()
+    request = AllocationRequest(
+        agent_id="BTC_15M",
+        asset="BTC",
+        ticker="KXBTC15M-FRAC",
+        entry_price_cents=90,
+        edge_pct=5.0,
+        spread_cents=1,
+        count=0.75,
+    )
+    allocated, reason, slot_id = allocator.request_allocation(request)
+
+    assert allocated, reason
+    assert slot_id is not None
+    assert allocator.get_total_exposure() == pytest.approx(0.675, abs=1e-9)
+
+
+def test_request_allocation_check_and_insert_is_atomic_across_threads(monkeypatch):
+    """Concurrent entries must not both pass the cap check before either reserves.
+
+    ``can_allocate`` and the slot insertion individually take the allocator
+    lock, but the cap is only safe if the check+insert pair is atomic.  The
+    first thread is deliberately paused after passing the cap check; the
+    second must re-check against the first reservation instead of inheriting
+    the stale pre-allocation available exposure.
+    """
+    import threading
+    import time
+
+    from merid.risk import global_slot_allocator as gsa
+
+    monkeypatch.setattr(gsa, "_get_resolved_or_default", lambda: None)
+    monkeypatch.setenv("MERID_FIXED_EXPOSURE_CAP_USD", "3.0")
+    monkeypatch.setenv("MERID_MAX_EXPOSURE_USD", "3.0")
+    monkeypatch.setattr(gsa.GlobalSlotAllocator, "MIN_ENTRY_CENTS", 25)
+    monkeypatch.setattr(gsa.GlobalSlotAllocator, "MAX_ENTRY_CENTS", 80)
+    monkeypatch.setattr(gsa.GlobalSlotAllocator, "MAX_CONTRACTS_PER_ORDER", 11)
+    monkeypatch.setattr(gsa.GlobalSlotAllocator, "MAX_POSITIONS_PER_ASSET", 1)
+    gsa.reset_global_slot_allocator()
+    allocator = gsa.get_global_slot_allocator()
+
+    original_can_allocate = allocator.can_allocate
+    btc_passed_check = threading.Event()
+
+    def slow_can_allocate(entry_price_cents, asset=None, count=1.0, decision_lane=None):
+        result = original_can_allocate(
+            entry_price_cents, asset, count=count, decision_lane=decision_lane
+        )
+        if asset == "BTC" and result[0]:
+            btc_passed_check.set()
+            time.sleep(0.10)
+        return result
+
+    monkeypatch.setattr(allocator, "can_allocate", slow_can_allocate)
+
+    def _request(asset):
+        return gsa.AllocationRequest(
+            agent_id=f"{asset}_15M",
+            asset=asset,
+            ticker=f"KX{asset}15M-RACE",
+            entry_price_cents=80,
+            edge_pct=5.0,
+            spread_cents=1,
+            count=3.0,  # $2.40 of the $3 cap; two concurrent entries would exceed it.
+        )
+
+    outcomes = {}
+
+    def _run(asset):
+        outcomes[asset] = allocator.request_allocation(_request(asset))
+
+    btc_thread = threading.Thread(target=_run, args=("BTC",))
+    btc_thread.start()
+    assert btc_passed_check.wait(2.0), "BTC thread did not reach the cap check"
+    eth_thread = threading.Thread(target=_run, args=("ETH",))
+    eth_thread.start()
+    btc_thread.join(2.0)
+    eth_thread.join(2.0)
+
+    assert not btc_thread.is_alive() and not eth_thread.is_alive()
+    assert sum(1 for result in outcomes.values() if result[0]) == 1, outcomes
+    assert allocator.get_total_exposure() <= 3.0
+    gsa.reset_global_slot_allocator()
+
+
+def test_update_slot_reservation_revalidates_cap_atomically(monkeypatch):
+    """Late wire mutations must not grow a reservation beyond the fixed cap."""
+    from merid.risk import global_slot_allocator as gsa
+
+    monkeypatch.setattr(gsa, "_get_resolved_or_default", lambda: None)
+    monkeypatch.setenv("MERID_FIXED_EXPOSURE_CAP_USD", "3.0")
+    monkeypatch.setenv("MERID_MAX_EXPOSURE_USD", "3.0")
+    monkeypatch.setattr(gsa.GlobalSlotAllocator, "MIN_ENTRY_CENTS", 25)
+    monkeypatch.setattr(gsa.GlobalSlotAllocator, "MAX_ENTRY_CENTS", 99)
+    monkeypatch.setattr(gsa.GlobalSlotAllocator, "MAX_CONTRACTS_PER_ORDER", 11)
+    monkeypatch.setattr(gsa.GlobalSlotAllocator, "MAX_POSITIONS_PER_ASSET", 1)
+    gsa.reset_global_slot_allocator()
+    allocator = gsa.get_global_slot_allocator()
+
+    allocated, reason, slot_id = allocator.request_allocation(gsa.AllocationRequest(
+        agent_id="BTC_15M",
+        asset="BTC",
+        ticker="KXBTC15M-REVERIFY",
+        entry_price_cents=80,
+        edge_pct=5.0,
+        spread_cents=1,
+        count=3.0,
+    ))
+    assert allocated, reason
+
+    ok, reject_reason = allocator.update_slot_reservation(slot_id, 80, 4.0)
+    assert not ok
+    assert "exposure cap" in reject_reason
+    ok, reject_reason = allocator.update_slot_reservation(slot_id, 80, 1.015)
+    assert not ok
+    assert "invalid reservation economics" in reject_reason
+    slot = allocator._slots[slot_id]
+    assert slot.entry_price_cents == 80
+    assert slot.count == 3.0
+    assert allocator.get_total_exposure() == pytest.approx(2.4)
+
+    ok, reject_reason = allocator.update_slot_reservation(slot_id, 90, 3.0)
+    assert ok, reject_reason
+    assert allocator.get_total_exposure() == pytest.approx(2.7)
+
+    # A late mutation may not grow above the per-order contract ceiling even
+    # when the fixed-dollar exposure cap would still admit it.
+    allocator.max_contracts_per_order = 3
+    ok, reject_reason = allocator.update_slot_reservation(slot_id, 25, 3.01)
+    assert not ok
+    assert "per order" in reject_reason
+    slot = allocator._slots[slot_id]
+    assert slot.entry_price_cents == 90
+    assert slot.count == 3.0
+    gsa.reset_global_slot_allocator()
+
+
+def test_update_slot_fill_price_rejects_invalid_terminal_evidence(monkeypatch):
+    """Terminal fill sync must fail closed rather than corrupt exposure with
+    zero/negative quantity or an off-band price."""
+    from merid.risk import global_slot_allocator as gsa
+
+    monkeypatch.setattr(gsa, "_get_resolved_or_default", lambda: None)
+    monkeypatch.setenv("MERID_FIXED_EXPOSURE_CAP_USD", "3.0")
+    monkeypatch.setattr(gsa.GlobalSlotAllocator, "MIN_ENTRY_CENTS", 25)
+    monkeypatch.setattr(gsa.GlobalSlotAllocator, "MAX_ENTRY_CENTS", 99)
+    monkeypatch.setattr(gsa.GlobalSlotAllocator, "MAX_CONTRACTS_PER_ORDER", 11)
+    gsa.reset_global_slot_allocator()
+    allocator = gsa.get_global_slot_allocator()
+
+    allocated, reason, slot_id = allocator.request_allocation(gsa.AllocationRequest(
+        agent_id="BTC_15M",
+        asset="BTC",
+        ticker="KXBTC15M-FILL-EVIDENCE",
+        entry_price_cents=80,
+        edge_pct=5.0,
+        spread_cents=1,
+        count=3.0,
+    ))
+    assert allocated, reason
+
+    assert not allocator.update_slot_fill_price(slot_id, 0, 2.0)
+    assert not allocator.update_slot_fill_price(slot_id, 100, 2.0)
+    assert not allocator.update_slot_fill_price(slot_id, 75, 0.0)
+    assert not allocator.update_slot_fill_price(slot_id, 75, -0.5)
+    assert not allocator.update_slot_fill_price(slot_id, 75, 0.015)
+    slot = allocator._slots[slot_id]
+    assert slot.entry_price_cents == 80
+    assert slot.count == 3.0
+    assert allocator.get_total_exposure() == pytest.approx(2.4)
+    gsa.reset_global_slot_allocator()
+
+
+def test_terminal_exact_cost_basis_and_partial_close_prorate(monkeypatch):
+    """Mixed-price terminal execution must not be requantized to integer cents."""
+    from merid.risk import global_slot_allocator as gsa
+
+    monkeypatch.setattr(gsa, "_get_resolved_or_default", lambda: None)
+    monkeypatch.setenv("MERID_FIXED_EXPOSURE_CAP_USD", "3.0")
+    monkeypatch.setattr(gsa.GlobalSlotAllocator, "MIN_ENTRY_CENTS", 25)
+    monkeypatch.setattr(gsa.GlobalSlotAllocator, "MAX_ENTRY_CENTS", 99)
+    monkeypatch.setattr(gsa.GlobalSlotAllocator, "MAX_CONTRACTS_PER_ORDER", 11)
+    gsa.reset_global_slot_allocator()
+    allocator = gsa.get_global_slot_allocator()
+
+    allocated, reason, slot_id = allocator.request_allocation(gsa.AllocationRequest(
+        agent_id="BTC_15M", asset="BTC", ticker="KXBTC15M-EXACT-COST",
+        entry_price_cents=90, edge_pct=5.0, spread_cents=1, count=1.0,
+    ))
+    assert allocated, reason
+
+    # A 1ct execution may volume-weight to 85.5c across mixed price-improved
+    # fills.  Integer-cent slot accounting cannot represent that exactly.
+    assert allocator.update_slot_fill_price(
+        slot_id, 86, 1.0, exact_cost_usd=0.855,
+    )
+    slot = allocator._slots[slot_id]
+    assert slot.cost_basis_usd == pytest.approx(0.855)
+    assert allocator.get_total_exposure() == pytest.approx(0.855)
+
+    # A half-position close releases the exact basis pro-rata instead of
+    # multiplying the residual by the rounded integer average (0.5 * 86c).
+    assert allocator.update_slot_fill_price(slot_id, 86, 0.5)
+    assert allocator.get_total_exposure() == pytest.approx(0.4275)
+
+    # Reusing the same slot object as a pre-fill reservation (defensive path)
+    # discards terminal cost evidence and returns to worst-case limit exposure.
+    ok, reject = allocator.update_slot_reservation(slot_id, 90, 1.0)
+    assert ok, reject
+    assert allocator._slots[slot_id].cost_basis_usd is None
+    assert allocator.get_total_exposure() == pytest.approx(0.9)
+    gsa.reset_global_slot_allocator()
+
+
+def test_position_cache_partial_close_after_terminal_evidence_shrinks_exact_basis(monkeypatch):
+    """Terminal-cost slots distinguish real partial closes from working residuals."""
+    from unittest.mock import MagicMock, patch
+    from merid.risk import global_slot_allocator as gsa
+
+    monkeypatch.setattr(gsa, "_get_resolved_or_default", lambda: None)
+    monkeypatch.setenv("MERID_FIXED_EXPOSURE_CAP_USD", "3.0")
+    monkeypatch.setattr(gsa.GlobalSlotAllocator, "MIN_ENTRY_CENTS", 25)
+    monkeypatch.setattr(gsa.GlobalSlotAllocator, "MAX_ENTRY_CENTS", 99)
+    monkeypatch.setattr(gsa.GlobalSlotAllocator, "MAX_CONTRACTS_PER_ORDER", 11)
+    gsa.reset_global_slot_allocator()
+    allocator = gsa.get_global_slot_allocator()
+
+    allocated, reason, slot_id = allocator.request_allocation(gsa.AllocationRequest(
+        agent_id="BTC_15M", asset="BTC", ticker="KXBTC15M-TERM-PARTIAL-CLOSE",
+        entry_price_cents=50, edge_pct=5.0, spread_cents=1, count=1.5,
+    ))
+    assert allocated, reason
+    assert allocator.update_slot_fill_price(
+        slot_id, 43, 1.0, exact_cost_usd=0.43,
+    )
+
+    with patch("merid.event_venues.kalshi.position_cache.get_position_cache") as mock_get_cache:
+        mock_cache = MagicMock()
+        mock_position = MagicMock()
+        mock_position.market_id = "KXBTC15M-TERM-PARTIAL-CLOSE"
+        mock_position.contracts = 0.6
+        mock_position.avg_price_cents = 43
+        mock_position.notional_usd = 0.258
+        mock_cache.get_all_positions.return_value = [mock_position]
+        mock_get_cache.return_value = mock_cache
+
+        allocator.sync_with_position_cache()
+        slot = allocator._slots[slot_id]
+        assert slot.count == pytest.approx(0.6)
+        assert slot.cost_basis_usd == pytest.approx(0.258)
+        assert allocator.get_total_exposure() == pytest.approx(0.258)
+    gsa.reset_global_slot_allocator()
+
+
+def test_position_cache_reconstructed_slot_uses_exact_residual_cost_basis(monkeypatch):
+    """Restart/cache reconstruction must not requantize exact fractional cost."""
+    from unittest.mock import MagicMock, patch
+    from merid.risk import global_slot_allocator as gsa
+
+    monkeypatch.setattr(gsa, "_get_resolved_or_default", lambda: None)
+    monkeypatch.setenv("MERID_FIXED_EXPOSURE_CAP_USD", "3.0")
+    monkeypatch.setattr(gsa.GlobalSlotAllocator, "MIN_ENTRY_CENTS", 25)
+    monkeypatch.setattr(gsa.GlobalSlotAllocator, "MAX_ENTRY_CENTS", 99)
+    monkeypatch.setattr(gsa.GlobalSlotAllocator, "MAX_CONTRACTS_PER_ORDER", 11)
+    gsa.reset_global_slot_allocator()
+    allocator = gsa.get_global_slot_allocator()
+
+    with patch("merid.event_venues.kalshi.position_cache.get_position_cache") as mock_get_cache:
+        mock_cache = MagicMock()
+        mock_position = MagicMock()
+        mock_position.market_id = "KXBTC15M-RECONSTRUCT-EXACT"
+        mock_position.contracts = 1.5
+        mock_position.avg_price_cents = 41
+        mock_position.notional_usd = 0.615
+        mock_position.entry_price_cost_usd = 0.61845
+        mock_position.agent_id = "BTC_15M"
+        mock_cache.get_all_positions.return_value = [mock_position]
+        mock_get_cache.return_value = mock_cache
+
+        assert allocator.sync_with_position_cache() == 1
+
+    slot = next(iter(allocator._slots.values()))
+    assert slot.count == pytest.approx(1.5)
+    assert slot.cost_basis_usd == pytest.approx(0.61845)
+    assert allocator.get_total_exposure() == pytest.approx(0.61845)
+    gsa.reset_global_slot_allocator()

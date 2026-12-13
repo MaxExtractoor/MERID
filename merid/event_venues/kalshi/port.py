@@ -31,7 +31,7 @@ class CreateOrderRequest:
     side: str                      # "buy" or "sell"
     outcome: str                   # "yes" or "no"
     size: Decimal
-    price_cents: Optional[int] = None  # None => market order
+    price_cents: Optional[float] = None  # decimal cents; None => market order
     order_type: str = "limit"      # "limit" or "market"
     time_in_force: str = "GTC"     # GTC, IOC, FOK, GTT
     expiration_ts: Optional[int] = None  # for GTT
@@ -60,8 +60,8 @@ class CreateOrderResponse:
     status: str = "pending"        # pending, resting, filled, partially_filled, canceled, rejected, unfilled
     filled_size: Decimal = Decimal("0")
     remaining_size: Optional[Decimal] = None
-    price_cents: Optional[int] = None  # Limit price in cents (None for market orders)
-    average_price_cents: Optional[int] = None
+    price_cents: Optional[float] = None  # Limit price in decimal cents (None for market orders)
+    average_price_cents: Optional[float] = None
     error: Optional[str] = None
     raw_data: Dict[str, Any] = field(default_factory=dict)
     status_code: Optional[int] = None
@@ -80,7 +80,7 @@ class Order:
     size: Decimal
     filled_size: Decimal
     remaining_size: Decimal
-    price_cents: Optional[int]
+    price_cents: Optional[float]
     status: str                    # open/resting, filled, partially_filled, canceled, rejected, expired, unfilled
     time_in_force: str
     created_at: Optional[datetime] = None
@@ -103,7 +103,7 @@ class Position:
     ticker: str
     outcome: str
     size: Decimal
-    average_entry_price_cents: int
+    average_entry_price_cents: float
     realized_pnl_usd: Optional[Decimal] = None
     unrealized_pnl_usd: Optional[Decimal] = None
     raw_data: Dict[str, Any] = field(default_factory=dict)
@@ -120,7 +120,7 @@ class Fill:
     side: str
     outcome: str
     size: Decimal
-    price_cents: int
+    price_cents: float
     client_order_id: Optional[str] = None
     trade_id: Optional[str] = None
     fee_usd: Optional[Decimal] = None
@@ -202,7 +202,7 @@ class OrderGroupsResult:
 class OrderbookLevel:
     """One side/level of an orderbook."""
 
-    price_cents: int
+    price_cents: float
     size: Decimal
     side: Optional[str] = None  # "yes" or "no"
 

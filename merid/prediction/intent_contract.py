@@ -468,7 +468,8 @@ def map_exposure_to_kalshi_side(
             # Decrease YES: SELL YES (direct) or BUY NO (equivalent)
             if prefer_liquidity_side == "no":
                 # Buy NO at complementary price
-                payload = KalshiSidePayload(side="no", action="buy", price_cents=100 - price_cents)
+                from merid.event_venues.kalshi.binary_price_space import yes_to_no_price as _y2n_ic
+                payload = KalshiSidePayload(side="no", action="buy", price_cents=_y2n_ic(price_cents))
             else:
                 # Default: SELL YES
                 payload = KalshiSidePayload(side="yes", action="sell", price_cents=price_cents)
@@ -480,7 +481,8 @@ def map_exposure_to_kalshi_side(
             # Decrease NO: SELL NO (direct) or BUY YES (equivalent)
             if prefer_liquidity_side == "yes":
                 # Buy YES at complementary price
-                payload = KalshiSidePayload(side="yes", action="buy", price_cents=100 - price_cents)
+                from merid.event_venues.kalshi.binary_price_space import yes_to_no_price as _y2n_ic
+                payload = KalshiSidePayload(side="yes", action="buy", price_cents=_y2n_ic(price_cents))
             else:
                 # Default: SELL NO
                 payload = KalshiSidePayload(side="no", action="sell", price_cents=price_cents)
@@ -946,7 +948,7 @@ def emit_order_lifecycle_event(
         strategy_intent=strategy_intent,
         action=action,
         side=side,
-        price_cents=int(price_cents),
+        price_cents=price_cents,
         quantity=quantity,
         normalized_yes_delta=normalized_yes_delta,
         pre_position_yes=pre_position_yes,

@@ -42,9 +42,9 @@ class FillEvent:
     """An incremental fill on a tracked order."""
     order_id: str
     ts: float
-    fill_size: int          # contracts filled in this increment
-    cumulative_filled: int  # total filled so far
-    remaining: int          # contracts still open
+    fill_size: float        # contracts filled in this increment
+    cumulative_filled: float  # total filled so far
+    remaining: float        # contracts still open
     avg_fill_price: Optional[float] = None
     fee_cents: float = 0.0
     ticker: str = ""
@@ -72,11 +72,11 @@ class TrackedOrder:
     ticker: str
     side: str               # "buy" or "sell"
     outcome: str            # "yes" or "no"
-    requested_size: int
-    price_cents: int
+    requested_size: float
+    price_cents: float
     status: str = "pending"
-    filled_size: int = 0
-    remaining_size: int = 0
+    filled_size: float = 0
+    remaining_size: float = 0
     avg_fill_price: Optional[float] = None
     created_at: float = 0.0
     last_polled_at: float = 0.0
@@ -232,7 +232,7 @@ class OrderManager:
         
         # CRITICAL: Price guard - prevent deep OTM longshots (15¢ minimum)
         if order and hasattr(order, 'price') and order.price is not None:
-            _price_cents = int(order.price * 100)
+            _price_cents = float(Decimal(str(order.price)) * Decimal("100"))
             min_price_cents = 10  # CRITICAL FIX: 10 cents / $0.10 minimum to match profile (was 15c)
             try:
                 from merid.risk.profiles.crypto_15m_profile import get_active_profile
@@ -296,11 +296,11 @@ class OrderManager:
             ticker=placed.market_id,
             side=placed.side,
             outcome=getattr(order, "outcome_id", "") or "",
-            requested_size=int(placed.size),
-            price_cents=int(placed.price * 100) if placed.price else 0,
+            requested_size=float(placed.size),
+            price_cents=float(Decimal(str(placed.price)) * Decimal("100")) if placed.price else 0,
             status=placed.status,
-            filled_size=int(placed.filled_size),
-            remaining_size=int(placed.remaining_size) if placed.remaining_size else int(placed.size),
+            filled_size=float(placed.filled_size),
+            remaining_size=float(placed.remaining_size) if placed.remaining_size else float(placed.size),
             created_at=time.time(),
         )
         self._orders[tracked.order_id] = tracked
@@ -390,9 +390,9 @@ class OrderManager:
         """Update tracked order from a PlacedOrder response."""
         old_filled = tracked.filled_size
         tracked.status = placed.status
-        tracked.filled_size = int(placed.filled_size)
+        tracked.filled_size = float(placed.filled_size)
         if placed.remaining_size is not None:
-            tracked.remaining_size = int(placed.remaining_size)
+            tracked.remaining_size = float(placed.remaining_size)
         else:
             tracked.remaining_size = tracked.requested_size - tracked.filled_size
         tracked.last_polled_at = time.time()

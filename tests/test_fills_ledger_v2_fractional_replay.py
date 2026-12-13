@@ -55,10 +55,11 @@ def _make_fill_dict(
     count,
     yes_price_dollars="0.5000",
     no_price_dollars="0.5000",
+    market_ticker="KXETH15M-TEST",
 ):
     return {
         "fill_id": fill_id,
-        "market_ticker": "KXETH15M-TEST",
+        "market_ticker": market_ticker,
         "client_order_id": client_order_id,
         "outcome_side": side,
         "side": side,
@@ -154,7 +155,23 @@ class TestFractionalPositionMath:
         assert pos._yes_exposure() == -49
 
     @pytest.mark.asyncio
-    async def test_position_cache_fractional_exit_pnl(self, cache):
+    async def test_position_cache_fractional_exit_pnl(self, ledger, cache):
+        cache._fills_ledger = ledger
+        raw_entry = _make_fill_dict(
+            "fill-frac-entry", "coid-frac-entry", "no", "buy", "0.49",
+            yes_price_dollars="0.4000", no_price_dollars="0.6000",
+        )
+        fill_entry = ledger._parse_fill(raw_entry, "http_poller")
+        ledger._fills[fill_entry.fill_id] = fill_entry
+        ledger._index_fill(fill_entry)
+        raw_exit = _make_fill_dict(
+            "fill-frac-exit", "coid-frac-exit", "no", "sell", "0.49",
+            yes_price_dollars="0.4500", no_price_dollars="0.5500",
+        )
+        fill_exit = ledger._parse_fill(raw_exit, "http_poller")
+        ledger._fills[fill_exit.fill_id] = fill_exit
+        ledger._index_fill(fill_exit)
+
         # Entry 0.49 contract long NO @ 60c
         await cache.on_fill(
             market_id="KXETH15M-TEST",
@@ -220,7 +237,23 @@ class TestFillReplaySafety:
         assert pos.quantity_cc == 100
 
     @pytest.mark.asyncio
-    async def test_http_poller_replay_of_exit_does_not_reopen(self, cache):
+    async def test_http_poller_replay_of_exit_does_not_reopen(self, ledger, cache):
+        cache._fills_ledger = ledger
+        raw_entry = _make_fill_dict(
+            "fill-entry", "coid-replay-entry", "yes", "buy", "1",
+            yes_price_dollars="0.5000", no_price_dollars="0.5000",
+        )
+        fill_entry = ledger._parse_fill(raw_entry, "http_poller")
+        ledger._fills[fill_entry.fill_id] = fill_entry
+        ledger._index_fill(fill_entry)
+        raw_exit = _make_fill_dict(
+            "fill-exit", "coid-replay-exit", "yes", "sell", "1",
+            yes_price_dollars="0.6000", no_price_dollars="0.4000",
+        )
+        fill_exit = ledger._parse_fill(raw_exit, "http_poller")
+        ledger._fills[fill_exit.fill_id] = fill_exit
+        ledger._index_fill(fill_exit)
+
         # Entry
         await cache.on_fill(
             market_id="KXETH15M-TEST",
@@ -376,6 +409,7 @@ class TestXRPReplayEndToEnd:
             "1",
             yes_price_dollars="0.5900",
             no_price_dollars="0.4100",
+            market_ticker="KXXRP15M-TEST",
         )
         fill_entry = ledger._parse_fill(raw_entry, "http_poller")
         ledger._fills[fill_entry.fill_id] = fill_entry
@@ -421,6 +455,7 @@ class TestXRPReplayEndToEnd:
             "1",
             yes_price_dollars="0.9500",
             no_price_dollars="0.0500",
+            market_ticker="KXXRP15M-TEST",
         )
         fill_exit = ledger._parse_fill(raw_exit, "http_poller")
         ledger._fills[fill_exit.fill_id] = fill_exit
@@ -582,3 +617,363 @@ class TestPartialExitCostBasis:
         assert reconstructed.avg_price_cents == 41
         assert reconstructed.realized_pnl_usd == Decimal("-0.36")
         assert reconstructed.entry_cash_proceeds_usd == Decimal("-0.41")
+
+
+class TestExactFractionalEntryCostBasis:
+    """Fractional fills must retain exact dollar cost through partial exits."""
+
+    @pytest.mark.asyncio
+    async def test_fractional_partial_exit_preserves_exact_residual_cost(self, ledger, cache):
+        cache._fills_ledger = ledger
+
+        entry_intent = OrderIntent(
+            intent_id="coid-exact-entry",
+            client_order_id="coid-exact-entry",
+            ticker="KXBTC15M-EXACT",
+            side="BUY_NO",
+            action="buy",
+            count=1.5,
+            price_cents=41,
+            entry_or_exit="entry",
+        )
+        ledger.record_intent(entry_intent)
+        raw_entry = _make_fill_dict(
+            "exact-entry-1", "coid-exact-entry", "no", "buy", "1.50",
+            yes_price_dollars="0.5877", no_price_dollars="0.4123",
+            market_ticker="KXBTC15M-EXACT",
+        )
+        fill_entry = ledger._parse_fill(raw_entry, "http_poller")
+        ledger._fills[fill_entry.fill_id] = fill_entry
+        ledger._index_fill(fill_entry)
+
+        await cache.on_fill(
+            market_id="KXBTC15M-EXACT", contracts=1.5, quantity_cc=150,
+            price_cents=fill_entry.price_cents, fee_cents=0,
+            side="no", action="buy", fill_id=fill_entry.fill_id,
+            canonicalization_state="TRUSTED_LIVE_V1",
+        )
+        pos = cache.get_position("KXBTC15M-EXACT")
+        assert pos.quantity_cc == 150
+        assert pos.contracts == Decimal("1.5")
+        assert pos.entry_price_cost_usd == Decimal("0.61845")
+
+        exit_intent = OrderIntent(
+            intent_id="coid-exact-exit",
+            client_order_id="coid-exact-exit",
+            ticker="KXBTC15M-EXACT",
+            side="SELL_NO",
+            action="sell",
+            count=0.5,
+            price_cents=50,
+            entry_or_exit="exit",
+            reduce_only=True,
+        )
+        ledger.record_intent(exit_intent)
+        raw_exit = _make_fill_dict(
+            "exact-exit-1", "coid-exact-exit", "no", "sell", "0.50",
+            yes_price_dollars="0.5000", no_price_dollars="0.5000",
+            market_ticker="KXBTC15M-EXACT",
+        )
+        fill_exit = ledger._parse_fill(raw_exit, "http_poller")
+        ledger._fills[fill_exit.fill_id] = fill_exit
+        ledger._index_fill(fill_exit)
+
+        await cache.on_fill(
+            market_id="KXBTC15M-EXACT", contracts=0.5, quantity_cc=50,
+            price_cents=fill_exit.price_cents, fee_cents=0,
+            side="no", action="sell", fill_id=fill_exit.fill_id,
+            is_exit=True, canonicalization_state="TRUSTED_LIVE_V1",
+        )
+
+        assert pos.quantity_cc == 100
+        assert pos.contracts == Decimal("1")
+        # One third of the inventory closed; the remaining exact gross basis
+        # is one contract at the exact fractional fill price.
+        assert pos.entry_price_cost_usd == Decimal("0.41230")
+
+    @pytest.mark.asyncio
+    async def test_sign_based_partial_close_shrinks_slot_when_exit_hint_missing(self, ledger, cache):
+        """Observed quantity reduction, not the optional is_exit hint, shrinks exposure."""
+        from merid.risk.global_slot_allocator import (
+            AllocationRequest,
+            get_global_slot_allocator,
+            reset_global_slot_allocator,
+        )
+
+        reset_global_slot_allocator()
+        allocator = get_global_slot_allocator()
+        ticker = "KXBTC15M-HINTLESSCLOSE"
+        allocated, reason, slot_id = allocator.request_allocation(
+            AllocationRequest(
+                agent_id="BTC_15M",
+                asset="BTC",
+                ticker=ticker,
+                entry_price_cents=41,
+                edge_pct=2.0,
+                spread_cents=1,
+                count=1.5,
+            )
+        )
+        assert allocated, reason
+        assert slot_id is not None
+        cache._fills_ledger = ledger
+
+        entry_intent = OrderIntent(
+            intent_id="coid-hintless-entry",
+            client_order_id="coid-hintless-entry",
+            ticker=ticker,
+            side="BUY_NO",
+            action="buy",
+            count=1.5,
+            price_cents=41,
+            entry_or_exit="entry",
+        )
+        ledger.record_intent(entry_intent)
+        raw_entry = _make_fill_dict(
+            "hintless-entry-1", "coid-hintless-entry", "no", "buy", "1.50",
+            yes_price_dollars="0.5877", no_price_dollars="0.4123",
+            market_ticker=ticker,
+        )
+        fill_entry = ledger._parse_fill(raw_entry, "http_poller")
+        ledger._fills[fill_entry.fill_id] = fill_entry
+        ledger._index_fill(fill_entry)
+        await cache.on_fill(
+            market_id=ticker, contracts=1.5, quantity_cc=150,
+            price_cents=fill_entry.price_cents, fee_cents=0,
+            side="no", action="buy", fill_id=fill_entry.fill_id,
+            canonicalization_state="TRUSTED_LIVE_V1",
+        )
+
+        exit_intent = OrderIntent(
+            intent_id="coid-hintless-exit",
+            client_order_id="coid-hintless-exit",
+            ticker=ticker,
+            side="SELL_NO",
+            action="sell",
+            count=0.5,
+            price_cents=50,
+            entry_or_exit="exit",
+            reduce_only=True,
+        )
+        ledger.record_intent(exit_intent)
+        raw_exit = _make_fill_dict(
+            "hintless-exit-1", "coid-hintless-exit", "no", "sell", "0.50",
+            yes_price_dollars="0.5000", no_price_dollars="0.5000",
+            market_ticker=ticker,
+        )
+        fill_exit = ledger._parse_fill(raw_exit, "http_poller")
+        ledger._fills[fill_exit.fill_id] = fill_exit
+        ledger._index_fill(fill_exit)
+
+        # Deliberately omit is_exit.  The signed YES delta still proves this
+        # is a partial close; the allocator must follow that truth rather than
+        # trusting provenance metadata that can be absent in replay/poller paths.
+        await cache.on_fill(
+            market_id=ticker, contracts=0.5, quantity_cc=50,
+            price_cents=fill_exit.price_cents, fee_cents=0,
+            side="no", action="sell", fill_id=fill_exit.fill_id,
+            canonicalization_state="TRUSTED_LIVE_V1",
+        )
+
+        position = cache.get_position(ticker)
+        assert position is not None
+        assert position.quantity_cc == 100
+        slot = allocator._slots.get(slot_id)
+        assert slot is not None
+        assert slot.count == 1.0
+        assert slot.cost_basis_usd == pytest.approx(0.4123)
+        assert allocator.get_total_exposure() == pytest.approx(0.4123)
+        reset_global_slot_allocator()
+
+    @pytest.mark.asyncio
+    async def test_recompute_preserves_fractional_contracts_and_exact_cost(self, ledger, cache):
+        cache._fills_ledger = ledger
+
+        entry_intent = OrderIntent(
+            intent_id="coid-replay-exact-entry",
+            client_order_id="coid-replay-exact-entry",
+            ticker="KXBTC15M-REPLAYEXACT",
+            side="BUY_NO",
+            action="buy",
+            count=1.5,
+            price_cents=41,
+            entry_or_exit="entry",
+        )
+        ledger.record_intent(entry_intent)
+        raw_entry = _make_fill_dict(
+            "replay-exact-entry-1", "coid-replay-exact-entry", "no", "buy", "1.50",
+            yes_price_dollars="0.5877", no_price_dollars="0.4123",
+            market_ticker="KXBTC15M-REPLAYEXACT",
+        )
+        fill_entry = ledger._parse_fill(raw_entry, "http_poller")
+        ledger._fills[fill_entry.fill_id] = fill_entry
+        ledger._index_fill(fill_entry)
+
+        reconstructed = await cache.recompute_position_from_ledger(
+            "KXBTC15M-REPLAYEXACT", None,
+        )
+        assert reconstructed is not None
+        assert reconstructed.quantity_cc == 150
+        assert reconstructed.contracts == Decimal("1.5")
+        assert reconstructed.entry_price_cost_usd == Decimal("0.61845")
+        assert reconstructed.notional_usd == Decimal("0.61845")
+
+
+class TestCrossLegReplayCashFallback:
+    """Ledger replay fallback must use position-effect cash for cross-leg entries."""
+
+    @pytest.mark.asyncio
+    async def test_recompute_sell_yes_entry_fallback_is_no_acquisition_cost(self, ledger, cache):
+        cache._fills_ledger = ledger
+        entry_intent = OrderIntent(
+            intent_id="coid-cross-entry",
+            client_order_id="coid-cross-entry",
+            ticker="KXETH15M-TEST",
+            side="SELL_YES",
+            action="sell",
+            count=1,
+            price_cents=59,
+            entry_or_exit="entry",
+        )
+        ledger.record_intent(entry_intent)
+        raw_entry = _make_fill_dict(
+            "cross-entry-1", "coid-cross-entry", "yes", "sell", "1",
+            yes_price_dollars="0.5900", no_price_dollars="0.4100",
+        )
+        fill_entry = ledger._parse_fill(raw_entry, "http_poller")
+        # Exercise the cache's fallback path while preserving the parsed
+        # canonical direction and exact leg prices.  The authoritative venue
+        # proceeds for this pair-mint would be -0.41; a missing value must not
+        # become +0.41 merely because the raw execution action is sell.
+        fill_entry.proceeds_dollars = None
+        ledger._fills[fill_entry.fill_id] = fill_entry
+        ledger._index_fill(fill_entry)
+
+        reconstructed = await cache.recompute_position_from_ledger(
+            "KXETH15M-TEST", None,
+        )
+
+        assert reconstructed is not None
+        assert reconstructed.side == "no"
+        assert reconstructed.quantity_cc == 100
+        assert reconstructed.entry_cash_proceeds_usd == Decimal("-0.41")
+
+
+class TestWindowExposureCostBasis:
+    """Window exposure release is acquisition-cost accounting, not exit proceeds."""
+
+    @pytest.mark.asyncio
+    async def test_partial_exit_releases_prorated_exact_entry_cost_not_exit_price(self, ledger, cache, monkeypatch):
+        from merid.event_venues.kalshi.position_cache import CachedPosition
+        import merid.risk.profiles.kalshi_crypto_15m_risk_envelope as envelope_mod
+
+        calls = []
+
+        class FakeEnvelope:
+            def record_position_closure(self, agent_id, position_notional_usd, asset=None):
+                calls.append((agent_id, Decimal(str(position_notional_usd)), asset))
+
+        fake = FakeEnvelope()
+        monkeypatch.setattr(
+            envelope_mod,
+            "get_kalshi_crypto_15m_risk_envelope",
+            lambda: fake,
+        )
+
+        ticker = "KXBTC15M-WINDOW-COST"
+        cache._fills_ledger = ledger
+        _record_intent(ledger, "BUY_NO", "buy", "coid-window-cost-entry")
+        raw_entry = _make_fill_dict(
+            "window-cost-entry-1", "coid-window-cost-entry", "no", "buy", "1.50",
+            yes_price_dollars="0.5877", no_price_dollars="0.4123",
+            market_ticker=ticker,
+        )
+        fill_entry = ledger._parse_fill(raw_entry, "http_poller")
+        ledger._fills[fill_entry.fill_id] = fill_entry
+        ledger._index_fill(fill_entry)
+        # The entry is already inside the manually seeded cache position; the
+        # pending exit is the only genuinely new delta in this regression.
+        cache._applied_fill_ids[fill_entry.fill_id] = datetime.now(timezone.utc).timestamp()
+
+        cache._positions[ticker] = CachedPosition(
+            market_id=ticker,
+            agent_id="BTC_15M",
+            thesis_side="no",
+            side="no",
+            contracts=Decimal("1.50"),
+            quantity_cc=150,
+            avg_price_cents=41,
+            entry_price_cost_usd=Decimal("0.61845"),
+            entry_cash_proceeds_usd=Decimal("-0.61845"),
+            realized_pnl_usd=Decimal("0"),
+            unrealized_pnl_usd=Decimal("0"),
+        )
+
+        # A 0.50ct profitable exit at 70c has exit notional $0.35, but the
+        # exposure being released is one third of the exact $0.61845 entry-cost
+        # basis: $0.20615.  Using sale proceeds would over-release capacity.
+        await cache.on_fill(
+            market_id=ticker,
+            contracts=0.50,
+            quantity_cc=50,
+            price_cents=70,
+            fee_cents=0,
+            side="no",
+            action="sell",
+            is_exit=True,
+            fill_id="window-cost-exit-1",
+            canonicalization_state="TRUSTED_LIVE_V1",
+        )
+
+        assert calls
+        assert calls[0][0] == "BTC_15M"
+        assert calls[0][1] == Decimal("0.20615")
+        assert calls[0][2] == "BTC"
+
+    @pytest.mark.asyncio
+    async def test_entry_window_exposure_uses_exact_fractional_price_not_integer_fallback(self, ledger, cache, monkeypatch):
+        import merid.risk.profiles.kalshi_crypto_15m_risk_envelope as envelope_mod
+
+        calls = []
+
+        class FakeEnvelope:
+            def release_resting_order_exposure(self, agent_id, order_notional_usd):
+                pass
+
+            def record_order_execution(self, agent_id, order_notional_usd, asset=None):
+                calls.append((agent_id, Decimal(str(order_notional_usd)), asset))
+
+        monkeypatch.setattr(
+            envelope_mod,
+            "get_kalshi_crypto_15m_risk_envelope",
+            lambda: FakeEnvelope(),
+        )
+        cache._fills_ledger = ledger
+        ticker = "KXBTC15M-WINDOW-ENTRY-EXACT"
+        _record_intent(ledger, "BUY_NO", "buy", "coid-window-entry-exact")
+        raw_entry = _make_fill_dict(
+            "window-entry-exact-1", "coid-window-entry-exact", "no", "buy", "1.50",
+            yes_price_dollars="0.5877", no_price_dollars="0.4123",
+            market_ticker=ticker,
+        )
+        fill_entry = ledger._parse_fill(raw_entry, "http_poller")
+        ledger._fills[fill_entry.fill_id] = fill_entry
+        ledger._index_fill(fill_entry)
+
+        await cache.on_fill(
+            market_id=ticker,
+            contracts=1.50,
+            quantity_cc=150,
+            price_cents=fill_entry.price_cents,
+            fee_cents=0,
+            side="no",
+            action="buy",
+            is_exit=False,
+            fill_id=fill_entry.fill_id,
+            canonicalization_state="TRUSTED_LIVE_V1",
+        )
+
+        assert calls
+        assert calls[0][0] == "BTC_15M"
+        assert calls[0][1] == Decimal("0.61845")
+        assert calls[0][2] == "BTC"

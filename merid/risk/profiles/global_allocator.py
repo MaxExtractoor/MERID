@@ -27,7 +27,7 @@ from typing import List, Dict, Any, Optional, Tuple
 
 from dataclasses import dataclass, field
 from utils.logger import get_logger
-from merid.risk.global_slot_allocator import MAX_CONTRACTS_PER_ORDER
+from merid.risk.global_slot_allocator import get_fixed_exposure_cap_usd, get_max_contracts_per_order
 
 logger = get_logger("merid.risk.profiles.global_allocator")
 
@@ -45,14 +45,7 @@ def _default_venue_cap_usd() -> float:
     (currently $11.00).  Falls back to the env value, then a conservative $11.00.
     """
     try:
-        from merid.config.live_config import get_resolved_live_config
-        resolved = get_resolved_live_config(allow_unresolved=True)
-        if resolved is not None and getattr(resolved, "resolved", False):
-            return float(resolved.fixed_exposure_cap_usd)
-    except Exception:
-        pass
-    try:
-        return float(os.getenv("MERID_FIXED_EXPOSURE_CAP_USD", "11.00"))
+        return float(get_fixed_exposure_cap_usd())
     except Exception:
         return 11.00
 
@@ -242,7 +235,7 @@ class CanonicalLivePosition:
     asset: str
     ticker: str
     side: str  # "yes" or "no"
-    contracts: int
+    contracts: float
     avg_price_cents: int
     notional_usd: float
     exchange_confirmed_open: bool = True
@@ -402,7 +395,8 @@ class GlobalAllocator:
         # 2026-07-13: Add per-asset position and pending order tracking
         # This prevents multiple contracts per asset (the core issue)
         self._asset_positions: Dict[str, float] = {}  # asset -> current notional
-        self._pending_orders: Dict[str, str] = {}  # asset -> order_id (pending submission)
+        self._pending_orders: Dict[str, str] = {}  # asset -> primary order_id (pending submission)
+        self._pending_order_aliases: Dict[str, set] = {}  # asset -> venue/client identities for the same pending order
         self._pending_order_timestamps: Dict[str, float] = {}  # asset -> submission timestamp
         self._pending_order_timeout = 30.0  # 30 seconds timeout for pending orders
 
@@ -475,6 +469,7 @@ class GlobalAllocator:
                             order_id, candidate.asset, order_record.status
                         )
                         del self._pending_orders[candidate.asset]
+                        self._pending_order_aliases.pop(candidate.asset, None)
                         del self._pending_order_timestamps[candidate.asset]
                         return False
             except Exception as e:
@@ -490,6 +485,7 @@ class GlobalAllocator:
             order_id, candidate.asset, self._pending_order_timeout
         )
         del self._pending_orders[candidate.asset]
+        self._pending_order_aliases.pop(candidate.asset, None)
         del self._pending_order_timestamps[candidate.asset]
         return False
 
@@ -549,6 +545,18 @@ class GlobalAllocator:
                 if p.is_open:
                     self._asset_positions[p.asset] = self._asset_positions.get(p.asset, 0.0) + p.position_value_usd
 
+        if use_canonical:
+            existing_total_exposure = sum(
+                float(p.position_value_usd)
+                for p in canonical_live_positions
+                if p.is_open
+            )
+        else:
+            existing_total_exposure = sum(
+                float(v or 0.0) for v in current_positions.values()
+            )
+        available_venue_cap = max(0.0, float(self.venue_cap_usd) - existing_total_exposure)
+
         # CRITICAL FIX (2026-07-31): Clear pending orders for assets that already have positions
         # This handles the case where fills occurred but global_allocator wasn't notified
         # (e.g., before the fills_ledger fix was applied)
@@ -559,6 +567,7 @@ class GlobalAllocator:
                     asset, current_positions[asset]
                 )
                 del self._pending_orders[asset]
+                self._pending_order_aliases.pop(asset, None)
                 del self._pending_order_timestamps[asset]
 
         # Build one AllocationDecision per candidate and keep (candidate, decision) pairs
@@ -808,12 +817,12 @@ class GlobalAllocator:
                     "[GLOBAL-ALLOCATOR] SKIP %s: count=%d invalid / rounded to zero",
                     c.asset, c.count
                 )
-            elif c.count > MAX_CONTRACTS_PER_ORDER:
+            elif c.count > get_max_contracts_per_order():
                 d.stage_results["COUNT"] = "FAIL"
                 _mark_terminal(d, "COUNT", REASON_POSITION_CAP)
                 logger.warning(
                     "[GLOBAL-ALLOCATOR] SKIP %s: count=%d exceeds max contracts per order=%d",
-                    c.asset, c.count, MAX_CONTRACTS_PER_ORDER
+                    c.asset, c.count, get_max_contracts_per_order()
                 )
             else:
                 d.stage_results["COUNT"] = "PASS"
@@ -938,15 +947,12 @@ class GlobalAllocator:
         for r in range(1, n + 1):
             for combo in combinations(unique_candidates, r):
                 total_notional = sum(c.position_value_usd for c in combo)
-                if total_notional > self.venue_cap_usd:
+                if total_notional > available_venue_cap:
                     continue
 
                 combo_valid = True
                 for candidate in combo:
-                    if use_canonical:
-                        asset_current = self._current_notional_for_ticker(candidate, canonical_live_positions)
-                    else:
-                        asset_current = current_positions.get(candidate.asset, 0.0)
+                    asset_current = float(self._asset_positions.get(candidate.asset, 0.0) or 0.0)
                     asset_with_order = candidate.position_value_usd
                     max_asset_notional = self.venue_cap_usd * self.max_single_asset_fraction
                     if (asset_current + asset_with_order) > max_asset_notional:
@@ -972,7 +978,7 @@ class GlobalAllocator:
         # residual venue capacity and the per-asset bound, so it can never
         # crowd out a real trade (the durable per-ticker/daily caps bound
         # the spend upstream).
-        _wq_residual = float(self.venue_cap_usd) - float(used_notional)
+        _wq_residual = float(available_venue_cap) - float(used_notional)
         _wq_asset_max = (
             float(self.venue_cap_usd) * float(self.max_single_asset_fraction)
         )
@@ -981,23 +987,16 @@ class GlobalAllocator:
                 continue
             if c in chosen:
                 continue
-            if use_canonical:
-                _wq_cur = self._current_notional_for_ticker(
-                    c, canonical_live_positions
-                )
-            else:
-                _wq_cur = float(
-                    current_positions.get(c.asset, 0.0) or 0.0
-                )
+            _wq_cur = float(self._asset_positions.get(c.asset, 0.0) or 0.0)
             _wq_fits = (
                 c.position_value_usd <= _wq_residual
                 and (_wq_cur + c.position_value_usd) <= _wq_asset_max
             )
-            if not _wq_fits and c.count > 1.0 and c.price_cents > 0:
+            if not _wq_fits and c.count > 0.0 and c.price_cents > 0:
                 _max_fit_usd = min(_wq_residual, _wq_asset_max - _wq_cur)
-                _fit_whole = int((_max_fit_usd * 100.0) // float(c.price_cents))
-                if _fit_whole >= 1:
-                    c.count = float(min(int(c.count), _fit_whole))
+                _fit_count = int((_max_fit_usd * 10000.0) // float(c.price_cents)) / 100.0
+                if _fit_count >= 0.01:
+                    c.count = float(min(float(c.count), _fit_count))
                     _wq_fits = (
                         c.position_value_usd <= _wq_residual
                         and (_wq_cur + c.position_value_usd) <= _wq_asset_max
@@ -1014,15 +1013,12 @@ class GlobalAllocator:
         for r in range(1, n + 1):
             for combo in combinations(unique_candidates, r):
                 total_notional = sum(c.position_value_usd for c in combo)
-                if total_notional > self.venue_cap_usd:
+                if total_notional > available_venue_cap:
                     continue
 
                 combo_valid = True
                 for candidate in combo:
-                    if use_canonical:
-                        asset_current = self._current_notional_for_ticker(candidate, canonical_live_positions)
-                    else:
-                        asset_current = current_positions.get(candidate.asset, 0.0)
+                    asset_current = float(self._asset_positions.get(candidate.asset, 0.0) or 0.0)
                     asset_with_order = candidate.position_value_usd
                     if (asset_current + asset_with_order) > max_asset_notional:
                         combo_valid = False
@@ -1037,10 +1033,7 @@ class GlobalAllocator:
 
         for c in unique_candidates:
             cid = c.candidate_id or f"oc-{id(c)}"
-            if use_canonical:
-                asset_current = self._current_notional_for_ticker(c, canonical_live_positions)
-            else:
-                asset_current = current_positions.get(c.asset, 0.0)
+            asset_current = float(self._asset_positions.get(c.asset, 0.0) or 0.0)
             if (asset_current + c.position_value_usd) > max_asset_notional:
                 asset_cap_violation[cid] = True
 
@@ -1079,9 +1072,9 @@ class GlobalAllocator:
                     _mark_terminal(d, "KNAPSACK", REASON_KNAPSACK_CAP)
 
         logger.info(
-            "[GLOBAL-ALLOCATOR] Allocation complete: %d/%d chosen, total_notional=$%.2f/$%.2f (%.1f%% utilization)",
-            len(chosen), len(candidates), used_notional, self.venue_cap_usd,
-            (used_notional / self.venue_cap_usd) * 100 if self.venue_cap_usd else 0.0
+            "[GLOBAL-ALLOCATOR] Allocation complete: %d/%d chosen, new_notional=$%.2f existing=$%.2f cap=$%.2f (%.1f%% total utilization)",
+            len(chosen), len(candidates), used_notional, existing_total_exposure, self.venue_cap_usd,
+            ((used_notional + existing_total_exposure) / self.venue_cap_usd) * 100 if self.venue_cap_usd else 0.0
         )
 
         return chosen
@@ -1136,7 +1129,47 @@ class GlobalAllocator:
         """
         return self._allocation_decisions.get(cycle_id, [])
 
-    def record_order_submitted(self, asset: str, order_id: str, notional_usd: float) -> None:
+    def _clear_pending_order_if_owner(self, asset: str, order_id: Optional[str], event: str) -> bool:
+        """Clear an asset pending marker only when the terminal event owns it.
+
+        Pending state is keyed by asset while terminal callbacks arrive by
+        venue order id, client order id, or intent id depending on the
+        ingestion path.  An unconditional delete can therefore let a late
+        terminal event for an old order erase the pending marker of a newer
+        order for the same asset.  Identity ownership is mandatory; unknown
+        identities fail closed and rely on the existing timeout/reconciliation.
+        """
+        current = self._pending_orders.get(asset)
+        if current is None:
+            return False
+        aliases = set(self._pending_order_aliases.get(asset) or {current})
+        if not order_id or order_id not in aliases:
+            logger.warning(
+                "[GLOBAL-ALLOCATOR] Ignoring %s for non-owner pending order: asset=%s event_order=%s current_order=%s",
+                event, asset, order_id or "unknown", current,
+            )
+            return False
+        del self._pending_orders[asset]
+        self._pending_order_aliases.pop(asset, None)
+        self._pending_order_timestamps.pop(asset, None)
+        return True
+
+    def clear_pending_order(self, asset: str, order_id: Optional[str], reason: str = "terminal") -> bool:
+        """Clear a pending-order marker when any terminal outcome is proven.
+
+        This is outcome-neutral: fills, cancels, expiries, and rejections all
+        mean the order is no longer pending.  Ownership is still enforced by
+        identity so a stale terminal event cannot clear a newer order.
+        """
+        return self._clear_pending_order_if_owner(asset, order_id, reason)
+
+    def record_order_submitted(
+        self,
+        asset: str,
+        order_id: str,
+        notional_usd: float,
+        client_order_id: Optional[str] = None,
+    ) -> None:
         """
         Record that an order was submitted for an asset.
         
@@ -1148,6 +1181,9 @@ class GlobalAllocator:
             notional_usd: Order notional in USD
         """
         self._pending_orders[asset] = order_id
+        self._pending_order_aliases[asset] = {
+            str(v) for v in (order_id, client_order_id) if v
+        }
         self._pending_order_timestamps[asset] = time.time()
         logger.info(
             "[GLOBAL-ALLOCATOR] Order submitted: asset=%s order_id=%s notional=$%.2f",
@@ -1165,10 +1201,10 @@ class GlobalAllocator:
             order_id: Order ID
             fill_notional_usd: Fill notional in USD
         """
-        # Remove from pending orders
-        if asset in self._pending_orders:
-            del self._pending_orders[asset]
-            del self._pending_order_timestamps[asset]
+        # Remove only the pending marker owned by this fill.  Position-cache
+        # paths often report the wire client_order_id while the router records
+        # the venue order id; both aliases are registered at submission.
+        self._clear_pending_order_if_owner(asset, order_id, "fill")
         
         # Update position
         self._asset_positions[asset] = fill_notional_usd
@@ -1188,10 +1224,8 @@ class GlobalAllocator:
             asset: Asset symbol (BTC, ETH, etc.)
             order_id: Order ID
         """
-        # Remove from pending orders
-        if asset in self._pending_orders:
-            del self._pending_orders[asset]
-            del self._pending_order_timestamps[asset]
+        # Remove only the pending marker owned by this terminal reject/cancel.
+        self._clear_pending_order_if_owner(asset, order_id, "terminal reject/cancel")
         
         logger.warning(
             "[GLOBAL-ALLOCATOR] Order rejected: asset=%s order_id=%s",
@@ -1247,6 +1281,7 @@ class GlobalAllocator:
                 asset, time_since_submit
             )
             del self._pending_orders[asset]
+            self._pending_order_aliases.pop(asset, None)
             del self._pending_order_timestamps[asset]
             return False
         

@@ -70,7 +70,7 @@ class AcquisitionBook:
     attribution could not be performed (missing ticker / registry failure) —
     depth-dependent decisions must not treat an unresolved overlay as an
     empty one."""
-    levels: List[Tuple[int, int]]          # (price_cents, qty_cc) asc
+    levels: List[Tuple[float, int]]          # (price_cents, qty_cc) asc
     book_age_ms: Optional[int] = None
     book_sequence: Optional[int] = None
     receipt_ts_utc: Optional[float] = None
@@ -84,7 +84,7 @@ class SubmitRevalidationInput:
     candidate_id: str
     held_side: str                          # "yes" | "no"
     qty_cc: int
-    proposed_limit_cents: int               # final permitted price
+    proposed_limit_cents: float             # final permitted price
     p_held_cents: Decimal                   # settlement prob estimate, cents
     prob_est_ts: Optional[float]            # estimate timestamp (utc epoch s)
     model_version: Optional[str] = None
@@ -104,6 +104,7 @@ class SubmitRevalidationInput:
     # self-trade-prevention policy the order will serialize; the depth
     # simulator must use the same policy or it is pricing a different trade.
     self_trade_prevention: str = "taker_at_cross"
+    ticker: Optional[str] = None
     # freshness thresholds (lenient pending measured distributions)
     max_prob_age_ms: int = field(
         default_factory=lambda: _env_ms(
@@ -117,9 +118,9 @@ class SubmitRevalidationInput:
 class SubmitDecision:
     outcome: str
     reason: str = ""
-    permitted_limit_cents: Optional[int] = None
+    permitted_limit_cents: Optional[float] = None
     permitted_qty_cc: int = 0
-    max_price_cents: Optional[int] = None
+    max_price_cents: Optional[Decimal] = None
     ev_order_cents: Optional[Decimal] = None
     ev_per_contract_cents: Optional[Decimal] = None
     expected_cost_cents: Optional[Decimal] = None
@@ -129,14 +130,14 @@ class SubmitDecision:
     eligible_qty_cc: int = 0
     # Set when permitted_limit_cents exceeds the proposed limit via the
     # settlement ask-chase — the value the proposal was repriced from.
-    repriced_from_cents: Optional[int] = None
+    repriced_from_cents: Optional[float] = None
 
     @property
     def valid(self) -> bool:
         return self.outcome == SUBMIT_EDGE_VALID
 
 
-def _walk_book(levels: List[Tuple[int, int]], limit_cents: int,
+def _walk_book(levels: List[Tuple[float, int]], limit_cents: float,
                want_cc: int) -> Tuple[int, Decimal]:
     """Eligible qty (cc) at price <= limit and expected cost (cents,
     Decimal) walking depth lowest-first."""
@@ -147,14 +148,14 @@ def _walk_book(levels: List[Tuple[int, int]], limit_cents: int,
             break
         take = min(qty, want_cc - eligible)
         eligible += take
-        cost += Decimal(price) * Decimal(take) / Decimal(100)
+        cost += Decimal(str(price)) * Decimal(take) / Decimal(100)
     return eligible, cost
 
 
 def _walk_book_owned(
-    levels: List[Tuple[int, int]],
+    levels: List[Tuple[float, int]],
     own_levels: dict,
-    limit_cents: int,
+    limit_cents: float,
     want_cc: int,
     stp: str = "taker_at_cross",
 ) -> Tuple[int, Decimal, bool]:
@@ -190,7 +191,7 @@ def _walk_book_owned(
         take = min(external, want_cc - eligible)
         if take > 0:
             eligible += take
-            cost += Decimal(price) * Decimal(take) / Decimal(100)
+            cost += Decimal(str(price)) * Decimal(take) / Decimal(100)
     return eligible, cost, anomaly
 
 
@@ -202,7 +203,7 @@ def revalidate_entry(inp: SubmitRevalidationInput) -> SubmitDecision:
         d.outcome = SUBMIT_MARKET_NOT_TRADABLE
         d.reason = "market_not_trading"
         return d
-    if inp.qty_cc <= 0 or not (1 <= inp.proposed_limit_cents <= 99):
+    if inp.qty_cc <= 0 or not (0 < float(inp.proposed_limit_cents) < 100):
         d.outcome = SUBMIT_BOOK_INVALID
         d.reason = f"bad_order_shape:qty={inp.qty_cc} limit={inp.proposed_limit_cents}"
         return d
@@ -234,19 +235,19 @@ def revalidate_entry(inp: SubmitRevalidationInput) -> SubmitDecision:
     # --- economic bound (reprice only within it) ------------------------
     # max acquisition price consistent with the required net edge:
     #   price + fee + reserve + required_edge <= p_held
-    max_price = int(
+    max_price = (
         inp.p_held_cents
         - inp.fee_per_contract_cents
         - inp.reserves_per_contract_cents
         - inp.required_edge_per_contract_cents)
     d.max_price_cents = max_price
-    if inp.proposed_limit_cents > max_price:
+    if Decimal(str(inp.proposed_limit_cents)) > max_price:
         # The wire would permit fills at prices that violate policy.
         d.outcome = SUBMIT_REAPPROVAL_REQUIRED
         d.reason = (f"limit={inp.proposed_limit_cents}>"
                     f"max_price={max_price}")
         return d
-    effective_limit = min(inp.proposed_limit_cents, max_price)
+    effective_limit = float(min(Decimal(str(inp.proposed_limit_cents)), max_price))
     d.permitted_limit_cents = effective_limit
 
     # --- eligible depth + acquisition cost ------------------------------
@@ -274,7 +275,7 @@ def revalidate_entry(inp: SubmitRevalidationInput) -> SubmitDecision:
             return d
         permitted_cc = inp.qty_cc
         expected_cost = (
-            Decimal(effective_limit) * Decimal(permitted_cc) / Decimal(100)
+            Decimal(str(effective_limit)) * Decimal(permitted_cc) / Decimal(100)
         )
         d.eligible_qty_cc = permitted_cc
         d.expected_cost_cents = expected_cost
@@ -315,9 +316,24 @@ def revalidate_entry(inp: SubmitRevalidationInput) -> SubmitDecision:
             and eligible_cc < inp.qty_cc
             and (eligible_cc <= 0 or not inp.resize_allowed)
             and d.max_price_cents is not None
-            and int(d.max_price_cents) > effective_limit
+            and d.max_price_cents > Decimal(str(effective_limit))
         ):
-            _chase_limit = min(int(d.max_price_cents), 99)
+            try:
+                from merid.event_venues.kalshi.price_grid import (
+                    quantize_price_to_grid_cents,
+                )
+                _chase_limit_dec = quantize_price_to_grid_cents(
+                    d.max_price_cents,
+                    direction="down",
+                    ticker=inp.ticker,
+                )
+                _chase_limit = (
+                    float(_chase_limit_dec)
+                    if _chase_limit_dec is not None
+                    else float(d.max_price_cents)
+                )
+            except Exception:
+                _chase_limit = float(d.max_price_cents)
             if _chase_limit > effective_limit:
                 _ce, _cc, _ca = _walk_book_owned(
                     book.levels, getattr(book, "own_levels", None) or {},
@@ -354,7 +370,7 @@ def revalidate_entry(inp: SubmitRevalidationInput) -> SubmitDecision:
 
     q_contracts = Decimal(permitted_cc) / Decimal(100)
     # Worst permitted cost: every filled contract pays the final limit.
-    d.worst_cost_cents = Decimal(effective_limit) * q_contracts
+    d.worst_cost_cents = Decimal(str(effective_limit)) * q_contracts
 
     # --- EV --------------------------------------------------------------
     fee_total = inp.fee_per_contract_cents * q_contracts
@@ -417,7 +433,7 @@ def acquisition_book_from_state(state, held_side: str,
     held = held_side.lower()
     bids = (getattr(state, "no_bids", None) if held == "yes"
             else getattr(state, "yes_bids", None)) or []
-    levels: List[Tuple[int, int]] = []
+    levels: List[Tuple[float, int]] = []
     for lvl in bids[:want_levels]:
         px = getattr(lvl, "price_cents", None)
         if px is None and isinstance(lvl, (list, tuple)) and len(lvl) >= 2:
@@ -426,25 +442,29 @@ def acquisition_book_from_state(state, held_side: str,
             sz = getattr(lvl, "size", 0)
         if px is None:
             continue
-        ask = 100 - int(px)
+        try:
+            from merid.event_venues.kalshi.binary_price_space import yes_to_no_price
+            ask = float(yes_to_no_price(px))
+        except Exception:
+            continue
         try:
             qty_cc = int(Decimal(str(sz)) * Decimal("100"))
         except Exception:
             qty_cc = 0
-        if 1 <= ask <= 99 and qty_cc > 0:
+        if 0 < ask < 100 and qty_cc > 0:
             levels.append((ask, qty_cc))
     if not levels:
         # Fallback: single-level top-of-book view.
         ask_attr = "best_ask_cents" if held == "yes" else "best_no_ask_cents"
         ask = getattr(state, ask_attr, None)
-        if ask is not None and 1 <= int(ask) <= 99:
+        if ask is not None and 0 < float(ask) < 100:
             qty = getattr(state, "top_of_book_size", 0) or 0
             try:
                 qty_cc = int(Decimal(str(qty)) * Decimal("100"))
             except Exception:
                 qty_cc = 0
             if qty_cc > 0:
-                levels = [(int(ask), qty_cc)]
+                levels = [(float(ask), qty_cc)]
     if not levels:
         return None
     age_ms = None
@@ -474,7 +494,12 @@ def acquisition_book_from_state(state, held_side: str,
             _own_map, _own_unattr = _own_qty_by_level(
                 str(ticker), held, QuotePurpose.ENTRY,
                 own_orders=own_orders)
-            own_cc = {p: int(q) * 100 for p, q in _own_map.items() if q}
+            own_cc = {
+                float(p): int(
+                    (Decimal(str(q)) * Decimal("100")).to_integral_value()
+                )
+                for p, q in _own_map.items() if q
+            }
             own_unattr = _own_unattr
         except Exception:
             # Registry failure is not an empty overlay — fail closed.
@@ -544,7 +569,7 @@ def input_from_intent(
             else "taker"
         )
         fee_per_contract = kalshi_fee_cents_exact(
-            Decimal(limit) / Decimal(100), Decimal(1), _fee_role)
+            Decimal(str(limit)) / Decimal(100), Decimal(1), _fee_role)
     except Exception:
         fee_per_contract = Decimal("0")
     req_edge = getattr(intent, "min_required_edge", None)
@@ -598,7 +623,8 @@ def input_from_intent(
                          or getattr(intent, "client_order_id", None) or ""),
         held_side=held,
         qty_cc=qty_cc,
-        proposed_limit_cents=int(limit),
+        ticker=str(getattr(intent, "ticker", "") or "") or None,
+        proposed_limit_cents=float(limit),
         p_held_cents=p_held_cents,
         prob_est_ts=float(est_ts) if est_ts else None,
         model_version=str(getattr(intent, "entry_model", None)

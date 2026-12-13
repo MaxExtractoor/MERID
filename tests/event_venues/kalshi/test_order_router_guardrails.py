@@ -677,8 +677,8 @@ class TestDepthBasedOrderSizing:
 
     @staticmethod
     def _slot_limit():
-        from merid.risk.global_slot_allocator import MAX_CONTRACTS_PER_ORDER
-        return MAX_CONTRACTS_PER_ORDER
+        from merid.risk.global_slot_allocator import get_max_contracts_per_order
+        return get_max_contracts_per_order()
 
     def _intent(self, count):
         from merid.event_venues.kalshi.order_router import OrderIntent

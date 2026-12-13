@@ -140,7 +140,7 @@ class OrderGroupLifecycleManager:
     def can_place_order(
         self,
         order_group_id: Optional[str],
-        contracts: int,
+        contracts: float,
     ) -> tuple[bool, Optional[str]]:
         """Pre-flight check: Can this order be placed?
 
@@ -177,7 +177,7 @@ class OrderGroupLifecycleManager:
     def record_order_placed(
         self,
         order_group_id: Optional[str],
-        contracts: int,
+        contracts: float,
     ) -> None:
         """Record order placement for tracking.
 
@@ -194,7 +194,7 @@ class OrderGroupLifecycleManager:
     def record_fill(
         self,
         order_group_id: Optional[str],
-        matched_contracts: int,
+        matched_contracts: float,
     ) -> None:
         """Record a fill for usage tracking.
 

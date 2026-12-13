@@ -81,7 +81,7 @@ except ImportError:
     SAFETY_METRICS_AVAILABLE = False
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
 from functools import partial
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 from enum import Enum
@@ -366,6 +366,21 @@ class ReconciliationStatus(Enum):
 FEE_MISMATCH_THRESHOLD_PCT: float = float(os.getenv("MERID_FEE_MISMATCH_THRESHOLD_PCT", "5.0"))  # 5% default
 
 
+def fee_dollars_to_cents_exact(fee_dollars: Optional[Decimal]) -> Decimal:
+    """Convert dollar-denominated fees to exact fractional cents.
+
+    ``fee_dollars_to_cents`` intentionally preserves the legacy integer-cent
+    display field.  Cash/PnL accounting must use this exact conversion instead:
+    deep-tail 1ct taker fees are commonly tenths of a cent.
+    """
+    if not fee_dollars:
+        return Decimal("0")
+    try:
+        return Decimal(fee_dollars) * Decimal("100")
+    except Exception:
+        return Decimal("0")
+
+
 def fee_dollars_to_cents(fee_dollars: Optional[Decimal]) -> int:
     """Convert a dollar-denominated fee (Kalshi V2 ``fee_cost``) to integer cents.
 
@@ -422,7 +437,7 @@ def _record_entry_fill_in_audit_ledger(fill: "KalshiFill") -> None:
                 execution_outcome_side=fill.execution_outcome_side or fill.side,
                 execution_action=fill.execution_action or fill.action,
                 execution_price_cents=fill.execution_price_cents,
-                entry_fee_cents=float(fee_dollars_to_cents(fill.fee_cost)),
+                entry_fee_cents=float(fee_dollars_to_cents_exact(fill.fee_cost)),
             ),
             priority="high",
         )
@@ -506,36 +521,45 @@ except Exception:
     _CANONICAL_CONTRACT_VERSION = "canonical-fill-view/1.0"
 
 
-def _safe_price_to_cents(p) -> Optional[int]:
-    """Convert a price (int cents / dollars / Decimal / string) into integer cents.
+def _safe_price_to_cents(p) -> Optional[float]:
+    """Convert a price (cents or dollars) into exact decimal cents.
 
-    Rounding policy (2026-08-28): ROUND_HALF_UP to the nearest cent.  This
-    preserves sub-cent precision in the canonical ``*_dollars`` Decimal fields
-    while keeping the integer-cent legacy fields as close as possible.
+    Values whose magnitude is at most 1 are venue dollar prices; larger values
+    are already cents.  The result is quantized only to the internal 0.0001c
+    representation, so tapered-grid prices such as 95.3c and their exact 4.7c
+    complements survive fill ingestion and position accounting.
     """
-    if p is None:
+    if p is None or isinstance(p, bool):
         return None
-    if isinstance(p, int):
-        return p
-    if isinstance(p, float):
-        try:
-            return int((Decimal(str(p)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-        except Exception:
+    try:
+        from merid.event_venues.kalshi.price_grid import quantize_cents_noise
+
+        value = Decimal(str(p))
+        if not value.is_finite():
             return None
-    if isinstance(p, Decimal):
-        try:
-            return int((p * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-        except Exception:
+        cents_value = value * Decimal("100") if abs(value) < Decimal("1") else value
+        cents = quantize_cents_noise(cents_value)
+        if cents is None:
             return None
-    if isinstance(p, str):
-        try:
-            return int((Decimal(p) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-        except Exception:
-            return None
-    return None
+        return int(cents) if cents == cents.to_integral_value() else float(cents)
+    except Exception:
+        return None
 
 
-def _fill_position_side_price_cents(fill: Any, side: str) -> Optional[int]:
+def _quantize_position_price_cents(value) -> float:
+    """Represent volume-weighted position prices at 0.0001c precision."""
+    try:
+        from merid.event_venues.kalshi.price_grid import quantize_cents_noise
+
+        quantized = quantize_cents_noise(value)
+        if quantized is None:
+            return 0.0
+        return int(quantized) if quantized == quantized.to_integral_value() else float(quantized)
+    except Exception:
+        return float(value or 0)
+
+
+def _fill_position_side_price_cents(fill: Any, side: str) -> Optional[float]:
     """Return the price for ``side`` from a fill's stored leg prices.
 
     Prefers ``yes_price_dollars`` / ``no_price_dollars``, using the stored
@@ -582,11 +606,11 @@ def _fill_position_side_price_cents(fill: Any, side: str) -> Optional[int]:
     can_side = getattr(fill, "canonical_position_side", None) or getattr(fill, "side", None)
     if can_side and can_side.lower() == side:
         if canon is not None:
-            return int(canon)
+            return float(canon)
         prop = getattr(fill, "price_cents", None)
         if prop is not None:
             try:
-                return int(prop)
+                return float(prop)
             except Exception:
                 return None
     return None
@@ -635,12 +659,12 @@ def _derive_client_tag(raw: Dict[str, Any], client_order_id: Optional[str], inte
     return None
 
 
-def _compute_modeled_fee_cents(liquidity_role: Optional[str], count_fp: Decimal, price_cents: Optional[int]) -> Optional[int]:
-    """Compute the modeled Kalshi fee in cents from the role, count, and price.
+def _compute_modeled_fee_cents(liquidity_role: Optional[str], count_fp: Decimal, price_cents: Optional[float]) -> Optional[float]:
+    """Compute the exact modeled Kalshi fee in fractional cents.
 
-    Uses the in-repo fee schedule: taker 0.07, maker 0.0175.
-    The price is the held-side price in cents; the formula is symmetric
-    (price * (1 - price)) for a one-dollar binary contract.
+    Active KX*15M series are ``fee_type=quadratic``: taker rate 0.07 and
+    maker rate 0.  The raw model fee is intentionally not rounded to whole
+    cents — venue fill rows carry centi-cent precision such as 0.4725c.
     """
     if liquidity_role not in ("maker", "taker"):
         return None
@@ -651,18 +675,27 @@ def _compute_modeled_fee_cents(liquidity_role: Optional[str], count_fp: Decimal,
         schedule = get_active_fee_schedule()
         rate = schedule.taker_rate if liquidity_role == "taker" else schedule.maker_rate
     except Exception:
-        rate = Decimal("0.07") if liquidity_role == "taker" else Decimal("0.0175")
-    price = Decimal(price_cents) / Decimal("100")
-    fee_dollars = rate * count_fp * price * (Decimal("1") - price)
-    return int((fee_dollars * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        rate = Decimal("0.07") if liquidity_role == "taker" else Decimal("0")
+    price = Decimal(str(price_cents)) / Decimal("100")
+    try:
+        from merid.event_venues.kalshi.parabolic_fees import model_trade_fee_dollars
+        fee_dollars = model_trade_fee_dollars(
+            float(price), count_fp, liquidity_role,
+            schedule=schedule,
+        )
+    except Exception:
+        fee_dollars = (rate * Decimal(str(count_fp)) * price * (Decimal("1") - price)).quantize(
+            Decimal("0.000001"), rounding=ROUND_CEILING
+        )
+    return float(fee_dollars * Decimal("100"))
 
 
 def derive_position_effect(
     execution_outcome_side: Optional[str],
     execution_action: Optional[str],
-    execution_price_cents: Optional[int],
-    yes_price_cents: Optional[int] = None,
-    no_price_cents: Optional[int] = None,
+    execution_price_cents: Optional[float],
+    yes_price_cents: Optional[float] = None,
+    no_price_cents: Optional[float] = None,
     quantity_cc: Optional[int] = None,
     is_exit: Optional[bool] = None,
 ) -> Dict[str, Any]:
@@ -734,7 +767,7 @@ def derive_position_effect(
     # The held-side price is required for live position accounting.  If the
     # held side differs from the execution side and the exchange did not report
     # the held-side leg, the fill cannot safely contribute to cost basis/PnL.
-    held_price_cents: Optional[int] = None
+    held_price_cents: Optional[float] = None
     if canonical_yes_delta_cc is not None:
         try:
             held_side, _ = from_signed_yes_exposure(canonical_yes_delta_cc)
@@ -867,10 +900,10 @@ class KalshiFill:
     # have a single signed-YES delta to apply.
     execution_outcome_side: Optional[str] = None  # exchange's reported outcome_side (yes/no)
     execution_action: Optional[str] = None        # exchange's reported action (buy/sell)
-    execution_price_cents: Optional[int] = None   # price in cents for execution_outcome_side
+    execution_price_cents: Optional[float] = None   # price in cents for execution_outcome_side
     canonical_position_side: Optional[str] = None # MERID canonical outcome side (yes/no)
     canonical_position_action: Optional[str] = None  # MERID canonical order action (buy/sell)
-    canonical_leg_price_cents: Optional[int] = None  # price in cents for canonical_position_side
+    canonical_leg_price_cents: Optional[float] = None  # price in cents for canonical_position_side
     canonical_yes_delta_cc: Optional[int] = None  # signed YES centi-contract delta from canonical action/side
     # 2026-08-13: Schema/canonicalization provenance for migration safety.
     ledger_schema_version: int = 0                # durable schema version when this fill was written
@@ -1017,7 +1050,7 @@ class KalshiFill:
         return d
 
     @property
-    def price_cents(self) -> int:
+    def price_cents(self) -> float:
         """Get price in cents (0-100) for unified handling.
 
         Prefers the explicit canonical_leg_price_cents when set by _parse_fill.
@@ -1051,14 +1084,19 @@ class KalshiFill:
 
     @property
     def fee_cost_cents(self) -> int:
-        """Actual fee paid in integer cents, rounded half-up."""
+        """Actual fee paid in integer cents, rounded half-up (legacy display)."""
         return fee_dollars_to_cents(self.fee_cost)
 
     @property
+    def fee_cost_cents_exact(self) -> Decimal:
+        """Actual fee paid in exact fractional cents for cash/PnL accounting."""
+        return fee_dollars_to_cents_exact(self.fee_cost)
+
+    @property
     def fee_per_contract_cents(self) -> Decimal:
-        """Actual fee per whole contract in cents."""
+        """Actual fee per whole contract in exact fractional cents."""
         if self.count_fp and self.count_fp > 0:
-            return Decimal(str(self.fee_cost_cents)) / self.count_fp
+            return self.fee_cost_cents_exact / self.count_fp
         return Decimal("0")
 
     @property
@@ -1086,7 +1124,7 @@ class KalshiFill:
             return Decimal("0")
         return Decimal(str(self.count_fp)) * price
 
-    def position_side_price_cents(self) -> Optional[int]:
+    def position_side_price_cents(self) -> Optional[float]:
         """Return the price in the position's own outcome space (the held side).
 
         For a long YES position this is the YES-leg price; for a long NO
@@ -1213,7 +1251,7 @@ class OrderIntent:
     # Liquidity and fee tracking for fill reconciliation
     liquidity_role: Optional[str] = None  # "maker" or "taker"
     expected_fee_role: Optional[str] = None  # Expected fee role
-    estimated_fee_cents: Optional[int] = None  # Estimated fee in cents
+    estimated_fee_cents: Optional[float] = None  # Exact fractional TOTAL-order fee estimate in cents (telemetry/reconciliation; not per-contract sizing economics)
     snapshot_age_ms: float = 0.0  # Age of signal snapshot in milliseconds
     # CRITICAL FIX (2026-07-29): Metadata dict for alpha-hedge pairing and other tracking
     metadata: Optional[Dict[str, Any]] = None
@@ -1364,7 +1402,7 @@ class OrderIntent:
 
                 # Calculate fill notional using quantity_cc and Decimal arithmetic.
                 fill_quantity_cc = int(Decimal(str(fill_count)) * Decimal("100")) if fill_count is not None else 0
-                fill_notional = Decimal(fill_quantity_cc) * Decimal(self.price_cents) / Decimal("10000")
+                fill_notional = Decimal(fill_quantity_cc) * Decimal(str(self.price_cents)) / Decimal("10000")
 
                 allocator.record_order_filled(asset, self.order_id or self.intent_id, fill_notional)
                 logger.info(
@@ -2414,7 +2452,7 @@ class KalshiFillsLedger:
                             action=fill.canonical_position_action or fill.action,
                             quantity_cc=fill.quantity_cc,
                             price_cents=fill.canonical_leg_price_cents or fill.price_cents,
-                            fee_cents=fee_dollars_to_cents(fill.fee_cost),
+                            fee_cents=float(fee_dollars_to_cents_exact(fill.fee_cost)),
                         )
                 except Exception as e:
                     logger.warning("[FILLS-LEDGER] bankroll reconciler record_fill failed: %s", e)
@@ -2431,7 +2469,7 @@ class KalshiFillsLedger:
                 logger.info(
                     "[FILL-INGEST] fill_id=%s ticker=%s side=%s count=%s price_cents=%d notional_usd=%.2f "
                     "edgepct=%.4f netedgecents=%.2f band=%s regime=%s source=%s "
-                    "liquidity_role=%s expected_fee_role=%s expected_fee_cents=%d snapshot_age_ms=%.0f",
+                    "liquidity_role=%s expected_fee_role=%s expected_fee_cents=%.4f snapshot_age_ms=%.0f",
                     fill.fill_id, fill.market_ticker, _can_side, fill.count_fp, fill.price_cents, float(fill.notional_usd),
                     intent.edgepct if intent else 0.0,
                     intent.netedgecents if intent else 0.0,
@@ -2557,7 +2595,7 @@ class KalshiFillsLedger:
                             contracts=fill.count_fp,
                             quantity_cc=fill.quantity_cc,
                             price_cents=fill.price_cents,
-                            fee_cents=fee_dollars_to_cents(fill.fee_cost),
+                            fee_cents=float(fee_dollars_to_cents_exact(fill.fee_cost)),
                             side=fill.canonical_position_side,
                             client_order_id=fill.client_order_id,
                             fill_id=fill.fill_id,
@@ -2798,7 +2836,7 @@ class KalshiFillsLedger:
                         action=fill.canonical_position_action or fill.action,
                         quantity_cc=fill.quantity_cc,
                         price_cents=fill.canonical_leg_price_cents or fill.price_cents,
-                        fee_cents=fee_dollars_to_cents(fill.fee_cost),
+                        fee_cents=float(fee_dollars_to_cents_exact(fill.fee_cost)),
                     )
             except Exception as e:
                 logger.warning("[FILLS-LEDGER] bankroll reconciler record_fill failed: %s", e)
@@ -3093,7 +3131,7 @@ class KalshiFillsLedger:
                 self._pnl_tracker.record_hedge_exit(
                     hedge_fill_id=fill.fill_id,
                     exit_price_cents=fill.price_cents,
-                    exit_count=int(fill.count_fp),
+                    exit_count=float(fill.count_fp),
                 )
             else:
                 # This is an opening hedge fill - create a new record
@@ -3120,12 +3158,12 @@ class KalshiFillsLedger:
                         alpha_ticker=fill.market_ticker,  # Use hedge ticker as proxy for alpha
                         alpha_side=_can_side,
                         alpha_entry_price_cents=fill.price_cents,
-                        alpha_entry_count=int(fill.count_fp),
+                        alpha_entry_count=float(fill.count_fp),
                         hedge_fill_id=fill.fill_id,
                         hedge_ticker=fill.market_ticker,
                         hedge_side=_can_side,
                         hedge_entry_price_cents=fill.price_cents,
-                        hedge_entry_count=int(fill.count_fp),
+                        hedge_entry_count=float(fill.count_fp),
                         hedge_reason=fill.hedge_reason or "unknown",
                     )
         except Exception as e:
@@ -4246,7 +4284,7 @@ class KalshiFillsLedger:
             # cost basis (open/add, or the flip residual's fresh epoch).  A
             # pure reduction never re-prices the remainder, so a missing leg
             # price must not drop its exposure delta from the replay.
-            fill_price: Optional[int] = None
+            fill_price: Optional[float] = None
             if is_increase or is_flip:
                 price_side, _ = from_signed_yes_exposure(fill_yes)
                 # Use the stored YES/NO leg prices in the delta's direction;
@@ -4268,8 +4306,8 @@ class KalshiFillsLedger:
                     avg_price_cents = fill_price
                 else:
                     # Weighted average of remaining cost and the new fill's cost.
-                    total_cost = abs(prev_signed) * avg_price_cents + count * fill_price
-                    avg_price_cents = int(total_cost // (abs(prev_signed) + count))
+                    total_cost = Decimal(str(abs(prev_signed))) * Decimal(str(avg_price_cents)) + Decimal(str(count)) * Decimal(str(fill_price))
+                    avg_price_cents = _quantize_position_price_cents(total_cost / Decimal(str(abs(prev_signed) + count)))
             elif is_flip:
                 avg_price_cents = fill_price
 
@@ -4501,7 +4539,7 @@ class KalshiFillsLedger:
                 except Exception:
                     kalshi_qcc = int(kalshi_pos.get("contracts", 0) or kalshi_pos.get("count", 0) or 0) * 100
             kalshi_contracts = Decimal(kalshi_qcc) / Decimal("100")
-            kalshi_avg_price_cents = int(kalshi_pos.get("avg_price_cents", 0) or kalshi_pos.get("avg_price", 0))
+            kalshi_avg_price_cents = _safe_price_to_cents(kalshi_pos.get("avg_price_cents") or kalshi_pos.get("avg_price") or 0) or 0
 
             if computed is None:
                 # Kalshi has position but we have no fills — ghost trade candidate
@@ -5766,7 +5804,7 @@ class KalshiFillsLedger:
         held_side = "yes" if delta_cc > 0 else "no"
         leg_price = _fill_position_side_price_cents(fill, held_side)
         if leg_price is None:
-            leg_price = int(fill.price_cents or 0)
+            leg_price = float(fill.price_cents or 0)
         contracts = (
             Decimal(abs(delta_cc)) / Decimal(100)
             if delta_cc
@@ -5778,8 +5816,13 @@ class KalshiFillsLedger:
             "signed_yes_cc": delta_cc,
             "total_contracts": contracts,
             "avg_price_cents": leg_price,
-            "total_cost_cents": contracts * leg_price,
-            "fees_cents": fee_dollars_to_cents(fill.fee_cost),
+            "total_cost_cents": contracts * Decimal(str(leg_price)),
+            # ``fees_cents`` is the acquisition-fee cost basis attributable to
+            # the currently open contracts.  It is released proportionally on
+            # partial exits; ``total_entry_fees_cents`` preserves the full
+            # segment-level acquisition-fee input for counterfactual audit.
+            "fees_cents": fee_dollars_to_cents_exact(fill.fee_cost),
+            "total_entry_fees_cents": fee_dollars_to_cents_exact(fill.fee_cost),
             "fills": [fill.fill_id],
             "realized_credited": Decimal("0"),
             "created_at": fill.created_time.isoformat(),
@@ -5804,6 +5847,13 @@ class KalshiFillsLedger:
         new_signed = old_signed + delta_cc
         old_contracts = Decimal(str(position["total_contracts"]))
         old_cost = Decimal(str(position["total_cost_cents"]))
+        old_fee_basis_cents = Decimal(str(position.get("fees_cents") or 0))
+        total_entry_fees_cents = Decimal(str(
+            position.get("total_entry_fees_cents")
+            if position.get("total_entry_fees_cents") is not None
+            else old_fee_basis_cents
+        ))
+        fill_fee_cents = fee_dollars_to_cents_exact(fill.fee_cost)
         held_side = position.get("side") or ("yes" if old_signed > 0 else "no")
 
         if delta_cc and (old_signed == 0 or (delta_cc > 0) == (old_signed > 0)):
@@ -5811,23 +5861,44 @@ class KalshiFillsLedger:
             add_fp = Decimal(abs(delta_cc)) / Decimal(100)
             leg_price = _fill_position_side_price_cents(fill, held_side)
             if leg_price is None:
-                leg_price = int(fill.price_cents or 0)
+                leg_price = float(fill.price_cents or 0)
             position["total_contracts"] = old_contracts + add_fp
-            position["total_cost_cents"] = old_cost + add_fp * leg_price
+            position["total_cost_cents"] = old_cost + add_fp * Decimal(str(leg_price))
+            position["fees_cents"] = old_fee_basis_cents + fill_fee_cents
+            position["total_entry_fees_cents"] = total_entry_fees_cents + fill_fee_cents
         elif delta_cc:
-            # Reducing the held side — possibly flipping it.
-            avg_price = Decimal(str(position.get("avg_price_cents") or 0))
+            # Reducing the held side — possibly flipping it.  Release cost
+            # proportionally from the exact aggregate basis.  Deriving it from
+            # the integer-cent display average both mis-prices partial exits
+            # and leaves a spurious residual basis after weighted multi-fill
+            # entries (e.g. 36c+37c entries averaged to 36c).
             close_fp = Decimal(min(abs(delta_cc), abs(old_signed))) / Decimal(100)
-            remaining_cost = old_cost - close_fp * avg_price
+            remaining_fp = max(Decimal("0"), old_contracts - close_fp)
+            if old_contracts > 0:
+                remaining_cost = old_cost * (remaining_fp / old_contracts)
+                residual_fee_basis_cents = old_fee_basis_cents * (remaining_fp / old_contracts)
+            else:
+                remaining_cost = Decimal("0")
+                residual_fee_basis_cents = Decimal("0")
             if abs(delta_cc) > abs(old_signed):
                 flip_cc = new_signed
                 flip_side = "yes" if flip_cc > 0 else "no"
                 flip_price = _fill_position_side_price_cents(fill, flip_side)
                 if flip_price is None:
-                    flip_price = int(fill.price_cents or 0)
+                    flip_price = float(fill.price_cents or 0)
                 flip_fp = Decimal(abs(flip_cc)) / Decimal(100)
+                total_fill_fp = Decimal(abs(delta_cc)) / Decimal(100)
+                flip_fee_basis_cents = (
+                    fill_fee_cents * (flip_fp / total_fill_fp)
+                    if total_fill_fp > 0 else Decimal("0")
+                )
                 position["total_contracts"] = flip_fp
-                position["total_cost_cents"] = flip_fp * flip_price
+                position["total_cost_cents"] = flip_fp * Decimal(str(flip_price))
+                # The closing portion of a flip fill is exit cash; only the
+                # residual opening portion contributes acquisition-fee basis
+                # to the new opposite-side segment.
+                position["fees_cents"] = flip_fee_basis_cents
+                position["total_entry_fees_cents"] = flip_fee_basis_cents
                 held_side = flip_side
                 logger.warning(
                     "[FILLS-LEDGER] Exposure reversal: market=%s old_signed_cc=%d delta_cc=%d new_signed_cc=%d",
@@ -5836,18 +5907,21 @@ class KalshiFillsLedger:
             else:
                 position["total_contracts"] = old_contracts - Decimal(abs(delta_cc)) / Decimal(100)
                 position["total_cost_cents"] = remaining_cost
+                # Exit-fill fees are already netted inside the exit fill's
+                # authoritative cash proceeds.  Only the proportional entry-fee
+                # basis of the residual contracts may remain for settlement;
+                # the segment-level total is retained separately for audit.
+                position["fees_cents"] = residual_fee_basis_cents
+                position["total_entry_fees_cents"] = total_entry_fees_cents
 
         position["signed_yes_cc"] = new_signed
         if new_signed != 0:
             position["side"] = "yes" if new_signed > 0 else "no"
         total_contracts = Decimal(str(position["total_contracts"]))
         if total_contracts > 0:
-            position["avg_price_cents"] = int(
+            position["avg_price_cents"] = _quantize_position_price_cents(
                 Decimal(str(position["total_cost_cents"])) / total_contracts
             )
-
-        # Add fees
-        position["fees_cents"] += fee_dollars_to_cents(fill.fee_cost)
 
     def _position_is_closed(self, position: Dict[str, Any]) -> bool:
         """Check if position is closed (net contracts = 0).
@@ -6568,7 +6642,8 @@ class KalshiFillsLedger:
             if auth_side == can_side:
                 existing.canonical_leg_price_cents = auth_canon
             else:
-                existing.canonical_leg_price_cents = 100 - auth_canon
+                from merid.event_venues.kalshi.binary_price_space import yes_to_no_price
+                existing.canonical_leg_price_cents = yes_to_no_price(auth_canon)
 
         # Recompute the canonical YES delta from the preserved side/action.
         if can_side in ("yes", "no") and existing.canonical_position_action in ("buy", "sell"):
@@ -6840,6 +6915,7 @@ class KalshiFillsLedger:
         try:
             gross_cents = fill.price_cents
             fee_cents = fill.fee_cost_cents
+            fee_cents_exact = float(fill.fee_cost_cents_exact)
             fee_per = float(fill.fee_per_contract_cents) if fill.count_fp > 0 else 0.0
             net_cents = float(fill.net_price_cents)
 
@@ -6864,6 +6940,7 @@ class KalshiFillsLedger:
                 "quantity_cc": fill.quantity_cc,
                 "gross_price_cents": gross_cents,
                 "fee_cost_cents": fee_cents,
+                "fee_cost_cents_exact": round(fee_cents_exact, 6),
                 "fee_per_contract_cents": round(fee_per, 4),
                 "net_price_cents": round(net_cents, 4),
                 "proceeds_dollars": float(fill.proceeds_dollars) if fill.proceeds_dollars is not None else None,
@@ -6875,11 +6952,11 @@ class KalshiFillsLedger:
             }
 
             logger.info(
-                "[FILL-FEE-AUDIT] fill_id=%s ticker=%s gross=%dc fee=%dc net=%.4fc role=%s source=%s",
+                "[FILL-FEE-AUDIT] fill_id=%s ticker=%s gross=%dc fee=%.4fc net=%.4fc role=%s source=%s",
                 fill.fill_id,
                 fill.market_ticker,
                 gross_cents,
-                fee_cents,
+                fee_cents_exact,
                 net_cents,
                 fill.liquidity_role or "none",
                 fill.fill_source or "unknown",
@@ -7203,7 +7280,7 @@ class KalshiFillsLedger:
             held_side_before = str(position_before.get("side") or "")
             held_exit_price_cents = _fill_position_side_price_cents(fill, held_side_before)
             if held_exit_price_cents is None:
-                held_exit_price_cents = int(fill.price_cents or 0)
+                held_exit_price_cents = float(fill.price_cents or 0)
 
             # Realize PnL incrementally only for a true partial exit; a full
             # close is accounted by the lifecycle replay in the close branch.
@@ -7243,12 +7320,14 @@ class KalshiFillsLedger:
                     held_side=held_side_before,
                     quantity=exited_contracts,
                     price_cents=held_exit_price_cents,
-                    fee_cents=fee_dollars_to_cents(fill.fee_cost),
+                    fee_cents=float(fee_dollars_to_cents_exact(fill.fee_cost)),
                     fill_id=fill.fill_id,
                     client_order_id=getattr(fill, "client_order_id", None),
                     order_id=getattr(fill, "order_id", None),
                     entry_price_cents=position_before.get("avg_price_cents"),
-                    entry_fees_cents=position_before.get("fees_cents"),
+                    entry_fees_cents=position_before.get(
+                        "total_entry_fees_cents", position_before.get("fees_cents")
+                    ),
                     total_entry_qty=old_contracts,
                 )
                 get_exit_attempt_resolver().note_fill(
@@ -7403,7 +7482,10 @@ class KalshiFillsLedger:
             exited_contracts: Contracts closed by this fill (fixed-point)
             prior_signed_cc: Signed YES exposure before this fill
         """
-        cash = fill.proceeds_dollars if fill.proceeds_dollars is not None else Decimal("0")
+        cash = (
+            Decimal(str(fill.proceeds_dollars))
+            if fill.proceeds_dollars is not None else Decimal("0")
+        )
 
         # Attribute cash proportionally if the fill exceeded
         # the exited amount (oversell edge case).
@@ -7413,9 +7495,26 @@ class KalshiFillsLedger:
             ratio = exited_fp / fill_qty_fp
             cash = cash * ratio
 
-        avg_entry_price = Decimal(str(position_before.get("avg_price_cents") or 0)) / Decimal("100")
-        released_basis = avg_entry_price * exited_fp
-        return cash - released_basis
+        old_contracts = Decimal(str(position_before.get("total_contracts") or 0))
+        total_cost_cents = Decimal(str(position_before.get("total_cost_cents") or 0))
+        if old_contracts > 0 and total_cost_cents > 0:
+            released_basis = (total_cost_cents / Decimal("100")) * (exited_fp / old_contracts)
+        else:
+            # Legacy in-memory fallback only; new position state always carries
+            # exact aggregate cost in ``total_cost_cents``.
+            avg_entry_price = Decimal(str(position_before.get("avg_price_cents") or 0)) / Decimal("100")
+            released_basis = avg_entry_price * exited_fp
+
+        entry_fee_basis_cents = Decimal(str(position_before.get("fees_cents") or 0))
+        if old_contracts > 0 and entry_fee_basis_cents > 0:
+            released_entry_fees = (entry_fee_basis_cents / Decimal("100")) * (exited_fp / old_contracts)
+        else:
+            released_entry_fees = Decimal("0")
+        # ``cash`` is already net of this exit fill's own fee.  The exited
+        # portion must additionally carry its proportional share of acquisition
+        # fees; otherwise those costs are either mistimed or subtracted again
+        # from residual settlement PnL.
+        return cash - released_basis - released_entry_fees
 
     def _recompute_unrealized_pnl(self) -> Decimal:
         """Recompute unrealized PnL from all open positions.
@@ -7448,19 +7547,18 @@ class KalshiFillsLedger:
                     current_state = position_cache.get(position["market_ticker"])
                     if current_state and hasattr(current_state, "last_yes_price"):
                         if position["side"] == "yes":
-                            current_price_cents = int(current_state.last_yes_price * 100)
+                            current_price_cents = _safe_price_to_cents(current_state.last_yes_price) or current_price_cents
                         else:
-                            current_price_cents = int(current_state.last_no_price * 100)
+                            current_price_cents = _safe_price_to_cents(current_state.last_no_price) or current_price_cents
                 except Exception:
                     pass
 
-            # Calculate unrealized PnL = (current_price - avg_entry_price) * contracts
-            # CRITICAL FIX (2026-07-16): SIDE-SPACE semantics - both YES and NO are long their own side
-            # PnL = (own-side current price - own-side entry price) * contracts
-            # This matches the side-space convention used in position.py and position_cache.py
-            price_diff_cents = current_price_cents - avg_entry_price_cents
-            unrealized_cents = price_diff_cents * contracts
-            unrealized_usd = Decimal(unrealized_cents) / Decimal("100")
+            # Calculate unrealized PnL = (current_price - avg_entry_price) * contracts.
+            # Use Decimal operands throughout: fractional weighted averages are
+            # valid and must not be truncated or mixed with binary floats.
+            price_diff_cents = Decimal(str(current_price_cents)) - Decimal(str(avg_entry_price_cents))
+            unrealized_cents = price_diff_cents * Decimal(str(contracts))
+            unrealized_usd = unrealized_cents / Decimal("100")
             total += unrealized_usd
 
         return total
@@ -7555,20 +7653,26 @@ class KalshiFillsLedger:
         else:  # side == "no"
             payout_per_contract = 1.0 if outcome == "no" else 0.0
 
-        total_payout = payout_per_contract * float(contracts)
-        cost_basis = (float(avg_entry_price_cents) * float(contracts)) / 100.0
-        fees = float(fees_cents) / 100.0
+        total_payout = Decimal(str(payout_per_contract)) * Decimal(str(contracts))
+        total_cost_cents = Decimal(str(position.get("total_cost_cents") or 0))
+        if total_cost_cents > 0:
+            cost_basis = total_cost_cents / Decimal("100")
+        else:
+            # Legacy fallback for positions hydrated before exact aggregate
+            # cost tracking existed.
+            cost_basis = (Decimal(str(avg_entry_price_cents)) * Decimal(str(contracts))) / Decimal("100")
+        fees = Decimal(str(fees_cents or 0)) / Decimal("100")
 
         settlement_pnl = total_payout - cost_basis - fees
         
         # DEBUG: Log settlement PnL calculation to diagnose negative WIN bug
         logger.debug(
-            "[SETTLEMENT-PNL-DEBUG] side=%s outcome=%s contracts=%s avg_price=%sc fees=%sc payout=$%.2f cost=$%.2f fees=$%.2f pnl=$%.2f",
+            "[SETTLEMENT-PNL-DEBUG] side=%s outcome=%s contracts=%s avg_price=%sc fees=%sc payout=$%.6f cost=$%.6f fees=$%.6f pnl=$%.6f",
             position["side"], outcome, contracts, avg_entry_price_cents, fees_cents,
-            total_payout, cost_basis, fees, settlement_pnl
+            float(total_payout), float(cost_basis), float(fees), float(settlement_pnl)
         )
         
-        return Decimal(str(settlement_pnl))
+        return settlement_pnl
 
     def get_settlement_pnl_dollars(
         self, market_ticker: str, outcome: str
@@ -8588,8 +8692,8 @@ class KalshiFillsLedger:
                 side=close_side,
                 action=close_action,
                 count_fp=close_count,
-                yes_price_dollars=Decimal(str(avg_price_cents / 100)) if close_side == "yes" else None,
-                no_price_dollars=Decimal(str(avg_price_cents / 100)) if close_side == "no" else None,
+                yes_price_dollars=(Decimal(str(avg_price_cents)) / Decimal("100")) if close_side == "yes" else None,
+                no_price_dollars=(Decimal(str(avg_price_cents)) / Decimal("100")) if close_side == "no" else None,
                 fee_cost=Decimal("0"),  # No fee for manual reconciliation
                 created_time=closed_at,
                 ingestion_source="manual_operator_close",
@@ -10004,37 +10108,44 @@ class KalshiFillsLedger:
 
             fill_price_cents = kalshi_fill.price_cents
             limit_price_cents = getattr(intent, 'price_cents', None) if intent else None
-            modeled_fee_cents = getattr(intent, 'fee_cents', None) if intent else None
-            # If the intent has no pre-trade fee estimate, compute the modeled fee
-            # from the derived liquidity role and canonical fill price.
-            if modeled_fee_cents is None and kalshi_fill.liquidity_role and fill_price_cents is not None:
-                modeled_fee_cents = _compute_modeled_fee_cents(
-                    kalshi_fill.liquidity_role, _count_fp, fill_price_cents
-                )
-            reported_fee_cents = int(fee_decimal * Decimal("100"))
+            liquidity_role = kalshi_fill.liquidity_role or (getattr(intent, 'liquidity_role', None) if intent else None) or 'taker'
+            # Compare like with like: the venue fill fee is per-fill, so model
+            # the same quantity/price/role.  ``intent.fee_cents`` is a
+            # per-contract decision-economic input and ``estimated_fee_cents``
+            # is a total-order estimate; neither is a valid direct comparator
+            # for a partial or multi-fill execution.
+            modeled_fee_cents = (
+                _compute_modeled_fee_cents(liquidity_role, _count_fp, fill_price_cents)
+                if fill_price_cents is not None
+                else None
+            )
+            estimated_order_fee_cents = getattr(intent, 'estimated_fee_cents', None) if intent else None
+            reported_fee_cents = float(Decimal(str(fee_decimal or 0)) * Decimal("100"))
             fee_delta_cents = (
                 (modeled_fee_cents - reported_fee_cents)
                 if modeled_fee_cents is not None
                 else None
             )
-            # Persist the computed/modeled fee on the fill record when the
-            # intent did not carry an explicit pre-trade estimate.
-            if kalshi_fill.fee_cents is None and modeled_fee_cents is not None:
-                kalshi_fill.fee_cents = float(modeled_fee_cents)
-            liquidity_role = kalshi_fill.liquidity_role or (getattr(intent, 'liquidity_role', None) if intent else None) or 'taker'
+            # ``kalshi_fill.fee_cents`` is the decision-time per-contract
+            # economic input, not the executed fill's total fee.  Keep those
+            # schemas separate; the authoritative executed fee is ``fee_cost``.
 
             logger.info(
                 "[FILL-FEE-AUDIT] fill_id=%s ticker=%s order_id=%s side=%s action=%s "
                 "contracts=%s limit_price_cents=%s fill_price_cents=%s "
                 "modeled_fee_cents=%s reported_exchange_fee_cents=%s fee_delta_cents=%s "
-                "series_fee_multiplier=%.4f liquidity_role=%s",
+                "estimated_order_fee_cents=%s series_fee_multiplier=%.4f liquidity_role=%s",
                 fill_id, ticker, raw.get("order_id"), _canonical_side, _action,
                 str(_count_fp),
                 limit_price_cents if limit_price_cents is not None else "unknown",
                 fill_price_cents,
                 f"{modeled_fee_cents:.2f}" if modeled_fee_cents is not None else "unknown",
                 reported_fee_cents,
-                f"{fee_delta_cents:.2f}" if fee_delta_cents is not None else "unknown",
+                f"{fee_delta_cents:.4f}" if fee_delta_cents is not None else "unknown",
+                (
+                    f"{float(estimated_order_fee_cents):.4f}"
+                    if estimated_order_fee_cents is not None else "unknown"
+                ),
                 series_multiplier,
                 liquidity_role if liquidity_role is not None else "unknown",
             )
@@ -10173,10 +10284,10 @@ class KalshiFillsLedger:
                     # position effect derived from the originating intent.
                     execution_outcome_side TEXT,
                     execution_action TEXT,
-                    execution_price_cents INTEGER,
+                    execution_price_cents REAL,
                     canonical_position_side TEXT,
                     canonical_position_action TEXT,
-                    canonical_leg_price_cents INTEGER,
+                    canonical_leg_price_cents REAL,
                     canonical_yes_delta_cc INTEGER,
                     raw_payload TEXT,
                     decision_trace_id TEXT,
@@ -10292,7 +10403,7 @@ class KalshiFillsLedger:
                     await db.commit()
                     # Backfill quantity_cc from count_fp for legacy whole-contract rows.
                     try:
-                        await db.execute("UPDATE kalshi_fills SET quantity_cc = CAST(count_fp AS INTEGER) * 100 WHERE quantity_cc = 0 OR quantity_cc IS NULL")
+                        await db.execute("UPDATE kalshi_fills SET quantity_cc = CAST(CAST(count_fp AS REAL) * 100 AS INTEGER) WHERE quantity_cc = 0 OR quantity_cc IS NULL")
                         await db.commit()
                     except Exception as backfill_exc:
                         logger.warning(f"Could not backfill quantity_cc from count_fp: {backfill_exc}")
@@ -10302,7 +10413,7 @@ class KalshiFillsLedger:
             else:
                 # Ensure legacy rows have quantity_cc backfilled.
                 try:
-                    await db.execute("UPDATE kalshi_fills SET quantity_cc = CAST(count_fp AS INTEGER) * 100 WHERE quantity_cc = 0 OR quantity_cc IS NULL")
+                    await db.execute("UPDATE kalshi_fills SET quantity_cc = CAST(CAST(count_fp AS REAL) * 100 AS INTEGER) WHERE quantity_cc = 0 OR quantity_cc IS NULL")
                     await db.commit()
                 except Exception as backfill_exc:
                     logger.debug(f"Could not backfill quantity_cc: {backfill_exc}")
@@ -10313,10 +10424,10 @@ class KalshiFillsLedger:
             for _can_col, _can_type in [
                 ("execution_outcome_side", "TEXT"),
                 ("execution_action", "TEXT"),
-                ("execution_price_cents", "INTEGER"),
+                ("execution_price_cents", "REAL"),
                 ("canonical_position_side", "TEXT"),
                 ("canonical_position_action", "TEXT"),
-                ("canonical_leg_price_cents", "INTEGER"),
+                ("canonical_leg_price_cents", "REAL"),
                 ("canonical_yes_delta_cc", "INTEGER"),
             ]:
                 if _can_col not in _cols:
@@ -10471,10 +10582,10 @@ class KalshiFillsLedger:
                         entry_or_exit TEXT,
                         execution_outcome_side TEXT,
                         execution_action TEXT,
-                        execution_price_cents INTEGER,
+                        execution_price_cents REAL,
                         canonical_position_side TEXT,
                         canonical_position_action TEXT,
-                        canonical_leg_price_cents INTEGER,
+                        canonical_leg_price_cents REAL,
                         canonical_yes_delta_cc INTEGER,
                         ledger_schema_version INTEGER DEFAULT 0,
                         canonicalization_version INTEGER DEFAULT 0,
@@ -10517,10 +10628,10 @@ class KalshiFillsLedger:
                 for col, type_ in (
                     ("execution_outcome_side", "TEXT"),
                     ("execution_action", "TEXT"),
-                    ("execution_price_cents", "INTEGER"),
+                    ("execution_price_cents", "REAL"),
                     ("canonical_position_side", "TEXT"),
                     ("canonical_position_action", "TEXT"),
-                    ("canonical_leg_price_cents", "INTEGER"),
+                    ("canonical_leg_price_cents", "REAL"),
                     ("canonical_yes_delta_cc", "INTEGER"),
                     ("ledger_schema_version", "INTEGER DEFAULT 0"),
                     ("canonicalization_version", "INTEGER DEFAULT 0"),

@@ -137,7 +137,7 @@ class GoldenRecord:
     fill_quantity_cc: Optional[int] = None
     fill_yes_delta_cc: Optional[int] = None
     fill_price_cents: Optional[int] = None
-    fee_cents: Optional[int] = None
+    fee_cents: Optional[float] = None
     fill_source: Optional[str] = None
     liquidity_role: Optional[str] = None
     fill_ts: Optional[str] = None
@@ -747,7 +747,7 @@ class GoldenRecordBuilder:
                 _, _, fill_yes_delta = _economic_position(fs, fa, None, qty)
             if fill_yes_delta is not None:
                 total_fill_yes_delta += fill_yes_delta
-            fee = _safe_int(frow.get("fee_cost_cents")) or 0
+            fee = _safe_float(frow.get("fee_cost_cents")) or 0.0
             total_fees += fee
             fid = _safe_str(frow.get("fill_id"))
             if fid:

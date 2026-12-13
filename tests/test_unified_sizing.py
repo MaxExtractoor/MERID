@@ -6,10 +6,32 @@ which replaces hardcoded $1.00 sizing with bankroll-aware, profile-based sizing.
 
 import os
 import unittest
+
+import pytest
 from decimal import Decimal
 from unittest.mock import patch, MagicMock
 
 from merid.prediction.unified_sizing import compute_order_size
+
+
+@pytest.fixture(autouse=True)
+def _isolate_unified_sizing_controls(monkeypatch):
+    """Keep cap-sizing tests deterministic and independent.
+
+    These tests exercise the exposure/cash/per-order cap stack.  Kelly sizing,
+    correlated-strip concentration, loss throttles, and any shard-funding cache
+    left by another test are independent controls with their own focused tests;
+    letting process-wide state leak into this module makes the same test pass
+    or fail depending on execution order.
+    """
+    from merid.event_venues.kalshi import shard_funding as sf
+
+    monkeypatch.setenv("MERID_KELLY_SIZING_ENABLED", "0")
+    monkeypatch.setenv("MERID_STRIP_CONC_MAX_SAME_SIDE_USD", "0")
+    monkeypatch.setenv("MERID_DISABLE_LOSS_CAP", "1")
+    sf._last_result = None
+    yield
+    sf._last_result = None
 
 
 class TestUnifiedSizing(unittest.TestCase):
@@ -160,12 +182,29 @@ class TestUnifiedSizing(unittest.TestCase):
         price_cents = 10
         asset = "BTC"
 
-        count, notional_usd, metadata = compute_order_size(
-            bankroll_usd=bankroll,
-            price_cents=price_cents,
-            asset=asset,
-            model_prob=0.55  # 2026-07-12: Kelly Criterion integration
-        )
+        # This test is explicitly about the profile's 11-contract ceiling.
+        # The production .env currently lowers MERID_MAX_CONTRACTS_PER_ORDER
+        # to 6 as an operator cap, and live_config loads that file with
+        # override=False; pin the env first and reset the resolver cache so
+        # the test is deterministic in both production-shell and clean-CI
+        # environments.
+        from merid.config.live_config import reset_resolved_live_config
+
+        reset_resolved_live_config()
+        with patch.dict(os.environ, {
+            "MERID_MAX_CONTRACTS_PER_ORDER": "11",
+            "MERID_KELLY_SIZING_MAX_CONTRACTS": "11",
+        }):
+            reset_resolved_live_config()
+            try:
+                count, notional_usd, metadata = compute_order_size(
+                    bankroll_usd=bankroll,
+                    price_cents=price_cents,
+                    asset=asset,
+                    model_prob=0.55  # 2026-07-12: Kelly Criterion integration
+                )
+            finally:
+                reset_resolved_live_config()
 
         # Expected (profile-driven slot sizing):
         # fixed_exposure_cap_usd = $11.00
@@ -403,3 +442,102 @@ class TestTwoContractSizing(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_fee_aware_cash_fit_uses_effective_maker_role(monkeypatch):
+    """Maker orders must not be cash-clamped by the 4x taker fee schedule.
+
+    The cash-fit reserve is conservative by design, but using taker fees for a
+    post-only maker order is not conservative risk control — it is the wrong
+    execution economics and needlessly shrinks fractional-Kelly size near the
+    cash boundary.
+    """
+    monkeypatch.setenv("MERID_DISABLE_LOSS_CAP", "1")
+    monkeypatch.setenv("MERID_KELLY_SIZING_ENABLED", "0")
+    # Isolate the fee-role cash-fit assertion from the correlated same-side
+    # percentage cap; that portfolio control is tested separately.
+    monkeypatch.setenv("MERID_STRIP_CONC_MAX_SAME_SIDE_USD", "0")
+
+    kwargs = dict(
+        bankroll_usd=Decimal("0.904"),
+        price_cents=90,
+        asset="BTC",
+        model_prob=None,
+        consider_fee_impact=True,
+    )
+    maker_count, _, _ = compute_order_size(**kwargs, liquidity_role="maker")
+    taker_count, _, _ = compute_order_size(**kwargs, liquidity_role="taker")
+
+    assert maker_count == pytest.approx(1.0)
+    assert taker_count == pytest.approx(0.99)
+    assert maker_count > taker_count
+
+
+def test_env_max_contracts_cap_applies_before_live_config_resolution(monkeypatch):
+    """The per-order safety cap must bind even before startup resolves live config.
+
+    unified_sizing historically only honored MERID_MAX_CONTRACTS_PER_ORDER
+    through the resolved-live-config object.  In pre-resolution/test paths that
+    meant the profile's 11-contract ceiling could bypass the operator's lower
+    env cap (production .env pins 6).  Safety caps must not depend on startup
+    ordering.
+    """
+    from merid.config.live_config import reset_resolved_live_config
+
+    reset_resolved_live_config()
+    monkeypatch.setenv("MERID_MAX_CONTRACTS_PER_ORDER", "4")
+    monkeypatch.setenv("MERID_KELLY_SIZING_ENABLED", "0")
+    monkeypatch.setenv("MERID_DISABLE_LOSS_CAP", "1")
+    monkeypatch.setenv("MERID_STRIP_CONC_MAX_SAME_SIDE_USD", "0")
+    try:
+        count, _, metadata = compute_order_size(
+            bankroll_usd=Decimal("100.00"),
+            price_cents=25,
+            asset="BTC",
+            model_prob=None,
+            consider_fee_impact=True,
+        )
+    finally:
+        reset_resolved_live_config()
+
+    assert count == pytest.approx(4.0)
+    assert metadata["contract_count"] <= 4.0
+
+
+def test_env_max_contracts_cap_cannot_exceed_profile_before_resolution(monkeypatch):
+    """Pre-resolution fallback may lower but never raise the profile cap."""
+    from merid.config.live_config import reset_resolved_live_config
+    from merid.risk.global_slot_allocator import get_max_contracts_per_order
+
+    reset_resolved_live_config()
+    monkeypatch.setenv("MERID_MAX_CONTRACTS_PER_ORDER", "99")
+    try:
+        assert get_max_contracts_per_order() == 11
+    finally:
+        reset_resolved_live_config()
+
+
+def test_env_fixed_exposure_cap_applies_before_live_config_resolution(monkeypatch):
+    """The fixed exposure safety cap must bind before startup config resolution."""
+    from merid.config.live_config import reset_resolved_live_config
+
+    reset_resolved_live_config()
+    monkeypatch.setenv("MERID_FIXED_EXPOSURE_CAP_USD", "1.00")
+    monkeypatch.delenv("MERID_MAX_EXPOSURE_USD", raising=False)
+    monkeypatch.setenv("MERID_MAX_CONTRACTS_PER_ORDER", "11")
+    monkeypatch.setenv("MERID_KELLY_SIZING_ENABLED", "0")
+    monkeypatch.setenv("MERID_DISABLE_LOSS_CAP", "1")
+    monkeypatch.setenv("MERID_STRIP_CONC_MAX_SAME_SIDE_USD", "0")
+    try:
+        count, _, metadata = compute_order_size(
+            bankroll_usd=Decimal("100.00"),
+            price_cents=25,
+            asset="BTC",
+            model_prob=None,
+            consider_fee_impact=True,
+        )
+    finally:
+        reset_resolved_live_config()
+
+    assert count == pytest.approx(4.0)
+    assert metadata["fixed_exposure_cap_usd"] == pytest.approx(1.0)

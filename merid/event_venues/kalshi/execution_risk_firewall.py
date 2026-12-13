@@ -31,6 +31,8 @@ from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
 from utils.logger import get_logger
 from merid.event_venues.kalshi import exit_authorization as _xa
+from merid.event_venues.kalshi.binary_price_space import yes_to_no_price
+from merid.event_venues.kalshi.price_grid import quantize_cents_noise
 
 if TYPE_CHECKING:
     from merid.event_venues.kalshi.order_intent_contract import CanonicalOrderIntent
@@ -67,6 +69,25 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _exact_price_cents(value: Any) -> float:
+    """Normalize decimal-cent prices without dropping sub-cent precision."""
+    quantized = quantize_cents_noise(value)
+    if quantized is None or not quantized.is_finite():
+        raise ValueError(f"invalid_price_cents:{value}")
+    return float(quantized)
+
+
+def _exact_complement_cents(value: Any) -> float:
+    """100c complement using exact decimal arithmetic."""
+    return float(yes_to_no_price(value))
+
+
+def _conservative_vwap_cents(value: Decimal, action: str) -> float:
+    """Quantize VWAP to 0.0001c conservatively for the exit direction."""
+    rounding = ROUND_CEILING if action == "buy" else ROUND_FLOOR
+    return float(value.quantize(Decimal("0.0001"), rounding=rounding))
+
+
 # ── Data objects ────────────────────────────────────────────────────────────
 
 
@@ -74,23 +95,23 @@ def _env_bool(name: str, default: bool = False) -> bool:
 class BookDepth:
     """Executable depth for an exit at the requested size."""
 
-    vwap_cents: int
+    vwap_cents: float
     available_qty_cc: int
-    levels: List[Tuple[int, int]]  # (price_cents, qty_cc)
-    best_bid_cents: int
-    best_ask_cents: Optional[int]
+    levels: List[Tuple[float, int]]  # (price_cents, qty_cc)
+    best_bid_cents: Optional[float]
+    best_ask_cents: Optional[float]
     book_age_ms: int
     book_sequence: Optional[int]
     # Price of the deepest level the requested quantity must consume.
     # A limit at this price is guaranteed to fill the whole request (IOC
     # semantics), whereas ``vwap_cents`` is only the average — a sell limit
     # exactly at VWAP can still leave the marginal fills unexecuted.
-    marginal_price_cents: Optional[int] = None
+    marginal_price_cents: Optional[float] = None
     # Full normalized ladder in held-contract price space, not truncated at
     # the requested quantity.  ``levels`` is the quantity walk used for the
     # full-size VWAP; limit-order executability must instead walk only the
     # levels at-or-better than the order's limit.
-    all_levels: Optional[List[Tuple[int, int]]] = None
+    all_levels: Optional[List[Tuple[float, int]]] = None
 
 
 @dataclass(frozen=True)
@@ -99,10 +120,11 @@ class PositionSnapshot:
 
     position_cc: int
     side: Optional[str]
-    avg_price_cents: Optional[int]
+    avg_price_cents: Optional[float]
     version: str
     snapshot_age_ms: int
     parent_entry_fill_id: Optional[str] = None
+    entry_execution_mode: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -117,15 +139,15 @@ class FirewallDecision:
     contract: str
     action: str
     qty_cc: int
-    approved_limit_cents: int
+    approved_limit_cents: float
     expected_position_before: int
     expected_position_after: int
-    expected_realized_pnl_cents: Optional[int]
+    expected_realized_pnl_cents: Optional[float]
     exchange_position_cc: int
     position_version: str
     book_age_ms: int
     book_sequence: Optional[int]
-    vwap_cents: int
+    vwap_cents: float
     available_depth_cc: int
     parent_entry_fill_id: Optional[str] = None
     emergency: bool = False
@@ -149,8 +171,8 @@ class FirewallDecision:
     #   nonmarketable_reason: set when a policy transform (e.g. the
     #     min-proceeds floor) pushed the approved limit outside executability
     #     — "PRICE_CONSTRAINT_PREVENTS_IMMEDIATE_EXIT".
-    requested_limit_cents: Optional[int] = None
-    policy_floor_cents: Optional[int] = None
+    requested_limit_cents: Optional[float] = None
+    policy_floor_cents: Optional[float] = None
     execution_mode: str = ""
     marketable_at_snapshot: Optional[bool] = None
     nonmarketable_reason: Optional[str] = None
@@ -321,7 +343,7 @@ class ExecutionRiskFirewall:
         # filled by that limit order and must not reject it.  Capture the
         # requested limit before any transform so the persisted decision can
         # explain every cent between the exit's requested price and the wire.
-        requested_limit = int(canonical.limit_cents)
+        requested_limit = float(canonical.limit_cents)
         price_transforms: List[Dict[str, Any]] = []
         full_book = book
 
@@ -336,7 +358,7 @@ class ExecutionRiskFirewall:
         exec_book = self._book_within_limit(
             canonical,
             full_book,
-            limit_cents=int(canonical.limit_cents),
+            limit_cents=float(canonical.limit_cents),
             qty_cc=qty_cc,
         )
 
@@ -354,15 +376,12 @@ class ExecutionRiskFirewall:
                 and self._is_forced_exit(original_intent, canonical, pos)
                 and full_book.marginal_price_cents is not None
             ):
-                _old_limit = int(canonical.limit_cents)
+                _old_limit = float(canonical.limit_cents)
+                _marginal_limit = float(full_book.marginal_price_cents)
                 if canonical.action == "sell":
-                    _new_limit = max(
-                        1, min(_old_limit, int(full_book.marginal_price_cents))
-                    )
+                    _new_limit = min(_old_limit, _marginal_limit)
                 else:
-                    _new_limit = min(
-                        99, max(_old_limit, int(full_book.marginal_price_cents))
-                    )
+                    _new_limit = max(_old_limit, _marginal_limit)
                 if _new_limit != _old_limit:
                     logger.warning(
                         "[FIREWALL-REPRICE-FORCED-EXIT] ticker=%s intent_id=%s "
@@ -389,7 +408,7 @@ class ExecutionRiskFirewall:
                     exec_book = self._book_within_limit(
                         canonical,
                         full_book,
-                        limit_cents=int(canonical.limit_cents),
+                        limit_cents=float(canonical.limit_cents),
                         qty_cc=qty_cc,
                     )
 
@@ -408,7 +427,7 @@ class ExecutionRiskFirewall:
                     canonical.intent_id,
                     qty_cc,
                     new_qty_cc,
-                    int(canonical.limit_cents),
+                    float(canonical.limit_cents),
                     full_book.vwap_cents,
                     full_book.available_qty_cc,
                 )
@@ -419,7 +438,7 @@ class ExecutionRiskFirewall:
                 exec_book = self._book_within_limit(
                     canonical,
                     full_book,
-                    limit_cents=int(canonical.limit_cents),
+                    limit_cents=float(canonical.limit_cents),
                     qty_cc=qty_cc,
                 )
             else:
@@ -485,11 +504,11 @@ class ExecutionRiskFirewall:
 
         # 11. Approve with a clamped worst-case limit and deterministic client order id.
         approved_limit = self._clamp_exit_limit(canonical, book)
-        if approved_limit != int(canonical.limit_cents):
+        if approved_limit != float(canonical.limit_cents):
             price_transforms.append(
                 {
                     "stage": "vwap_clamp",
-                    "input_cents": int(canonical.limit_cents),
+                    "input_cents": float(canonical.limit_cents),
                     "output_cents": approved_limit,
                     "reason": "vwap_bound",
                     "policy_id": "exit_vwap_clamp",
@@ -509,12 +528,17 @@ class ExecutionRiskFirewall:
         _min_proceeds_exempt = self._is_min_proceeds_exempt(
             original_intent, canonical, pos
         )
-        _applied_floor_cents: Optional[int] = None
+        _applied_floor_cents: Optional[float] = None
         if not _min_proceeds_exempt:
             _entry_c = pos.avg_price_cents
-            if _entry_c is not None and 1 <= int(_entry_c) <= 99:
+            if _entry_c is not None and 0 < float(_entry_c) < 100:
                 _floor = self._fee_adjusted_floor_cents(
-                    int(_entry_c), approved_limit
+                    float(_entry_c),
+                    approved_limit,
+                    size=Decimal(abs(pos.position_cc)) / Decimal("100"),
+                    entry_execution_mode=getattr(pos, "entry_execution_mode", None),
+                    exit_size=Decimal(canonical.qty_cc) / Decimal("100"),
+                    ticker=canonical.market_ticker,
                 )
                 # The required floor is max(breakeven, persisted trail lock):
                 # a trail that already locked a gain must not be allowed to
@@ -527,9 +551,9 @@ class ExecutionRiskFirewall:
                 )
                 if _trail_lock is not None:
                     _floor = _trail_lock if _floor is None else max(_floor, _trail_lock)
-                if _floor is not None and not (1 <= _floor <= 99):
+                if _floor is not None and not (0 < float(_floor) < 100):
                     return self._rejected(
-                        f"min_proceeds_unattainable:floor={_floor}:entry={int(_entry_c)}",
+                        f"min_proceeds_unattainable:floor={_floor}:entry={float(_entry_c)}",
                         canonical,
                     )
                 if _floor is not None:
@@ -543,7 +567,7 @@ class ExecutionRiskFirewall:
                             "floor; unfilled quantity cancels, residual rides "
                             "to settlement)",
                             ticker, canonical.intent_id,
-                            approved_limit, _floor, int(_entry_c),
+                            approved_limit, _floor, float(_entry_c),
                         )
                         price_transforms.append(
                             {
@@ -553,7 +577,7 @@ class ExecutionRiskFirewall:
                                 "reason": "fee_adjusted_breakeven_floor",
                                 "policy_id": "MERID_MIN_PROCEEDS_FEE_ADJUST",
                                 "source_claim": {
-                                    "entry_cents": int(_entry_c),
+                                    "entry_cents": float(_entry_c),
                                     "trail_lock_cents": _trail_lock,
                                     "emergency_authorized": False,
                                 },
@@ -561,31 +585,33 @@ class ExecutionRiskFirewall:
                         )
                         _applied_floor_cents = _floor
                         approved_limit = _floor
-                    elif canonical.action == "buy" and approved_limit > 100 - _floor:
-                        logger.warning(
-                            "[MIN-PROCEEDS-FLOOR] ticker=%s intent_id=%s "
-                            "approved_limit=%dc -> %dc (YES-form close; "
-                            "held-equivalent floor=%dc entry=%dc; unfilled "
-                            "quantity cancels, residual rides to settlement)",
-                            ticker, canonical.intent_id,
-                            approved_limit, 100 - _floor, _floor, int(_entry_c),
-                        )
-                        price_transforms.append(
-                            {
-                                "stage": "min_proceeds_floor",
-                                "input_cents": approved_limit,
-                                "output_cents": 100 - _floor,
-                                "reason": "fee_adjusted_breakeven_floor",
-                                "policy_id": "MERID_MIN_PROCEEDS_FEE_ADJUST",
-                                "source_claim": {
-                                    "entry_cents": int(_entry_c),
-                                    "trail_lock_cents": _trail_lock,
-                                    "emergency_authorized": False,
-                                },
-                            }
-                        )
-                        _applied_floor_cents = _floor
-                        approved_limit = 100 - _floor
+                    elif canonical.action == "buy":
+                        _buy_floor_limit = float(yes_to_no_price(_floor))
+                        if approved_limit > _buy_floor_limit:
+                            logger.warning(
+                                "[MIN-PROCEEDS-FLOOR] ticker=%s intent_id=%s "
+                                "approved_limit=%dc -> %dc (YES-form close; "
+                                "held-equivalent floor=%dc entry=%dc; unfilled "
+                                "quantity cancels, residual rides to settlement)",
+                                ticker, canonical.intent_id,
+                                approved_limit, _buy_floor_limit, _floor, float(_entry_c),
+                            )
+                            price_transforms.append(
+                                {
+                                    "stage": "min_proceeds_floor",
+                                    "input_cents": approved_limit,
+                                    "output_cents": _buy_floor_limit,
+                                    "reason": "fee_adjusted_breakeven_floor",
+                                    "policy_id": "MERID_MIN_PROCEEDS_FEE_ADJUST",
+                                    "source_claim": {
+                                        "entry_cents": float(_entry_c),
+                                        "trail_lock_cents": _trail_lock,
+                                        "emergency_authorized": False,
+                                    },
+                                }
+                            )
+                            _applied_floor_cents = _floor
+                            approved_limit = _buy_floor_limit
 
         # Execution contract classification (2026-10-26): an emergency-
         # authorized exit is an immediate-risk-reduction submission; every
@@ -719,10 +745,14 @@ class ExecutionRiskFirewall:
         if qty_cc != decision.qty_cc:
             mismatches.append(f"qty_cc:{qty_cc}!={decision.qty_cc}")
         try:
-            price_c = int((Decimal(str(getattr(order, "price", ""))) * Decimal("100")).to_integral_value())
+            price_c = float(
+                quantize_cents_noise(
+                    Decimal(str(getattr(order, "price", ""))) * Decimal("100")
+                )
+            )
         except Exception:
-            price_c = -1
-        if price_c != decision.approved_limit_cents:
+            price_c = -1.0
+        if abs(price_c - float(decision.approved_limit_cents)) > 0.00005:
             mismatches.append(
                 f"price_c:{price_c}!={decision.approved_limit_cents}")
         if bool(getattr(order, "reduce_only", False)) != bool(decision.reduce_only):
@@ -827,6 +857,7 @@ class ExecutionRiskFirewall:
             str(position_side or "none"),
         ]
         parent_entry_fill_id: Optional[str] = None
+        entry_execution_mode: Optional[str] = None
         if cached is not None:
             version_parts.extend(
                 [
@@ -841,6 +872,7 @@ class ExecutionRiskFirewall:
             parent_entry_fill_id = getattr(cached, "entry_fill_id", None)
             if parent_entry_fill_id and isinstance(parent_entry_fill_id, str):
                 parent_entry_fill_id = parent_entry_fill_id.strip() or None
+            entry_execution_mode = getattr(cached, "entry_execution_mode", None)
 
         version = hashlib.sha256(
             json.dumps(version_parts, sort_keys=True, default=str).encode()
@@ -861,6 +893,7 @@ class ExecutionRiskFirewall:
             version=version,
             snapshot_age_ms=snapshot_age_ms,
             parent_entry_fill_id=parent_entry_fill_id,
+            entry_execution_mode=entry_execution_mode,
         )
 
     def _re_validate(
@@ -953,12 +986,13 @@ class ExecutionRiskFirewall:
             return None
 
         # Normalize to (held-contract price_cents, quantity_cc), best first.
-        # For BUY, derive the held-contract price from the opposite-side bid.
-        # Price integerization stays conservative for the order direction;
-        # quantity is floored to centi-contracts rather than truncated to
-        # whole contracts (0.28ct is executable as 28cc, not zero).
-        def _price(p: Any) -> int:
-            return (100 - int(p)) if is_buy else int(p)
+        # For BUY, derive the held-contract price from the opposite-side bid
+        # through the exact YES+NO=100 complement.  Quantity is floored to
+        # centi-contracts rather than truncated to whole contracts (0.28ct is
+        # executable as 28cc, not zero).
+        def _price(p: Any) -> float:
+            exact = _exact_price_cents(p)
+            return _exact_complement_cents(exact) if is_buy else exact
 
         def _qty_cc(size: Any) -> int:
             try:
@@ -980,7 +1014,10 @@ class ExecutionRiskFirewall:
                 continue
             size_cc = _qty_cc(size)
             if size_cc > 0:
-                levels.append((_price(price), size_cc))
+                try:
+                    levels.append((_price(price), size_cc))
+                except (TypeError, ValueError):
+                    continue
 
         if not levels:
             return None
@@ -1010,9 +1047,8 @@ class ExecutionRiskFirewall:
         # underestimates (FLOOR) so executability is judged on the worst-case
         # fill price; a BUY overestimates cost (CEIL). 2026-10-16 audit:
         # unconditional CEILING overstated sell-side VWAP by up to 1c.
-        _vwap_round = ROUND_CEILING if canonical.action == "buy" else ROUND_FLOOR
-        vwap_cents = int(
-            (filled_value / Decimal(filled_cc)).to_integral_value(rounding=_vwap_round)
+        vwap_cents = _conservative_vwap_cents(
+            filled_value / Decimal(filled_cc), canonical.action
         )
 
         # A book with no timestamp is UNKNOWN-stale, not fresh: market_state
@@ -1046,7 +1082,7 @@ class ExecutionRiskFirewall:
         canonical: "CanonicalOrderIntent",
         book: BookDepth,
         *,
-        limit_cents: int,
+        limit_cents: float,
         qty_cc: int,
     ) -> Optional[BookDepth]:
         """Depth walk restricted to levels executable at ``limit_cents``.
@@ -1065,30 +1101,29 @@ class ExecutionRiskFirewall:
         remaining_cc = int(qty_cc)
         filled_value = Decimal(0)
         available_cc = 0
-        walked: List[Tuple[int, int]] = []
+        walked: List[Tuple[float, int]] = []
         for price, size_cc in source_levels:
             if canonical.action == "sell":
-                if int(price) < int(limit_cents):
+                if float(price) < float(limit_cents):
                     break
             else:
-                if int(price) > int(limit_cents):
+                if float(price) > float(limit_cents):
                     break
             take_cc = min(int(size_cc), remaining_cc)
             if take_cc <= 0:
                 continue
-            filled_value += Decimal(take_cc) * Decimal(int(price))
+            filled_value += Decimal(take_cc) * Decimal(str(price))
             remaining_cc -= take_cc
             available_cc += take_cc
-            walked.append((int(price), take_cc))
+            walked.append((float(price), take_cc))
             if remaining_cc <= 0:
                 break
 
         filled_cc = int(qty_cc) - remaining_cc
         if filled_cc <= 0:
             return None
-        _vwap_round = ROUND_CEILING if canonical.action == "buy" else ROUND_FLOOR
-        vwap_cents = int(
-            (filled_value / Decimal(filled_cc)).to_integral_value(rounding=_vwap_round)
+        vwap_cents = _conservative_vwap_cents(
+            filled_value / Decimal(filled_cc), canonical.action
         )
         return BookDepth(
             vwap_cents=vwap_cents,
@@ -1184,22 +1219,23 @@ class ExecutionRiskFirewall:
 
         return True, ""
 
-    def _estimate_fee_cents(self, limit_cents: int, qty_cc: int) -> int:
-        # Exact taker fee in cents for fractional contract counts.
-        # fee_cents = ceil(rate * C * P * (1 - P) * 100)
-        # where C is the contract count, P is the limit price in dollars.
-        from config.kalshi_fee_schedule import get_active_fee_schedule
+    def _estimate_fee_cents(self, limit_cents: float, qty_cc: int) -> float:
+        """Exact taker fee in cents for fractional contract counts.
 
+        Kalshi rounds the total order fee to centi-cent precision, not whole
+        cents.  Whole-cent ceiling arithmetic overstates exit cost by up to
+        nearly 1c and can veto small fractional exits as adverse when their
+        true net PnL is within policy.
+        """
         contracts = Decimal(qty_cc) / Decimal("100")
         if contracts <= 0:
-            return 0
+            return 0.0
 
-        p = Decimal(limit_cents) / Decimal("100")
-        parabolic = p * (Decimal("1") - p)
-        rate = Decimal(str(get_active_fee_schedule().taker_rate))
-        fee_exact = rate * contracts * parabolic * Decimal("100")
-        fee = int(fee_exact.to_integral_value(rounding=ROUND_CEILING))
-        return max(0, fee)
+        from merid.event_venues.kalshi.parabolic_fees import kalshi_fee_cents_exact
+
+        return float(kalshi_fee_cents_exact(
+            Decimal(str(limit_cents)) / Decimal("100"), contracts, "taker"
+        ))
 
     def _is_forced_exit(
         self,
@@ -1273,7 +1309,7 @@ class ExecutionRiskFirewall:
 
     def _clamp_exit_limit(
         self, canonical: "CanonicalOrderIntent", book: BookDepth
-    ) -> int:
+    ) -> float:
         # For a sell exit we receive at least the limit; the VWAP is the worst
         # case we can guarantee. Clamp the approved limit to the VWAP so the
         # venue order is always within the firewall's bound.
@@ -1449,27 +1485,38 @@ class ExecutionRiskFirewall:
         )
 
     def _fee_adjusted_floor_cents(
-        self, entry_cents: int, proposed_limit_cents: int
-    ) -> Optional[int]:
+        self,
+        entry_cents: float,
+        proposed_limit_cents: float,
+        *,
+        size: Any = None,
+        entry_execution_mode: Any = None,
+        exit_size: Any = None,
+        ticker: Any = None,
+    ) -> Optional[float]:
         """Fee-adjusted breakeven exit floor in held-side cents.
 
-        floor = held-side entry + per-contract entry fee + per-contract exit
-        fee at the proposed limit.  ``MERID_MIN_PROCEEDS_FEE_ADJUST=0`` reverts
-        to the plain entry-price floor.
+        Delegates to the canonical exit-pipeline helper so maker/post-only
+        entries reserve zero entry fee, unknown/taker entries reserve exact
+        fractional taker cost, and the exit leg is priced on the actual
+        position size rather than a synthetic one-contract order.
+        ``MERID_MIN_PROCEEDS_FEE_ADJUST=0`` reverts to the plain entry floor.
         """
         if not _env_bool("MERID_MIN_PROCEEDS_FEE_ADJUST", True):
             return entry_cents
         try:
-            from merid.event_venues.kalshi.parabolic_fees import (
-                kalshi_fee_cents_exact,
+            from merid.position_management.exit_pipeline import (
+                breakeven_floor_cents_for_entry,
             )
-            entry_fee = float(
-                kalshi_fee_cents_exact(entry_cents / 100.0, 1, "taker")
-            )
-            exit_fee = float(
-                kalshi_fee_cents_exact(proposed_limit_cents / 100.0, 1, "taker")
-            )
-            return int(math.ceil(entry_cents + entry_fee + exit_fee))
+            return float(breakeven_floor_cents_for_entry(
+                entry_cents,
+                size if size is not None else Decimal("1"),
+                entry_execution_mode,
+                exit_size if exit_size is not None else (
+                    size if size is not None else Decimal("1")
+                ),
+                ticker=ticker,
+            ))
         except Exception:
             return entry_cents
 
@@ -1478,7 +1525,7 @@ class ExecutionRiskFirewall:
         ticker: str,
         generation_id: Optional[str] = None,
         held_outcome: Optional[str] = None,
-    ) -> Optional[int]:
+    ) -> Optional[float]:
         """Held-side locked-profit price floor from the durable exit-state
         store (``ratchet_floor_price_cents``), or None.
 
@@ -1504,8 +1551,8 @@ class ExecutionRiskFirewall:
             lock = rec.get("ratchet_floor_price_cents")
             if lock is None:
                 return None
-            lock = int(lock)
-            return lock if 1 <= lock <= 99 else None
+            lock = float(quantize_cents_noise(lock) or 0)
+            return lock if 0 < lock < 100 else None
         except Exception:
             return None
 
@@ -1513,7 +1560,7 @@ class ExecutionRiskFirewall:
         self,
         canonical: "CanonicalOrderIntent",
         pos: Optional[PositionSnapshot],
-        limit_cents: int,
+        limit_cents: float,
         parent: Optional[str],
     ) -> str:
         # Prefer the already-finalized wire client_order_id when present so the
@@ -1801,6 +1848,7 @@ class ExecutionRiskFirewall:
                         version=f"position_cache:{getattr(cached, 'position_version', '')}",
                         snapshot_age_ms=0,
                         parent_entry_fill_id=getattr(cached, "entry_fill_id", None),
+                        entry_execution_mode=getattr(cached, "entry_execution_mode", None),
                     )
         except Exception as exc:
             logger.warning(

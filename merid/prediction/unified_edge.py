@@ -1288,17 +1288,19 @@ class UnifiedEdgeComputer:
         Returns:
             Tuple of (fee_adjusted_edge, fee_cost_cents)
         """
-        from merid.event_venues.kalshi.fees import calculate_kalshi_fee_cents
+        from merid.event_venues.kalshi.fees import compute_taker_fee_per_contract_cents
         
         # Use intended order price if provided, otherwise fall back to mid_price
         price_for_fee = intended_order_price_cents if intended_order_price_cents is not None else contract.mid_price_cents
         
-        # Use canonical fee formula
-        total_fee_cents = calculate_kalshi_fee_cents(
-            contracts=order_size,
-            price_cents=price_for_fee,
-        )
-        fee_cost_cents = total_fee_cents / max(order_size, 1)
+        # Exact average per-contract fee for this fractional order.  The
+        # venue already quantizes total-order fees at centi-cent precision;
+        # the legacy whole-cent helper would overstate deep-tail edge cost by
+        # up to 1c and can flip marginal discretionary-exit decisions.
+        fee_cost_cents = float(compute_taker_fee_per_contract_cents(
+            price_for_fee,
+            order_size,
+        ))
         
         # Convert to probability space (divide by 100)
         fee_cost_prob = fee_cost_cents / 100.0

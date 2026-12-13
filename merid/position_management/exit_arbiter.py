@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import json
 import logging
+from decimal import Decimal
 import os
 import threading
 import time
@@ -180,7 +181,7 @@ class ExitProposal:
 
     kind: str                       # ProposalKind value
     proposal_id: str
-    limit_cents: int                # trigger value
+    limit_cents: float              # trigger value
     qty_cc: int
     reason: str
     authorization_source: Optional[str] = None
@@ -219,7 +220,7 @@ class ExitAttempt:
     state: AttemptState
     proposal_kind: str
     proposal_id: str
-    limit_cents: int
+    limit_cents: float
     qty_cc: int
     filled_cc: int = 0
     exception: Optional[str] = None
@@ -258,15 +259,15 @@ class ArbiterResult:
     status: str                      # "submitted"|"held"|"held_unmarketable"|
                                      # "in_flight"|"reconcile_required"|
                                      # "flat"|"rejected"
-    floor_cents: int                 # applicable minimum-proceeds floor
+    floor_cents: float               # applicable minimum-proceeds floor
     floor_source: str                # "breakeven"|"trail_lock"|"ratcheted"
-    high_watermark_cents: Optional[int] = None
+    high_watermark_cents: Optional[float] = None
     selected: Optional[ExitProposal] = None
     # The four economics, kept distinct — never conflate request with book:
-    trigger_value_cents: Optional[int] = None     # proposal's ask
-    executable_value_cents: Optional[int] = None  # book can pay now
-    min_acceptable_cents: Optional[int] = None    # floor / emergency bound
-    submitted_limit_cents: Optional[int] = None   # what the order carries
+    trigger_value_cents: Optional[float] = None   # proposal's ask
+    executable_value_cents: Optional[float] = None  # book can pay now
+    min_acceptable_cents: Optional[float] = None    # floor / emergency bound
+    submitted_limit_cents: Optional[float] = None   # what the order carries
     effective_qty_cc: Optional[int] = None
     exception: Optional[str] = None  # e.g. "emergency:POSITION_LOSS_BUDGET"
     attempt: Optional[ExitAttempt] = None
@@ -287,7 +288,7 @@ class ExitBook:
     may differ from any proposal's trigger value."""
 
     held_side: str
-    liquidation_cents: int
+    liquidation_cents: float
     qty_cc: int
     age_ms: int
 
@@ -500,7 +501,7 @@ class ExitArbiter:
     attempts for one generation."""
 
     MAX_BOOK_AGE_MS = 5_000
-    MAX_PRICE_CENTS = 99
+    MAX_PRICE_CENTS = 99.9
 
     def __init__(
         self,
@@ -543,7 +544,7 @@ class ExitArbiter:
 
     def _persisted_floor(
         self, market_id: str, generation_id: str, held_side: str,
-    ) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+    ) -> Tuple[Optional[float], Optional[float], Optional[int]]:
         """(locked_floor, high_watermark, giveback) for the live generation."""
         rec = self._state_store.find_record(
             market_id, generation_id,
@@ -554,8 +555,8 @@ class ExitArbiter:
         fl = rec.get("ratchet_floor_price_cents")
         hw = rec.get("high_watermark_cents")
         gb = rec.get("trail_giveback_cents")
-        return (int(fl) if fl is not None else None,
-                int(hw) if hw is not None else None,
+        return (float(fl) if fl is not None else None,
+                float(hw) if hw is not None else None,
                 int(gb) if gb is not None else None)
 
     def _observe_executable(
@@ -564,7 +565,7 @@ class ExitArbiter:
         generation_id: str,
         held_side: str,
         book: Optional[ExitBook],
-    ) -> Tuple[Optional[int], str]:
+    ) -> Tuple[Optional[float], str]:
         """Update the generation's high-watermark from a *fresh, same-side,
         non-empty* executable book.  Returns (exec_liquidation, note).
 
@@ -594,8 +595,8 @@ class ExitArbiter:
         generation_id: str,
         held_side: str,
         remaining_cc: int,
-        breakeven_floor_cents: int = 0,
-        trail_giveback_cents: Optional[int] = None,
+        breakeven_floor_cents: float = 0,
+        trail_giveback_cents: Optional[float] = None,
         book: Optional[ExitBook] = None,
         proposals: List[ExitProposal] = (),
     ) -> ArbiterResult:
@@ -636,23 +637,33 @@ class ExitArbiter:
         # Giveback is generation policy: an explicit value is persisted;
         # a caller that doesn't restate it reuses the persisted value.
         if trail_giveback_cents is not None:
-            giveback = int(trail_giveback_cents)
+            giveback = float(trail_giveback_cents)
             if persisted_giveback != giveback:
                 self._state_store.record_giveback(
                     market_id, generation_id, held_side, giveback,
                 )
         else:
-            giveback = int(persisted_giveback or 0)
+            giveback = float(persisted_giveback or 0)
         watermark = max(
             [v for v in (persisted_hw, exec_liq) if v is not None],
             default=None,
         )
-        trail_floor = (
-            (watermark - giveback) if watermark is not None
-            else None
-        )
+        if watermark is not None:
+            # Exact-decimal subtraction: binary float noise (95.8 - 1 =
+            # 94.79999999999999) must not corrupt the persisted floor or its
+            # comparison against executable grid prices.
+            from merid.event_venues.kalshi.price_grid import quantize_cents_noise
+            _tf_q = quantize_cents_noise(
+                Decimal(str(watermark)) - Decimal(str(giveback))
+            )
+            trail_floor = (
+                int(_tf_q) if _tf_q is not None and _tf_q == _tf_q.to_integral_value()
+                else float(_tf_q) if _tf_q is not None else None
+            )
+        else:
+            trail_floor = None
         floor = max(
-            [v for v in (int(breakeven_floor_cents or 0),
+            [v for v in (float(breakeven_floor_cents or 0),
                          persisted_floor, trail_floor) if v is not None],
             default=0,
         )
@@ -738,7 +749,7 @@ class ExitArbiter:
                 not_selected.append((p.proposal_id, "zero_qty"))
                 continue
             exception = None
-            eff_limit = int(p.limit_cents)
+            eff_limit = float(p.limit_cents)
             kind = p.kind
             if p.kind == ProposalKind.EMERGENCY.value:
                 denial = self._emergency_authorized(p, generation_id)
@@ -758,9 +769,9 @@ class ExitArbiter:
                              f"emergency_denied:{denial}"))
                         continue
                     kind = fb
-                    eff_limit = max(int(p.limit_cents), floor)
+                    eff_limit = max(float(p.limit_cents), floor)
             else:
-                eff_limit = max(int(p.limit_cents), floor)
+                eff_limit = max(float(p.limit_cents), floor)
             if eff_limit > self.MAX_PRICE_CENTS:
                 not_selected.append(
                     (p.proposal_id, f"floor_unattainable:{eff_limit}c"))
@@ -826,7 +837,7 @@ class ExitArbiter:
         not_selected.sort(key=lambda t: t[0])
 
         prop, eff_limit, eff_qty, exception, _m = winner
-        min_acceptable = eff_limit if exception is None else int(
+        min_acceptable = eff_limit if exception is None else float(
             prop.limit_cents)
         seq = self._attempts.next_attempt_seq(position_key)
         attempt = ExitAttempt(
@@ -852,7 +863,7 @@ class ExitArbiter:
             status="submitted", floor_cents=floor, floor_source=floor_source,
             high_watermark_cents=watermark,
             selected=prop,
-            trigger_value_cents=int(prop.limit_cents),
+            trigger_value_cents=float(prop.limit_cents),
             executable_value_cents=book_liq,
             min_acceptable_cents=min_acceptable,
             submitted_limit_cents=eff_limit,

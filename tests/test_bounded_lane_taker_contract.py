@@ -325,3 +325,40 @@ def test_evidence_escape_is_stamped_by_posture():
     assert maker is not None and maker.required_post_only is True
     assert taker is not None and taker.required_liquidity_role == "taker"
     assert taker.allow_taker_fallback is False
+
+
+def test_post_only_lane_override_recomputes_exact_maker_fee(monkeypatch):
+    """If the lane contract forces maker semantics, the total-order fee
+    estimate must be maker-exact rather than the policy engine's stale taker
+    estimate."""
+    import merid.event_venues.kalshi.maker_taker_policy as policy_module
+    from merid.event_venues.kalshi.maker_taker_integration import apply_maker_taker_policy
+    from merid.event_venues.kalshi.parabolic_fees import kalshi_fee_cents_exact
+
+    stale_taker_fee = 1.23
+
+    class _Decision:
+        recommended_role = policy_module.LiquidityRole.TAKER
+        should_execute = True
+        post_only = False
+        fee_cents_estimate = stale_taker_fee
+        edge_net_of_fees_pct = 2.0
+        reason = "forced test taker"
+
+    monkeypatch.setattr(policy_module, "decide_order_role", lambda **kwargs: _Decision())
+
+    intent = _intent(
+        "current_build_provisional",
+        post_only=True,
+        policy=resolve_bounded_lane_execution_policy(
+            "current_build_provisional", post_only=True
+        ),
+    )
+    apply_maker_taker_policy(intent)
+
+    expected_maker_fee = float(kalshi_fee_cents_exact(0.70, 1.0, "maker"))
+    assert intent.post_only is True
+    assert intent.fee_type == "maker"
+    assert intent.expected_role == "maker"
+    assert intent.estimated_fee_cents == pytest.approx(expected_maker_fee, abs=1e-9)
+    assert intent.estimated_fee_cents != pytest.approx(stale_taker_fee)

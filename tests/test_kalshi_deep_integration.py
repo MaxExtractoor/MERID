@@ -73,25 +73,18 @@ class TestKalshiFeeCalc(unittest.TestCase):
         fee = self.fee(95, 10)
         self.assertEqual(fee, 4)
 
-    def test_fee_tier2_medium(self):
-        """100-999 contracts: 5% parabolic."""
-        # ceil(0.05 * 100 * 0.50 * 0.50 * 100) = ceil(125) = 125
+    def test_fee_large_orders_flat_rate(self):
+        """Event contracts have no volume tiers: 100+ contracts remain 7%."""
+        # ceil(0.07 * 100 * 0.50 * 0.50 * 100) = ceil(175) = 175
         fee = self.fee(50, 100)
-        self.assertEqual(fee, 125)
-
-    def test_fee_tier3_large(self):
-        """1000+ contracts: 3% parabolic."""
-        # ceil(0.03 * 1000 * 0.50 * 0.50 * 100) = ceil(750) = 750
+        self.assertEqual(fee, 175)
+        # ceil(0.07 * 1000 * 0.50 * 0.50 * 100) = ceil(1750) = 1750
         fee = self.fee(50, 1000)
-        self.assertEqual(fee, 750)
+        self.assertEqual(fee, 1750)
 
-    def test_fee_rate_tiers(self):
-        self.assertEqual(self.rate(10), 0.07)
-        self.assertEqual(self.rate(99), 0.07)
-        self.assertEqual(self.rate(100), 0.05)
-        self.assertEqual(self.rate(999), 0.05)
-        self.assertEqual(self.rate(1000), 0.03)
-        self.assertEqual(self.rate(5000), 0.03)
+    def test_fee_rate_flat_no_volume_tiers(self):
+        for count in (10, 99, 100, 999, 1000, 5000):
+            self.assertEqual(self.rate(count), 0.07)
 
     def test_fee_high_price_low_payout(self):
         """High price (90¢), low payout (10¢)."""
@@ -263,7 +256,9 @@ class TestKalshiRiskManager(unittest.TestCase):
         # Set up equity state: $1000 start, $400 current = $600 loss > $500 max
         self.risk._state.start_of_day_equity_usd = 1000.0
         self.risk._state.current_equity_usd = 400.0  # $600 loss > $500 max
-        with patch.object(self.risk, "_sync_pnl_from_ledger"):
+        with patch.object(self.risk, "_sync_pnl_from_ledger"), patch.dict(
+            os.environ, {"MERID_LOSS_BRAKES_ENABLED": "1"}
+        ):
             ok, reason = self.risk.check_order("BTC-TEST", "crypto", 10, 50)
         self.assertFalse(ok)
         # kill_switch_active is NOT set - system allows closing trades
@@ -272,7 +267,8 @@ class TestKalshiRiskManager(unittest.TestCase):
     def test_drawdown_halt(self):
         self.risk._state.peak_equity_usd = 10000
         self.risk._state.current_equity_usd = 8900  # 11% drawdown > 10% halt
-        ok, reason = self.risk.check_order("BTC-TEST", "crypto", 10, 50)
+        with patch.dict(os.environ, {"MERID_LOSS_BRAKES_ENABLED": "1"}):
+            ok, reason = self.risk.check_order("BTC-TEST", "crypto", 10, 50)
         self.assertFalse(ok)
         self.assertIn("drawdown", reason.lower())
 
@@ -284,7 +280,8 @@ class TestKalshiRiskManager(unittest.TestCase):
         """
         self.risk._state.peak_equity_usd = 10000
         self.risk._state.current_equity_usd = 8400  # 16% > 15% unwind
-        ok, reason = self.risk.check_order("BTC-TEST", "crypto", 10, 50)
+        with patch.dict(os.environ, {"MERID_LOSS_BRAKES_ENABLED": "1"}):
+            ok, reason = self.risk.check_order("BTC-TEST", "crypto", 10, 50)
         self.assertFalse(ok)
         # kill_switch_active is NOT set - system allows closing trades
         self.assertFalse(self.risk.kill_switch_active)
@@ -1268,7 +1265,6 @@ class TestOrderEndpointRuntime(unittest.TestCase):
                     action="buy",
                     count=10,
                     price_cents=55,
-                    stop_loss_price_cents=40,
                     take_profit_price_cents=70,
                     mode="paper",
                 )
@@ -1312,7 +1308,6 @@ class TestOrderEndpointRuntime(unittest.TestCase):
                     action="buy",
                     count=10,
                     price_cents=55,
-                    stop_loss_price_cents=40,
                     take_profit_price_cents=70,
                     mode="live",
                 )
@@ -1352,7 +1347,6 @@ class TestOrderEndpointRuntime(unittest.TestCase):
                     action="buy",
                     count=10,
                     price_cents=55,
-                    stop_loss_price_cents=40,
                     take_profit_price_cents=70,
                     mode="paper",
                 )
@@ -2648,10 +2642,26 @@ class TestOrderRouter(unittest.TestCase):
 
         # Unit tests place larger than the production 2-contract cap.
         self._max_contracts_patcher = patch.object(
-            _or_mod, "MAX_CONTRACTS_PER_ORDER", 100
+            _or_mod, "get_max_contracts_per_order", lambda: 100
         )
         self._max_contracts_patcher.start()
         self.addCleanup(self._max_contracts_patcher.stop)
+
+        # These dispatch tests do not construct a trustworthy bankroll service.
+        # Risk sizing is covered by dedicated sizing tests; here preserve the
+        # requested count so mock/paper dispatch behavior remains the subject.
+        def _passthrough_sizing(intent, bankroll_usd=None):
+            return (
+                intent.count_fp
+                if getattr(intent, "count_fp", None) is not None
+                else Decimal(str(getattr(intent, "count", 0) or 0))
+            )
+
+        self._sizing_patcher = patch.object(
+            _or_mod, "_apply_risk_based_order_sizing", _passthrough_sizing
+        )
+        self._sizing_patcher.start()
+        self.addCleanup(self._sizing_patcher.stop)
 
         # Async route enforces risk-contract linkage; skip for dispatch tests.
         self._risk_contract_patcher = patch.object(
@@ -2897,7 +2907,8 @@ class TestOrderRouter(unittest.TestCase):
         with patch("merid.event_venues.kalshi.order_router.get_venue_gate", return_value=venue_gate), \
              patch("merid.event_venues.kalshi.order_router.can_submit_live_entry", return_value=True), \
              patch("merid.event_venues.kalshi.order_gate.get_pre_trade_gate", return_value=pre_gate), \
-             patch("merid.risk.kill_switches.risk_controller", risk_ctrl):
+             patch("merid.risk.kill_switches.risk_controller", risk_ctrl), \
+             patch.dict(os.environ, {"MERID_SUBMIT_REVALIDATION_ENABLED": "0"}):
             result = asyncio.run(route_order_async(intent))
 
         self.assertEqual(result.status, "rejected")
@@ -2953,7 +2964,8 @@ class TestOrderRouter(unittest.TestCase):
              patch("merid.event_venues.kalshi.order_router.can_submit_live_entry", return_value=True), \
              patch("merid.event_venues.kalshi.client.get_kalshi_client", return_value=client), \
              patch("merid.event_venues.kalshi.order_gate.get_pre_trade_gate", return_value=pre_gate), \
-             patch("merid.risk.kill_switches.risk_controller", risk_ctrl):
+             patch("merid.risk.kill_switches.risk_controller", risk_ctrl), \
+             patch.dict(os.environ, {"MERID_SUBMIT_REVALIDATION_ENABLED": "0"}):
             result = asyncio.run(route_order_async(intent))
 
         client.connect.assert_awaited_once()

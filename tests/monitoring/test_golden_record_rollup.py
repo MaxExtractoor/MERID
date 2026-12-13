@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS trade_attribution_fact (
     order_status TEXT,
     fill_quantity_cc INTEGER,
     avg_fill_price_cents INTEGER,
-    fee_cost_cents INTEGER,
+    fee_cost_cents REAL,
     realized_pnl_cents INTEGER,
     settlement_outcome TEXT,
     settlement_price_cents INTEGER,
@@ -634,3 +634,42 @@ def test_golden_record_flags_exit_reversal(fixture_paths: _FixturePaths):
     rec = by_intent["intent-exit"]
     assert "exit_exposure_reversal" in rec.divergence_flags
     assert rec.alert_level == "critical"
+
+
+def test_golden_record_rollup_preserves_fractional_fees(fixture_paths: _FixturePaths):
+    """The rollup must sum exact fractional fees, not integer-truncated cents."""
+    ts = datetime.now(timezone.utc).isoformat()
+    intent_meta = {"decision_id": "KXBTC15M-TEST-000000-00:yes", "entry_or_exit": "entry"}
+    fill_meta = {"canonical_position_side": "yes", "canonical_position_action": "buy"}
+    rows = [
+        {
+            "event_type": "intent", "event_ts": ts, "intent_id": "intent-frac",
+            "client_order_id": "coid-frac", "ticker": "KXBTC15M-TEST-000000-00",
+            "asset": "BTC", "side": "yes", "action": "buy", "price_cents": 90,
+            "count_fp": "0.75", "metadata": json.dumps(intent_meta),
+        },
+        {
+            "event_type": "order", "event_ts": ts, "intent_id": "intent-frac",
+            "client_order_id": "coid-frac", "order_id": "order-frac",
+            "ticker": "KXBTC15M-TEST-000000-00", "order_status": "filled",
+        },
+        {
+            "event_type": "fill", "event_ts": ts, "intent_id": "intent-frac",
+            "client_order_id": "coid-frac", "order_id": "order-frac", "fill_id": "fill-frac",
+            "ticker": "KXBTC15M-TEST-000000-00", "asset": "BTC", "side": "yes",
+            "action": "buy", "fill_quantity_cc": 75, "avg_fill_price_cents": 90,
+            "fee_cost_cents": 0.4725, "metadata": json.dumps(fill_meta),
+        },
+    ]
+    _build_fact_db(fixture_paths.fact_db, rows)
+
+    builder = GoldenRecordBuilder(
+        fact_db=fixture_paths.fact_db,
+        decision_telemetry=fixture_paths.decision_telemetry,
+        settlement_outcomes=fixture_paths.settlement_outcomes,
+        out_jsonl=fixture_paths.out_jsonl,
+        out_db=fixture_paths.out_db,
+    )
+    records, _summary = builder.build()
+    assert len(records) == 1
+    assert records[0].fee_cents == pytest.approx(0.4725)

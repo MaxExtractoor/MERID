@@ -22,6 +22,7 @@ import hashlib
 import threading
 import time
 from dataclasses import dataclass, field
+from decimal import Decimal, ROUND_FLOOR
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from merid.hedging.config import HedgeConfig
@@ -38,6 +39,26 @@ HEDGE_CLIENT_TAG_PREFIX = "HEDGE_"
 # Canonical timeframe ordering for adjacent-horizon lookup
 _TF_ORDER: List[str] = ["15m", "1h", "daily", "weekly", "monthly"]
 
+# Kalshi crypto 15m contracts execute on a 0.01-contract grid. Hedge sizing
+# must floor to that grid: rounding up over-hedges, while a whole-contract
+# minimum can exceed the alpha exposure it is meant to offset.
+_CENTI_CONTRACT = Decimal("0.01")
+
+
+def _decimal(value: Any, default: str = "0") -> Decimal:
+    try:
+        return Decimal(str(value))
+    except Exception:
+        return Decimal(default)
+
+
+def _floor_contracts(value: Any) -> Decimal:
+    """Floor a positive contract quantity to the executable centi-contract grid."""
+    qty = _decimal(value)
+    if qty <= 0:
+        return Decimal("0.00")
+    return qty.quantize(_CENTI_CONTRACT, rounding=ROUND_FLOOR)
+
 
 # ── Result types ──────────────────────────────────────────────────────────
 
@@ -51,7 +72,7 @@ class HedgeOrder:
     side: str  # "yes" or "no"
     action: str  # "buy"
     price_cents: int
-    count: int
+    count: float
     hedge_reason: str  # "same_asset_same_horizon" | "same_asset_nearby_horizon"
     target_ticker: Optional[str] = None
     client_tag: Optional[str] = None
@@ -98,7 +119,7 @@ class CryptoHedgeEngine:
         self._auto_exit_last_error_ts: float = 0.0
         # CRITICAL FIX (2026-07-29): Track previous exposure to detect flips
         # Enables reduce_on_exposure_flip logic to prevent over-hedging during reversals
-        self._previous_exposure: Dict[Tuple[str, str], int] = {}  # (asset, tf) -> net_delta_cents
+        self._previous_exposure: Dict[Tuple[str, str], float] = {}  # (asset, tf) -> net_delta_cents
 
     # ── Public API ────────────────────────────────────────────────────
 
@@ -225,7 +246,7 @@ class CryptoHedgeEngine:
                 
                 if exposure_flipped and config.auto_exit.reduce_on_exposure_flip:
                     logger.warning(
-                        "[hedge-engine] EXPOSURE FLIP detected: asset=%s tf=%s previous=%d¢ current=%d¢ - "
+                        "[hedge-engine] EXPOSURE FLIP detected: asset=%s tf=%s previous=%.4f¢ current=%.4f¢ - "
                         "reducing hedge size by 50%% to prevent over-hedging",
                         asset, tf, previous_net_delta, current_net_delta
                     )
@@ -311,21 +332,21 @@ class CryptoHedgeEngine:
             # Within cap but ratio > 0 means we still partially hedge
             pass
 
-        # Step 2: Compute desired hedge delta
-        hedge_delta_cents = int(-rule.target_hedge_ratio * net_delta)
+        # Step 2: Compute desired hedge delta. Exposure notionals are fractional
+        # cents once centi-contract positions exist; truncating to an integer here
+        # loses sub-cent exposure and the whole-contract floor below can over-hedge
+        # a small alpha position. Keep Decimal arithmetic until final quantization.
+        net_delta_dec = _decimal(net_delta)
+        hedge_delta_cents = -_decimal(rule.target_hedge_ratio) * net_delta_dec
 
-        if abs(hedge_delta_cents) < 1:
+        if abs(hedge_delta_cents) < Decimal("1"):
             return []
 
         # Step 3: Determine hedge side
         # If net_delta > 0 (net long / YES), hedge_delta is negative → buy NO
         # If net_delta < 0 (net short / NO), hedge_delta is positive → buy YES
-        if hedge_delta_cents < 0:
-            hedge_side = "no"
-            hedge_count_cents = abs(hedge_delta_cents)
-        else:
-            hedge_side = "yes"
-            hedge_count_cents = hedge_delta_cents
+        hedge_side = "no" if hedge_delta_cents < 0 else "yes"
+        hedge_notional_cents = abs(hedge_delta_cents)
 
         # Step 4: Convert from cents-of-exposure to contract count
         # Use mid-price heuristic (50¢) unless catalog provides better data
@@ -339,23 +360,31 @@ class CryptoHedgeEngine:
             )
             return []  # Return empty list to skip hedge
 
-        count = max(1, hedge_count_cents // mid_price_cents)
+        count_fp = _floor_contracts(
+            hedge_notional_cents / Decimal(str(mid_price_cents))
+        )
 
-        # Step 5: Cap hedge size so it doesn't push us over slice cap
+        # Step 5: Cap hedge size so it doesn't push us over slice cap. Caps are
+        # ceilings, never minimums: a cap below one centi-contract means no
+        # executable hedge, not a forced 1ct order.
         slice_cents = config.slice_value_cents(asset, bankroll_cents)
         max_hedge_notional = slice_cents * rule.max_net_exposure_pct_of_slice / 100.0
-        max_count = max(1, int(max_hedge_notional / mid_price_cents))
-        count = min(count, max_count)
+        max_count_fp = _floor_contracts(
+            _decimal(max_hedge_notional) / Decimal(str(mid_price_cents))
+        )
+        count_fp = min(count_fp, max_count_fp)
         
         # CRITICAL FIX (2026-07-29): Reduce hedge size on exposure flip
         # When alpha exposure flips direction (long → short or short → long),
-        # reduce hedge size by 50% to prevent over-hedging during reversals
+        # reduce hedge size by 50% to prevent over-hedging during reversals.
+        # 2026-12 fractional repair: floor the reduced size to centi-contracts;
+        # do not resurrect a one-contract minimum.
         if exposure_flipped:
-            original_count = count
-            count = max(1, int(count * 0.5))  # Reduce by 50%, minimum 1 contract
+            original_count = count_fp
+            count_fp = _floor_contracts(count_fp * Decimal("0.5"))
             logger.info(
-                "[hedge-engine] Reduced hedge size on exposure flip: asset=%s tf=%s original=%d reduced=%d",
-                asset, tf, original_count, count
+                "[hedge-engine] Reduced hedge size on exposure flip: asset=%s tf=%s original=%.2f reduced=%.2f",
+                asset, tf, float(original_count), float(count_fp)
             )
         
         # CRITICAL FIX (2026-07-29): Hedge size validation
@@ -363,18 +392,26 @@ class CryptoHedgeEngine:
         try:
             cell = exposure.get_cell(asset, tf)
             # Total alpha contracts (yes + no) in this cell
-            total_alpha_contracts = cell.yes_contracts + cell.no_contracts
+            total_alpha_contracts = _decimal(cell.yes_contracts) + _decimal(cell.no_contracts)
             if total_alpha_contracts > 0:
-                max_hedge_by_alpha = total_alpha_contracts
-                if count > max_hedge_by_alpha:
-                    original_count = count
-                    count = max_hedge_by_alpha
+                max_hedge_by_alpha_fp = _floor_contracts(total_alpha_contracts)
+                if count_fp > max_hedge_by_alpha_fp:
+                    original_count = count_fp
+                    count_fp = max_hedge_by_alpha_fp
                     logger.warning(
-                        "[hedge-engine] Hedge size capped to alpha size: asset=%s tf=%s original=%d capped=%d alpha_contracts=%d",
-                        asset, tf, original_count, count, total_alpha_contracts
+                        "[hedge-engine] Hedge size capped to alpha size: asset=%s tf=%s original=%.2f capped=%.2f alpha_contracts=%.4f",
+                        asset, tf, float(original_count), float(count_fp), float(total_alpha_contracts)
                     )
         except Exception as size_err:
             logger.warning("[hedge-engine] Failed to validate hedge size against alpha (non-critical): %s", size_err)
+
+        if count_fp < _CENTI_CONTRACT:
+            logger.info(
+                "[hedge-engine] asset=%s tf=%s skipping hedge - executable count %.4f below 0.01 contract",
+                asset, tf, float(count_fp),
+            )
+            return []
+        count = float(count_fp)
 
         # Step 6: Resolve target ticker
         ticker = self._resolve_ticker(asset, tf, hedge_side, market_catalog)
@@ -435,15 +472,18 @@ class CryptoHedgeEngine:
         ]
 
         # Step 8: Adjacent-horizon hedging if same-timeframe doesn't fully cover
-        remaining_delta = abs(net_delta) - abs(hedge_delta_cents)
-        if remaining_delta > max_net and rule.allow_adjacent_horizons:
+        remaining_delta = abs(net_delta_dec) - abs(hedge_delta_cents)
+        if remaining_delta > _decimal(max_net) and rule.allow_adjacent_horizons:
             for adj_tf in rule.allow_adjacent_horizons:
                 adj_rule = config.get_timeframe_rule(adj_tf)
                 adj_max = config.max_net_exposure_cents(asset, adj_tf, bankroll_cents)
                 adj_net = exposure.net_delta_cents(asset, adj_tf)
                 # Only hedge into adjacent if it has headroom
                 if abs(adj_net) < adj_max * 0.8:
-                    adj_count = max(1, min(count // 2, max_count // 2))
+                    adj_count_fp = _floor_contracts(min(count_fp, max_count_fp) * Decimal("0.5"))
+                    if adj_count_fp < _CENTI_CONTRACT:
+                        break
+                    adj_count = float(adj_count_fp)
                     adj_ticker = self._resolve_ticker(asset, adj_tf, hedge_side, market_catalog)
                     adj_tag = self._deterministic_tag(asset, adj_tf, hedge_side, adj_count, mid_price_cents)
                     orders.append(
@@ -549,15 +589,18 @@ class CryptoHedgeEngine:
 
     @staticmethod
     def _deterministic_tag(
-        asset: str, tf: str, side: str, count: int, price_cents: int
+        asset: str, tf: str, side: str, count: float, price_cents: int
     ) -> str:
         """Build a deterministic client_tag for a hedge order.
         
         Same (asset, tf, side, count, price) bucket within the same 60s window
         → same tag → exchange-level dedup. Prefix with HEDGE_ for visibility.
+        Count is canonicalized on the centi-contract grid so numerically equal
+        int/float inputs cannot produce distinct tags.
         """
         bucket = int(time.time() // 60)
-        preimage = f"{asset}|{tf}|{side}|{count}|{price_cents}|{bucket}".encode("utf-8")
+        count_key = f"{float(count):.2f}"
+        preimage = f"{asset}|{tf}|{side}|{count_key}|{price_cents}|{bucket}".encode("utf-8")
         digest = hashlib.sha256(preimage).hexdigest()[:16]
         return f"{HEDGE_CLIENT_TAG_PREFIX}{digest}"
 
@@ -614,7 +657,15 @@ class CryptoHedgeEngine:
             
             # Use FVG midpoint as optimized price
             fvg_price = nearest_fvg.midpoint()
-            price_cents = int(fvg_price * 100)
+            from merid.event_venues.kalshi.price_grid import quantize_cents_noise as _qcn_fvg
+            from decimal import Decimal as _Dec_fvg
+            _fvg_q = _qcn_fvg(_Dec_fvg(str(fvg_price)) * _Dec_fvg("100"))
+            price_cents = (
+                int(_fvg_q) if _fvg_q is not None and _fvg_q == _fvg_q.to_integral_value()
+                else float(_fvg_q) if _fvg_q is not None else None
+            )
+            if price_cents is None:
+                return None
             logger.debug(
                 "[FVG-HEDGE] %s/%s/%s: FVG price=%d¢ vs market=%d¢",
                 asset, timeframe, hedge_side, price_cents, current_price_cents
@@ -631,10 +682,14 @@ class CryptoHedgeEngine:
 
         Deferred import of OrderIntent to avoid circular dependency.
         """
+        from decimal import Decimal, ROUND_FLOOR
         from merid.event_venues.kalshi.order_router import OrderIntent
 
         intents: list = []
         for ho in result.orders:
+            count_fp = Decimal(str(ho.count)).quantize(
+                Decimal("0.01"), rounding=ROUND_FLOOR
+            )
             # Hedge exits are sells of the held leg (closing a long YES or a
             # long NO).  Mark them explicitly so the router treats them as
             # bounded reduce-only closes with a stable retry identity, not as
@@ -645,7 +700,8 @@ class CryptoHedgeEngine:
                 side=ho.side,
                 action=ho.action,
                 price_cents=ho.price_cents,
-                count=ho.count,
+                count=float(count_fp),
+                count_fp=count_fp,
                 source=HEDGE_SOURCE,
                 agent_id=HEDGE_AGENT_ID,
                 client_tag=ho.client_tag,
@@ -715,7 +771,7 @@ class CryptoHedgeEngine:
                 client_tag=f"tp_exit:{order['reason']}:{order['record_id']}",
             ))
             logger.info(
-                "[TP-EXEC] %s exit for %s ticker=%s side=%s: %d @ %d¢",
+                "[TP-EXEC] %s exit for %s ticker=%s side=%s: %.2f @ %d¢",
                 order["reason"], order["asset"], rec.hedge_ticker, exit_side,
                 order["exit_count"], order["exit_price_cents"]
             )

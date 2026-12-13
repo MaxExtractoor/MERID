@@ -50,10 +50,10 @@ class IncidentPosition:
     series_ticker: str
     side: str
     size: Any
-    avg_entry_price_cents: int
-    entry_fill_price_cents: int
-    take_profit_price_cents: Optional[int] = None
-    stop_loss_price_cents: Optional[int] = None
+    avg_entry_price_cents: float
+    entry_fill_price_cents: float
+    take_profit_price_cents: Optional[float] = None
+    stop_loss_price_cents: Optional[float] = None
     risk_params_state: str = "original_persisted"
     risk_params_schema_version: int = 2
     client_order_id: Optional[str] = None
@@ -73,7 +73,7 @@ class IncidentExitAttempt:
     reason: str
     client_order_id: str
     requested_quantity: int
-    requested_limit_cents: Optional[int] = None
+    requested_limit_cents: Optional[float] = None
     exchange_order_id: Optional[str] = None
     initial_state: str = "SUBMISSION_UNKNOWN"
 
@@ -148,7 +148,7 @@ def load_scenario(path: Path) -> IncidentScenario:
                 series_ticker=p.get("series_ticker", ""),
                 side=p.get("side") or "",
                 size=p.get("size", 1),
-                avg_entry_price_cents=int(p.get("avg_entry_price_cents", 0)),
+                avg_entry_price_cents=float(p.get("avg_entry_price_cents", 0) or 0),
                 entry_fill_price_cents=int(p.get("entry_fill_price_cents", 0)),
                 take_profit_price_cents=p.get("take_profit_price_cents"),
                 stop_loss_price_cents=p.get("stop_loss_price_cents"),

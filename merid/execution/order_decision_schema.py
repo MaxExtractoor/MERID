@@ -21,9 +21,9 @@ class ExitEvent:
     exit_at: datetime
     reason: str
     order_id: Optional[str] = None
-    exit_price_cents: Optional[int] = None
+    exit_price_cents: Optional[float] = None
     qty_cc: Optional[int] = None
-    realized_pnl_cents: Optional[int] = None
+    realized_pnl_cents: Optional[float] = None
     stop_candidate_id: Optional[str] = None
     exit_latency_ms: Optional[float] = None
 
@@ -37,8 +37,8 @@ class FillEvent:
     side: Literal["yes", "no"]
     action: Literal["buy", "sell"]
     qty_cc: int
-    price_cents: int
-    fee_cents: int
+    price_cents: float
+    fee_cents: float
     order_id: Optional[str] = None
     client_order_id: Optional[str] = None
     latency_ms: Optional[float] = None
@@ -50,10 +50,10 @@ class MarkoutEvent:
 
     horizon_s: int
     observed_at: datetime
-    mid_cents: Optional[int] = None
-    own_side_bid_cents: Optional[int] = None
-    own_side_ask_cents: Optional[int] = None
-    pnl_cents: Optional[int] = None
+    mid_cents: Optional[float] = None
+    own_side_bid_cents: Optional[float] = None
+    own_side_ask_cents: Optional[float] = None
+    pnl_cents: Optional[float] = None
 
 
 @dataclass
@@ -93,7 +93,7 @@ class OrderDecisionRecord:
 
     # Executable economics
     selected_side: Optional[Literal["yes", "no"]] = None
-    executable_price_cents: Optional[int] = None
+    executable_price_cents: Optional[float] = None
     executable_price_age_ms: Optional[int] = None
     executable_price_stale: bool = False
     book_snapshot_id: Optional[str] = None
@@ -120,7 +120,7 @@ class OrderDecisionRecord:
 
     # Execution
     entry_mode: Literal["passive", "aggressive", "unknown"] = "unknown"
-    submitted_price_cents: Optional[int] = None
+    submitted_price_cents: Optional[float] = None
     intended_qty_cc: Optional[int] = None
     filled_qty_cc: Optional[int] = None
     fill_latency_ms: Optional[float] = None
@@ -138,7 +138,7 @@ class OrderDecisionRecord:
     markout_pnl_30s: Optional[Decimal] = None
     markout_pnl_60s: Optional[Decimal] = None
     markout_pnl_exit: Optional[Decimal] = None
-    realized_pnl_cents: Optional[int] = None
+    realized_pnl_cents: Optional[float] = None
 
     # Provenance
     intent_id: Optional[str] = None

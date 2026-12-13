@@ -538,7 +538,7 @@ def _get_slippage_cents() -> int:
         return 5
 
 
-def compute_fee_cents(price_cents: int, role: str = "taker") -> float:
+def compute_fee_cents(price_cents: float, role: str = "taker") -> float:
     """Exact Kalshi fee per contract in cents for a single-contract fill.
 
     Uses Kalshi's observed rounding: rate * P * (1-P) rounded UP to $0.0001
@@ -555,7 +555,7 @@ def compute_fee_cents(price_cents: int, role: str = "taker") -> float:
 
 
 def compute_all_in_cost_cents(
-    price_cents: int,
+    price_cents: float,
     fee_cents: Optional[float] = None,
     slippage_cents: Optional[int] = None,
 ) -> float:
@@ -579,7 +579,7 @@ def compute_all_in_cost_cents(
 
 def compute_ev_net(
     model_prob: float,
-    price_cents: int,
+    price_cents: float,
     fee_cents: Optional[float] = None,
     slippage_cents: Optional[int] = None,
 ) -> float:
@@ -870,6 +870,11 @@ def _kelly_sizing_enabled() -> bool:
     )
 
 
+def kelly_sizing_enabled() -> bool:
+    """Public predicate for cross-module sizing-policy coordination."""
+    return _kelly_sizing_enabled()
+
+
 def _kelly_sizing_fraction() -> float:
     """Fractional-Kelly multiplier for live sizing.
 
@@ -1114,9 +1119,9 @@ def compute_order_size(
     edge_pct: Optional[Decimal] = None,
     confidence: Optional[Decimal] = None,
     consider_fee_impact: bool = False,
-    estimated_fee_cents: Optional[int] = None,
+    estimated_fee_cents: Optional[float] = None,
     min_notional_usd: Optional[Decimal] = None,
-    min_contracts: Optional[int] = None,
+    min_contracts: Optional[float] = None,
     max_notional_usd: Optional[Decimal] = None,  # NEW: explicit max_notional from profile
     time_of_day_multiplier: float = 1.0,  # 2026 Research-Based Risk Management: Time-of-day risk scaling
     tte_seconds: Optional[float] = None,  # Time to expiry in seconds for TTE regime multiplier
@@ -1128,6 +1133,7 @@ def compute_order_size(
     kelly_reject_on_no_edge: bool = True,
     kelly_no_edge_floor_contracts: Optional[float] = None,
     decision_lane: Optional[str] = None,  # 2026-12-04: lane-scoped Kelly fraction
+    liquidity_role: Optional[str] = None,  # maker/taker for exact cash-fit fees
 ) -> Tuple[float, Decimal, dict]:
     """Compute order size under the fixed-exposure-cap model with Kelly filtering.
 
@@ -1184,17 +1190,16 @@ def compute_order_size(
     _kelly_frac: Optional[float] = None
     _kelly_dr_sigma_applied: Optional[float] = None
     _kelly_p_eff: Optional[float] = None
+    _fee_cents: Optional[float] = None
+    _slippage_cents: Optional[int] = None
+    _ev_net: Optional[float] = None
+    _all_in_cost_cents: Optional[float] = None
     if model_prob is not None:
         confidence_float = float(confidence) if confidence is not None else 0.5
 
         # All-in cost is always computed for telemetry, but only used for Kelly
         # gating when consider_fee_impact is True (default False preserves legacy
         # test expectations; production callers pass consider_fee_impact=True).
-        _fee_cents: Optional[float] = None
-        _slippage_cents: Optional[int] = None
-        _ev_net: Optional[float] = None
-        _all_in_cost_cents: Optional[float] = None
-
         if consider_fee_impact or estimated_fee_cents is not None:
             if estimated_fee_cents is not None:
                 _fee_cents = float(estimated_fee_cents)
@@ -1266,15 +1271,13 @@ def compute_order_size(
 
     # Step 1: Get fixed exposure cap from the resolved live config.
     # The resolved config is the single source of truth for the cap.
-    fixed_exposure_cap_usd = Decimal("11.00")  # Fallback default; resolved config overrides
+    fixed_exposure_cap_usd = Decimal("11.00")  # Fallback default; runtime resolver overrides
     try:
-        from merid.config.live_config import get_resolved_live_config
+        from merid.risk.global_slot_allocator import get_fixed_exposure_cap_usd
 
-        resolved = get_resolved_live_config(allow_unresolved=True)
-        if resolved.resolved:
-            fixed_exposure_cap_usd = resolved.fixed_exposure_cap_usd
+        fixed_exposure_cap_usd = Decimal(str(get_fixed_exposure_cap_usd()))
     except Exception:
-        # Fallback to active profile if resolver is not active.
+        # Fallback to active profile if the runtime resolver itself is unavailable.
         if _PROFILE_AVAILABLE and is_profile_active():
             adapter = get_active_profile()
             profile = adapter.profile
@@ -1382,25 +1385,26 @@ def compute_order_size(
 
     # 2026-08-29: Respect the resolved live-config per-order contract cap.  The
     # canary invariant forces max_contracts_per_order=1 even if the profile's
-    # per-asset max_contracts is 2.
+    # per-asset max_contracts is 2.  Use the allocator's runtime resolver rather
+    # than reading only the resolved-config object: before startup resolution
+    # (and in focused tests) the operator's lower MERID_MAX_CONTRACTS_PER_ORDER
+    # safety cap must still bind.
     try:
-        from merid.config.live_config import get_resolved_live_config
+        from merid.risk.global_slot_allocator import get_max_contracts_per_order
 
-        resolved = get_resolved_live_config(allow_unresolved=True)
-        if resolved and resolved.resolved and resolved.max_contracts_per_order is not None:
-            resolved_max = Decimal(str(resolved.max_contracts_per_order))
-            if resolved_max < CONTRACT_COUNT_QUANTUM:
-                resolved_max = CONTRACT_COUNT_QUANTUM
-            max_contracts_cap = min(max_contracts_cap, resolved_max)
+        resolved_max = Decimal(str(get_max_contracts_per_order()))
+        if resolved_max < CONTRACT_COUNT_QUANTUM:
+            resolved_max = CONTRACT_COUNT_QUANTUM
+        max_contracts_cap = min(max_contracts_cap, resolved_max)
     except Exception as exc:
         logger.warning("[UNIFIED-SIZING] Failed to read resolved max_contracts_per_order: %s", exc)
 
     # Step 8: Cap by the number of *fractional* contracts that fit in the
     # available fixed exposure (cash notional), the available bankroll, and
     # the cash needed to enter.  Use contract cost, not Kalshi par.
-    # 2026-09-14: Reserve at least the venue's 1c minimum fee so the total
-    # cost (notional + fee) does not exceed the account. Kalshi rounds fees
-    # up to the next cent, so a 1c headroom is the smallest safe reserve.
+    # 2026-09-14: reserve fee headroom so total cost (notional + fee) does
+    # not exceed spendable cash.  The exact reserve is computed below at the
+    # venue's fractional-cent precision; there is no whole-cent minimum fee.
     max_by_exposure = available_exposure_usd / contract_cost_usd
     max_by_bankroll = bankroll_usd / contract_cost_usd
 
@@ -1437,7 +1441,18 @@ def compute_order_size(
     if _kelly_sizing_enabled() and _kelly_frac is not None:
         if _kelly_frac > 0:
             kelly_spend_usd = Decimal(str(_kelly_frac)) * spendable_usd
-            kelly_contracts = kelly_spend_usd / contract_cost_usd
+            # The binary-Kelly fraction is defined on TOTAL upfront cost.
+            # When fee impact is part of the Kelly cost basis, the contract
+            # conversion must divide by that same all-in per-contract cost;
+            # dividing by price alone silently overbets by (price+fee)/price.
+            kelly_cost_usd = contract_cost_usd
+            if (
+                (consider_fee_impact or estimated_fee_cents is not None)
+                and _all_in_cost_cents is not None
+                and _all_in_cost_cents > 0
+            ):
+                kelly_cost_usd = Decimal(str(_all_in_cost_cents)) / Decimal("100")
+            kelly_contracts = kelly_spend_usd / kelly_cost_usd
             _kelly_max_ct = Decimal(str(_kelly_sizing_max_contracts()))
             if _kelly_max_ct > 0:
                 kelly_contracts = min(kelly_contracts, _kelly_max_ct)
@@ -1477,16 +1492,20 @@ def compute_order_size(
         from merid.event_venues.kalshi.parabolic_fees import kalshi_fee_cents_exact
 
         # 2026-12-07: exact fee-bounded initialization followed by a while-loop
-        # ensures notional + taker fee is strictly <= spendable cash without
-        # brittle fixed iteration caps.
+        # ensures notional + the effective-role fee is strictly <= spendable
+        # cash without brittle fixed iteration caps.  Using taker economics
+        # for a post-only maker order is not a conservative approximation;
+        # it is the wrong economic contract and needlessly shrinks viable
+        # fractional size.
+        _fee_role = "maker" if str(liquidity_role or "").strip().lower() == "maker" else "taker"
         _q = contract_count.quantize(CONTRACT_COUNT_QUANTUM, rounding=ROUND_DOWN)
-        _fee_per_ct_usd = kalshi_fee_cents_exact(price_cents / 100.0, Decimal("1.0"), "taker") / 100
+        _fee_per_ct_usd = kalshi_fee_cents_exact(price_cents / 100.0, Decimal("1.0"), _fee_role) / 100
         _est_cost_per_ct = contract_cost_usd + _fee_per_ct_usd
         if _est_cost_per_ct > 0 and spendable_usd > 0:
             _max_fit_cash = (spendable_usd / _est_cost_per_ct).quantize(CONTRACT_COUNT_QUANTUM, rounding=ROUND_DOWN)
             _q = min(_q, _max_fit_cash)
         while _q >= CONTRACT_COUNT_QUANTUM:
-            _fee_usd = kalshi_fee_cents_exact(price_cents / 100.0, _q, "taker") / 100
+            _fee_usd = kalshi_fee_cents_exact(price_cents / 100.0, _q, _fee_role) / 100
             if _q * contract_cost_usd + _fee_usd <= spendable_usd:
                 break
             _q = (_q - CONTRACT_COUNT_QUANTUM).quantize(CONTRACT_COUNT_QUANTUM, rounding=ROUND_DOWN)
@@ -1680,9 +1699,10 @@ def compute_order_size(
     # the correct action is to NOT TRADE — flooring up would overbet a
     # noise-level edge estimate.  When Kelly sizing is enabled and the
     # caller did not specify a floor, arm the guard at
-    # MERID_KELLY_SIZING_MIN_CONTRACTS (default 1.0; the stamped-lane
+    # MERID_KELLY_SIZING_MIN_CONTRACTS (default 0.25; the stamped-lane
     # sizing-only floor is exactly 1.0 so it passes, while positive-but-
-    # tiny ceilings are correctly rejected).
+    # tiny ceilings below the viable fractional minimum are correctly
+    # rejected).
     if min_contracts is None and _kelly_sizing_enabled():
         try:
             min_contracts = float(os.environ.get(
@@ -1732,6 +1752,7 @@ def compute_order_size(
         "available_exposure_usd": float(available_exposure_usd),
         "fixed_exposure_cap_usd": float(fixed_exposure_cap_usd),
         "flb_position_multiplier": flb_position_multiplier,  # 2026-08-01: FLB multiplier for downstream use
+        "liquidity_role": liquidity_role,
         "consider_fee_impact": bool(consider_fee_impact),
         "fee_adjusted": fee_adjusted,
         "estimated_fee_cents": float(estimated_fee_cents) if estimated_fee_cents is not None else None,

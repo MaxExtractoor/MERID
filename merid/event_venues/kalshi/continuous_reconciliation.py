@@ -42,12 +42,12 @@ class ReconciliationAction(Enum):
 class PositionMismatch:
     """Represents a discrepancy between position sources."""
     market_id: str
-    local_contracts: int
-    exchange_contracts: int
+    local_contracts: float
+    exchange_contracts: float
     local_side: str
     exchange_side: str
-    local_avg_price_cents: int
-    exchange_avg_price_cents: int
+    local_avg_price_cents: float
+    exchange_avg_price_cents: float
     detected_at: datetime
     action: ReconciliationAction = ReconciliationAction.FLAG_ONLY
     # CRITICAL 2026-08-13: Canonical centi-contract quantities for unit-safe
@@ -252,7 +252,7 @@ class ContinuousReconciler:
                 "contracts": int(pos.size),
                 "quantity_cc": int(Decimal(str(pos.size)) * Decimal("100")),
                 "side": pos.outcome_id,
-                "avg_price_cents": int(pos.average_entry_price * 100),  # Convert dollars to cents
+                "avg_price_cents": float(pos.average_entry_price * 100),  # Exact dollars -> cents
             } for pos in positions}
 
         except Exception as e:
@@ -321,11 +321,11 @@ class ContinuousReconciler:
             monitor_pos = monitor_positions.get(market_id, {})
 
             # Extract contract counts for display and canonical centi-contracts for comparison.
-            exchange_contracts = int(exchange_pos.get("contracts", 0))
+            exchange_contracts = float(exchange_pos.get("contracts", 0) or 0)
             exchange_quantity_cc = int(exchange_pos.get("quantity_cc", exchange_contracts * 100))
-            ledger_contracts = int(ledger_pos.get("contracts", 0))
+            ledger_contracts = float(ledger_pos.get("contracts", 0) or 0)
             ledger_quantity_cc = int(ledger_pos.get("quantity_cc", ledger_contracts * 100))
-            monitor_contracts = int(monitor_pos.get("contracts", 0))
+            monitor_contracts = float(monitor_pos.get("contracts", 0) or 0)
             monitor_quantity_cc = int(monitor_pos.get("quantity_cc", monitor_contracts * 100))
 
             # Check for mismatches in canonical centi-contract units.
@@ -337,8 +337,8 @@ class ContinuousReconciler:
                     exchange_contracts=exchange_contracts,
                     local_side=ledger_pos.get("side", "unknown"),
                     exchange_side=exchange_pos.get("side", "unknown"),
-                    local_avg_price_cents=int(ledger_pos.get("avg_price_cents", 0)),
-                    exchange_avg_price_cents=int(exchange_pos.get("avg_price_cents", 0)),
+                    local_avg_price_cents=float(ledger_pos.get("avg_price_cents", 0) or 0),
+                    exchange_avg_price_cents=float(exchange_pos.get("avg_price_cents", 0) or 0),
                     detected_at=datetime.now(timezone.utc),
                     action=ReconciliationAction.ACCEPT_EXCHANGE,  # Trust exchange
                     local_quantity_cc=ledger_quantity_cc,
@@ -352,8 +352,8 @@ class ContinuousReconciler:
                     exchange_contracts=exchange_contracts,
                     local_side=monitor_pos.get("side", "unknown"),
                     exchange_side=exchange_pos.get("side", "unknown"),
-                    local_avg_price_cents=int(monitor_pos.get("avg_price_cents", 0)),
-                    exchange_avg_price_cents=int(exchange_pos.get("avg_price_cents", 0)),
+                    local_avg_price_cents=float(monitor_pos.get("avg_price_cents", 0) or 0),
+                    exchange_avg_price_cents=float(exchange_pos.get("avg_price_cents", 0) or 0),
                     detected_at=datetime.now(timezone.utc),
                     action=ReconciliationAction.ACCEPT_EXCHANGE,  # Trust exchange
                     local_quantity_cc=monitor_quantity_cc,

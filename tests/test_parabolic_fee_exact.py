@@ -39,3 +39,30 @@ def test_exact_fee_scales_with_fractional_count():
 def test_exact_fee_zero_for_non_positive_count():
     assert kalshi_fee_cents_exact(0.5, 0, "taker") == 0
     assert kalshi_fee_cents_exact(0.5, Decimal("-1"), "taker") == 0
+
+
+def test_exit_fee_per_contract_preserves_fractional_cent_economics():
+    """Exit gates must not round the average per-contract fee up to a whole cent."""
+    from merid.event_venues.kalshi.fees import compute_taker_fee_per_contract_cents
+
+    # 0.5ct at 90c: exact total fee ceil is 0.32c, so average cost is 0.64c/contract.
+    fee_pc = compute_taker_fee_per_contract_cents(90, Decimal("0.5"))
+    assert fee_pc == Decimal("0.640000")
+    assert fee_pc < Decimal("1")
+
+
+def test_round_trip_exit_fee_per_contract_preserves_fractional_cent_economics():
+    from merid.event_venues.kalshi.fees import compute_round_trip_taker_fee_per_contract_cents
+
+    # 0.5ct: entry@90 costs 0.32c total and exit@95 costs 0.17c total;
+    # average round-trip cost is 0.98c/contract, not a whole-cent ceiling artifact.
+    fee_pc = compute_round_trip_taker_fee_per_contract_cents(90, 95, Decimal("0.5"))
+    assert fee_pc == Decimal("0.980000")
+
+
+def test_public_taker_total_fee_helper_preserves_fractional_order_fee():
+    """Exit-policy gates need total-order fractional fees, not legacy whole cents."""
+    from merid.event_venues.kalshi.fees import compute_taker_fee_total_cents
+
+    assert compute_taker_fee_total_cents(90, Decimal("0.5")) == Decimal("0.32")
+    assert compute_taker_fee_total_cents(90, Decimal("0.5")) < Decimal("1")

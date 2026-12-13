@@ -51,7 +51,7 @@ def required_edge_cents(
     liquidity_role: Optional[str] = None,
     asset: Optional[str] = None,
     *,
-    spread_cents: Optional[int] = None,
+    spread_cents: Optional[Union[int, float]] = None,
     fee_per_contract_cents: Optional[float] = None,
 ) -> int:
     """Minimum gross edge (in cents) an entry must clear.
@@ -72,7 +72,7 @@ def required_edge_cents(
     Returns:
         Minimum edge in whole cents (>= 1).
     """
-    price_cents = int(price_cents)
+    price_cents = float(price_cents)
     if price_cents <= 0 or price_cents >= 100:
         return 1
 
@@ -99,7 +99,7 @@ def required_edge_cents(
         default_spread = 2 if role == "taker" else 1
         raw_spread = default_spread
     else:
-        raw_spread = int(spread_cents)
+        raw_spread = float(spread_cents)
     spread_cost = math.ceil(raw_spread / 2.0) if role == "maker" else raw_spread
 
     # Buffers: at least one cent (the tick) plus adverse selection.

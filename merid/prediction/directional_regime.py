@@ -1634,6 +1634,41 @@ def record_strip_entry(
         _save_throttle_state(st)
 
 
+def adjust_strip_entry_cost(
+    decision_id: Optional[str],
+    cost_usd: Optional[float],
+    ts: Optional[float] = None,
+) -> bool:
+    """Adjust an open strip entry to its economically real executed cost.
+
+    A working partial fill initially reserves the full submitted notional
+    because the remainder can still execute.  When the venue later proves the
+    residual terminal, only the filled quantity remains directional exposure.
+    The entry itself must stay open until settlement, but its dollar cost has
+    to shrink or the correlated same-side Kelly cap overstates live risk by
+    the dead remainder.
+    """
+    if not decision_id:
+        return False
+    ts = float(ts or time.time())
+    adjusted = False
+    with _THROTTLE_LOCK:
+        st = _load_throttle_state(force=True)
+        for entries in (st.get("strip_entries") or {}).values():
+            for e in entries:
+                if e.get("decision_id") == decision_id and e.get("open", True):
+                    e["cost_usd"] = float(cost_usd) if cost_usd is not None else None
+                    adjusted = True
+        if adjusted:
+            _save_throttle_state(st)
+    if adjusted:
+        logger.info(
+            "[SIDE-THROTTLE] strip cost adjusted decision_id=%s cost_usd=%s "
+            "(terminal-partial residual released)", decision_id, cost_usd,
+        )
+    return adjusted
+
+
 def release_strip_entry(
     decision_id: Optional[str],
     ts: Optional[float] = None,

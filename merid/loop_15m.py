@@ -5,6 +5,8 @@ import json
 import math
 import os
 
+from merid.event_venues.kalshi.price_grid import quantize_cents_noise
+
 # Kalshi 15m Lean Loop - Minimal event loop for kalshi_crypto_15m_v2 profile.
 # This is a clean, minimal loop designed specifically for the 15-minute crypto trading
 # stack on Kalshi. It replaces the complex legacy merid.loop for this profile.
@@ -2252,6 +2254,23 @@ def _safe_int_cents(value: Any) -> Optional[int]:
         return None
 
 
+def _safe_price_cents(value: Any):
+    """Convert a value to exact cents, preserving valid fractional prices.
+
+    Integral values are returned as int; valid fractional tapered-grid prices
+    (e.g. 95.3) are returned as float.  Returns None when unparseable.
+    """
+    if value is None:
+        return None
+    try:
+        d = Decimal(str(value))
+    except Exception:
+        return None
+    if d != d.to_integral_value():
+        return float(d)
+    return int(d)
+
+
 def _get_executable_ask_cents(state: Any, held_outcome: str) -> Optional[int]:
     """Return the best ask for the held contract from market state (own-side ask)."""
     if state is None:
@@ -2260,26 +2279,30 @@ def _get_executable_ask_cents(state: Any, held_outcome: str) -> Optional[int]:
     if held_outcome == "yes":
         ask = getattr(state, "best_ask_cents", None)
         if ask is not None:
-            return _safe_int_cents(ask)
+            return _safe_price_cents(ask)
         if book is not None:
             if hasattr(book, "best_yes_ask"):
-                return _safe_int_cents(getattr(book, "best_yes_ask"))
+                return _safe_price_cents(getattr(book, "best_yes_ask"))
             if getattr(book, "yes_asks", None):
-                return _safe_int_cents(book.yes_asks[0].price_cents)
+                return _safe_price_cents(book.yes_asks[0].price_cents)
     else:
         ask = getattr(state, "no_ask_cents", None)
         if ask is not None:
-            return _safe_int_cents(ask)
+            return _safe_price_cents(ask)
         if book is not None:
             if getattr(book, "no_asks", None):
-                return _safe_int_cents(book.no_asks[0].price_cents)
+                return _safe_price_cents(book.no_asks[0].price_cents)
             if hasattr(book, "best_no_ask"):
-                return _safe_int_cents(getattr(book, "best_no_ask"))
+                return _safe_price_cents(getattr(book, "best_no_ask"))
         yes_bid = getattr(state, "best_bid_cents", None) or (
             getattr(book, "best_yes_bid", None) if book else None
         )
         if yes_bid is not None:
-            return _safe_int_cents(100 - int(Decimal(str(yes_bid))))
+            try:
+                from merid.event_venues.kalshi.binary_price_space import yes_to_no_price as _y2n_ex
+                return _safe_price_cents(_y2n_ex(yes_bid))
+            except Exception:
+                return None
     return None
 
 
@@ -2297,6 +2320,124 @@ def _estimate_exit_fees(entry_price_cents: int, exit_price_cents: int, count) ->
         # Fallback: 1% of notional, rounded up, for both sides.
         notional_cents = (entry_price_cents + exit_price_cents) * float(count)
         return float(max(1, (notional_cents + 99) // 100))
+
+
+def contract_count_to_cc_floor(count) -> int:
+    """Convert contracts to integer centi-contracts, flooring dust."""
+    from decimal import Decimal, ROUND_FLOOR
+
+    try:
+        dec = Decimal(str(count))
+    except Exception:
+        return 0
+    if dec <= 0:
+        return 0
+    return int((dec * Decimal("100")).to_integral_value(rounding=ROUND_FLOOR))
+
+
+def scale_contract_count_down_cc(count, scale) -> float:
+    """Scale contracts down on the centi-contract grid without rounding up.
+
+    Returns zero when the positive scaled quantity is below the executable
+    0.01-contract quantum; callers must treat that as no-trade rather than
+    restoring a dust floor.
+    """
+    from decimal import Decimal, ROUND_FLOOR
+
+    try:
+        count_dec = Decimal(str(count))
+        scale_dec = Decimal(str(scale))
+    except Exception:
+        return 0.0
+    if count_dec <= 0 or scale_dec <= 0:
+        return 0.0
+    scaled_cc = int((count_dec * scale_dec * Decimal("100")).to_integral_value(rounding=ROUND_FLOOR))
+    if scaled_cc < 1:
+        return 0.0
+    return scaled_cc / 100.0
+
+
+def apply_risk_size_ceiling_cc(requested_count, sizing_cap_count) -> float:
+    """Apply a risk sizing cap as a ceiling on the centi-contract grid.
+
+    The approved decision size is authoritative: risk sizing may shrink it,
+    but must never inflate it.  A zero/negative requested count is the legacy
+    placeholder meaning "no approved size", so the cap itself is returned.
+    """
+    from decimal import Decimal, ROUND_FLOOR
+
+    def _cc(value) -> int:
+        try:
+            dec = Decimal(str(value))
+        except Exception:
+            return 0
+        if dec <= 0:
+            return 0
+        return int((dec * Decimal("100")).to_integral_value(rounding=ROUND_FLOOR))
+
+    requested_cc = _cc(requested_count)
+    cap_cc = _cc(sizing_cap_count)
+    if requested_cc <= 0:
+        return cap_cc / 100.0
+    if cap_cc <= 0:
+        return 0.0
+    return min(requested_cc, cap_cc) / 100.0
+
+
+def _terminal_executed_cost_usd_from_result(result, fallback_cost_usd) -> float:
+    """Return exact terminal executed cost when the router preserved it.
+
+    ``price_cents`` in the result fill is an integer display/fallback value.
+    Mixed-price fractional executions can volume-weight to fractional cents;
+    using the rounded display price would requantize the same-side strip cost
+    and diverge from the allocator's exact terminal cost basis.
+    """
+    fill = getattr(result, "fill", None) or {}
+    try:
+        from decimal import Decimal
+        exact = fill.get("executed_cost_usd")
+        if exact is not None:
+            exact_dec = Decimal(str(exact))
+            if exact_dec.is_finite() and exact_dec >= 0:
+                return float(exact_dec)
+    except Exception:
+        pass
+    try:
+        return float(fallback_cost_usd or 0.0)
+    except Exception:
+        return 0.0
+
+
+def _strip_cost_usd_from_result(result, fallback_price_cents, fallback_count) -> float:
+    """Return same-side strip cost from final wire economics.
+
+    Router risk sizing, passivity repricing, and maker-to-taker conversion may
+    mutate count/price after the loop's candidate was created.  Working orders
+    reserve their full submitted quantity; terminal fills use executed
+    notional at the call site.
+    """
+    from decimal import Decimal
+
+    fill = getattr(result, "fill", None) or {}
+    try:
+        requested_fp = Decimal(str(fill.get("requested_count_fp") or 0))
+        filled_fp = Decimal(str(fill.get("count_fp") or 0))
+        remaining_fp = Decimal(str(fill.get("remaining_count_fp") or 0))
+    except Exception:
+        requested_fp = filled_fp = remaining_fp = Decimal("0")
+    wire_count_fp = requested_fp if requested_fp > 0 else filled_fp + remaining_fp
+    if wire_count_fp <= 0:
+        try:
+            wire_count_fp = Decimal(str(fallback_count or 0))
+        except Exception:
+            wire_count_fp = Decimal("0")
+    try:
+        wire_price_cents = float(fill.get("price_cents") or fallback_price_cents or 0)
+    except Exception:
+        wire_price_cents = float(fallback_price_cents or 0)
+    if wire_count_fp <= 0 or wire_price_cents <= 0:
+        return 0.0
+    return float((Decimal(wire_price_cents) * wire_count_fp) / Decimal("100"))
 
 
 def check_cf_rti_settlement_lock(
@@ -2475,7 +2616,7 @@ def _run_exit_price_guard(
         "decision_id": decision_id,
         "position_id": getattr(position, "position_id", None),
         "market_id": getattr(position, "market_id", None),
-        "trigger_price_cents": int(exit_price_cents),
+        "trigger_price_cents": float(exit_price_cents),
         "size": int(getattr(position, "size", 0)),
         "ts": time.time(),
     }
@@ -2838,10 +2979,10 @@ def _run_exit_price_guard(
             _hwm = int(getattr(position, "max_favorable_price_cents", 0) or 0)
             _tp = int(getattr(position, "trailing_param", 0) or 0)
             trail_level = _hwm - _tp if _hwm > 0 else None
-        floor_cents = max(1, int(trail_level) - slippage) if trail_level is not None else 1
+        floor_cents = max(1, float(trail_level) - slippage) if trail_level is not None else 1
         # Breakeven ratchet: a trail that armed in profit (level at/above entry)
         # never realizes a loss while the book still offers at least entry.
-        if trail_level is not None and int(trail_level) >= entry_price > 0:
+        if trail_level is not None and float(trail_level) >= entry_price > 0:
             floor_cents = max(floor_cents, entry_price)
         if best_bid >= floor_cents:
             limit_cents = max(best_bid - slippage, floor_cents)
@@ -3094,12 +3235,12 @@ def _run_exit_price_guard(
                 )
                 _pos_sz_for_min = getattr(position, "size", None) or count or 1
                 _min_prof = min_profitable_exit_price_cents(
-                    int(entry_price),
+                    float(entry_price),
                     _pos_sz_for_min,
                     gross_min_cents=TAKE_PROFIT_MIN_PROFIT_CENTS,
                 )
                 if _min_prof is not None and best_bid >= _min_prof:
-                    limit_cents = max(limit_cents, int(_min_prof))
+                    limit_cents = max(limit_cents, float(_min_prof))
             except Exception:
                 pass
 
@@ -3112,7 +3253,7 @@ def _run_exit_price_guard(
     closed_count = min(_req_sz_f, _pos_sz_f) if _pos_sz_f > 0 else 1.0
     gross_expected = int(round((best_bid - entry_price) * closed_count))
     gross_worst = int(round((limit_cents - entry_price) * closed_count))
-    fees = _estimate_exit_fees(entry_price, limit_cents, max(1, int(math.ceil(closed_count))))
+    fees = _estimate_exit_fees(entry_price, limit_cents, closed_count)
     net_expected = gross_expected - fees
     net_worst = gross_worst - fees
 
@@ -3407,7 +3548,7 @@ def _run_exit_price_guard(
                 "held_side": held_outcome,
                 "reason": canonical,
                 "legacy_price_source": "trigger_price_param",
-                "legacy_price_cents": int(exit_price_cents),
+                "legacy_price_cents": float(exit_price_cents),
                 "canonical_liquidation_bid_cents": best_bid,
                 "legacy_comparator": "exit_guard_loss_floor_and_bounds",
                 "legacy_threshold_cents": limit_cents,
@@ -3423,7 +3564,7 @@ def _run_exit_price_guard(
                 ),
             }
             _price_diverges = (
-                best_bid is not None and int(exit_price_cents) != int(best_bid)
+                best_bid is not None and float(exit_price_cents) != float(best_bid)
             )
             _ev_disagrees = (
                 ev_eval is not None and ev_eval.decision != EvDecision.SELL_SIGNALLED
@@ -3758,7 +3899,7 @@ async def _execute_exit_order(
                 position,
                 "HARD_LOCK_FIREWALL_APPROVED",
                 guard_decision_id=guard_decision_id,
-                exit_price_cents=int(exit_price_cents),
+                exit_price_cents=float(exit_price_cents),
             )
     except Exception:
         pass
@@ -3766,7 +3907,7 @@ async def _execute_exit_order(
     # Record the chosen exit reason/price for telemetry.  The position is still
     # open; exit_triggered is only set after a confirmed fill.
     position.exit_reason = exit_reason.value if hasattr(exit_reason, 'value') else str(exit_reason)
-    position.exit_price_cents = int(exit_price_cents)
+    position.exit_price_cents = float(exit_price_cents)
 
     # Derive side_str from position for logging.  Prefer the confirmed canonical
     # outcome_side (from fills/positions) over the immutable strategy thesis.
@@ -4262,7 +4403,7 @@ async def _execute_exit_order(
             ticker=position.market_id,
             side=kalshi_side,  # CRITICAL FIX: Use Kalshi-formatted side (BUY_YES/SELL_YES/BUY_NO/SELL_NO)
             action=action,  # Keep as lowercase "buy"/"sell" for early validation
-            price_cents=int(round(exit_price_cents)),
+            price_cents=float(quantize_cents_noise(exit_price_cents) or exit_price_cents),
             count=_count,
             count_fp=_count_fp,  # CRITICAL FIX (2026-08-22): preserve exact fractional count
             order_type="limit",  # Limit order with marketable aggressiveness = marketable-limit
@@ -8197,15 +8338,16 @@ async def _run_loop(self) -> None:
                                 _kelly_sizing_on = os.environ.get(
                                     "MERID_KELLY_SIZING_ENABLED", "0"
                                 ).strip().lower() in ("1", "true", "yes", "on")
+                                _approved_count_before_sizing = float(candidate.get("count") or 0.0)
                                 count, notional, metadata = compute_order_size(
                                     bankroll_usd=Decimal(str(bankroll_usd)),
-                                    price_cents=int(price_cents),
+                                    price_cents=float(price_cents),
                                     asset=asset,
                                     edge_pct=edge_pct,
                                     confidence=confidence,
                                     time_of_day_multiplier=time_of_day_multiplier,
                                     consider_fee_impact=True,
-                                    estimated_fee_cents=int(_fee_cents) if _fee_cents is not None else None,
+                                    estimated_fee_cents=float(_fee_cents) if _fee_cents is not None else None,
                                     tte_seconds=_tte_seconds,
                                     stake_cap_usd=_stake_cap_usd,
                                     # 2026-10-18: bounded lanes (window_quota,
@@ -8260,9 +8402,22 @@ async def _run_loop(self) -> None:
                                         candidate.get("decision_lane")
                                         or candidate.get("entry_lane")
                                     ),
-                                    side=candidate_side  # 2026-07-13: Pass side for Kelly
+                                    side=candidate_side,  # 2026-07-13: Pass side for Kelly
+                                    liquidity_role=candidate.get("liquidity_role"),
                                 )
-                                
+
+                                _risk_size_cap_count = count
+                                count = apply_risk_size_ceiling_cc(
+                                    _approved_count_before_sizing,
+                                    _risk_size_cap_count,
+                                )
+                                if count != _risk_size_cap_count:
+                                    notional = (
+                                        Decimal(str(price_cents)) * Decimal(str(count)) / Decimal("100")
+                                    )
+                                    metadata["risk_size_ceiling_applied"] = True
+                                    metadata["risk_size_uncapped_count"] = float(_risk_size_cap_count)
+                                    metadata["approved_count_before_sizing"] = float(_approved_count_before_sizing)
                                 candidate["count"] = count
                                 candidate["_stake_cap_applied"] = bool(metadata.get("stake_cap_applied"))
                                 logger.info(
@@ -8275,14 +8430,17 @@ async def _run_loop(self) -> None:
                                 # Preserve fractional centi-contract precision when scaling.
                                 fvg_size_scale = float(candidate.get("fvg_size_scale", 1.0) or 1.0)
                                 if fvg_size_scale < 1.0 and fvg_size_scale > 0.0 and count > 0.0:
-                                    scaled_count = round(float(count * fvg_size_scale), 2)
-                                    scaled_count = max(0.01, scaled_count)
+                                    scaled_count = scale_contract_count_down_cc(count, fvg_size_scale)
                                     if scaled_count != count:
                                         logger.info(
                                             "[15M-LOOP-FVG-SIZE] ticker=%s original_count=%s scaled_count=%s fvg_size_scale=%.2f",
                                             ticker, count, scaled_count, fvg_size_scale,
                                         )
-                                        candidate["count"] = scaled_count
+                                        count = scaled_count
+                                        notional = (
+                                            Decimal(str(price_cents)) * Decimal(str(count)) / Decimal("100")
+                                        )
+                                        candidate["count"] = count
 
                                 # CRITICAL FIX: Skip execution if sizing returned count=0
                                 # This prevents invalid orders from being submitted
@@ -8374,10 +8532,10 @@ async def _run_loop(self) -> None:
                                 from merid.prediction import window_plan as _wp
                                 if _wp.plan_enabled():
                                     _wp_side = str(candidate.get("side", "") or "").lower()
-                                    _wp_price = int(candidate.get("price_cents") or 0)
+                                    _wp_price = float(candidate.get("price_cents") or 0)
                                     if _wp_price <= 0:
                                         try:
-                                            _wp_price = int(price_cents)
+                                            _wp_price = float(price_cents)
                                         except Exception:
                                             _wp_price = 0
                                     if not _wp_side or _wp_price <= 0:
@@ -9742,7 +9900,7 @@ async def _run_one_cycle(self, tick: int) -> None:
                                                     ticker=quote.ticker,
                                                     side=kalshi_side,  # Kalshi-formatted: BUY_YES, SELL_YES, BUY_NO, SELL_NO
                                                     action=quote.action,  # "buy" or "sell" for early validation
-                                                    price_cents=int(round(quote.price_cents)),
+                                                    price_cents=float(quantize_cents_noise(quote.price_cents) or quote.price_cents),
                                                     count=quote.count,  # Number of contracts
                                                     source="market_maker_15m",
                                                     intent_id=f"mm_{quote.ticker}_{quote.side}_{quote.action}_{time.monotonic():.0f}",
@@ -12002,7 +12160,10 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
                             logger.info("[15M-LOOP] ticker=%s YES order: price_cents from mid_cents=%d (raw=%.2f, clamped=%d)", ticker, price_cents, market_state.mid_cents, price_cents)
                         elif market_state.best_bid_cents and market_state.best_ask_cents:
                             # Use mid of bid/ask if mid not available
-                            raw_price_cents = (market_state.best_bid_cents + market_state.best_ask_cents) // 2
+                            raw_price_cents = float(
+                                quantize_cents_noise((market_state.best_bid_cents + market_state.best_ask_cents) / 2.0)
+                                or ((market_state.best_bid_cents + market_state.best_ask_cents) / 2.0)
+                            )
                             # RESEARCH-ALIGNED: Clamp to dynamic price band (5-90c late, 10-75c early/mid)
                             price_cents = max(min_price_cents, min(max_price_cents, raw_price_cents))
                             logger.info("[15M-LOOP] ticker=%s YES order: price_cents from bid/ask mid=%d (raw=%d, clamped=%d) (bid=%d, ask=%d)", ticker, price_cents, raw_price_cents, price_cents, market_state.best_bid_cents, market_state.best_ask_cents)
@@ -12027,7 +12188,7 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
 
         # Kalshi prices are whole cents; normalize any float/numpy scalar that may
         # have leaked through from market-state arithmetic before building the intent.
-        price_cents = int(round(price_cents))
+        price_cents = float(quantize_cents_noise(price_cents) or price_cents)
 
         # CRITICAL FIX (2026-08-12): Resolve exit policy now that the final executable
         # entry price is known. resolve_exit_policy needs price_cents and model_prob
@@ -12313,7 +12474,7 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
                     ev_input = EVInput(
                         p_model=_p_model,
                         p_exec=Decimal(str(price_cents)) / Decimal("100"),
-                        qty_cc=int(round(count * 100)),
+                        qty_cc=contract_count_to_cc_floor(count),
                         entry_fee_per_contract=_entry_fee,
                         expected_exit_cost_per_contract=_exit_cost,
                         adverse_selection_reserve_per_contract=getattr(trade_decision, "adverse_selection_reserve", Decimal("0")) or Decimal("0"),
@@ -12743,8 +12904,8 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
             elif exit_policy.tp_r_multiple:
                 # Fall back to max-gain fraction only when the policy provided one
                 # (this should not happen for edge-based TPs now).
-                tp_distance = max(1, int(exit_policy.tp_r_multiple * (100 - price_cents)))
-                take_profit_price_cents = min(99, price_cents + tp_distance)
+                tp_distance = max(1.0, float(exit_policy.tp_r_multiple) * (100.0 - float(price_cents)))
+                take_profit_price_cents = min(99.0, float(price_cents) + tp_distance)
                 take_profit_r_multiple = exit_policy.tp_r_multiple
             else:
                 take_profit_price_cents = None
@@ -12767,7 +12928,7 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
                 stop_loss_price_cents = max(1, price_cents - sl_cents_offset)
             elif exit_policy and exit_policy.sl_r_multiple:
                 # Fallback to R-multiple if sl_cents not set (legacy path)
-                stop_loss_price_cents = max(1, int(price_cents * (1 - exit_policy.sl_r_multiple)))
+                stop_loss_price_cents = max(1.0, float(price_cents) * (1.0 - float(exit_policy.sl_r_multiple)))
             else:
                 # Default to 5 cent SL if no policy
                 stop_loss_price_cents = max(1, price_cents - 5)
@@ -12833,7 +12994,7 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
             try:
                 from merid.event_venues.kalshi.fees import validate_exit_policy_targets
                 _intent_validation = validate_exit_policy_targets(
-                    entry_price_cents=int(price_cents),
+                    entry_price_cents=float(price_cents),
                     take_profit_price_cents=take_profit_price_cents,
                     stop_loss_price_cents=stop_loss_price_cents,
                     side=_side_for_validate,
@@ -13518,7 +13679,7 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
                     final_direction=f"{action_raw}_{_outcome_side}",
                     router_handoff={
                         "side": str(kalshi_side), "action": action_raw,
-                        "price_cents": int(price_cents),
+                        "price_cents": float(price_cents),
                         "count_cc": float(count)})
             except Exception:
                 pass
@@ -13958,8 +14119,8 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
             # Set MERID_ENABLE_CENTS_EDGE_GATE=0 to fall back to the legacy flat-fraction
             # threshold in an emergency.
             if CENTS_EDGE_GATE_ENABLED:
-                yes_price_cents = int((yes_bid + yes_ask) / 2.0) if yes_bid is not None and yes_ask is not None else 50
-                no_price_cents = int((no_bid + no_ask) / 2.0) if no_bid is not None and no_ask is not None else 50
+                yes_price_cents = (float(yes_bid) + float(yes_ask)) / 2.0 if yes_bid is not None and yes_ask is not None else 50.0
+                no_price_cents = (float(no_bid) + float(no_ask)) / 2.0 if no_bid is not None and no_ask is not None else 50.0
                 yes_spread = max(0, yes_ask - yes_bid) if yes_bid is not None and yes_ask is not None else None
                 no_spread = max(0, no_ask - no_bid) if no_bid is not None and no_ask is not None else None
 
@@ -14352,7 +14513,7 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
         # normalized port result.  loop_15m only updates its own lightweight
         # tracking and emits a per-intent audit line.
         executed_quantity_cc = int(result.executed_quantity_cc) if result else 0
-        fill_price_cents = int(result.fill.get("price_cents", price_cents)) if (result and result.fill) else price_cents
+        fill_price_cents = float(result.fill.get("price_cents", price_cents)) if (result and result.fill) else price_cents
         executed_notional_usd = (executed_quantity_cc * fill_price_cents) / 10000.0
         remaining_quantity_cc = int(result.remaining_quantity_cc) if result else 0
         executed_count = executed_quantity_cc // 100
@@ -14478,13 +14639,18 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
                         candidate.get("ev_net_cents"),
                         ts=time.time(),
                         decision_id=intent.decision_id,
-                        # 2026-12-05: submitted notional feeds the
-                        # same-side aggregate dollar cap in sizing —
-                        # count cap bounds positions, this bounds the
-                        # correlated cluster's total Kelly stake.
+                        # 2026-12-05: strip cost is the economically real
+                        # exposure at the final wire.  Terminal exposure uses
+                        # executed notional only; a working order reserves the
+                        # full submitted quantity because its residual can
+                        # still fill.  Router repricing/resizing must override
+                        # the candidate's stale admission economics here.
                         cost_usd=(
-                            float(price_cents) / 100.0 * float(count)
-                            if price_cents and count else None
+                            _terminal_executed_cost_usd_from_result(
+                                result, executed_notional_usd,
+                            )
+                            if result.is_terminal
+                            else _strip_cost_usd_from_result(result, price_cents, count)
                         ),
                     )
             except Exception:

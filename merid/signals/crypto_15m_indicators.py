@@ -1363,9 +1363,9 @@ class Crypto15mIndicatorStack:
         # Use canonical EV calculation
         from merid.metrics.canonical_buckets import calculate_ev_cents, calculate_kalshi_fee_cents
         
-        fee_cents = calculate_kalshi_fee_cents(contracts=contracts, price_cents=int(price_cents))
+        fee_cents = calculate_kalshi_fee_cents(contracts=contracts, price_cents=float(price_cents))
         fee_pct = fee_cents / price_cents if price_cents > 0 else 0.0
-        ev = calculate_ev_cents(int(price_cents), model_prob, side, contracts)
+        ev = calculate_ev_cents(float(price_cents), model_prob, side, contracts)
 
         return ev, fee_cents, fee_pct
 

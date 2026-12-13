@@ -2,10 +2,10 @@
 
 Ground truth fee spec (from Kalshi docs):
 - Taker fee: fee_cents = ceil(0.07 * C * P * (1 - P))
-- Maker fee: fee_cents = ceil(0.0175 * C * P * (1 - P))
+- Active KX*15M maker fee: 0 (plain ``quadratic`` / taker-only series)
 - P ∈ (0.01, 0.99) dollars
 - Max taker fee at P=0.5: 1.75¢/contract
-- Max maker fee at P=0.5: 0.4375¢/contract
+- Max active-series maker fee: 0¢/contract
 """
 
 from __future__ import annotations
@@ -52,14 +52,13 @@ class TestParabolicFeeFormulas:
         assert fee == 18
 
     def test_maker_fee_at_midpoint(self):
-        """At P=0.5, maker fee should be exactly 0.4375¢ per contract."""
-        # 0.0175 * 1 * 0.25 = 0.004375 dollars = 0.4375 cents -> ceil = 1
+        """Active crypto-15m series are taker-only: maker fee is zero."""
         fee = kalshi_maker_fee_cents(price_dollars=0.5, contracts=1)
-        assert fee == 1
+        assert fee == 0
 
-    def test_maker_fee_is_quarter_of_taker(self):
-        """Maker fee rate is exactly 25% of taker fee rate."""
-        assert MAKER_FEE_RATE == TAKER_FEE_RATE * 0.25
+    def test_maker_fee_is_zero_on_active_series(self):
+        """Plain-quadratic crypto-15m series charge no maker fee."""
+        assert MAKER_FEE_RATE == 0.0
 
     def test_fee_bounds_at_extremes(self):
         """Fees approach 0 as P approaches 0 or 1."""
@@ -130,14 +129,14 @@ class TestParabolicFeeFormulas:
         maker_per = fee_per_contract_cents(p, role="maker")
 
         assert taker_per == 1.75  # Exact max at P=0.5
-        assert maker_per == 0.4375  # Exact max at P=0.5
+        assert maker_per == 0.0  # Active series are taker-only
 
     def test_max_fee_cents(self):
         """Test max fee calculation at P=0.5."""
         assert max_fee_cents(1, "taker") == 2  # ceil(1.75) = 2
-        assert max_fee_cents(1, "maker") == 1  # ceil(0.4375) = 1
+        assert max_fee_cents(1, "maker") == 0
         assert max_fee_cents(10, "taker") == 18  # ceil(17.5) = 18
-        assert max_fee_cents(10, "maker") == 5  # ceil(4.375) = 5
+        assert max_fee_cents(10, "maker") == 0
 
 
 class TestRegressionFeeTable:
@@ -147,17 +146,17 @@ class TestRegressionFeeTable:
         "price_dollars,contracts,expected_taker,expected_maker",
         [
             # P=0.01 (near 0)
-            (0.01, 1, 1, 1),  # ceil(0.07 * 1 * 0.01 * 0.99 * 100) = ceil(0.0693) = 1
+            (0.01, 1, 1, 0),  # ceil(0.07 * 1 * 0.01 * 0.99 * 100) = ceil(0.0693) = 1
             # P=0.05
-            (0.05, 10, 4, 1),  # ceil(0.07 * 10 * 0.05 * 0.95 * 100) = ceil(3.325) = 4
+            (0.05, 10, 4, 0),  # ceil(0.07 * 10 * 0.05 * 0.95 * 100) = ceil(3.325) = 4
             # P=0.50 (max fee)
-            (0.50, 1, 2, 1),  # ceil(1.75) = 2, ceil(0.4375) = 1
-            (0.50, 10, 18, 5),  # ceil(17.5) = 18, ceil(4.375) = 5
-            (0.50, 100, 175, 44),  # ceil(175) = 175, ceil(43.75) = 44
+            (0.50, 1, 2, 0),  # ceil(1.75) = 2, ceil(0.4375) = 1
+            (0.50, 10, 18, 0),  # ceil(17.5) = 18, ceil(4.375) = 5
+            (0.50, 100, 175, 0),  # ceil(175) = 175, ceil(43.75) = 44
             # P=0.95
-            (0.95, 10, 4, 1),  # Same as P=0.05 due to symmetry
+            (0.95, 10, 4, 0),  # Same as P=0.05 due to symmetry
             # P=0.99 (near 1)
-            (0.99, 1, 1, 1),  # Same as P=0.01 due to symmetry
+            (0.99, 1, 1, 0),  # Same as P=0.01 due to symmetry
         ],
     )
     def test_regression_table(
@@ -391,9 +390,73 @@ class TestPolicyEngineEdgeCases:
         assert isinstance(decision.post_only, bool)
         assert decision.reason is not None
         assert isinstance(decision.threshold_pct, float)
-        assert isinstance(decision.fee_cents_estimate, int)
+        assert isinstance(decision.fee_cents_estimate, float)
         assert isinstance(decision.edge_net_of_fees_pct, float)
+
+
+    def test_fractional_contract_fee_estimate_is_exact(self):
+        """0.75ct at 90c must model the venue-rounded 0.48c taker fee."""
+        engine = MakerTakerPolicyEngine()
+
+        decision = engine.decide(
+            mode=PolicyMode.AGGRESSIVE_CONVICTION,
+            edge_pct=10.0,
+            price_cents=90,
+            market_best_bid_cents=89,
+            market_best_ask_cents=90,
+            contracts=0.75,
+            action="buy",
+        )
+
+        assert decision.recommended_role == LiquidityRole.TAKER
+        assert decision.fee_cents_estimate == pytest.approx(0.48, abs=1e-6)
+
+    def test_fee_estimate_preserves_fractional_cents(self):
+        """Policy estimates must not round the 1.68c/contract taker fee to 1c/2c."""
+        engine = MakerTakerPolicyEngine()
+
+        decision = engine.decide(
+            mode=PolicyMode.AGGRESSIVE_CONVICTION,
+            edge_pct=10.0,
+            price_cents=60,
+            market_best_bid_cents=59,
+            market_best_ask_cents=60,
+            contracts=1,
+            action="buy",
+        )
+
+        assert decision.recommended_role == LiquidityRole.TAKER
+        assert decision.fee_cents_estimate == pytest.approx(1.68, abs=1e-6)
 
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_active_15m_crypto_plain_quadratic_maker_fee_is_zero():
+    """KX*15M series are fee_type=quadratic: takers pay, makers pay zero.
+
+    Verified against Kalshi's series API on 2026-12-11 for KXBTC15M,
+    KXETH15M, KXSOL15M, KXXRP15M, and KXDOGE15M, and against live fills whose
+    resting executions carry fee_cost=0.  Modeling the optional
+    quadratic_with_maker_fees rate for these series overstates maker cost and
+    shrinks maker-side Kelly size.
+    """
+    from decimal import Decimal
+    from merid.event_venues.kalshi.parabolic_fees import kalshi_fee_cents_exact
+
+    assert kalshi_fee_cents_exact(0.95, Decimal("1"), "maker") == Decimal("0")
+    assert kalshi_fee_cents_exact(0.50, Decimal("1"), "maker") == Decimal("0")
+
+
+def test_kalshi_fee_usd_preserves_fractional_count_and_active_maker_zero():
+    """The production fee helper must not require whole-contract counts."""
+    from decimal import Decimal
+    from merid.event_venues.kalshi.fees import kalshi_fee_usd
+
+    assert kalshi_fee_usd(
+        price_cents=90, contracts=0.75, liquidity_role="taker"
+    ) == Decimal("0.0048")
+    assert kalshi_fee_usd(
+        price_cents=90, contracts=0.75, liquidity_role="maker"
+    ) == Decimal("0.0000")

@@ -27,9 +27,11 @@ class TestCalculateKellyFraction:
         )
         assert result > 0
         assert result < 1.0
-        # Full Kelly should be ~0.333, quarter-Kelly ~0.083
-        # With confidence=0.5, multiplier=1.25, so ~0.104
-        assert 0.09 < result < 0.12
+        # Full Kelly should be ~0.333, quarter-Kelly ~0.083.
+        # Confidence weighting is shrink-only and is already saturated at
+        # confidence=0.5, so it must not amplify the operator-selected
+        # fractional Kelly back toward half-Kelly.
+        assert result == pytest.approx(1.0 / 12.0, rel=1e-9)
     
     def test_negative_edge(self):
         """Test Kelly calculation with negative edge returns 0 (YES side)."""
@@ -315,10 +317,84 @@ class TestKellyEdgeCases:
             side="yes"
         )
         
-        # Max should be 4x min (2.0 / 0.5 = 4)
+        # Shrink-only confidence weighting caps the multiplier at 1.0.  The
+        # maximum-confidence case is therefore 2x the zero-confidence floor
+        # (1.0 / 0.5), never an amplification above the chosen Kelly fraction.
         assert kelly_max > kelly_min
-        assert abs(kelly_max / kelly_min - 4.0) < 0.1
+        assert kelly_max / kelly_min == pytest.approx(2.0, rel=1e-9)
 
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_fractional_fee_cents_are_not_truncated_in_kelly_inputs(monkeypatch):
+    """Exact centi-cent fees must survive the public sizing API.
+
+    Kalshi fees are fractional cents per contract.  Truncating 1.68c to 1c
+    materially overstates edge/Kelly at thin prices; the sizing metadata and
+    Kelly fraction must therefore preserve the exact input.
+    """
+    monkeypatch.setenv("MERID_KELLY_SIZING_ENABLED", "0")
+    monkeypatch.setenv("MERID_KELLY_DR_KELLY_ENABLED", "0")
+
+    count, notional, metadata = compute_order_size(
+        bankroll_usd=Decimal("100.00"),
+        price_cents=60,
+        asset="BTC",
+        model_prob=0.65,
+        confidence=Decimal("1.0"),
+        consider_fee_impact=True,
+        estimated_fee_cents=1.68,
+        side="yes",
+    )
+
+    cost = (60.0 + 1.68) / 100.0
+    full_kelly = (0.65 - cost) / (1.0 - cost)
+    expected = full_kelly * 0.50  # legacy non-Kelly-sizing fractional multiplier
+
+    assert metadata["estimated_fee_cents"] == pytest.approx(1.68)
+    assert metadata["fee_cents"] == pytest.approx(1.68)
+    assert metadata["all_in_cost_cents"] == pytest.approx(61.68)
+    assert metadata["kelly_fraction"] == pytest.approx(expected, rel=1e-9)
+
+
+def test_kelly_contract_conversion_uses_all_in_cost_not_price_only(monkeypatch):
+    """Kelly fraction is defined on total upfront cost (price + fee).
+
+    If the fraction is computed against the fee-inclusive binary cost but then
+    converted to contracts using price alone, every fee-aware order is silently
+    overbet by (price+fee)/price.  The contract conversion must use the same
+    all-in cost that produced the Kelly fraction.
+    """
+    from merid.config.live_config import reset_resolved_live_config
+
+    reset_resolved_live_config()
+    monkeypatch.setenv("MERID_KELLY_SIZING_ENABLED", "1")
+    monkeypatch.setenv("MERID_KELLY_SIZING_FRACTION", "0.5")
+    monkeypatch.setenv("MERID_KELLY_SIZING_MAX_CONTRACTS", "11")
+    monkeypatch.setenv("MERID_MAX_CONTRACTS_PER_ORDER", "11")
+    monkeypatch.setenv("MERID_KELLY_DR_KELLY_ENABLED", "0")
+    monkeypatch.setenv("MERID_DISABLE_LOSS_CAP", "1")
+    reset_resolved_live_config()
+    try:
+        count, notional, metadata = compute_order_size(
+            bankroll_usd=Decimal("20.00"),
+            price_cents=60,
+            asset="BTC",
+            model_prob=0.70,
+            confidence=Decimal("1.0"),
+            consider_fee_impact=True,
+            estimated_fee_cents=1.68,
+            side="yes",
+        )
+    finally:
+        reset_resolved_live_config()
+
+    all_in_cost = (60.0 + 1.68) / 100.0
+    kelly_fraction = ((0.70 - all_in_cost) / (1.0 - all_in_cost)) * 0.5
+    expected_count = (20.0 * kelly_fraction) / all_in_cost
+
+    assert count == pytest.approx(expected_count, abs=0.005)
+    assert count < (20.0 * kelly_fraction) / 0.60
+    assert metadata["all_in_cost_cents"] == pytest.approx(61.68)

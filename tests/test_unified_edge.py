@@ -303,8 +303,6 @@ class TestCanonicalFeeWiring:
     
     def test_compute_fee_adjusted_edge_uses_canonical_formula(self):
         """Test that compute_fee_adjusted_edge uses canonical Kalshi fee formula."""
-        from merid.event_venues.kalshi.fees import calculate_kalshi_fee_cents
-        
         computer = UnifiedEdgeComputer()
         
         contract = ContractState(
@@ -326,21 +324,16 @@ class TestCanonicalFeeWiring:
             order_side="taker",
         )
         
-        # Verify fee matches canonical formula
-        expected_fee = calculate_kalshi_fee_cents(contracts=1, price_cents=50)
-        assert fee_cost_cents == expected_fee / 1  # Per-contract fee
-        
-        # Fee should be at least 1 cent (cent-rounding floor)
-        assert fee_cost_cents >= 1
+        # Verify exact flat-rate fractional fee: 7% * 1 * 0.5 * 0.5 = 1.75c.
+        assert fee_cost_cents == pytest.approx(1.75, abs=1e-6)
+        assert fee_cost_cents < 2.0
         
         # Edge should be reduced by fee probability
         expected_fee_prob = fee_cost_cents / 100.0
         assert edge_fee_adjusted == 0.05 - expected_fee_prob
     
-    def test_compute_fee_adjusted_edge_tiered_pricing(self):
-        """Test that fees use tiered pricing (7%/5%/3%)."""
-        from merid.event_venues.kalshi.fees import calculate_kalshi_fee_cents
-        
+    def test_compute_fee_adjusted_edge_flat_rate_fractional_contracts(self):
+        """Active fee schedule is flat taker-rate, with exact fractional order sizes."""
         computer = UnifiedEdgeComputer()
         
         contract = ContractState(
@@ -353,18 +346,16 @@ class TestCanonicalFeeWiring:
             orderbook=None,
         )
         
-        # Test tier 1: < 100 contracts (7% rate)
-        _, fee_1 = computer.compute_fee_adjusted_edge(0.05, "BTC", contract, 50, "taker")
-        expected_1 = calculate_kalshi_fee_cents(contracts=50, price_cents=50) / 50
-        assert fee_1 == expected_1
+        # 50 full contracts at 50c: exact total fee 87.5c -> 1.75c/contract.
+        _, fee_50 = computer.compute_fee_adjusted_edge(0.05, "BTC", contract, 50, "taker")
+        assert fee_50 == pytest.approx(1.75, abs=1e-6)
         
-        # Test tier 2: 100-999 contracts (5% rate)
-        _, fee_100 = computer.compute_fee_adjusted_edge(0.05, "BTC", contract, 100, "taker")
-        expected_100 = calculate_kalshi_fee_cents(contracts=100, price_cents=50) / 100
-        assert fee_100 == expected_100
-        
-        # Tier 2 should have lower per-contract fee than tier 1
-        assert fee_100 < fee_1
+        # A half-contract at 90c pays 0.32c total after centi-cent order-level
+        # rounding -> 0.64c/contract, not the legacy 1c whole-cent bound.
+        contract.mid_price_cents = 90
+        _, fee_half = computer.compute_fee_adjusted_edge(0.05, "BTC", contract, 0.5, "taker")
+        assert fee_half == pytest.approx(0.64, abs=1e-6)
+        assert fee_half < 1.0
     
     def test_compute_edge_includes_price_cents_in_metadata(self):
         """Test that compute_edge includes price_cents in EdgeResult.metadata."""
@@ -1053,3 +1044,24 @@ class TestUnifiedEdgeNoneHandling:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_compute_fee_adjusted_edge_uses_exact_fractional_taker_fee():
+    """Unified-edge fallback exits must use centi-cent fees, not whole cents."""
+    computer = UnifiedEdgeComputer()
+    contract = ContractState(
+        market_id="KXBTC15M-26APR141315-30",
+        asset="BTC",
+        side="yes",
+        strike_price=70000.0,
+        mid_price_cents=90,
+        time_to_expiry_seconds=600,
+        orderbook=None,
+    )
+
+    _, fee_cost_cents = computer.compute_fee_adjusted_edge(
+        0.05, "BTC", contract, 1, "taker", intended_order_price_cents=90
+    )
+
+    assert fee_cost_cents == pytest.approx(0.63, abs=1e-6)
+    assert fee_cost_cents < 1.0

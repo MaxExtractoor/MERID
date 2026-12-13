@@ -142,8 +142,8 @@ class TestSweetSpotExecutionLogic:
 class TestGlobalSlotAllocatorSync:
     """Test sync_with_position_cache method in GlobalSlotAllocator."""
 
-    def test_sync_with_position_cache_removes_orphaned_slots(self):
-        """Test that sync_with_position_cache removes slots without corresponding positions."""
+    def test_sync_with_position_cache_retains_pre_fill_slots(self):
+        """Missing position evidence must not erase a pre-fill/working reservation."""
         from merid.risk.global_slot_allocator import GlobalSlotAllocator, AllocationRequest
 
         allocator = GlobalSlotAllocator()
@@ -153,6 +153,9 @@ class TestGlobalSlotAllocatorSync:
         mock_position = Mock()
         mock_position.market_id = "KXSOL15M-26AUG010030-30"
         mock_position.agent_id = "agent_15m"
+        mock_position.contracts = 1
+        mock_position.avg_price_cents = 50
+        mock_position.notional_usd = 0.50
         mock_position_cache.get_all_positions.return_value = {mock_position.market_id: mock_position}
 
         # Allocate a slot
@@ -172,12 +175,17 @@ class TestGlobalSlotAllocatorSync:
         mock_position_cache.get_all_positions.return_value = {}
 
         # Sync with position cache
-        with patch('merid.event_venues.kalshi.position_cache.get_position_cache', return_value=mock_position_cache):
-            removed_count = allocator.sync_with_position_cache()
+        with patch(
+            'merid.event_venues.kalshi.market_filter.parse_expiry_from_ticker',
+            return_value=datetime.now(timezone.utc).timestamp() + 3600,
+        ):
+            with patch('merid.event_venues.kalshi.position_cache.get_position_cache', return_value=mock_position_cache):
+                removed_count = allocator.sync_with_position_cache()
 
-        # Should have removed the orphaned slot
-        assert removed_count == 1
-        assert allocator.get_slot_count() == 0
+        # Absence from the position cache is normal before a resting order
+        # fills; terminal zero-fill cleanup is owned by router/monitor paths.
+        assert removed_count == 0
+        assert allocator.get_slot_count() == 1
 
     def test_sync_with_position_cache_preserves_valid_slots(self):
         """Test that sync_with_position_cache preserves slots with corresponding positions."""
@@ -190,6 +198,9 @@ class TestGlobalSlotAllocatorSync:
         mock_position = Mock()
         mock_position.market_id = "KXSOL15M-26AUG010030-30"
         mock_position.agent_id = "agent_15m"
+        mock_position.contracts = 1
+        mock_position.avg_price_cents = 50
+        mock_position.notional_usd = 0.50
         mock_position_cache.get_all_positions.return_value = {mock_position.market_id: mock_position}
 
         # Allocate a slot
@@ -206,8 +217,12 @@ class TestGlobalSlotAllocatorSync:
         assert allocated
 
         # Sync with position cache (position still exists)
-        with patch('merid.event_venues.kalshi.position_cache.get_position_cache', return_value=mock_position_cache):
-            removed_count = allocator.sync_with_position_cache()
+        with patch(
+            'merid.event_venues.kalshi.market_filter.parse_expiry_from_ticker',
+            return_value=datetime.now(timezone.utc).timestamp() + 3600,
+        ):
+            with patch('merid.event_venues.kalshi.position_cache.get_position_cache', return_value=mock_position_cache):
+                removed_count = allocator.sync_with_position_cache()
 
         # Should not have removed any slots
         assert removed_count == 0
@@ -267,7 +282,7 @@ class TestKalshiFillMarketId:
 
         # Ingest the fill
         with patch.object(ledger, '_index_fill'):
-            fill = ledger._create_fill_from_dict(raw_fill, "http_poller")
+            fill = ledger._parse_fill(raw_fill, "http_poller")
 
         assert fill.market_id == "market_uuid_456"
 
@@ -499,8 +514,12 @@ class TestEndToEndIntegration:
         assert allocated
 
         # Sync with position cache
-        with patch('merid.event_venues.kalshi.position_cache.get_position_cache', return_value=mock_position_cache):
-            removed_count = allocator.sync_with_position_cache()
+        with patch(
+            'merid.event_venues.kalshi.market_filter.parse_expiry_from_ticker',
+            return_value=datetime.now(timezone.utc).timestamp() + 3600,
+        ):
+            with patch('merid.event_venues.kalshi.position_cache.get_position_cache', return_value=mock_position_cache):
+                removed_count = allocator.sync_with_position_cache()
 
         # Slot should be preserved (position exists)
         assert removed_count == 0
@@ -510,12 +529,17 @@ class TestEndToEndIntegration:
         mock_position_cache.get_all_positions.return_value = {}
 
         # Sync again
-        with patch('merid.event_venues.kalshi.position_cache.get_position_cache', return_value=mock_position_cache):
-            removed_count = allocator.sync_with_position_cache()
+        with patch(
+            'merid.event_venues.kalshi.market_filter.parse_expiry_from_ticker',
+            return_value=datetime.now(timezone.utc).timestamp() + 3600,
+        ):
+            with patch('merid.event_venues.kalshi.position_cache.get_position_cache', return_value=mock_position_cache):
+                removed_count = allocator.sync_with_position_cache()
 
-        # Slot should be removed (position doesn't exist)
-        assert removed_count == 1
-        assert allocator.get_slot_count() == 0
+        # Slot is still retained: disappearance from the position cache alone
+        # cannot distinguish a closed position from a working pre-fill order.
+        assert removed_count == 0
+        assert allocator.get_slot_count() == 1
 
 
 if __name__ == "__main__":

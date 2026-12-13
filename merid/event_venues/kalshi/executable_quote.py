@@ -63,8 +63,8 @@ class ExecutableQuote:
     purpose: str                        # QuotePurpose
 
     # Own-side top of book (None if that leg is absent from a trusted book)
-    best_bid_cents: Optional[int]
-    best_ask_cents: Optional[int]
+    best_bid_cents: Optional[float]
+    best_ask_cents: Optional[float]
 
     # Depth: size at the touched top level and VWAP over ``quantity``
     best_level_size: int = 0            # contracts at the touched level
@@ -139,24 +139,39 @@ def _ladder_levels(levels: Any) -> List[Tuple[int, int]]:
             price = getattr(lvl, "price_cents", getattr(lvl, "price", None))
             size = getattr(lvl, "size", getattr(lvl, "count", None))
         try:
-            p = int(price)
+            p = float(price)
             s = int(size)
         except (TypeError, ValueError):
             continue
+        if p == int(p):
+            p = int(p)
         if s > 0 and 0 < p < 100:
             out.append((p, s))
     out.sort(key=lambda x: x[0], reverse=True)
     return out
 
 
-def _as_price(value: Any) -> Optional[int]:
-    """Coerce a book price to int cents; non-numeric or out-of-range -> None."""
-    try:
-        p = int(value)  # noqa: E722 - bool/numeric coercion only
-    except (TypeError, ValueError):
+def _as_price(value: Any):
+    """Coerce a book price to exact cents; non-numeric or out-of-range -> None.
+
+    Returns int for integral prices and float for valid tapered-grid
+    fractional prices (e.g. 95.3) — never truncates.
+    """
+    if value is None or isinstance(value, bool):
         return None
+    if isinstance(value, int):
+        p = value
+    elif isinstance(value, float):
+        p = value
+    else:
+        try:
+            p = float(value)
+        except (TypeError, ValueError):
+            return None
     if not (0 < p < 100):
         return None
+    if isinstance(p, float) and p == int(p):
+        return int(p)
     return p
 
 
@@ -199,12 +214,18 @@ def _normalize_own_order(o: Any) -> Tuple[Optional[str], Optional[str], Optional
     if outcome not in ("yes", "no"):
         outcome = outcome if outcome in ("yes", "no") else None
 
-    price_cents: Optional[int] = None
+    price_cents = None
     price = getattr(o, "price", None)
     if price is not None:
         try:
-            price_cents = int(round(float(price) * 100))
-        except (TypeError, ValueError):
+            from merid.event_venues.kalshi.price_grid import quantize_cents_noise as _qcn_eq
+            from decimal import Decimal as _Dec_eq
+            _eq_q = _qcn_eq(_Dec_eq(str(price)) * _Dec_eq("100"))
+            if _eq_q is not None:
+                price_cents = (
+                    int(_eq_q) if _eq_q == _eq_q.to_integral_value() else float(_eq_q)
+                )
+        except Exception:
             price_cents = None
     if price_cents is not None and not (0 < price_cents < 100):
         price_cents = None
@@ -373,12 +394,13 @@ def _held_ladders(state: KalshiMarketState, held_side: str) -> Tuple[List[Tuple[
     """
     yes_levels = _ladder_levels(getattr(state, "yes_bids", None))
     no_levels = _ladder_levels(getattr(state, "no_bids", None))
+    from merid.event_venues.kalshi.binary_price_space import yes_to_no_price as _y2n_lad
     if held_side == "yes":
         direct = yes_levels
-        reciprocal = [(100 - p, s) for p, s in no_levels]
+        reciprocal = [(_y2n_lad(p), s) for p, s in no_levels]
     else:
         direct = no_levels
-        reciprocal = [(100 - p, s) for p, s in yes_levels]
+        reciprocal = [(_y2n_lad(p), s) for p, s in yes_levels]
     # Reciprocal ladder is an ask book in held-side space: cheapest first.
     reciprocal.sort(key=lambda x: x[0])
     return direct, reciprocal
@@ -400,7 +422,7 @@ def _rest_divergence_corrected_bid(
     try:
         ws_bid = getattr(state, "last_ws_bid_cents", None)
         ws_ask = getattr(state, "last_ws_ask_cents", None)
-        if ws_bid is None or ws_ask is None or int(ws_bid) < int(ws_ask):
+        if ws_bid is None or ws_ask is None or float(ws_bid) < float(ws_ask):
             return None
         rest_bid = getattr(state, "last_rest_bid_cents", None)
         rest_ask = getattr(state, "last_rest_ask_cents", None)
@@ -415,8 +437,9 @@ def _rest_divergence_corrected_bid(
             or (time.monotonic() - rest_ts) > max_rest_age_s
         ):
             return None
-        ws_held_bid = int(ws_bid) if held_side == "yes" else 100 - int(ws_ask)
-        rest_held_bid = int(rest_bid) if held_side == "yes" else 100 - int(rest_ask)
+        from merid.event_venues.kalshi.binary_price_space import yes_to_no_price as _y2n_eq
+        ws_held_bid = float(ws_bid) if held_side == "yes" else float(_y2n_eq(ws_ask))
+        rest_held_bid = float(rest_bid) if held_side == "yes" else float(_y2n_eq(rest_ask))
         if not (0 < rest_held_bid < 100):
             return None
         div_cap = int(os.environ.get("MERID_EXIT_QUOTE_DIVERGENCE_CENTS", "3"))

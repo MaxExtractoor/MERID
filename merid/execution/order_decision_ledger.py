@@ -121,7 +121,7 @@ class OrderDecisionLedger:
         decision_id: str,
         *,
         entry_mode: str = "unknown",
-        submitted_price_cents: Optional[int] = None,
+        submitted_price_cents: Optional[float] = None,
         intended_qty_cc: Optional[int] = None,
         client_order_id: Optional[str] = None,
         order_id: Optional[str] = None,
@@ -247,7 +247,7 @@ class OrderDecisionLedger:
         decision_id: str,
         exit: ExitEvent,
         *,
-        realized_pnl_cents: Optional[int] = None,
+        realized_pnl_cents: Optional[float] = None,
     ) -> None:
         """Append an exit to the decision record and update realized P&L."""
         record = self._get_record(decision_id)
@@ -400,7 +400,7 @@ def build_order_decision_record_from_trade_decision(
 
     executable_price_cents = None
     if decision.selected_outcome_price is not None:
-        executable_price_cents = int(decision.selected_outcome_price * Decimal("100"))
+        executable_price_cents = float(decision.selected_outcome_price * Decimal("100"))
 
     return OrderDecisionRecord(
         decision_id=decision.decision_id,

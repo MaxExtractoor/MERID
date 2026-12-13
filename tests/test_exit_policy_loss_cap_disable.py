@@ -156,6 +156,10 @@ def test_loss_cap_disabled_bypasses_rm_zero_scale(monkeypatch):
     from merid.prediction import unified_sizing
 
     _flag_on(monkeypatch, "MERID_DISABLE_LOSS_CAP")
+    # This test isolates the loss-cap bypass.  Production Kelly configuration
+    # otherwise leaks in from .env and can independently reject the tiny
+    # fixture bankroll as below_min_contracts.
+    monkeypatch.setenv("MERID_KELLY_SIZING_ENABLED", "0")
 
     class _CappedRM:
         def get_loss_adjusted_size_scale(self):
@@ -255,7 +259,10 @@ def test_round_trip_gate_single_leg_when_exits_disabled(monkeypatch):
     # Pick a gross edge in the gap band: positive under single-leg maker
     # economics, negative under the old 2*maker round-trip assumption.
     maker_fee = float(kalshi_fee_cents_exact(0.30, 1.0, "maker"))
-    gross_edge = maker_fee * 1.5  # single-leg net +0.5*fee, round-trip net -0.5*fee
+    # Active crypto-15m maker fees are zero, so use a positive floor as well
+    # as the fee-relative gap; the purpose of this test is single-leg vs
+    # round-trip accounting, not a zero-edge boundary case.
+    gross_edge = max(maker_fee * 1.5, 0.20)
     intent = _make_net_cost_intent(30, gross_edge)
 
     result = orouter._round_trip_net_of_cost_gate(intent)
@@ -347,3 +354,29 @@ def test_exit_cost_reserve_charged_when_exits_enabled(monkeypatch):
     # fee_per_contract_cents=1.0 -> fee=0.01 scaled by the trigger prob.
     assert float(d.exit_cost_reserve_yes) == pytest.approx(0.01 * 0.30)
     assert float(d.exit_cost_reserve_no) == pytest.approx(0.01 * 0.10)
+
+
+def test_round_trip_gate_maker_path_reserves_taker_exit_not_second_maker_fee(monkeypatch):
+    """Maker entry + worst-case taker exit is maker_fee + taker_fee.
+
+    Active crypto 15m maker fees are zero, so the old ``2 * maker_fee``
+    expression incorrectly priced the whole round trip as free.
+    """
+    import merid.event_venues.kalshi.order_router as orouter
+
+    _flag_off(monkeypatch, "MERID_DISABLE_EXIT_POLICY")
+    _is_exit_order_passthrough(monkeypatch)
+    _patch_market_state(monkeypatch, bid_cents=29, ask_cents=31)
+
+    # +1.0c/contract gross edge cannot cover the ~1.47c taker exit reserve
+    # at 30c when the maker entry fee is zero.
+    result = orouter._round_trip_net_of_cost_gate(
+        _make_net_cost_intent(30, 1.0, count=1.0)
+    )
+    assert result is not None and result.startswith("net_of_cost:")
+
+    # +2.0c/contract does cover the same reserve and remains admissible as maker.
+    result2 = orouter._round_trip_net_of_cost_gate(
+        _make_net_cost_intent(30, 2.0, count=1.0)
+    )
+    assert result2 is None

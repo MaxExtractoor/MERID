@@ -44,6 +44,7 @@ from merid.prediction import model_calibration_log as _mcl
 from merid.prediction import forecast_event as _fe
 from merid.prediction.settlement_distribution import SettlementDistribution
 from merid.data.ingress_replay import replay_time
+from merid.event_venues.kalshi.price_grid import quantize_cents_noise
 from merid.audit.replay_state_diff import (
     record_state_checksum,
     state_checksum_capture_enabled,
@@ -2358,6 +2359,22 @@ def _canary_lcb_threshold_cents(
     return threshold
 
 
+def _dollar_price_to_decimal_cents(value: Any) -> float:
+    """Convert a dollar-denominated binary price to noise-free decimal cents."""
+    cents = quantize_cents_noise(Decimal(str(value)) * Decimal("100"))
+    if cents is None:
+        return -1.0
+    return float(cents)
+
+
+def _cents_noise_free(value: Any) -> float:
+    """Normalize a value already denominated in cents without integer truncation."""
+    cents = quantize_cents_noise(value)
+    if cents is None:
+        return -1.0
+    return float(cents)
+
+
 def _threshold_json(threshold: float) -> Any:
     return threshold if math.isfinite(threshold) else "inf"
 
@@ -2386,11 +2403,11 @@ def apply_canary_lcb_gate(
         risk_reserve = float(getattr(decision, f"model_risk_reserve_{side}", Decimal("0")))
         return (net_edge - risk_reserve) * 100.0
 
-    def _price_cents(side: str) -> int:
+    def _price_cents(side: str) -> float:
         entry = getattr(decision, f"{side}_entry_vwap", Decimal("0"))
         if entry is None:
             return -1
-        return int(round(float(entry) * 100.0))
+        return _dollar_price_to_decimal_cents(entry)
 
     yes_price = _price_cents("yes")
     no_price = _price_cents("no")
@@ -2747,7 +2764,7 @@ def apply_bounded_live_domain_gate(
     if not MERID_TAIL_LCB_GATE_ENABLED or breakdown is None:
         return decision
 
-    price_cents = int(round(float(breakdown.executable_entry_price) * 100.0))
+    price_cents = _dollar_price_to_decimal_cents(breakdown.executable_entry_price)
     if price_cents < MERID_TAIL_LCB_MIN_PRICE_CENTS:
         return decision
 
@@ -2868,7 +2885,7 @@ def _log_canary_rejected(
     new_indicators = dict(decision.indicators or {})
     new_indicators["cheap_tail_canary"] = {
         "eligible_side": canary_side,
-        "eligible_price_cents": int(round(float(canary_breakdown.executable_entry_price) * 100.0)),
+        "eligible_price_cents": _dollar_price_to_decimal_cents(canary_breakdown.executable_entry_price),
         "gross_edge": round(float(canary_breakdown.gross_edge), 4),
         "net_edge": round(float(canary_breakdown.net_edge), 4),
         "ev_gate_allowed": False,
@@ -2884,7 +2901,7 @@ def _downgrade_to_canary_no_trade(decision: TradeDecision, reason: str) -> Trade
     new_indicators["cheap_tail_canary"] = {
         "eligible_side": decision.selected_outcome,
         "eligible_price_cents": (
-            int(round(float(decision.edge_breakdown.executable_entry_price) * 100.0))
+            _dollar_price_to_decimal_cents(decision.edge_breakdown.executable_entry_price)
             if decision.edge_breakdown else None
         ),
         "gross_edge": (
@@ -2920,7 +2937,7 @@ def _canary_breakdown_passes(breakdown: EdgeBreakdown, side: str) -> bool:
     """Check a single side's edge breakdown against canary thresholds."""
     if side not in MERID_CHEAP_TAIL_CANARY_ALLOWED_SIDES:
         return False
-    price_cents = int(round(float(breakdown.executable_entry_price) * 100.0))
+    price_cents = _dollar_price_to_decimal_cents(breakdown.executable_entry_price)
     if price_cents < MERID_CHEAP_TAIL_CANARY_MIN_PRICE_CENTS:
         return False
     if price_cents > MERID_CHEAP_TAIL_CANARY_MAX_PRICE_CENTS:
@@ -2982,7 +2999,7 @@ def _apply_cheap_tail_canary_lane(
             decision.selected_outcome is not None
             and decision.edge_breakdown is not None
         ):
-            price_cents = int(round(float(decision.edge_breakdown.executable_entry_price) * 100.0))
+            price_cents = _dollar_price_to_decimal_cents(decision.edge_breakdown.executable_entry_price)
             if MERID_CHEAP_TAIL_CANARY_MIN_PRICE_CENTS <= price_cents <= MERID_CHEAP_TAIL_CANARY_MAX_PRICE_CENTS:
                 return _downgrade_to_canary_no_trade(decision, "canary_asset_not_allowed")
         return decision
@@ -2991,7 +3008,7 @@ def _apply_cheap_tail_canary_lane(
     # final authority for the 20-34c band.  A core selection in that band must
     # survive the canary thresholds; otherwise it is downgraded.
     if decision.selected_outcome is not None and decision.edge_breakdown is not None:
-        price_cents = int(round(float(decision.edge_breakdown.executable_entry_price) * 100.0))
+        price_cents = _dollar_price_to_decimal_cents(decision.edge_breakdown.executable_entry_price)
         if price_cents < MERID_CHEAP_TAIL_CANARY_MIN_PRICE_CENTS:
             return decision
         if price_cents > MERID_CHEAP_TAIL_CANARY_MAX_PRICE_CENTS:
@@ -3057,7 +3074,7 @@ def _apply_cheap_tail_canary_lane(
         decision.asset,
         decision.ticker,
         canary_side,
-        int(round(float(canary_breakdown.executable_entry_price) * 100.0)),
+        _dollar_price_to_decimal_cents(canary_breakdown.executable_entry_price),
         canary_breakdown.p_selected,
         canary_breakdown.gross_edge,
         canary_breakdown.net_edge,
@@ -3069,7 +3086,7 @@ def _apply_cheap_tail_canary_lane(
     new_indicators["decision_lane"] = "cheap_tail_canary"
     new_indicators["cheap_tail_canary"] = {
         "eligible_side": canary_side,
-        "eligible_price_cents": int(round(float(canary_breakdown.executable_entry_price) * 100.0)),
+        "eligible_price_cents": _dollar_price_to_decimal_cents(canary_breakdown.executable_entry_price),
         "gross_edge": round(float(canary_breakdown.gross_edge), 4),
         "net_edge": round(float(canary_breakdown.net_edge), 4),
         "min_net_edge_pct": MERID_CHEAP_TAIL_CANARY_MIN_NET_EDGE_PCT,
@@ -4413,8 +4430,8 @@ def _compute_trade_decision_impl(
         "yes_ask_cents": yes_ask_cents,
         "no_bid_cents": no_bid_cents,
         "no_ask_cents": no_ask_cents,
-        "yes_entry_price_cents": int(round(_yes_entry_c)),
-        "no_entry_price_cents": int(round(_no_entry_c)),
+        "yes_entry_price_cents": _cents_noise_free(_yes_entry_c),
+        "no_entry_price_cents": _cents_noise_free(_no_entry_c),
     })
 
     def _no_trade(reason: str) -> TradeDecision:
@@ -5727,8 +5744,8 @@ def _compute_trade_decision_impl(
     # 2026-08-30: Fee-aware, asset-tiered, spread-aware edge threshold.
     # The threshold is evaluated per side because each side has a different
     # price and spread.  ``min_required_edge`` remains the hard global floor.
-    yes_price_cents = int(round(yes_entry * 100.0))
-    no_price_cents = int(round(no_entry * 100.0))
+    yes_price_cents = _dollar_price_to_decimal_cents(yes_entry)
+    no_price_cents = _dollar_price_to_decimal_cents(no_entry)
     _yes_edge_thr = _decompose_dynamic_min_required_edge(
         asset=asset,
         price_cents=yes_price_cents,

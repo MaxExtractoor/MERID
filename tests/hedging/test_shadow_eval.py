@@ -160,6 +160,21 @@ class TestRecordForOrder:
         per = rec["taker_fee_cents_per_contract"]
         assert 0.5 < per < 5.0  # ~1.7c/contract at 51c
 
+    def test_fractional_count_is_not_truncated(self, monkeypatch):
+        monkeypatch.setattr(
+            shadow_eval, "_book_for",
+            lambda t: (_state(depth_10c_yes=0.50), None),
+        )
+        rec = shadow_eval._record_for_order(
+            _order(side="yes", count=0.37), bankroll_cents=1,
+            net_delta_cents=67.5, now=time.time(),
+        )
+        assert rec["count_contracts"] == pytest.approx(0.37)
+        assert rec["fillable_contracts"] == pytest.approx(0.37)
+        assert rec["fill_ratio"] == pytest.approx(1.0)
+        assert rec["taker_fee_cents_total"] is not None
+        assert rec["research_eligible"] is True
+
 
 class TestRecordShadowOrders:
     def test_writes_jsonl_and_counts(self, shadow_log, monkeypatch):

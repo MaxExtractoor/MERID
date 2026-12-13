@@ -406,12 +406,12 @@ class KalshiMarketState:
 
     # Book-owned fields (dynamic from WS orderbook)
     book_initialized: bool = False
-    best_bid_cents: Optional[int] = None
-    best_ask_cents: Optional[int] = None
+    best_bid_cents: Optional[float] = None
+    best_ask_cents: Optional[float] = None
     # CRITICAL FIX (2026-08-01): Add NO-side specific fields for proper NO-side tracking
-    best_no_bid_cents: Optional[int] = None
-    best_no_ask_cents: Optional[int] = None
-    mid_cents: Optional[int] = None
+    best_no_bid_cents: Optional[float] = None
+    best_no_ask_cents: Optional[float] = None
+    mid_cents: Optional[float] = None
     spread_cents: Optional[float] = None
     top_of_book_size: int = 0
     depth_10c: int = 0
@@ -427,20 +427,20 @@ class KalshiMarketState:
     # Ticker quote fallback (from WS ticker channel).  Used as a redundant
     # source of top-of-book prices when the orderbook channel is crossed or
     # one-sided due to one-sided delta streams.
-    quoted_bid_cents: Optional[int] = None
-    quoted_ask_cents: Optional[int] = None
+    quoted_bid_cents: Optional[float] = None
+    quoted_ask_cents: Optional[float] = None
     quote_received_ts: float = 0.0
 
     # Diagnostic fallback quote in YES price space.  These are stored for
     # telemetry but must never overwrite executable BBO after a crossed/invalid
     # book has been detected.
-    fallback_yes_bid_cents: Optional[int] = None
-    fallback_yes_ask_cents: Optional[int] = None
+    fallback_yes_bid_cents: Optional[float] = None
+    fallback_yes_ask_cents: Optional[float] = None
 
     # Last good book tracking (for audit - tracks last known good state)
-    last_good_bid_cents: Optional[int] = None
-    last_good_ask_cents: Optional[int] = None
-    last_good_mid_cents: Optional[int] = None
+    last_good_bid_cents: Optional[float] = None
+    last_good_ask_cents: Optional[float] = None
+    last_good_mid_cents: Optional[float] = None
     last_good_book_ts: Optional[datetime] = None
 
     # Market status for health check (open/closed/paused/unknown)
@@ -452,11 +452,11 @@ class KalshiMarketState:
     # 2026-08-24: Quote ownership and timestamp tracking for WS/REST divergence
     # diagnosis.  Each feed records the last BBO it authored and the local time it
     # was received.  quote_owner is the feed that currently owns the executable BBO.
-    last_ws_bid_cents: Optional[int] = None
-    last_ws_ask_cents: Optional[int] = None
+    last_ws_bid_cents: Optional[float] = None
+    last_ws_ask_cents: Optional[float] = None
     last_ws_update_ts: float = 0.0
-    last_rest_bid_cents: Optional[int] = None
-    last_rest_ask_cents: Optional[int] = None
+    last_rest_bid_cents: Optional[float] = None
+    last_rest_ask_cents: Optional[float] = None
     last_rest_quote_update_ts: float = 0.0
     # Top-N ladders captured from the last authoritative REST orderbook apply.
     # Used by the REST-preferred-BBO path to keep depth/yes_bids/no_bids

@@ -484,3 +484,54 @@ async def test_discretionary_exit_still_rejects_when_at_limit_depth_partial():
     assert decision.status in ("rejected", "observe_only")
     assert "limit_not_executable" in decision.reason
     assert "at_limit_depth=40" in decision.reason
+
+
+def test_estimate_fee_cents_preserves_exact_fractional_cent_fee():
+    """Firewall PnL must not round fractional Kalshi taker fees to whole cents."""
+    fw = ExecutionRiskFirewall.get_instance()
+    assert fw._estimate_fee_cents(90, 75) == pytest.approx(0.48)
+    assert fw._estimate_fee_cents(90, 100) == pytest.approx(0.63)
+
+
+def test_fee_adjusted_floor_is_entry_role_and_fractional_size_aware():
+    fw = ExecutionRiskFirewall.get_instance()
+    assert fw._fee_adjusted_floor_cents(
+        90, 91, size=Decimal("0.75"), entry_execution_mode="maker"
+    ) == 91
+    assert fw._fee_adjusted_floor_cents(
+        90, 91, size=Decimal("0.75"), entry_execution_mode="taker"
+    ) == 92
+
+
+@pytest.mark.asyncio
+async def test_fractional_tail_limit_and_vwap_are_preserved_for_sell_exit():
+    """A 95.3c held-side exit must not collapse to 95c in firewall economics."""
+    _mock_position_store(yes_exposure_cc=100, avg_price_cents=90, side="yes", parent="fill_parent")
+    _mock_market_state(yes_bids=[(95.3, 10)], no_bids=[(4.7, 10)])
+
+    canonical = _make_canonical(limit_cents=95.3)
+    decision = await ExecutionRiskFirewall.get_instance().validate_exit(canonical)
+
+    assert decision.status == "approved", decision.reason
+    assert decision.approved_limit_cents == pytest.approx(95.3)
+    assert decision.vwap_cents == pytest.approx(95.3)
+
+
+def test_fractional_tail_complement_is_exact_in_firewall_book_walk():
+    """YES ask 95.3c derives from NO bid 4.7c without binary/integer noise."""
+    # Buying YES to close long NO executes at YES ask = 100 - NO bid = 95.3c.
+    _mock_market_state(yes_bids=[(4.7, 10)], no_bids=[(4.7, 10)])
+
+    canonical = _make_canonical(
+        contract="yes",
+        action="buy",
+        kalshi_side="BUY_YES",
+        limit_cents=95.3,
+        expected_position_before=-100,
+    )
+    book = ExecutionRiskFirewall.get_instance()._fetch_book(canonical)
+
+    assert book is not None
+    assert book.vwap_cents == pytest.approx(95.3)
+    assert book.marginal_price_cents == pytest.approx(95.3)
+    assert book.levels[0][0] == pytest.approx(95.3)

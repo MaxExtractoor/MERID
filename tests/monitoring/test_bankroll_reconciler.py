@@ -283,3 +283,27 @@ def test_get_bankroll_reconciler_honors_disabled():
         else:
             os.environ["MERID_BANKROLL_RECONCILER_ENABLED"] = original
         BankrollReconciler.reset_instance()
+
+
+def test_record_fill_preserves_fractional_quantity_and_fee(reconciler: BankrollReconciler):
+    """Fractional fills/fees must not disappear from expected cash movement."""
+    log_path = Path(reconciler._log_path)
+
+    async def _run():
+        reconciler.record_fill(
+            fill_id="fill-frac-1",
+            ticker="KXBTC15M-TEST-000000-00",
+            side="yes",
+            action="buy",
+            quantity_cc=75,
+            price_cents=90,
+            fee_cents=0.4725,
+        )
+        await asyncio.sleep(0.2)
+
+    asyncio.run(_run())
+
+    records = _read_records(log_path)
+    assert len(records) == 1
+    # 0.75ct * 90c = 67.5c gross, plus 0.4725c fee.
+    assert records[0]["expected_change_cents"] == pytest.approx(-67.9725)

@@ -60,7 +60,9 @@ class TestOrderGroupState:
             used_contracts=500,
             matched_contracts=300,
         )
-        assert state.utilization_pct == 50.0
+        # Utilization is worst-case rolling usage: unresolved reservations plus
+        # contracts already matched inside the rolling window.
+        assert state.utilization_pct == 80.0
 
     def test_can_add_contracts_active(self):
         """Test can_add_contracts when group is active."""
@@ -114,6 +116,23 @@ class TestOrderGroupState:
         state.record_fill(50)  # Try to fill more than used
         assert state.used_contracts == 0
         assert state.matched_contracts == 50
+
+
+    def test_fractional_reservation_release_has_no_float_dust(self):
+        """Centi-contract partial accounting must close exactly to zero.
+
+        Binary floating-point residue (for example 0.07 - 0.03 - 0.04) would
+        otherwise remain in ``used_contracts`` forever and can eventually block
+        an order-group-limited entry even though no reservation exists.
+        """
+        state = OrderGroupState(order_group_id="test-og-fractional", contracts_limit=10)
+        state.record_new_order(0.07)
+        state.record_fill(0.03)
+        state.release_reservation(0.04)
+
+        assert state.used_contracts == 0
+        assert state.matched_contracts == 0.03
+        assert state.remaining_contracts == pytest.approx(9.97)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -225,8 +244,8 @@ class TestOrderGroupRiskManager:
         
         summary = manager.get_usage_summary("og-1")
         assert summary["order_group_id"] == "og-1"
-        assert summary["utilization_pct"] == 50.0
-        assert summary["remaining"] == 500
+        assert summary["utilization_pct"] == 80.0
+        assert summary["remaining"] == 200
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -425,3 +444,123 @@ def test_order_intent_with_order_group():
     )
     assert intent.order_group_id == "og-123"
     assert intent.self_trade_prevention_type == "taker_at_cross"
+
+
+class TestOrderGroupRollingWindowSemantics:
+    """Current Kalshi order-group semantics (rolling matched contracts)."""
+
+    def test_current_rest_shape_parses_limit_status_and_shard(self):
+        state = OrderGroupState.from_dict({
+            "id": "og-current",
+            "contracts_limit_fp": "10.00",
+            "is_auto_cancel_enabled": True,
+            "exchange_index": 2,
+        })
+        assert state.order_group_id == "og-current"
+        assert state.contracts_limit == 10.0
+        assert state.status == "triggered"
+        assert not state.is_active()
+        assert state.exchange_index == 2
+        assert state.rolling_window_seconds == 15.0
+
+    def test_exchange_index_four_uses_three_second_window(self):
+        state = OrderGroupState.from_dict({
+            "id": "og-fast",
+            "contracts_limit_fp": "10.00",
+            "is_auto_cancel_enabled": False,
+            "exchange_index": 4,
+        })
+        assert state.status == "active"
+        assert state.rolling_window_seconds == 3.0
+
+    def test_fill_moves_reservation_into_rolling_matched_usage(self):
+        state = OrderGroupState(order_group_id="og-roll", contracts_limit=2.0)
+        state.record_new_order(1.50)
+        state.record_fill(0.40)
+        state.release_reservation(1.10)
+
+        assert state.used_contracts == pytest.approx(0.0)
+        assert state.matched_contracts == pytest.approx(0.40)
+        assert state.can_add_contracts(1.60)
+        assert not state.can_add_contracts(1.61)
+
+    def test_matched_usage_expires_but_working_reservation_does_not(self):
+        import time as _time
+
+        state = OrderGroupState(order_group_id="og-roll", contracts_limit=2.0)
+        state.record_new_order(1.50)
+        state.record_fill(0.40)
+        # The remaining 1.10 is still a working order: it can match in a future
+        # rolling window, so it must continue to count as worst-case usage.
+        ts, qty = state._matched_events[0]
+        state._matched_events[0] = (ts - 16.0, qty)
+        state._prune_matched_events(now=_time.time())
+
+        assert state.matched_contracts == pytest.approx(0.0)
+        assert state.used_contracts == pytest.approx(1.10)
+        assert state.can_add_contracts(0.90)
+        assert not state.can_add_contracts(0.91)
+
+    def test_ws_current_envelope_updates_trigger_reset_and_limit(self):
+        manager = OrderGroupRiskManager(MagicMock())
+        manager.groups["og-ws"] = OrderGroupState(
+            order_group_id="og-ws",
+            contracts_limit=2.0,
+            used_contracts=1.5,
+        )
+
+        state = manager.apply_ws_update({
+            "type": "order_group_updates",
+            "msg": {
+                "event_type": "limit_updated",
+                "order_group_id": "og-ws",
+                "contracts_limit_fp": "3.00",
+                "ts_ms": 1,
+            },
+        })
+        assert state is not None
+        assert state.contracts_limit == 3.0
+
+        state = manager.apply_ws_update({
+            "type": "order_group_updates",
+            "msg": {"event_type": "triggered", "order_group_id": "og-ws", "ts_ms": 2},
+        })
+        assert state is not None
+        assert state.status == "triggered"
+        assert state.used_contracts == 0.0
+
+        state = manager.apply_ws_update({
+            "type": "order_group_updates",
+            "msg": {"event_type": "reset", "order_group_id": "og-ws", "ts_ms": 3},
+        })
+        assert state is not None
+        assert state.status == "active"
+        assert state.matched_contracts == 0.0
+
+    @pytest.mark.asyncio
+    async def test_refresh_preserves_local_usage_because_rest_omits_it(self):
+        mock_client = MagicMock()
+        mock_client.get_order_groups = AsyncMock(return_value=MagicMock(
+            success=True,
+            data=[{
+                "id": "og-preserve",
+                "contracts_limit_fp": "2.00",
+                "is_auto_cancel_enabled": False,
+                "exchange_index": 2,
+            }],
+        ))
+        manager = OrderGroupRiskManager(mock_client)
+        manager.groups["og-preserve"] = OrderGroupState(
+            order_group_id="og-preserve",
+            contracts_limit=2.0,
+            used_contracts=1.5,
+        )
+        manager.groups["og-preserve"].record_fill(0.4)
+
+        await manager.refresh_all()
+        state = manager.groups["og-preserve"]
+        assert state.status == "active"
+        assert state.contracts_limit == 2.0
+        assert state.exchange_index == 2
+        assert state.used_contracts == pytest.approx(1.1)
+        assert state.matched_contracts == pytest.approx(0.4)

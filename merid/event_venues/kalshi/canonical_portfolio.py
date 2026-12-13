@@ -144,7 +144,7 @@ class CanonicalPosition:
     market_id: str
     outcome: str  # "yes" or "no"
     quantity_fp: Decimal  # signed whole contracts, positive long this outcome
-    avg_entry_price_cents: int
+    avg_entry_price_cents: float
     entry_order_id: Optional[str]
     entry_fill_id: Optional[str]
     provenance: str
@@ -166,7 +166,7 @@ class CanonicalOrder:
     quantity_fp: Decimal
     filled_quantity_fp: Decimal
     remaining_quantity_fp: Decimal
-    price_cents: int
+    price_cents: float
     status: str
     source: str
     timestamp: float
@@ -182,8 +182,8 @@ class CanonicalFill:
     side: str
     action: str
     quantity_fp: Decimal
-    price_cents: int
-    fee_cents: int
+    price_cents: float
+    fee_cents: float
     timestamp: float
     source: str
 

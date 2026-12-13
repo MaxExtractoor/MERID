@@ -550,3 +550,52 @@ def test_fill_created_time_dt_parsing():
     assert _fill_created_time_dt(_fill("z", created_time=None)) is None
     naive = _fill("n", created_time=T0.replace(tzinfo=None))
     assert _fill_created_time_dt(naive) == T0  # treated as UTC
+
+
+def test_partial_exit_shrinks_slot_to_residual_entry_basis(tmp_path, monkeypatch):
+    """A 1ct exit from a 3ct position must leave a 2ct entry-basis slot.
+
+    The router must not mutate the slot to the exit-fill quantity, and the
+    position cache must shrink the reservation only after the residual size is
+    known.  Otherwise fixed-exposure capacity is either stranded (no shrink)
+    or overstated (slot count = exit quantity rather than residual quantity).
+    """
+    import time
+    from merid.risk.global_slot_allocator import (
+        PositionSlot,
+        SlotStatus,
+        get_global_slot_allocator,
+    )
+
+    cache = _cache(tmp_path, monkeypatch)
+    allocator = get_global_slot_allocator()
+    allocator._slots.clear()
+    allocator._slots["slot-partial-exit"] = PositionSlot(
+        slot_id="slot-partial-exit",
+        agent_id="BTC_15M",
+        asset="BTC",
+        ticker=TICKER,
+        entry_price_cents=72,
+        entry_time=time.time(),
+        status=SlotStatus.OCCUPIED,
+        count=3.0,
+    )
+
+    entry = _fill("fill-pe-entry", created_time=T0, qty_cc=300)
+    cache._fills_ledger = _ledger(entry)
+    asyncio.run(_on_fill(cache, fill_id="fill-pe-entry", contracts=3, price=72))
+    assert _yes_exposure(cache) == 300
+
+    exit_fill = _fill(
+        "fill-pe-exit", created_time=T0 + timedelta(seconds=30),
+        action="sell", is_exit=True, qty_cc=100, price=80,
+    )
+    ledger = _ledger(entry, exit_fill)
+    cache._fills_ledger = ledger
+    asyncio.run(_on_fill(cache, fill_id="fill-pe-exit", action="sell", contracts=1, price=80))
+
+    assert _yes_exposure(cache) == 200
+    slot = allocator._slots["slot-partial-exit"]
+    assert slot.count == pytest.approx(2.0)
+    assert slot.entry_price_cents == 72
+    assert slot.exposure_usd == pytest.approx(1.44)

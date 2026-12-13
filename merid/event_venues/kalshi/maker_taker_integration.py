@@ -108,7 +108,11 @@ def apply_maker_taker_policy(intent) -> None:
             price_cents=intent.price_cents,
             market_best_bid_cents=best_bid_cents or intent.price_cents - 1,
             market_best_ask_cents=best_ask_cents or intent.price_cents + 1,
-            contracts=intent.count,
+            contracts=(
+                intent.count_fp
+                if getattr(intent, "count_fp", None) is not None
+                else intent.count
+            ),
             side=intent.side,
             action=intent.action,
         )
@@ -166,6 +170,21 @@ def apply_maker_taker_policy(intent) -> None:
             if intent.fee_type == "taker":
                 intent.fee_type = "maker"
                 intent.expected_role = "maker"
+                # The lane contract changed executable liquidity role after the
+                # policy engine estimated a taker fee.  Recompute the total-order
+                # estimate under maker semantics; otherwise downstream edge caps
+                # and sizing use a stale, intentionally conservative taker fee
+                # for an order that can only execute as maker.
+                try:
+                    from merid.event_venues.kalshi.parabolic_fees import kalshi_fee_cents_exact
+
+                    intent.estimated_fee_cents = float(kalshi_fee_cents_exact(
+                        intent.price_cents / 100.0,
+                        intent.count_fp if getattr(intent, "count_fp", None) is not None else intent.count,
+                        "maker",
+                    ))
+                except Exception:
+                    intent.estimated_fee_cents = None
         elif intent_aggressiveness > 0.0:
             if role_decision.post_only:
                 logger.info(

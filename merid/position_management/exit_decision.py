@@ -6,7 +6,7 @@ Provides a unified exit decision structure with single source of truth for prece
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional
 from merid.position_management.exit_policy import ExitReason
 
 
@@ -86,7 +86,7 @@ class ExitDecision:
     priority: ExitPriority
     source_layer: ExitSourceLayer
     exit_price_cents: int
-    contracts_to_close: Optional[int] = None  # None = full position
+    contracts_to_close: Optional[Any] = None  # None = full position; fractional contracts allowed
     metadata: Optional[dict] = None  # Additional context (MD age, SLA, etc.)
     
     def __post_init__(self):

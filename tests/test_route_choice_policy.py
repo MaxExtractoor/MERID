@@ -167,7 +167,12 @@ class TestRouteSelectionIntegration(unittest.TestCase):
         self.assertGreater(sel_pos, 0)
         seg = src[sel_pos:sel_pos + 7000]
         self.assertIn("if _taker_sel:", seg)
-        self.assertIn("use_taker = True", seg)
+        # Non-settlement taker-qualified selections still route IOC because
+        # the settlement-maker predicate is false for them.  In-window
+        # settlement selections may first try the bid-priced maker pass, with
+        # taker as fallback, per the 2026-12-09 operator directive.
+        self.assertIn("use_taker = not _td_settle_maker", seg)
+        self.assertIn('entry_lane', seg)
         # The ask-priced post_only maker emission must be gone.
         self.assertNotIn("decision = decision_maker\n", src)
         # The IOC contract flags are still set in the taker branch.
@@ -206,7 +211,12 @@ class TestPinnedFavTakerRouting(unittest.TestCase):
         self.assertGreater(sel_pos, 0)
         seg = src[sel_pos:sel_pos + 7000]
         self.assertIn("if _taker_sel:", seg)
-        self.assertIn("use_taker = True", seg)
+        # Non-settlement taker-qualified selections still route IOC because
+        # the settlement-maker predicate is false for them.  In-window
+        # settlement selections may first try the bid-priced maker pass, with
+        # taker as fallback, per the 2026-12-09 operator directive.
+        self.assertIn("use_taker = not _td_settle_maker", seg)
+        self.assertIn('entry_lane', seg)
 
     def test_maker_only_pinned_admission_suppressed(self):
         src = self._src()

@@ -428,3 +428,569 @@ class TestRestingOrderMonitorSingleton:
         monitor1 = get_resting_order_monitor()
         monitor2 = get_resting_order_monitor()
         assert monitor1 is monitor2
+
+class _FakeEntryAttemptStore:
+    def __init__(self):
+        self.terminalized = []
+
+    def get_by_order_attempt_id(self, order_attempt_id):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(order_attempt_id=order_attempt_id, client_order_id="wire-coid")
+
+    def get_by_client_order_id(self, client_order_id):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(order_attempt_id="oa-test", client_order_id=client_order_id)
+
+    def terminalize_entry_attempt(self, order_attempt_id, status, actor, reason, evidence=None):
+        self.terminalized.append((order_attempt_id, status, actor, reason, evidence or {}))
+        return True
+
+
+class TestTerminalEntryRelease:
+    def test_terminal_entry_cancel_releases_pretrade_gate_record(self, monkeypatch):
+        monitor = RestingOrderMonitor()
+        record = RestingOrderRecord(
+            kalshi_order_id="venue-order-1",
+            intent_id="intent-1",
+            client_order_id="gate-coid-1",
+            gate_client_order_id="gate-coid-1",
+            wire_client_order_id="wire-coid-1",
+            order_attempt_id="oa-test",
+            decision_id="decision-1",
+            slot_id="slot-1",
+            ticker="KXBTC15M-26DEC110000-00",
+            side="BUY_NO",
+            action="buy",
+            original_size=1.0,
+            remaining_size=1.0,
+            price_cents=67,
+        )
+
+        canceled = []
+        allocator_rejections = []
+        slot_releases = []
+        canonical_release_calls = []
+
+        class _FakeAllocator:
+            def clear_pending_order(self, asset, order_id, reason="terminal"):
+                allocator_rejections.append((asset, order_id, reason))
+                return True
+
+        class _FakeSlotAllocator:
+            def release_slot(self, slot_id):
+                slot_releases.append(slot_id)
+                return True
+
+        class _FakeGate:
+            def mark_canceled(self, client_order_id):
+                canceled.append(client_order_id)
+
+        import merid.event_venues.kalshi.order_gate as order_gate
+        import merid.event_venues.kalshi.order_intent_contract as contract
+        import merid.event_venues.kalshi.order_attempt_store as order_attempt_store
+        import merid.prediction.directional_regime as directional_regime
+        import merid.risk.profiles.global_allocator as global_allocator_module
+        import merid.risk.global_slot_allocator as global_slot_allocator
+
+        fake_attempt_store = _FakeEntryAttemptStore()
+        monkeypatch.setattr(order_attempt_store, "OrderAttemptStore", lambda: fake_attempt_store)
+        monkeypatch.setattr(order_gate, "get_pre_trade_gate", lambda: _FakeGate())
+        monkeypatch.setattr(global_allocator_module, "get_global_allocator", lambda: _FakeAllocator())
+        monkeypatch.setattr(global_slot_allocator, "get_global_slot_allocator", lambda: _FakeSlotAllocator())
+        monkeypatch.setattr(
+            contract,
+            "release_entry_idempotency",
+            lambda **kwargs: canonical_release_calls.append(kwargs) or True,
+        )
+        monkeypatch.setattr(
+            directional_regime,
+            "release_strip_entry",
+            lambda decision_id: None,
+        )
+
+        monitor._release_entry_dedupe_for_terminal(record, "canceled")
+
+        assert canceled == ["gate-coid-1"]
+        assert canonical_release_calls == [{
+            "market_ticker": record.ticker,
+            "contract": "no",
+            "client_order_id": "wire-coid-1",
+        }]
+        assert fake_attempt_store.terminalized[0][0] == "oa-test"
+        assert fake_attempt_store.terminalized[0][1] == "CANCELED"
+        assert fake_attempt_store.terminalized[0][4]["wire_client_order_id"] == "wire-coid-1"
+        assert allocator_rejections == [("BTC", "venue-order-1", "resting_terminal")]
+        assert slot_releases == ["slot-1"]
+
+
+    def test_partial_fill_terminalizes_gate_but_retains_canonical_and_strip(self, monkeypatch):
+        monitor = RestingOrderMonitor()
+        record = RestingOrderRecord(
+            kalshi_order_id="venue-order-partial",
+            intent_id="intent-partial",
+            client_order_id="gate-coid-partial",
+            gate_client_order_id="gate-coid-partial",
+            wire_client_order_id="wire-coid-partial",
+            order_attempt_id="oa-test",
+            decision_id="decision-partial",
+            slot_id="slot-partial",
+            ticker="KXBTC15M-26DEC110000-00",
+            side="BUY_NO",
+            action="buy",
+            original_size=1.0,
+            remaining_size=0.0,
+            filled_size=0.40,
+            price_cents=67,
+        )
+
+        canceled = []
+        canonical_release_calls = []
+        canonical_executed_calls = []
+        strip_release_calls = []
+        strip_adjust_calls = []
+        slot_updates = []
+        allocator_clears = []
+
+        fill_updates = []
+
+        class _FakeSlotAllocator:
+            def update_slot_fill_price(self, slot_id, fill_price_cents, filled_count, exact_cost_usd=None):
+                slot_updates.append((slot_id, fill_price_cents, filled_count))
+                return True
+
+        class _FakeAllocator:
+            def clear_pending_order(self, asset, order_id, reason="terminal"):
+                allocator_clears.append((asset, order_id, reason))
+                return True
+
+        class _FakeGate:
+            def mark_filled(self, client_order_id, filled_count, fill_id=None, filled_qty_cc=None):
+                fill_updates.append((client_order_id, filled_count, fill_id, filled_qty_cc))
+
+            def mark_canceled(self, client_order_id):
+                canceled.append(client_order_id)
+
+        import merid.event_venues.kalshi.order_gate as order_gate
+        import merid.event_venues.kalshi.order_intent_contract as contract
+        import merid.event_venues.kalshi.order_attempt_store as order_attempt_store
+        import merid.event_venues.kalshi.fills_ledger as fills_ledger_module
+        import merid.prediction.directional_regime as directional_regime
+        import merid.risk.profiles.global_allocator as global_allocator_module
+        import merid.risk.global_slot_allocator as global_slot_allocator
+
+        class _EmptyFillsLedger:
+            def get_canonical_fills(self, **kwargs):
+                from types import SimpleNamespace
+
+                fill = SimpleNamespace(
+                    order_id="venue-order-partial",
+                    client_order_id="wire-coid-partial",
+                    quantity_cc=40,
+                    canonical_leg_price_cents=65,
+                )
+                return SimpleNamespace(authoritative=[fill])
+
+        fake_attempt_store = _FakeEntryAttemptStore()
+        monkeypatch.setattr(order_attempt_store, "OrderAttemptStore", lambda: fake_attempt_store)
+        monkeypatch.setattr(order_gate, "get_pre_trade_gate", lambda: _FakeGate())
+        monkeypatch.setattr(global_allocator_module, "get_global_allocator", lambda: _FakeAllocator())
+        monkeypatch.setattr(global_slot_allocator, "get_global_slot_allocator", lambda: _FakeSlotAllocator())
+        monkeypatch.setattr(fills_ledger_module, "get_fills_ledger", lambda: _EmptyFillsLedger())
+        monkeypatch.setattr(
+            contract,
+            "release_entry_idempotency",
+            lambda **kwargs: canonical_release_calls.append(kwargs) or True,
+        )
+        monkeypatch.setattr(
+            contract,
+            "mark_entry_idempotency_executed",
+            lambda **kwargs: canonical_executed_calls.append(kwargs),
+        )
+        monkeypatch.setattr(
+            directional_regime,
+            "release_strip_entry",
+            lambda decision_id: strip_release_calls.append(decision_id),
+        )
+        monkeypatch.setattr(
+            directional_regime,
+            "adjust_strip_entry_cost",
+            lambda decision_id, cost_usd: strip_adjust_calls.append((decision_id, cost_usd)),
+        )
+
+        monitor._release_entry_dedupe_for_terminal(record, "canceled")
+
+        assert fill_updates == [("gate-coid-partial", 0.4, None, 40)]
+        assert canceled == ["gate-coid-partial"]
+        assert len(canonical_executed_calls) == 1
+        assert canonical_executed_calls[0]["market_ticker"] == record.ticker
+        assert canonical_executed_calls[0]["contract"] == "no"
+        assert canonical_executed_calls[0]["client_order_id"] == record.wire_client_order_id
+        assert canonical_release_calls == []
+        assert strip_release_calls == []
+        assert strip_adjust_calls == [("decision-partial", 0.4 * 65 / 100.0)]
+        assert slot_updates == [("slot-partial", 65, 0.40)]
+        assert allocator_clears == [("BTC", "venue-order-partial", "resting_terminal")]
+        assert fake_attempt_store.terminalized[0][1] == "FILLED"
+        assert fake_attempt_store.terminalized[0][4]["filled_size"] == 0.40
+
+
+@pytest.mark.asyncio
+async def test_terminal_cancel_refresh_captures_raced_partial_fill(monkeypatch):
+    """A cancel ack is not zero-fill proof; fills racing the cancel win."""
+    from types import SimpleNamespace
+    import merid.event_venues.kalshi.client as client_module
+    import merid.event_venues.kalshi.fills_ledger as fills_ledger_module
+
+    class _FakeClient:
+        async def get_order(self, order_id, ticker):
+            return SimpleNamespace(
+                order_id=order_id,
+                filled_size=0.40,
+                remaining_size=0.0,
+                status="canceled",
+            )
+
+    class _EmptyFillsLedger:
+        def get_canonical_fills(self, **kwargs):
+            return SimpleNamespace(authoritative=[])
+
+    monkeypatch.setattr(client_module, "get_kalshi_client", lambda: _FakeClient())
+    monkeypatch.setattr(fills_ledger_module, "get_fills_ledger", lambda: _EmptyFillsLedger())
+
+    monitor = RestingOrderMonitor()
+    record = RestingOrderRecord(
+        kalshi_order_id="venue-raced-partial",
+        client_order_id="gate-coid",
+        wire_client_order_id="wire-coid",
+        ticker="KXBTC15M-26DEC110000-00",
+        side="BUY_NO",
+        action="buy",
+        original_size=1.0,
+        remaining_size=1.0,
+        filled_size=0.0,
+        price_cents=67,
+    )
+
+    await monitor._refresh_terminal_fill_evidence(record)
+
+    assert record.filled_size == pytest.approx(0.40)
+    assert record.remaining_size == pytest.approx(0.0)
+
+
+def test_confirmed_cancel_refreshes_terminal_fill_evidence_before_cleanup_source_guard():
+    import inspect
+
+    src = inspect.getsource(RestingOrderMonitor._recheck_all_orders)
+    refresh_pos = src.find("await self._refresh_terminal_fill_evidence(record)")
+    unregister_pos = src.find("self.unregister_order(record.kalshi_order_id)", refresh_pos)
+    release_pos = src.find("self._release_entry_dedupe_for_terminal(record, \"canceled\")", unregister_pos)
+    assert refresh_pos > 0
+    assert unregister_pos > refresh_pos
+    assert release_pos > unregister_pos
+
+
+@pytest.mark.asyncio
+async def test_terminal_fill_evidence_unavailable_blocks_zero_fill_cleanup(monkeypatch):
+    """Neither a failed venue lookup nor an empty/lagging fills ledger is zero-fill proof."""
+    from types import SimpleNamespace
+    import merid.event_venues.kalshi.client as client_module
+    import merid.event_venues.kalshi.fills_ledger as fills_ledger_module
+    import merid.event_venues.kalshi.order_intent_contract as contract
+
+    class _FailingClient:
+        async def get_order(self, order_id, ticker):
+            raise RuntimeError("venue lookup unavailable")
+
+    class _EmptyFillsLedger:
+        def get_canonical_fills(self, **kwargs):
+            return SimpleNamespace(authoritative=[])
+
+    canonical_release_calls = []
+    monkeypatch.setattr(client_module, "get_kalshi_client", lambda: _FailingClient())
+    monkeypatch.setattr(fills_ledger_module, "get_fills_ledger", lambda: _EmptyFillsLedger())
+    monkeypatch.setattr(
+        contract,
+        "release_entry_idempotency",
+        lambda **kwargs: canonical_release_calls.append(kwargs) or True,
+    )
+
+    monitor = RestingOrderMonitor()
+    record = RestingOrderRecord(
+        kalshi_order_id="venue-unknown-fill",
+        client_order_id="gate-coid",
+        wire_client_order_id="wire-coid",
+        ticker="KXBTC15M-26DEC110000-00",
+        side="BUY_NO",
+        action="buy",
+        original_size=1.0,
+        remaining_size=0.0,
+        filled_size=0.0,
+        price_cents=67,
+    )
+
+    evidence_ok = await monitor._refresh_terminal_fill_evidence(record)
+
+    assert evidence_ok is False
+    assert record.terminal_fill_evidence_source == "unavailable"
+    monitor._release_entry_dedupe_for_terminal(record, "canceled")
+    assert canonical_release_calls == []
+
+
+def test_ledger_only_terminal_fill_evidence_does_not_shrink_exposure(monkeypatch):
+    """Positive ledger evidence proves a fill, but without venue cumulative
+    evidence it is only a lower bound; exposure must stay conservatively high."""
+    monitor = RestingOrderMonitor()
+    record = RestingOrderRecord(
+        kalshi_order_id="venue-order-ledger-only",
+        intent_id="intent-ledger-only",
+        client_order_id="gate-coid-ledger",
+        gate_client_order_id="gate-coid-ledger",
+        wire_client_order_id="wire-coid-ledger",
+        order_attempt_id="oa-test",
+        decision_id="decision-ledger",
+        slot_id="slot-ledger",
+        ticker="KXBTC15M-26DEC110000-00",
+        side="BUY_NO",
+        action="buy",
+        original_size=1.0,
+        remaining_size=0.0,
+        filled_size=0.40,
+        price_cents=67,
+    )
+    record.terminal_fill_evidence_source = "ledger"
+
+    slot_updates = []
+    strip_adjust_calls = []
+    canonical_executed_calls = []
+
+    class _FakeSlotAllocator:
+        def update_slot_fill_price(self, slot_id, fill_price_cents, filled_count, exact_cost_usd=None):
+            slot_updates.append((slot_id, fill_price_cents, filled_count))
+            return True
+
+    class _FakeAllocator:
+        def clear_pending_order(self, asset, order_id, reason="terminal"):
+            return True
+
+    class _FakeGate:
+        def mark_filled(self, *args, **kwargs):
+            return None
+
+        def mark_canceled(self, *args, **kwargs):
+            return None
+
+    import merid.event_venues.kalshi.order_gate as order_gate
+    import merid.event_venues.kalshi.order_intent_contract as contract
+    import merid.event_venues.kalshi.order_attempt_store as order_attempt_store
+    import merid.event_venues.kalshi.fills_ledger as fills_ledger_module
+    import merid.prediction.directional_regime as directional_regime
+    import merid.risk.profiles.global_allocator as global_allocator_module
+    import merid.risk.global_slot_allocator as global_slot_allocator
+    from types import SimpleNamespace
+
+    class _Ledger:
+        def get_canonical_fills(self, **kwargs):
+            return SimpleNamespace(authoritative=[SimpleNamespace(
+                order_id="venue-order-ledger-only",
+                client_order_id="wire-coid-ledger",
+                quantity_cc=40,
+                canonical_leg_price_cents=65,
+            )])
+
+    fake_attempt_store = _FakeEntryAttemptStore()
+    monkeypatch.setattr(order_attempt_store, "OrderAttemptStore", lambda: fake_attempt_store)
+    monkeypatch.setattr(order_gate, "get_pre_trade_gate", lambda: _FakeGate())
+    monkeypatch.setattr(global_allocator_module, "get_global_allocator", lambda: _FakeAllocator())
+    monkeypatch.setattr(global_slot_allocator, "get_global_slot_allocator", lambda: _FakeSlotAllocator())
+    monkeypatch.setattr(fills_ledger_module, "get_fills_ledger", lambda: _Ledger())
+    monkeypatch.setattr(
+        contract,
+        "mark_entry_idempotency_executed",
+        lambda **kwargs: canonical_executed_calls.append(kwargs),
+    )
+    monkeypatch.setattr(
+        directional_regime,
+        "adjust_strip_entry_cost",
+        lambda decision_id, cost_usd: strip_adjust_calls.append((decision_id, cost_usd)),
+    )
+
+    monitor._release_entry_dedupe_for_terminal(record, "canceled")
+
+    assert canonical_executed_calls
+    assert slot_updates == []
+    assert strip_adjust_calls == []
+    assert fake_attempt_store.terminalized[0][1] == "FILLED"
+
+
+class TestRestingOrderRepriceSlotReservation:
+    """A chase amend is a live exposure mutation, not merely a quote edit."""
+
+    def _setup_monitor_and_slot(self, monkeypatch, *, old_price: int, cap_usd: float):
+        from merid.event_venues.kalshi.resting_order_monitor import RestingOrderMonitor
+        from merid.risk import global_slot_allocator as gsa_mod
+        from merid.risk.global_slot_allocator import AllocationRequest, GlobalSlotAllocator
+
+        allocator = GlobalSlotAllocator()
+        allocator.max_exposure_usd = cap_usd
+        ok, reason, slot_id = allocator.request_allocation(
+            AllocationRequest(
+                agent_id="reprice-test",
+                asset="BTC",
+                ticker="KXBTC15M-TEST-00",
+                entry_price_cents=old_price,
+                edge_pct=5.0,
+                spread_cents=1,
+                count=1.0,
+            )
+        )
+        assert ok, reason
+        assert slot_id
+
+        monitor = RestingOrderMonitor(recheck_interval_seconds=60, poll_interval_seconds=30)
+        record = RestingOrderRecord(
+            kalshi_order_id="venue-order-1",
+            ticker="KXBTC15M-TEST-00",
+            side="yes",
+            action="buy",
+            original_size=1.0,
+            remaining_size=1.0,
+            price_cents=old_price,
+            asset="BTC",
+            slot_id=slot_id,
+        )
+        monitor._resting_orders[record.kalshi_order_id] = record
+
+        monkeypatch.setattr(
+            "merid.risk.global_slot_allocator.get_global_slot_allocator",
+            lambda: allocator,
+        )
+        monkeypatch.setattr(
+            "merid.event_venues.kalshi.resting_order_monitor._emit_resting_lifecycle",
+            lambda *args, **kwargs: None,
+        )
+        return monitor, record, allocator, slot_id
+
+    async def test_price_increasing_amend_requires_atomic_slot_capacity(self, monkeypatch):
+        monitor, record, allocator, slot_id = self._setup_monitor_and_slot(
+            monkeypatch, old_price=50, cap_usd=0.60
+        )
+
+        async def _adjust(rec):
+            return RecheckResult(
+                intent_id=rec.intent_id,
+                ticker=rec.ticker,
+                action="adjust",
+                reason="test_reprice",
+                new_price_cents=70,
+            )
+
+        monitor._recheck_order = _adjust
+        amend_calls = []
+
+        class _Client:
+            async def amend_order_and_validate(self, **kwargs):
+                amend_calls.append(kwargs)
+
+        monkeypatch.setattr(
+            "merid.event_venues.kalshi.client.get_kalshi_client", lambda: _Client()
+        )
+
+        await monitor._recheck_all_orders()
+
+        assert amend_calls == []
+        assert record.price_cents == 50
+        slot = allocator._slots[slot_id]
+        assert abs(slot.exposure_usd - 0.50) < 1e-9
+
+    async def test_price_increasing_amend_updates_reservation_before_wire(self, monkeypatch):
+        monitor, record, allocator, slot_id = self._setup_monitor_and_slot(
+            monkeypatch, old_price=50, cap_usd=1.00
+        )
+
+        async def _adjust(rec):
+            return RecheckResult(
+                intent_id=rec.intent_id,
+                ticker=rec.ticker,
+                action="adjust",
+                reason="test_reprice",
+                new_price_cents=70,
+            )
+
+        monitor._recheck_order = _adjust
+        amend_calls = []
+
+        class _Client:
+            async def amend_order_and_validate(self, **kwargs):
+                amend_calls.append(kwargs)
+                # By the time the venue mutation is attempted, the larger
+                # worst-case cash reservation must already be installed.
+                assert abs(allocator._slots[slot_id].exposure_usd - 0.70) < 1e-9
+
+        monkeypatch.setattr(
+            "merid.event_venues.kalshi.client.get_kalshi_client", lambda: _Client()
+        )
+
+        await monitor._recheck_all_orders()
+
+        assert len(amend_calls) == 1
+        assert record.price_cents == 70
+        assert abs(allocator._slots[slot_id].exposure_usd - 0.70) < 1e-9
+
+    async def test_price_decreasing_amend_updates_reservation_after_ack(self, monkeypatch):
+        monitor, record, allocator, slot_id = self._setup_monitor_and_slot(
+            monkeypatch, old_price=70, cap_usd=1.00
+        )
+
+        async def _adjust(rec):
+            return RecheckResult(
+                intent_id=rec.intent_id,
+                ticker=rec.ticker,
+                action="adjust",
+                reason="test_reprice",
+                new_price_cents=50,
+            )
+
+        monitor._recheck_order = _adjust
+        amend_calls = []
+
+        class _Client:
+            async def amend_order_and_validate(self, **kwargs):
+                amend_calls.append(kwargs)
+                # Risk-reducing amendments do not release capacity early.
+                assert abs(allocator._slots[slot_id].exposure_usd - 0.70) < 1e-9
+
+        monkeypatch.setattr(
+            "merid.event_venues.kalshi.client.get_kalshi_client", lambda: _Client()
+        )
+
+        await monitor._recheck_all_orders()
+
+        assert len(amend_calls) == 1
+        assert record.price_cents == 50
+        assert abs(allocator._slots[slot_id].exposure_usd - 0.50) < 1e-9
+
+
+def test_passive_chase_uses_single_tapered_tail_tick_not_whole_cent_floor():
+    from merid.event_venues.kalshi.resting_order_monitor import _passive_chase_price_cents
+
+    chase = _passive_chase_price_cents(
+        side_ask_cents=96.0,
+        cap_cents=96.0,
+        ceiling_cents=98.0,
+        ticker="KXBTC15M-TAIL",
+    )
+    assert chase == pytest.approx(95.9)
+
+
+def test_passive_chase_clamps_fractional_economic_cap_down_to_grid():
+    from merid.event_venues.kalshi.resting_order_monitor import _passive_chase_price_cents
+
+    chase = _passive_chase_price_cents(
+        side_ask_cents=96.0,
+        cap_cents=95.35,
+        ceiling_cents=98.0,
+        ticker="KXBTC15M-TAIL",
+    )
+    assert chase == pytest.approx(95.3)

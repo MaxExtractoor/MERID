@@ -368,7 +368,7 @@ class RobustKalshiClient:
         """Place order with robustness."""
         # CRITICAL: Price guard before robustness wrapper
         if order and hasattr(order, 'price') and order.price is not None:
-            _price_cents = int(order.price * 100)
+            _price_cents = float(order.price) * 100.0
             min_price_cents = 10  # CRITICAL FIX: 10 cents / $0.10 minimum to match profile (was 15c)
             try:
                 from merid.risk.profiles.crypto_15m_profile import get_active_profile

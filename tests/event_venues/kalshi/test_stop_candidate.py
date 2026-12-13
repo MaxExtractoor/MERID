@@ -731,3 +731,53 @@ class TestLockedWsDivergentExitQuote:
         from merid.event_venues.kalshi.stop_candidate import _get_executable_exit_cents
         st = self._state(ws_bid=62, ws_ask=62, rest_bid=61, rest_ask=63)
         assert _get_executable_exit_cents(st, "yes") == 62
+
+
+def test_stop_candidate_predicted_pnl_preserves_fractional_count_and_fee(tmp_path):
+    """Fractional exit PnL must use exact centi-contract quantity and fees."""
+    from merid.event_venues.kalshi import stop_candidate
+    from merid.event_venues.kalshi.parabolic_fees import kalshi_fee_cents_exact
+
+    stop_candidate._STOP_CANDIDATE_LEDGER_PATH = tmp_path / "stop_candidates.jsonl"
+    kalshi = SimpleNamespace(
+        best_bid_cents=90,
+        best_ask_cents=91,
+        no_bid_cents=38,
+        no_ask_cents=39,
+        book=SimpleNamespace(
+            best_yes_bid=90,
+            best_yes_ask=91,
+            yes_bids=[SimpleNamespace(price_cents=90)],
+            no_bids=[SimpleNamespace(price_cents=38)],
+        ),
+        book_sequence=123,
+        book_updated_ts=0.0,
+        seconds_to_expiry=600.0,
+    )
+
+    candidate = build_stop_candidate(
+        market_ticker="KXBTC15M-TEST",
+        exchange_position_cc=75,
+        trigger_reason="take_profit",
+        entry_price_cents=85,
+        kalshi_state=kalshi,
+        unified_state=None,
+    )
+
+    expected_fee = float(kalshi_fee_cents_exact(0.90, 0.75, "taker"))
+    assert stop_candidate._kalshi_taker_fee_cents(75, 90) == pytest.approx(0.48)
+    assert candidate.predicted_net_pnl_cents == pytest.approx(3.75 - expected_fee)
+
+
+def test_exit_quote_helpers_accept_fractional_tail_prices():
+    from types import SimpleNamespace
+    from merid.event_venues.kalshi.stop_candidate import (
+        _get_depth_marginal_exit_cents,
+        _normalize_venue_limit,
+        _safe_int_cents,
+    )
+
+    assert _safe_int_cents(95.3) == pytest.approx(95.3)
+    state = SimpleNamespace(yes_bids=[(95.3, 1.0)], no_bids=[], book=None)
+    assert _get_depth_marginal_exit_cents(state, "yes", 100) == pytest.approx(95.3)
+    assert _normalize_venue_limit(95.31, "yes", ticker="KXBTC15M-TAIL") == pytest.approx(95.4)

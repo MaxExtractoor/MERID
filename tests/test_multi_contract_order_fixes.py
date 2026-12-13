@@ -100,6 +100,7 @@ class TestRestingDuplicateDetectionWithCount:
             side="yes",
             action="buy",
             target_count=1,
+            target_qty_cc=100,
             price_cents=55,
             status=OrderStatus.LIVE,
         )
@@ -115,7 +116,7 @@ class TestRestingDuplicateDetectionWithCount:
             side=order_record.side,
             action=order_record.action,
             price_cents=order_record.price_cents,
-            target_count=1,  # Same count
+            target_qty_cc=100,  # Same canonical quantity
             exclude_coid=None,
         )
         assert duplicate is not None
@@ -127,7 +128,7 @@ class TestRestingDuplicateDetectionWithCount:
             side=order_record.side,
             action=order_record.action,
             price_cents=order_record.price_cents,
-            target_count=2,  # Different count
+            target_qty_cc=200,  # Different canonical quantity
             exclude_coid=None,
         )
         assert duplicate is None  # Should NOT find duplicate due to count mismatch
@@ -145,6 +146,7 @@ class TestRestingDuplicateDetectionWithCount:
             side="yes",
             action="buy",
             target_count=1,
+            target_qty_cc=100,
             price_cents=55,
             status=OrderStatus.LIVE,
         )
@@ -159,6 +161,7 @@ class TestRestingDuplicateDetectionWithCount:
             side="yes",
             action="buy",
             target_count=2,
+            target_qty_cc=200,
             price_cents=55,
             status=OrderStatus.LIVE,
         )
@@ -170,7 +173,7 @@ class TestRestingDuplicateDetectionWithCount:
             side="yes",
             action="buy",
             price_cents=55,
-            target_count=1,
+            target_qty_cc=100,
             exclude_coid=None,
         )
         assert duplicate is not None
@@ -182,7 +185,7 @@ class TestRestingDuplicateDetectionWithCount:
             side="yes",
             action="buy",
             price_cents=55,
-            target_count=2,
+            target_qty_cc=200,
             exclude_coid=None,
         )
         assert duplicate is not None
@@ -190,7 +193,7 @@ class TestRestingDuplicateDetectionWithCount:
 
 
 class TestKalshiTraderContractCountEnforcement:
-    """Test that KalshiTrader enforces max 1 contract per order."""
+    """Test that KalshiTrader enforces the configured per-order contract cap."""
 
     @pytest.fixture
     def mock_client(self):
@@ -207,9 +210,11 @@ class TestKalshiTraderContractCountEnforcement:
         return trader
 
     @pytest.mark.asyncio
-    async def test_pre_order_check_rejects_count_gt_1(self, trader):
-        """Test that _pre_order_check rejects orders with count > 1."""
-        # Mock risk checks to pass
+    async def test_pre_order_check_rejects_count_above_configured_cap(self, trader):
+        """_pre_order_check rejects only above the resolved per-order cap."""
+        from merid.risk.global_slot_allocator import get_max_contracts_per_order
+
+        max_contracts = get_max_contracts_per_order()
         with patch('merid.risk.kill_switches.risk_controller') as mock_rc:
             mock_rc.can_trade.return_value = True
             with patch('merid.event_venues.kalshi.kalshi_risk.get_kalshi_risk') as mock_risk:
@@ -217,22 +222,18 @@ class TestKalshiTraderContractCountEnforcement:
                 mock_risk_instance.check_order.return_value = (True, "OK")
                 mock_risk.return_value = mock_risk_instance
 
-                # Test count=2 (should be rejected)
-                allowed, reason = trader._pre_order_check("TEST-TICKER", 2, 55)
+                over_cap = int(max_contracts) + 1
+                allowed, reason = trader._pre_order_check("TEST-TICKER", over_cap, 55)
                 assert not allowed
                 assert "max_contracts_exceeded" in reason
-                assert "count=2>1" in reason
-
-                # Test count=5 (should be rejected)
-                allowed, reason = trader._pre_order_check("TEST-TICKER", 5, 55)
-                assert not allowed
-                assert "max_contracts_exceeded" in reason
-                assert "count=5>1" in reason
+                assert f"count={over_cap}>{int(max_contracts)}" in reason
 
     @pytest.mark.asyncio
-    async def test_pre_order_check_accepts_count_1(self, trader):
-        """Test that _pre_order_check accepts orders with count=1."""
-        # Mock risk checks to pass
+    async def test_pre_order_check_accepts_count_at_configured_cap(self, trader):
+        """_pre_order_check accepts a multi-contract order at the configured cap."""
+        from merid.risk.global_slot_allocator import get_max_contracts_per_order
+
+        max_contracts = int(get_max_contracts_per_order())
         with patch('merid.risk.kill_switches.risk_controller') as mock_rc:
             mock_rc.can_trade.return_value = True
             with patch('merid.event_venues.kalshi.kalshi_risk.get_kalshi_risk') as mock_risk:
@@ -240,15 +241,17 @@ class TestKalshiTraderContractCountEnforcement:
                 mock_risk_instance.check_order.return_value = (True, "OK")
                 mock_risk.return_value = mock_risk_instance
 
-                # Test count=1 (should be accepted)
-                allowed, reason = trader._pre_order_check("TEST-TICKER", 1, 55)
+                allowed, reason = trader._pre_order_check("TEST-TICKER", max_contracts, 55)
                 assert allowed
                 assert reason == "OK"
 
     @pytest.mark.asyncio
-    async def test_buy_yes_rejects_count_gt_1(self, trader, mock_client):
-        """Test that buy_yes rejects orders with count > 1."""
-        # Mock risk checks to pass
+    @pytest.mark.parametrize("method_name", ["buy_yes", "buy_no", "sell_yes", "sell_no"])
+    async def test_order_methods_reject_count_above_configured_cap(self, trader, mock_client, method_name):
+        """Order helpers reject only above the resolved per-order cap."""
+        from merid.risk.global_slot_allocator import get_max_contracts_per_order
+
+        over_cap = int(get_max_contracts_per_order()) + 1
         with patch('merid.risk.kill_switches.risk_controller') as mock_rc:
             mock_rc.can_trade.return_value = True
             with patch('merid.event_venues.kalshi.kalshi_risk.get_kalshi_risk') as mock_risk:
@@ -256,14 +259,18 @@ class TestKalshiTraderContractCountEnforcement:
                 mock_risk_instance.check_order.return_value = (True, "OK")
                 mock_risk.return_value = mock_risk_instance
 
-                result = await trader.buy_yes("TEST-TICKER", 2, price=55)
+                result = await getattr(trader, method_name)("TEST-TICKER", over_cap, price=55)
                 assert result is None
                 mock_client.place_order.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_buy_no_rejects_count_gt_1(self, trader, mock_client):
-        """Test that buy_no rejects orders with count > 1."""
-        # Mock risk checks to pass
+    @pytest.mark.parametrize("method_name", ["buy_yes", "buy_no", "sell_yes", "sell_no"])
+    async def test_order_methods_accept_multi_contract_count_at_configured_cap(self, trader, mock_client, method_name):
+        """Multi-contract orders at the configured cap reach the client in non-production tests."""
+        from merid.risk.global_slot_allocator import get_max_contracts_per_order
+
+        at_cap = int(get_max_contracts_per_order())
+        mock_client.place_order.return_value = object()
         with patch('merid.risk.kill_switches.risk_controller') as mock_rc:
             mock_rc.can_trade.return_value = True
             with patch('merid.event_venues.kalshi.kalshi_risk.get_kalshi_risk') as mock_risk:
@@ -271,36 +278,6 @@ class TestKalshiTraderContractCountEnforcement:
                 mock_risk_instance.check_order.return_value = (True, "OK")
                 mock_risk.return_value = mock_risk_instance
 
-                result = await trader.buy_no("TEST-TICKER", 3, price=55)
-                assert result is None
-                mock_client.place_order.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_sell_yes_rejects_count_gt_1(self, trader, mock_client):
-        """Test that sell_yes rejects orders with count > 1."""
-        # Mock risk checks to pass
-        with patch('merid.risk.kill_switches.risk_controller') as mock_rc:
-            mock_rc.can_trade.return_value = True
-            with patch('merid.event_venues.kalshi.kalshi_risk.get_kalshi_risk') as mock_risk:
-                mock_risk_instance = MagicMock()
-                mock_risk_instance.check_order.return_value = (True, "OK")
-                mock_risk.return_value = mock_risk_instance
-
-                result = await trader.sell_yes("TEST-TICKER", 10, price=55)
-                assert result is None
-                mock_client.place_order.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_sell_no_rejects_count_gt_1(self, trader, mock_client):
-        """Test that sell_no rejects orders with count > 1."""
-        # Mock risk checks to pass
-        with patch('merid.risk.kill_switches.risk_controller') as mock_rc:
-            mock_rc.can_trade.return_value = True
-            with patch('merid.event_venues.kalshi.kalshi_risk.get_kalshi_risk') as mock_risk:
-                mock_risk_instance = MagicMock()
-                mock_risk_instance.check_order.return_value = (True, "OK")
-                mock_risk.return_value = mock_risk_instance
-
-                result = await trader.sell_no("TEST-TICKER", 5, price=55)
-                assert result is None
-                mock_client.place_order.assert_not_called()
+                result = await getattr(trader, method_name)("TEST-TICKER", at_cap, price=55)
+                assert result is not None
+                mock_client.place_order.assert_called_once()

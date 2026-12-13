@@ -29,7 +29,7 @@ MODEL_FEE_DP = Decimal("0.000001")
 BALANCE_DP_DIRECT = Decimal("0.0001")
 BALANCE_DP_NON_DIRECT = Decimal("0.01")
 TAKER_RATE = Decimal("0.07")
-MAKER_RATE = Decimal("0.0175")
+MAKER_RATE = Decimal("0.0")
 
 Ladder = List[Tuple[int, int]]  # (price_cents, qty_contracts)
 

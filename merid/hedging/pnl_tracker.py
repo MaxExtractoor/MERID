@@ -46,16 +46,16 @@ class HedgePnLRecord:
     alpha_ticker: str
     alpha_side: str  # "yes" or "no"
     alpha_entry_price_cents: int
-    alpha_entry_count: int
-    alpha_notional_cents: int
+    alpha_entry_count: float
+    alpha_notional_cents: float
     
     # Hedge position
     hedge_fill_id: str
     hedge_ticker: str
     hedge_side: str  # opposite of alpha_side
     hedge_entry_price_cents: int
-    hedge_entry_count: int
-    hedge_notional_cents: int
+    hedge_entry_count: float
+    hedge_notional_cents: float
     hedge_reason: str  # e.g., "cross_asset_SOL_to_BTC"
     
     # Current status
@@ -69,48 +69,34 @@ class HedgePnLRecord:
     
     # Exit tracking (populated when hedge is closed)
     hedge_exit_price_cents: Optional[int] = None
-    hedge_exit_count: Optional[int] = None
+    hedge_exit_count: Optional[float] = None
     alpha_exit_price_cents: Optional[int] = None
-    alpha_exit_count: Optional[int] = None
+    alpha_exit_count: Optional[float] = None
     closed_at: Optional[datetime] = None
     
     # Computed PnL (cents)
-    hedge_pnl_cents: int = 0  # Positive = hedge made money
-    alpha_pnl_cents: int = 0  # Positive = alpha made money
-    net_pnl_cents: int = 0  # Combined PnL
+    hedge_pnl_cents: float = 0.0  # Positive = hedge made money
+    alpha_pnl_cents: float = 0.0  # Positive = alpha made money
+    net_pnl_cents: float = 0.0  # Combined PnL
     
     # Effectiveness metrics
     effectiveness_ratio: Optional[float] = None  # hedge_pnl / abs(alpha_pnl)
-    cost_of_hedge_cents: int = 0  # Premium paid for hedge
-    benefit_from_hedge_cents: int = 0  # Losses prevented
+    cost_of_hedge_cents: float = 0.0  # Premium paid for hedge
+    benefit_from_hedge_cents: float = 0.0  # Losses prevented
     
     def calculate_pnl(self) -> None:
         """Calculate PnL for both positions."""
         if self.hedge_exit_price_cents is not None:
-            # Hedge PnL: entry short (profit when price drops) or entry long (profit when price rises)
-            if self.hedge_side == "yes":
-                self.hedge_pnl_cents = (
-                    (self.hedge_exit_price_cents - self.hedge_entry_price_cents) 
-                    * self.hedge_exit_count
-                )
-            else:  # "no"
-                self.hedge_pnl_cents = (
-                    (self.hedge_entry_price_cents - self.hedge_exit_price_cents) 
-                    * self.hedge_exit_count
-                )
-        
+            self.hedge_pnl_cents = (
+                (self.hedge_exit_price_cents - self.hedge_entry_price_cents)
+                * self.hedge_exit_count
+            )
+
         if self.alpha_exit_price_cents is not None:
-            # Alpha PnL
-            if self.alpha_side == "yes":
-                self.alpha_pnl_cents = (
-                    (self.alpha_exit_price_cents - self.alpha_entry_price_cents) 
-                    * self.alpha_exit_count
-                )
-            else:  # "no"
-                self.alpha_pnl_cents = (
-                    (self.alpha_entry_price_cents - self.alpha_exit_price_cents) 
-                    * self.alpha_exit_count
-                )
+            self.alpha_pnl_cents = (
+                (self.alpha_exit_price_cents - self.alpha_entry_price_cents)
+                * self.alpha_exit_count
+            )
         
         self.net_pnl_cents = self.hedge_pnl_cents + self.alpha_pnl_cents
         
@@ -136,11 +122,11 @@ class HedgeEffectivenessMetrics:
     profitable_hedges: int = 0  # Hedge made money (offset alpha loss)
     
     # PnL totals (cents)
-    total_hedge_pnl: int = 0
-    total_alpha_pnl: int = 0
-    total_net_pnl: int = 0
-    total_cost_of_hedge: int = 0
-    total_benefit: int = 0
+    total_hedge_pnl: float = 0.0
+    total_alpha_pnl: float = 0.0
+    total_net_pnl: float = 0.0
+    total_cost_of_hedge: float = 0.0
+    total_benefit: float = 0.0
     
     # Ratios
     avg_effectiveness: Optional[float] = None
@@ -171,12 +157,12 @@ class HedgePnLTracker:
         alpha_ticker: str,
         alpha_side: str,
         alpha_entry_price_cents: int,
-        alpha_entry_count: int,
+        alpha_entry_count: float,
         hedge_fill_id: str,
         hedge_ticker: str,
         hedge_side: str,
         hedge_entry_price_cents: int,
-        hedge_entry_count: int,
+        hedge_entry_count: float,
         hedge_reason: str,
     ) -> HedgePnLRecord:
         """Create a new hedge PnL record linking alpha and hedge fills."""
@@ -214,7 +200,7 @@ class HedgePnLTracker:
         
         logger.info(
             "[HEDGE-PNL-RECORD-CREATED] record_id=%s alpha=%s hedge=%s reason=%s "
-            "alpha_notional=%d¢ hedge_notional=%d¢",
+            "alpha_notional=%.4f¢ hedge_notional=%.4f¢",
             record_id, alpha_fill_id, hedge_fill_id, hedge_reason,
             alpha_notional, hedge_notional
         )
@@ -374,7 +360,7 @@ class HedgePnLTracker:
         self,
         hedge_fill_id: str,
         exit_price_cents: int,
-        exit_count: int,
+        exit_count: float,
     ) -> Optional[HedgePnLRecord]:
         """Record hedge position exit and calculate PnL."""
         
@@ -397,8 +383,8 @@ class HedgePnLTracker:
         record.calculate_pnl()
         
         logger.info(
-            "[HEDGE-PNL-EXIT] record_id=%s hedge=%s exit_price=%d¢ exit_count=%d "
-            "hedge_pnl=%d¢ alpha_pnl=%d¢ effectiveness=%.2f",
+            "[HEDGE-PNL-EXIT] record_id=%s hedge=%s exit_price=%d¢ exit_count=%.2f "
+            "hedge_pnl=%.4f¢ alpha_pnl=%.4f¢ effectiveness=%.2f",
             record_id, hedge_fill_id, exit_price_cents, exit_count,
             record.hedge_pnl_cents, record.alpha_pnl_cents,
             record.effectiveness_ratio or 0.0
@@ -410,7 +396,7 @@ class HedgePnLTracker:
         self,
         alpha_fill_id: str,
         exit_price_cents: int,
-        exit_count: int,
+        exit_count: float,
     ) -> Optional[HedgePnLRecord]:
         """Record alpha position exit and calculate PnL."""
         
@@ -427,7 +413,7 @@ class HedgePnLTracker:
         
         logger.info(
             "[ALPHA-PNL-EXIT] record_id=%s alpha=%s exit_price=%d¢ "
-            "alpha_pnl=%d¢",
+            "alpha_pnl=%.4f¢",
             record_id, alpha_fill_id, exit_price_cents, record.alpha_pnl_cents
         )
         
@@ -565,8 +551,14 @@ class HedgePnLTracker:
                     asset, pnl_pct, current_price
                 )
             elif pnl_pct >= tp_config.tp_1:
-                # Take partial profit at TP1 (50% of position)
-                exit_count = max(1, record.alpha_entry_count // 2)
+                # Take partial profit at TP1 (50% of position) on the executable
+                # centi-contract grid.  ``alpha_entry_count`` is fractional
+                # contracts; floor the half-size to centi-contracts so the exit
+                # never rounds through the remaining position, but always close
+                # at least one centi-contract for a live dust position.
+                alpha_qty_cc = max(1, int(round(float(record.alpha_entry_count) * 100.0)))
+                partial_qty_cc = max(1, alpha_qty_cc // 2)
+                exit_count = partial_qty_cc / 100.0
                 exit_orders.append({
                     "record_id": record.record_id,
                     "asset": asset,
@@ -576,7 +568,7 @@ class HedgePnLTracker:
                     "fill_id": record.alpha_fill_id,
                 })
                 logger.info(
-                    "[TP-CHECK] TP1 hit for %s: %.2f%% profit, partial exit %d contracts at %d¢",
+                    "[TP-CHECK] TP1 hit for %s: %.2f%% profit, partial exit %.2f contracts at %d¢",
                     asset, pnl_pct, exit_count, current_price
                 )
 

@@ -114,7 +114,10 @@ class TestBreakevenFloorWiring(unittest.TestCase):
 
     def test_loss_cap_exempt_when_loss_exits_enabled(self):
         """MERID_LOSS_EXITS_ENABLED=1 restores the prior exemption."""
-        with mock.patch.dict(os.environ, {"MERID_LOSS_EXITS_ENABLED": "1"}):
+        with mock.patch.dict(os.environ, {
+            "MERID_LOSS_EXITS_ENABLED": "1",
+            "MERID_DISABLE_LOSS_STOPS": "0",
+        }):
             blocked = loss_sell_blocked(
                 "LOSS_CAP", 40, 78, hold_value_cents=60,
                 peak_price_cents=None, entry_edge=None,
@@ -202,7 +205,10 @@ class TestFloorClamp(unittest.TestCase):
 
     def test_exempt_trigger_returns_none(self):
         """Exemption only while MERID_LOSS_EXITS_ENABLED=1 (2026-10-20)."""
-        with mock.patch.dict(os.environ, {"MERID_LOSS_EXITS_ENABLED": "1"}):
+        with mock.patch.dict(os.environ, {
+            "MERID_LOSS_EXITS_ENABLED": "1",
+            "MERID_DISABLE_LOSS_STOPS": "0",
+        }):
             self.assertIsNone(resolve_loss_sell_floor("LOSS_CAP", 78))
             self.assertIsNone(resolve_loss_sell_floor("HARD_STOP", 78))
 

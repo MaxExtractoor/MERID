@@ -154,3 +154,15 @@ def test_fraction_and_cents_representations_equivalent():
                 edge_bound_source="lane_floor:x")
     assert a.required_edge_per_contract_cents == \
         b.required_edge_per_contract_cents == Decimal("-10")
+
+
+def test_input_from_intent_preserves_fractional_tail_limit():
+    """The plumbing must not reintroduce int(limit) before revalidation."""
+    rin = _mk_rin(
+        ticker="KXBTC15M-26DEC121645-45",
+        price_cents=95.3,
+        min_required_edge=Decimal("-0.10"),
+        edge_bound_source="lane_floor:pinned_fav",
+    )
+    assert rin.proposed_limit_cents == 95.3
+    assert rin.ticker == "KXBTC15M-26DEC121645-45"

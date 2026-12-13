@@ -33,11 +33,15 @@ def _plan_env(tmp_path, monkeypatch):
     monkeypatch.setenv("MERID_WINDOW_PLAN_MAX_SUBMISSIONS", "6")
     monkeypatch.setenv("MERID_WINDOW_PLAN_ORDER_CAP_USD", "3.00")
     monkeypatch.setenv("MERID_WINDOW_PLAN_MAX_QTY_CC", "400")
+    monkeypatch.setenv("MERID_WINDOW_PLAN_MIN_QTY_CC", "25")
     monkeypatch.setenv("MERID_WINDOW_PLAN_PER_ASSET_CAP_USD", "3.00")
     monkeypatch.setenv("MERID_WINDOW_PLAN_CORR_CAP_PCT", "0.75")
     monkeypatch.setenv("MERID_WINDOW_PLAN_CELL_SHARES", "0.35,0.45,0.20")
     monkeypatch.setenv("MERID_WINDOW_PLAN_PENDING_TTL_S", "45")
     monkeypatch.setenv("MERID_WINDOW_PLAN_LIFT_SIZING", "1")
+    # Legacy deterministic lift tests opt into Kelly explicitly; do not
+    # inherit the production .env Kelly-enabled sizing policy.
+    monkeypatch.setenv("MERID_KELLY_SIZING_ENABLED", "0")
     monkeypatch.setenv("MERID_MAX_CONTRACTS_PER_ORDER", "4")
     monkeypatch.setenv("MERID_WINDOW_PLAN_STATE_PATH", str(tmp_path / "wp.json"))
     wp.reset_for_tests()

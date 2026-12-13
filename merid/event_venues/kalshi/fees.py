@@ -77,18 +77,13 @@ so an invalid zero-price input cannot return a sub-cent fee.
 
 
 def _get_rate_for_contracts(contracts: int) -> Decimal:
-    """Get fee rate based on contract tier.
-    
-    Args:
-        contracts: Number of contracts
-        
-    Returns:
-        Fee rate as Decimal
+    """Return the canonical flat event-contract taker rate.
+
+    Kalshi event contracts have no volume-tier discount.  The historical tier
+    table above is retained only as inert documentation of the retired local
+    model; compatibility helpers must not resurrect it.
     """
-    for (low, high), rate in TIER_RATES.items():
-        if low <= contracts < high:
-            return rate
-    return TIER_RATES[(1000, 999999999)]
+    return Decimal("0.07")
 
 
 def calculate_kalshi_fee_cents(
@@ -201,7 +196,7 @@ def calculate_fee_drag_bps(
     fee_cents = calculate_kalshi_fee_cents(contracts, price_cents)
     
     if position_value_cents is None:
-        position_value_cents = contracts * int(price_cents)
+        position_value_cents = contracts * float(price_cents)
     
     if position_value_cents <= 0:
         return 0
@@ -357,15 +352,29 @@ def _taker_fee_cents_for_fill(price_cents: int, quantity_cc: Decimal) -> Decimal
         return Decimal("0")
     estimate = compute_fee_estimate(
         LiquidityRole.TAKER,
-        int(price_cents),
+        float(price_cents),
         quantity_cc,
         DEFAULT_FEE_SCHEDULE,
     )
     return Decimal(estimate.fee_cents)
 
 
+def compute_taker_fee_total_cents(
+    price_cents: float,
+    size: Union[Decimal, int, float, str],
+) -> Decimal:
+    """Exact total-order taker fee in fractional cents for ``size`` contracts.
+
+    This is the fee gate/accounting input for fractional exits.  The legacy
+    integer helpers are conservative display bounds and must not silently tax
+    a sub-contract order as if it were a full contract.
+    """
+    quantity_cc = _quantity_cc_for_size(size)
+    return _taker_fee_cents_for_fill(price_cents, quantity_cc)
+
+
 def compute_taker_fee_per_contract_cents(
-    price_cents: int,
+    price_cents: float,
     size: Union[Decimal, int, float, str],
 ) -> Decimal:
     """Per-contract taker fee for a single fill using the canonical schedule."""
@@ -374,20 +383,27 @@ def compute_taker_fee_per_contract_cents(
         return Decimal("0")
     fee = _taker_fee_cents_for_fill(price_cents, quantity_cc)
     per_contract = fee / Decimal(str(size))
-    return per_contract.quantize(Decimal("0.01"), rounding=ROUND_CEILING)
+    # Preserve fractional-cent economics.  The venue fee itself is already
+    # ceiled at the total-order centi-cent grid; rounding the average again to
+    # a whole cent overstates a 0.5ct 90c fill's cost as 1.00c/contract when
+    # the executable truth is 0.64c/contract.  Micro-cent ceiling is only a
+    # defensive representation bound, not a policy surcharge.
+    return per_contract.quantize(Decimal("0.000001"), rounding=ROUND_CEILING)
 
 
 def compute_round_trip_taker_fee_per_contract_cents(
-    entry_price_cents: int,
-    exit_price_cents: int,
+    entry_price_cents: float,
+    exit_price_cents: float,
     size: Union[Decimal, int, float, str],
 ) -> Decimal:
     """
     Per-contract round-trip taker fee using the canonical fee schedule.
 
     The estimate uses the taker coefficient from ``DEFAULT_FEE_SCHEDULE``,
-    which is the same schedule used by the order router.  Result is quantized
-    up to the nearest cent to stay conservative against sub-cent fee totals.
+    which is the same schedule used by the order router.  The exact total-order
+    fee is already conservative at the venue's centi-cent rounding grid; the
+    per-contract average must remain fractional rather than being ceiled again
+    to a whole cent.
     """
     quantity_cc = _quantity_cc_for_size(size)
     if quantity_cc <= 0 or not (0 < entry_price_cents < 100) or not (0 < exit_price_cents < 100):
@@ -396,51 +412,81 @@ def compute_round_trip_taker_fee_per_contract_cents(
     exit_fee = _taker_fee_cents_for_fill(exit_price_cents, quantity_cc)
     total = entry_fee + exit_fee
     per_contract = total / Decimal(str(size))
-    return per_contract.quantize(Decimal("0.01"), rounding=ROUND_CEILING)
+    return per_contract.quantize(Decimal("0.000001"), rounding=ROUND_CEILING)
 
 
 def min_profitable_exit_price_cents(
-    entry_price_cents: int,
+    entry_price_cents: float,
     size: Union[Decimal, int, float, str],
     gross_min_cents: int = MERID_TAKE_PROFIT_MIN_GROSS_PROFIT_CENTS,
     net_min_cents: int = MERID_EXIT_MIN_PROFIT_CENTS,
     buffer_cents: int = MERID_TAKE_PROFIT_FEE_BUFFER_CENTS,
     max_iterations: int = 5,
-) -> Optional[int]:
-    """
-    Minimum exit price that clears both the gross floor and the net floor.
+    ticker: Optional[str] = None,
+) -> Optional[float]:
+    """Minimum executable exit price clearing gross and net fee floors.
 
-    Net profit = (exit - entry) * size - round_trip_fee.
-    Gross floor = entry + gross_min_cents.
-    Net floor = entry + round_trip_fee / size + net_min_cents + buffer.
-    The result is the smallest int >= max(gross, net).
+    The economic requirement is continuous, but the returned price must be
+    representable on the market grid.  For tapered-tail crypto 15m markets the
+    smallest valid price may be decimal (for example 95.3c); unknown markets
+    conservatively remain whole-cent.
     """
-    if not (0 < entry_price_cents < 100) or size is None or Decimal(str(size)) <= 0:
+    try:
+        entry = Decimal(str(entry_price_cents))
+    except Exception:
         return None
-    target = entry_price_cents + gross_min_cents
+    if not (Decimal("0") < entry < Decimal("100")) or size is None or Decimal(str(size)) <= 0:
+        return None
+
+    from merid.event_venues.kalshi.price_grid import quantize_price_to_grid_cents
+
+    target = entry + Decimal(str(gross_min_cents))
+    executable_target: Optional[Decimal] = None
     for _ in range(max_iterations):
         fee_per_contract = compute_round_trip_taker_fee_per_contract_cents(
-            entry_price_cents, target, size
+            float(entry), float(target), size
         )
         net_required = (
-            Decimal(entry_price_cents)
-            + Decimal(buffer_cents)
+            entry
+            + Decimal(str(buffer_cents))
             + fee_per_contract
-            + Decimal(net_min_cents)
+            + Decimal(str(net_min_cents))
         )
-        gross_required = Decimal(entry_price_cents) + Decimal(gross_min_cents)
+        gross_required = entry + Decimal(str(gross_min_cents))
         required = max(gross_required, net_required)
         if target >= required:
+            executable_target = quantize_price_to_grid_cents(
+                target,
+                direction="up",
+                ticker=ticker,
+            )
             break
-        target = int(required.to_integral_value(rounding=ROUND_CEILING))
-        if target > 99:
+        target = required
+        if target >= Decimal("100"):
             break
-    return int(min(99, target))
+
+    if executable_target is None:
+        executable_target = quantize_price_to_grid_cents(
+            target,
+            direction="up",
+            ticker=ticker,
+        )
+    if executable_target is None or executable_target >= Decimal("100"):
+        return None
+    # Preserve the historical whole-cent ceiling for markets without a proven
+    # tapered grid, while allowing valid 99.x tail prices on crypto 15m series.
+    if ticker is None and executable_target > Decimal("99"):
+        executable_target = Decimal("99")
+    return (
+        int(executable_target)
+        if executable_target == executable_target.to_integral_value()
+        else float(executable_target)
+    )
 
 
 def is_exit_net_profitable(
-    entry_price_cents: int,
-    exit_price_cents: int,
+    entry_price_cents: float,
+    exit_price_cents: float,
     size: Union[Decimal, int, float, str],
     min_net_profit_per_contract_cents: int = MERID_EXIT_MIN_PROFIT_CENTS,
 ) -> Tuple[bool, Decimal]:
@@ -455,7 +501,7 @@ def is_exit_net_profitable(
     quantity_cc = _quantity_cc_for_size(size)
     entry_fee = _taker_fee_cents_for_fill(entry_price_cents, quantity_cc)
     exit_fee = _taker_fee_cents_for_fill(exit_price_cents, quantity_cc)
-    gross = Decimal(str(size)) * Decimal(exit_price_cents - entry_price_cents)
+    gross = Decimal(str(size)) * (Decimal(str(exit_price_cents)) - Decimal(str(entry_price_cents)))
     net = gross - (entry_fee + exit_fee)
     min_net = Decimal(min_net_profit_per_contract_cents) * Decimal(str(size))
     return net >= min_net, net
@@ -472,16 +518,16 @@ class ExitTargetsValidation:
     """
 
     valid: bool
-    take_profit_price_cents: Optional[int] = None
-    stop_loss_price_cents: Optional[int] = None
+    take_profit_price_cents: Optional[float] = None
+    stop_loss_price_cents: Optional[float] = None
     reason: str = ""
     invalid_reasons: List[str] = field(default_factory=list)
 
 
 def validate_exit_policy_targets(
-    entry_price_cents: int,
-    take_profit_price_cents: Optional[int],
-    stop_loss_price_cents: Optional[int],
+    entry_price_cents: float,
+    take_profit_price_cents: Optional[float],
+    stop_loss_price_cents: Optional[float],
     side: str,
     size: Union[Decimal, int, float, str],
     gross_min_cents: int = MERID_TAKE_PROFIT_MIN_GROSS_PROFIT_CENTS,
@@ -605,7 +651,7 @@ class FeeQuote:
 def kalshi_fee_usd(
     *,
     price_cents: int,
-    contracts: int,
+    contracts: Union[int, float, Decimal],
     liquidity_role: str,  # "taker" | "maker"
     fee_multiplier: Decimal = Decimal("1"),
 ) -> Decimal:
@@ -616,7 +662,8 @@ def kalshi_fee_usd(
     
     where:
         - M = series-specific fee multiplier (default 1.0)
-        - coefficient = 0.07 for taker, 0.0175 for maker
+        - coefficient = active schedule taker/maker rate (plain-quadratic
+          crypto 15m series: 0.07 taker, zero maker)
         - C = contract quantity
         - P = execution price in dollars (cents / 100)
         - roundUp to centicent (0.0001 USD) per Kalshi schedule
@@ -649,7 +696,7 @@ def kalshi_fee_usd(
         Decimal('0.0063')  # $0.63 for 100 contracts at 90c (lower fee in tail)
         
         >>> kalshi_fee_usd(price_cents=50, contracts=100, liquidity_role="maker")
-        Decimal('0.0044')  # $0.44 for 100 contracts at 50c (maker fee)
+        Decimal('0.0000')  # active plain-quadratic series charge no maker fee
         
     Reference:
         https://kalshi.com/docs/kalshi-fee-schedule.pdf
@@ -664,13 +711,15 @@ def kalshi_fee_usd(
 
     p = Decimal(price_cents) / Decimal("100")
 
-    coefficient = (
-        Decimal("0.07")
-        if liquidity_role == "taker"
-        else Decimal("0.0175")
-    )
+    try:
+        from config.kalshi_fee_schedule import get_active_fee_schedule
 
-    raw = fee_multiplier * coefficient * Decimal(contracts) * p * (Decimal("1") - p)
+        schedule = get_active_fee_schedule()
+        coefficient = schedule.taker_rate if liquidity_role == "taker" else schedule.maker_rate
+    except Exception:
+        coefficient = Decimal("0.07") if liquidity_role == "taker" else Decimal("0.0")
+
+    raw = fee_multiplier * coefficient * Decimal(str(contracts)) * p * (Decimal("1") - p)
 
     # Per Kalshi schedule: round up to centicent (0.0001 USD)
     return raw.quantize(CENTICENT, rounding=ROUND_CEILING)

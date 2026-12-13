@@ -43,8 +43,34 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import Any, Dict, Mapping, Optional, Tuple, Union
 from utils.logger import get_logger
+from merid.event_venues.kalshi.price_grid import quantize_cents_noise
 
 logger = get_logger("merid.event_venues.kalshi.binary_price_space")
+
+
+def _decimal_price_cents(value: Any) -> Decimal:
+    """Return a binary-noise-free decimal-cent representation."""
+    quantized = quantize_cents_noise(value)
+    if quantized is not None:
+        return quantized
+    return Decimal(str(value))
+
+
+def _exact_complement_price_cents(price_cents: Any) -> Union[int, float]:
+    """Compute the 100c complement exactly and strip float arithmetic noise."""
+    complement = Decimal("100") - _decimal_price_cents(price_cents)
+    complement = complement.quantize(Decimal("0.0001")).normalize()
+    if complement == complement.to_integral_value():
+        return int(complement)
+    return float(complement)
+
+
+def _exact_price_cents(price_cents: Any) -> Union[int, float]:
+    """Normalize decimal-cent noise while preserving sub-cent precision."""
+    price = _decimal_price_cents(price_cents).quantize(Decimal("0.0001")).normalize()
+    if price == price.to_integral_value():
+        return int(price)
+    return float(price)
 
 
 # ── Canonical Price Transformations ─────────────────────────────────────────────
@@ -64,7 +90,7 @@ def yes_to_no_price(yes_price_cents: int) -> int:
         >>> yes_to_no_price(1)
         99
     """
-    return 100 - yes_price_cents
+    return _exact_complement_price_cents(yes_price_cents)
 
 
 def no_to_yes_price(no_price_cents: int) -> int:
@@ -82,7 +108,7 @@ def no_to_yes_price(no_price_cents: int) -> int:
         >>> no_to_yes_price(99)
         1
     """
-    return 100 - no_price_cents
+    return _exact_complement_price_cents(no_price_cents)
 
 
 def derive_yes_ask_from_no_bid(no_bid_cents: int) -> int:
@@ -100,7 +126,7 @@ def derive_yes_ask_from_no_bid(no_bid_cents: int) -> int:
         >>> derive_yes_ask_from_no_bid(75)
         25
     """
-    return 100 - no_bid_cents
+    return _exact_complement_price_cents(no_bid_cents)
 
 
 def derive_no_ask_from_yes_bid(yes_bid_cents: int) -> int:
@@ -116,7 +142,7 @@ def derive_no_ask_from_yes_bid(yes_bid_cents: int) -> int:
         >>> derive_no_ask_from_yes_bid(25)
         75
     """
-    return 100 - yes_bid_cents
+    return _exact_complement_price_cents(yes_bid_cents)
 
 
 def validate_duality(yes_price_cents: int, no_price_cents: int, tolerance_cents: int = 1) -> bool:
@@ -591,14 +617,15 @@ def legacy_to_v2(action: str, outcome: str, price_cents: int) -> tuple[str, int]
     action_lower = action.lower()
     outcome_lower = outcome.lower()
 
+    exact_price_cents = _exact_price_cents(price_cents)
     if action_lower == "buy" and outcome_lower == "yes":
-        return "bid", price_cents
+        return "bid", exact_price_cents
     if action_lower == "sell" and outcome_lower == "yes":
-        return "ask", price_cents
+        return "ask", exact_price_cents
     if action_lower == "buy" and outcome_lower == "no":
-        return "ask", 100 - price_cents
+        return "ask", _exact_complement_price_cents(price_cents)
     if action_lower == "sell" and outcome_lower == "no":
-        return "bid", 100 - price_cents
+        return "bid", _exact_complement_price_cents(price_cents)
 
     raise ValueError(f"Invalid legacy direction: action={action}, outcome={outcome}")
 
@@ -641,18 +668,19 @@ def v2_to_legacy(book_side: str, yes_space_price_cents: int, outcome_side: str, 
             f"Per Kalshi V2 semantics, bid<=>yes and ask<=>no."
         )
 
+    exact_yes_price_cents = _exact_price_cents(yes_space_price_cents)
     if book_lower == "bid" and outcome_lower == "yes" and action_lower == "buy":
         # bid @ p in YES-space -> BUY_YES @ p
-        return "buy", "yes", yes_space_price_cents
+        return "buy", "yes", exact_yes_price_cents
     elif book_lower == "bid" and outcome_lower == "yes" and action_lower == "sell":
         # bid @ p in YES-space -> SELL_NO @ (100 - p)
-        return "sell", "no", 100 - yes_space_price_cents
+        return "sell", "no", _exact_complement_price_cents(yes_space_price_cents)
     elif book_lower == "ask" and outcome_lower == "no" and action_lower == "buy":
         # ask @ p in YES-space -> BUY_NO @ (100 - p)
-        return "buy", "no", 100 - yes_space_price_cents
+        return "buy", "no", _exact_complement_price_cents(yes_space_price_cents)
     elif book_lower == "ask" and outcome_lower == "no" and action_lower == "sell":
         # ask @ p in YES-space -> SELL_YES @ p
-        return "sell", "yes", yes_space_price_cents
+        return "sell", "yes", exact_yes_price_cents
 
     raise ValueError(f"Invalid V2 direction: book_side={book_side}, outcome_side={outcome_side}, action={action}")
 

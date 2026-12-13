@@ -285,3 +285,67 @@ class TestIntegration:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_apply_policy_passes_canonical_fractional_count_fp(monkeypatch):
+    """Integration must size policy fees from count_fp, not a whole/display count."""
+    from merid.event_venues.kalshi import maker_taker_policy as mtp
+    from merid.event_venues.kalshi import market_state as ms
+
+    captured = {}
+
+    def fake_decide_order_role(**kwargs):
+        captured.update(kwargs)
+        return mtp.RoleDecision(
+            recommended_role=mtp.LiquidityRole.TAKER,
+            expected_role=mtp.LiquidityRole.TAKER,
+            should_execute=True,
+            post_only=False,
+            reason="test",
+            threshold_pct=0.0,
+            fee_cents_estimate=0.48,
+            edge_net_of_fees_pct=1.0,
+        )
+
+    class _Store:
+        def get(self, ticker):
+            return None
+
+        def get_unified(self, ticker):
+            return None
+
+    monkeypatch.setattr(mtp, "decide_order_role", fake_decide_order_role)
+    monkeypatch.setattr(ms, "get_kalshi_market_state_store", lambda: _Store())
+
+    intent = OrderIntent(
+        ticker="KXBTC15M-TEST",
+        side="yes",
+        action="buy",
+        price_cents=90,
+        count=0.75,
+        edge_pct=5.0,
+    )
+    apply_maker_taker_policy(intent)
+
+    assert captured["contracts"] == Decimal("0.75")
+    assert intent.estimated_fee_cents == pytest.approx(0.48)
+
+
+def test_policy_engine_accepts_fractional_count_fp_without_type_error():
+    """Decimal count_fp must reach exact fee accounting, not crash the policy engine."""
+    from merid.event_venues.kalshi.maker_taker_policy import (
+        MakerTakerPolicyEngine,
+        PolicyMode,
+    )
+
+    decision = MakerTakerPolicyEngine().decide(
+        mode=PolicyMode.NEUTRAL_MM,
+        edge_pct=5.0,
+        price_cents=90,
+        market_best_bid_cents=89,
+        market_best_ask_cents=91,
+        contracts=Decimal("0.75"),
+    )
+
+    assert decision.post_only is True
+    assert decision.fee_cents_estimate == pytest.approx(0.0)

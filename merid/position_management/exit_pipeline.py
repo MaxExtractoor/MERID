@@ -53,8 +53,8 @@ class ExitContext:
     generation_id: str
     held_side: str
     remaining_cc: int
-    breakeven_floor_cents: int
-    trail_giveback_cents: Optional[int] = None
+    breakeven_floor_cents: float
+    trail_giveback_cents: Optional[float] = None
     book: Optional[ExitBook] = None
 
 
@@ -95,8 +95,10 @@ def breakeven_floor_cents_for_entry(
     entry: Any,
     size: Any = None,
     entry_execution_mode: Any = None,
-) -> int:
-    """Fee-adjusted no-loss floor in held-side cents.
+    exit_size: Any = None,
+    ticker: Any = None,
+) -> float:
+    """Fee-adjusted no-loss floor in held-side decimal cents.
 
     This is deliberately a *breakeven* calculation, not the take-profit
     target validator.  ``min_profitable_exit_price_cents`` adds the
@@ -109,45 +111,61 @@ def breakeven_floor_cents_for_entry(
     Entry fees are role-aware: a confirmed maker/post-only fill paid no entry
     fee, while unknown or taker entries conservatively reserve taker entry
     cost.  The exit leg is always reserved as taker because the arbiter's
-    immediate liquidation path is an IOC.
+    immediate liquidation path is an IOC.  ``size`` is the position/entry
+    amortization basis; ``exit_size`` is the actual order slice being priced
+    and defaults to ``size`` for full exits.  Keeping those distinct matters
+    for partial exits because total-order fee rounding belongs to the slice
+    being submitted, not to the entire residual position.
     """
     if not entry:
         return 0
     try:
-        from decimal import ROUND_CEILING
         from merid.event_venues.kalshi.fees import (
             compute_taker_fee_per_contract_cents,
         )
-        entry_i = int(entry)
+        from merid.event_venues.kalshi.price_grid import (
+            grid_price_values_cents,
+            quantize_cents_noise,
+        )
+
+        entry_dec = quantize_cents_noise(entry)
+        if entry_dec is None or not (Decimal("0") < entry_dec < Decimal("100")):
+            return 0
         mode = str(entry_execution_mode or "").strip().lower()
         maker_entry = mode in ("maker", "post_only", "passive", "passive_quote")
         entry_fee_per_contract = (
             Decimal("0")
             if maker_entry
-            else compute_taker_fee_per_contract_cents(entry_i, size)
+            else compute_taker_fee_per_contract_cents(entry_dec, size)
         )
-        target = entry_i + 1
-        for _ in range(5):
+        exit_basis = size if exit_size is None else exit_size
+        # Exhaustively scan the executable grid, including 0.1c crypto-15m
+        # tail levels.  100 is the pipeline's explicit unattainable-floor
+        # sentinel: clamping an impossible round trip to 99 would falsely
+        # authorize a fee-losing tail exit as breakeven.
+        for target in grid_price_values_cents(ticker=str(ticker) if ticker else None):
+            if target <= entry_dec:
+                continue
             exit_fee_per_contract = compute_taker_fee_per_contract_cents(
-                target, size
+                target, exit_basis
             )
             required = (
-                Decimal(entry_i)
+                entry_dec
                 + entry_fee_per_contract
                 + exit_fee_per_contract
             )
-            if Decimal(target) >= required:
-                break
-            target = int(required.to_integral_value(rounding=ROUND_CEILING))
-            if target > 99:
-                break
-        return int(min(99, target))
+            if target >= required:
+                return float(target)
+        return 100
     except Exception:
         pass
-    return int(entry) + 8
+    try:
+        return float(entry) + 8
+    except Exception:
+        return 100
 
 
-def _breakeven_floor_cents(position: Any) -> int:
+def _breakeven_floor_cents(position: Any) -> float:
     """Fee-adjusted no-loss floor for the held side (entry + round-trip
     fees)."""
     entry = getattr(position, "entry_fill_price_cents", None) or getattr(
@@ -156,6 +174,7 @@ def _breakeven_floor_cents(position: Any) -> int:
         entry,
         getattr(position, "size", None),
         getattr(position, "entry_execution_mode", None),
+        ticker=(getattr(position, "ticker", None) or getattr(position, "market_id", None)),
     )
 
 
@@ -189,7 +208,7 @@ def context_from_position(
             return None
     if book is None and snapshot is not None:
         bid = getattr(snapshot, "own_side_bid_cents", None)
-        if bid and 1 <= int(bid) <= 99:
+        if bid and 0 < float(bid) < 100:
             depth_cc = 0
             d = getattr(snapshot, "min_depth_own_side", None)
             if d is not None:
@@ -201,7 +220,7 @@ def context_from_position(
                 depth_cc = remaining_cc or 100  # single-level: assume qty
             book = ExitBook(
                 held_side=str(held).lower(),
-                liquidation_cents=int(bid),
+                liquidation_cents=float(bid),
                 qty_cc=depth_cc,
                 age_ms=int(getattr(snapshot, "book_age_ms", 0) or 0),
             )
@@ -236,14 +255,14 @@ def context_from_position(
                     "min_depth_yes" if held_l == "yes" else "min_depth_no",
                     0,
                 ) or 0
-                if _bid is not None and 1 <= int(_bid) <= 99:
+                if _bid is not None and 0 < float(_bid) < 100:
                     try:
                         _dcc = int(Decimal(str(_depth)) * Decimal("100"))
                     except Exception:
                         _dcc = 0
                     book = ExitBook(
                         held_side=held_l,
-                        liquidation_cents=int(_bid),
+                        liquidation_cents=float(_bid),
                         qty_cc=_dcc or int(remaining_cc or 100),
                         age_ms=(
                             int(_age) if _age is not None
@@ -256,15 +275,15 @@ def context_from_position(
         _tp_param = getattr(position, "trailing_param", None)
         if _tp_param is not None:
             try:
-                trail_giveback_cents = max(1, int(round(float(_tp_param))))
+                trail_giveback_cents = max(1.0, float(_tp_param))
             except Exception:
                 trail_giveback_cents = None
         if trail_giveback_cents is None:
             try:
                 import os as _os_ep
                 trail_giveback_cents = max(
-                    1,
-                    int(_os_ep.environ.get("MERID_EXIT_PROFIT_SLIPPAGE_CENTS", "5")),
+                    1.0,
+                    float(_os_ep.environ.get("MERID_EXIT_PROFIT_SLIPPAGE_CENTS", "5")),
                 )
             except Exception:
                 trail_giveback_cents = 5
@@ -275,7 +294,7 @@ def context_from_position(
         remaining_cc=int(remaining_cc or 0),
         breakeven_floor_cents=_breakeven_floor_cents(position),
         trail_giveback_cents=(
-            int(trail_giveback_cents)
+            float(trail_giveback_cents)
             if trail_giveback_cents is not None else None),
         book=book,
     )

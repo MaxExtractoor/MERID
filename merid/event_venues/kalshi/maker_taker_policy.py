@@ -35,7 +35,6 @@ Usage::
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Optional
@@ -92,7 +91,7 @@ class RoleDecision:
     post_only: bool
     reason: str
     threshold_pct: float
-    fee_cents_estimate: int
+    fee_cents_estimate: float
     edge_net_of_fees_pct: float
 
 
@@ -173,7 +172,7 @@ class MakerTakerPolicyEngine:
         price_cents: int,
         market_best_bid_cents: int,
         market_best_ask_cents: int,
-        contracts: int,
+        contracts: float,
         side: str = "yes",  # "yes" or "no"
         action: str = "buy",  # "buy" or "sell"
     ) -> RoleDecision:
@@ -185,7 +184,7 @@ class MakerTakerPolicyEngine:
             price_cents: Order price in cents
             market_best_bid_cents: Current best bid
             market_best_ask_cents: Current best ask
-            contracts: Number of contracts
+            contracts: Number of contracts (fractional centi-grid quantities supported)
             side: "yes" or "no" (the outcome being traded)
             action: "buy" or "sell"
 
@@ -193,25 +192,36 @@ class MakerTakerPolicyEngine:
             RoleDecision with recommended role and execution params
         """
         # Import here to avoid circular dependency
+        from decimal import Decimal
         from merid.event_venues.kalshi.parabolic_fees import kalshi_fee_cents_exact
 
         price_dollars = price_cents / 100.0
+        # ``contracts`` may be a Decimal count_fp from the execution surface.
+        # Keep the exact Decimal value for fee math, but do not let it leak
+        # into the float percentage arithmetic below (float / Decimal raises).
+        try:
+            contracts_dec = Decimal(str(contracts))
+        except Exception:
+            contracts_dec = Decimal("0")
+        contracts_float = float(contracts_dec)
 
         # Calculate fees for both roles.  The canonical 0.01c-precision
         # estimate is required here: whole-cent helpers over-charge
         # sub-1-contract orders by up to ~1c and invert the maker/taker
         # comparison on fractional sizes.
-        taker_fee_cents = float(kalshi_fee_cents_exact(price_dollars, contracts, "taker"))
-        maker_fee_cents = float(kalshi_fee_cents_exact(price_dollars, contracts, "maker"))
+        taker_fee_cents = float(kalshi_fee_cents_exact(price_dollars, contracts_dec, "taker"))
+        maker_fee_cents = float(kalshi_fee_cents_exact(price_dollars, contracts_dec, "maker"))
 
         # Convert fees to percentage of notional
-        notional_cents = price_cents * contracts
+        notional_cents = price_cents * contracts_float
         taker_fee_pct = (taker_fee_cents / notional_cents * 100) if notional_cents > 0 else 0
         maker_fee_pct = (maker_fee_cents / notional_cents * 100) if notional_cents > 0 else 0
 
-        # Determine if order crosses the spread
+        # Determine if order crosses the spread.  The inputs are the canonical
+        # YES-book bid/ask; NO-side orders must be compared against the
+        # complement ladder (NO bid = 100-YES ask, NO ask = 100-YES bid).
         crosses_spread = self._will_cross_spread(
-            price_cents, market_best_bid_cents, market_best_ask_cents, action
+            price_cents, market_best_bid_cents, market_best_ask_cents, action, side
         )
 
         if mode == PolicyMode.NEUTRAL_MM:
@@ -226,7 +236,7 @@ class MakerTakerPolicyEngine:
                 post_only=True,
                 reason=f"NEUTRAL_MM: Maker-only mode. Edge={edge_pct:.2f}%, net_of_maker_fee={edge_net_of_maker:.3f}%, threshold={self.aggressive_maker_threshold_pct:.2f}%",
                 threshold_pct=self.aggressive_maker_threshold_pct,
-                fee_cents_estimate=int(math.ceil(maker_fee_cents)),
+                fee_cents_estimate=float(maker_fee_cents),
                 edge_net_of_fees_pct=edge_net_of_maker,
             )
 
@@ -248,7 +258,7 @@ class MakerTakerPolicyEngine:
                         f"Edge {edge_pct:.2f}% net of taker fee {edge_net_of_taker:.3f}%"
                     ),
                     threshold_pct=self.aggressive_threshold_pct,
-                    fee_cents_estimate=int(math.ceil(taker_fee_cents)),
+                    fee_cents_estimate=float(taker_fee_cents),
                     edge_net_of_fees_pct=edge_net_of_taker,
                 )
             elif crosses_spread and edge_net_of_taker >= self.aggressive_threshold_pct:
@@ -263,7 +273,7 @@ class MakerTakerPolicyEngine:
                         f"threshold {self.aggressive_threshold_pct:.2f}%"
                     ),
                     threshold_pct=self.aggressive_threshold_pct,
-                    fee_cents_estimate=int(math.ceil(taker_fee_cents)),
+                    fee_cents_estimate=float(taker_fee_cents),
                     edge_net_of_fees_pct=edge_net_of_taker,
                 )
             else:
@@ -283,7 +293,7 @@ class MakerTakerPolicyEngine:
                         f"Net of maker fee: {edge_net_of_maker:.3f}% (threshold={self.aggressive_maker_threshold_pct:.2f}%)"
                     ),
                     threshold_pct=self.aggressive_maker_threshold_pct,
-                    fee_cents_estimate=int(math.ceil(maker_fee_cents)),
+                    fee_cents_estimate=float(maker_fee_cents),
                     edge_net_of_fees_pct=edge_net_of_maker,
                 )
 
@@ -302,7 +312,7 @@ class MakerTakerPolicyEngine:
                         f"net of taker fee {edge_net_of_taker:.3f}% >= {self.arb_min_edge_pct:.2f}%"
                     ),
                     threshold_pct=self.arb_min_edge_pct,
-                    fee_cents_estimate=int(math.ceil(taker_fee_cents)),
+                    fee_cents_estimate=float(taker_fee_cents),
                     edge_net_of_fees_pct=edge_net_of_taker,
                 )
             else:
@@ -320,7 +330,7 @@ class MakerTakerPolicyEngine:
                         f"Using maker. Net: {edge_net_of_maker:.3f}% (threshold={self.aggressive_maker_threshold_pct:.2f}%)"
                     ),
                     threshold_pct=self.aggressive_maker_threshold_pct,
-                    fee_cents_estimate=int(math.ceil(maker_fee_cents)),
+                    fee_cents_estimate=float(maker_fee_cents),
                     edge_net_of_fees_pct=edge_net_of_maker,
                 )
 
@@ -334,7 +344,7 @@ class MakerTakerPolicyEngine:
                 post_only=True,
                 reason=f"Unknown mode {mode}, defaulting to safe maker-only",
                 threshold_pct=0.0,
-                fee_cents_estimate=int(math.ceil(maker_fee_cents)),
+                fee_cents_estimate=float(maker_fee_cents),
                 edge_net_of_fees_pct=edge_pct - maker_fee_pct,
             )
 
@@ -344,7 +354,7 @@ class MakerTakerPolicyEngine:
         price_cents: int,
         best_bid_cents: int,
         best_ask_cents: int,
-        contracts: int,
+        contracts: float,
         force_taker_threshold_pct: float = 80.0,
     ) -> RoleDecision:
         """Decide maker/taker role for take-profit exits.
@@ -358,7 +368,7 @@ class MakerTakerPolicyEngine:
             price_cents: Order price in cents
             best_bid_cents: Best bid in cents
             best_ask_cents: Best ask in cents
-            contracts: Number of contracts
+            contracts: Number of contracts (fractional centi-grid quantities supported)
             force_taker_threshold_pct: PnL threshold to force taker (default 80%)
 
         Returns:
@@ -391,7 +401,7 @@ class MakerTakerPolicyEngine:
                     f"threshold={force_taker_threshold_pct:.1f}% — ensuring exit fill"
                 ),
                 threshold_pct=force_taker_threshold_pct,
-                fee_cents_estimate=int(math.ceil(taker_fee_cents)),
+                fee_cents_estimate=float(taker_fee_cents),
                 edge_net_of_fees_pct=unrealized_pnl_pct - taker_fee_pct,
             )
 
@@ -412,25 +422,33 @@ class MakerTakerPolicyEngine:
         best_bid_cents: int,
         best_ask_cents: int,
         action: str,
+        side: str = "yes",
     ) -> bool:
         """Determine if an order at price_cents would cross the spread.
 
-        For buy orders: crosses if price >= best_ask
-        For sell orders: crosses if price <= best_bid
+        ``best_bid_cents``/``best_ask_cents`` are canonical YES-book quotes,
+        while ``price_cents`` is denominated on the traded outcome.  For a NO
+        order the executable ladder is the complement ladder:
+        ``NO_bid = 100 - YES_ask`` and ``NO_ask = 100 - YES_bid``.  Treating
+        the YES ask as the NO ask inverted liquidity-role classification for
+        low/high priced favorites.
 
-        Args:
-            price_cents: Order price
-            best_bid_cents: Best bid
-            best_ask_cents: Best ask
-            action: "buy" or "sell"
-
-        Returns:
-            True if order would cross spread and take liquidity
+        For buy orders: crosses if price >= traded-side best ask.
+        For sell orders: crosses if price <= traded-side best bid.
         """
+        side_text = (side or "yes").strip().lower()
+        traded_side = "no" if side_text == "no" or side_text.endswith("_no") else "yes"
+        if traded_side == "no":
+            side_bid_cents = 100 - best_ask_cents
+            side_ask_cents = 100 - best_bid_cents
+        else:
+            side_bid_cents = best_bid_cents
+            side_ask_cents = best_ask_cents
+
         if action == "buy":
-            return price_cents >= best_ask_cents
+            return price_cents >= side_ask_cents
         else:  # sell
-            return price_cents <= best_bid_cents
+            return price_cents <= side_bid_cents
 
 
 _DEFAULT_ENGINE: Optional[MakerTakerPolicyEngine] = None
@@ -442,7 +460,7 @@ def decide_order_role(
     price_cents: int,
     market_best_bid_cents: int,
     market_best_ask_cents: int,
-    contracts: int,
+    contracts: float,
     side: str = "yes",
     action: str = "buy",
     engine: Optional[MakerTakerPolicyEngine] = None,
@@ -455,7 +473,7 @@ def decide_order_role(
         price_cents: Order price in cents
         market_best_bid_cents: Current best bid
         market_best_ask_cents: Current best ask
-        contracts: Number of contracts
+        contracts: Number of contracts (fractional centi-grid quantities supported)
         side: "yes" or "no"
         action: "buy" or "sell"
         engine: Optional policy engine (creates default if None)
@@ -491,7 +509,7 @@ def decide_tp_exit_role(
     price_cents: int,
     best_bid_cents: int,
     best_ask_cents: int,
-    contracts: int,
+    contracts: float,
     force_taker_threshold_pct: float = 80.0,
     engine: Optional[MakerTakerPolicyEngine] = None,
 ) -> RoleDecision:
@@ -505,7 +523,7 @@ def decide_tp_exit_role(
         price_cents: Order price in cents
         best_bid_cents: Best bid in cents
         best_ask_cents: Best ask in cents
-        contracts: Number of contracts
+        contracts: Number of contracts (fractional centi-grid quantities supported)
         force_taker_threshold_pct: PnL threshold to force taker (default 80%)
         engine: Optional policy engine (creates default if None)
 

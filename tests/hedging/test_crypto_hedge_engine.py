@@ -188,6 +188,48 @@ class TestExposureSnapshot(unittest.TestCase):
         # Should not crash — returns empty if position_cache unavailable
         self.assertIsNotNone(snap)
 
+    def test_build_exposure_snapshot_preserves_fractional_cached_position(self):
+        """Canonical centi-contract cache positions must reach hedge exposure.
+
+        Regression: CachedPosition.contracts is Decimal; adding it directly to
+        the float exposure accumulators raised TypeError and the broad boundary
+        exception silently returned an empty snapshot.
+        """
+        from decimal import Decimal
+        from types import SimpleNamespace
+
+        from merid.event_venues.kalshi import fills_ledger as fills_mod
+        from merid.event_venues.kalshi import order_gate as gate_mod
+        from merid.event_venues.kalshi import position_cache as pos_mod
+        from merid.hedging.exposure import build_exposure_snapshot
+
+        ticker = "KXBTC15M-26DEC112300-30"
+        position = SimpleNamespace(
+            contracts=Decimal("0.75"),
+            quantity_cc=75,
+            avg_price_cents=90,
+            side="yes",
+            thesis_side="yes",
+            fill_id=None,
+            client_order_id=None,
+            market_id=ticker,
+            entry_time=None,
+        )
+        cache = SimpleNamespace(get_all_positions=lambda: {ticker: position})
+        ledger = SimpleNamespace(get_all_fills=lambda: {})
+        gate = SimpleNamespace(_store=SimpleNamespace(snapshot=lambda: []))
+
+        with patch.object(pos_mod, "get_position_cache", return_value=cache), \
+             patch.object(fills_mod, "get_fills_ledger", return_value=ledger), \
+             patch.object(gate_mod, "get_pre_trade_gate", return_value=gate):
+            snap = build_exposure_snapshot()
+
+        cell = snap.get_cell("BTC", "15m")
+        self.assertAlmostEqual(cell.yes_contracts, 0.75)
+        self.assertAlmostEqual(cell.yes_notional_cents, 67.5)
+        self.assertAlmostEqual(cell.net_delta_cents, 67.5)
+        self.assertAlmostEqual(cell.alpha_positions[ticker]["size"], 0.75)
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # 3. CryptoHedgeEngine — Core Determinism
@@ -814,6 +856,114 @@ class TestHedgeReducesExposure(unittest.TestCase):
             # Simulated effect: hedge notional ≤ net exposure
             hedge_notional = o.count * o.price_cents
             self.assertLessEqual(hedge_notional, cell.yes_notional_cents)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 16. Fractional-contract sizing
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+class TestFractionalHedgeSizing(unittest.TestCase):
+    """Centi-contract hedge sizing must floor, never round up or force 1ct."""
+
+    def _make_config(self):
+        from merid.hedging.config import (
+            AssetSliceConfig,
+            HedgeConfig,
+            TimeframeHedgeRule,
+        )
+
+        return HedgeConfig(
+            enabled=True,
+            entries_enabled=True,
+            asset_slices={"BTC": AssetSliceConfig(slice_pct_of_bankroll=0.25)},
+            timeframes={
+                "1h": TimeframeHedgeRule(
+                    max_net_exposure_pct_of_slice=7.5,
+                    target_hedge_ratio=0.5,
+                ),
+            },
+        )
+
+    def _make_exposure(self, yes_notional, yes_contracts):
+        from merid.hedging.exposure import ExposureSnapshot
+
+        snap = ExposureSnapshot()
+        cell = snap.get_cell("BTC", "1h")
+        cell.yes_notional_cents = yes_notional
+        cell.yes_contracts = yes_contracts
+        return snap
+
+    def test_fractional_exposure_produces_fractional_count(self):
+        from merid.hedging.engine import CryptoHedgeEngine
+
+        # 67.5c of YES exposure at a 50c mid implies a 0.675ct half-hedge.
+        # The executable result must be floor-aligned to 0.67ct, not truncated
+        # to zero or forced up to one whole contract.
+        engine = CryptoHedgeEngine()
+        result = engine.compute_hedge_orders(
+            self._make_exposure(67.5, 0.75),
+            self._make_config(),
+            bankroll_cents=100000,
+        )
+        btc = [o for o in result.orders if o.asset == "BTC" and o.timeframe == "1h"]
+        self.assertEqual(len(btc), 1)
+        self.assertAlmostEqual(btc[0].count, 0.67, places=8)
+
+    def test_slice_cap_floors_to_centi_contract_without_rounding_up(self):
+        from merid.hedging.engine import CryptoHedgeEngine
+
+        # bankroll 1000c -> BTC slice 250c -> cap 18.75c.  At 50c the cap is
+        # 0.375ct, which must floor to 0.37ct rather than round through it.
+        engine = CryptoHedgeEngine()
+        result = engine.compute_hedge_orders(
+            self._make_exposure(10000, 100),
+            self._make_config(),
+            bankroll_cents=1000,
+        )
+        btc = [o for o in result.orders if o.asset == "BTC" and o.timeframe == "1h"]
+        self.assertEqual(len(btc), 1)
+        self.assertAlmostEqual(btc[0].count, 0.37, places=8)
+
+    def test_sub_centi_contract_cap_is_no_trade_not_forced_one_contract(self):
+        from merid.hedging.engine import CryptoHedgeEngine
+
+        # bankroll 20c -> cap 0.375c -> 0.0075ct at 50c.  There is no executable
+        # hedge on the 0.01ct grid; emitting a forced 1ct order would be a 133x
+        # over-hedge relative to the cap.
+        engine = CryptoHedgeEngine()
+        result = engine.compute_hedge_orders(
+            self._make_exposure(10000, 100),
+            self._make_config(),
+            bankroll_cents=20,
+        )
+        btc = [o for o in result.orders if o.asset == "BTC" and o.timeframe == "1h"]
+        self.assertEqual(btc, [])
+
+    def test_exposure_flip_half_reduction_floors_fractionally(self):
+        from merid.hedging.engine import CryptoHedgeEngine
+
+        engine = CryptoHedgeEngine()
+        orders = engine._compute_cell(
+            "BTC",
+            "1h",
+            self._make_exposure(67.5, 0.75),
+            self._make_config(),
+            100000,
+            None,
+            exposure_flipped=True,
+        )
+        self.assertEqual(len(orders), 1)
+        # 0.67ct base hedge -> half is 0.335ct -> floor to 0.33ct.
+        self.assertAlmostEqual(orders[0].count, 0.33, places=8)
+
+    def test_deterministic_tag_canonicalizes_integral_float_counts(self):
+        from merid.hedging.engine import CryptoHedgeEngine
+
+        self.assertEqual(
+            CryptoHedgeEngine._deterministic_tag("BTC", "1h", "no", 5, 50),
+            CryptoHedgeEngine._deterministic_tag("BTC", "1h", "no", 5.0, 50),
+        )
 
 
 if __name__ == "__main__":

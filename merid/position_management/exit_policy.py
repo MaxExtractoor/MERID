@@ -501,11 +501,11 @@ class ExitPolicy:
         net_executable_pnl_cents = self.unrealized_pnl_cents
         estimated_exit_fee = 0
         try:
-            from merid.event_venues.kalshi.fees import calculate_kalshi_fee_cents
-            estimated_exit_fee = calculate_kalshi_fee_cents(
-                max(1, int(self.position.size)),
+            from merid.event_venues.kalshi.fees import compute_taker_fee_total_cents
+            estimated_exit_fee = float(compute_taker_fee_total_cents(
                 self.current_price_cents,
-            )
+                self.position.size,
+            ))
             net_executable_pnl_cents = self.unrealized_pnl_cents - estimated_exit_fee
         except Exception as fee_err:
             logger.debug("[EXIT-POLICY] Could not estimate exit fee for edge decay: %s", fee_err)

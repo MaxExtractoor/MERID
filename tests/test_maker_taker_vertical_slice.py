@@ -43,6 +43,7 @@ from merid.prediction.kalshi_maker_taker_contract import (
     resolve_auto_liquidity_role,
     validate_price_placement_invariant,
     compute_fee_estimate,
+    compute_expected_fee,
     validate_fee_invariant,
 )
 
@@ -447,9 +448,8 @@ class TestFeeComputation:
         )
 
         assert maker_est.fee_cents < taker_est.fee_cents
-        # Maker coefficient is 0.0175 on the default schedule
-        # Maker: ceil(0.0175 * 1 * 0.50 * 0.50 * 100) = 0.44c
-        assert maker_est.fee_cents == Decimal("0.44")
+        # Active plain-quadratic crypto-15m series charge no maker fee.
+        assert maker_est.fee_cents == Decimal("0.00")
         # Taker: ceil(0.07 * 1 * 0.50 * 0.50 * 100) = 1.75c
         assert taker_est.fee_cents == Decimal("1.75")
         assert taker_est.is_estimate is True
@@ -1242,3 +1242,69 @@ class TestStalenessAndRaceConditions:
         )
 
         assert not is_valid, "Price should be invalid if book narrowed to cause crossing"
+
+
+def test_deprecated_compute_expected_fee_preserves_fractional_contracts():
+    """The compatibility wrapper must not truncate centi-contract quantities."""
+    fractional = compute_expected_fee(
+        role=LiquidityRole.TAKER,
+        notional_cents=50,
+        contracts=0.75,
+    )
+    reference = compute_fee_estimate(
+        role=LiquidityRole.TAKER,
+        price_cents=50,
+        quantity_cc=Decimal("75"),
+    )
+    assert fractional == reference.fee_cents
+    assert fractional == Decimal("1.32")
+
+
+def test_policy_cross_detection_uses_no_side_complement_passive_case():
+    """YES-book quotes must be complemented before judging a NO order.
+
+    YES 10/12 implies NO bid/ask 88/90.  A NO buy at 50c is passive, not a
+    spread-crossing taker merely because 50 >= the YES ask of 12.
+    """
+    from merid.event_venues.kalshi.maker_taker_policy import (
+        MakerTakerPolicyEngine,
+        PolicyMode,
+        LiquidityRole as PolicyLiquidityRole,
+    )
+
+    decision = MakerTakerPolicyEngine().decide(
+        mode=PolicyMode.AGGRESSIVE_CONVICTION,
+        edge_pct=0.1,
+        price_cents=50,
+        market_best_bid_cents=10,
+        market_best_ask_cents=12,
+        contracts=1,
+        side="no",
+        action="buy",
+    )
+
+    assert decision.recommended_role == PolicyLiquidityRole.MAKER
+    assert decision.expected_role == PolicyLiquidityRole.MAKER
+
+
+def test_policy_cross_detection_uses_no_side_complement_marketable_case():
+    """YES 88/90 implies NO ask 12, so a NO buy at 20c is marketable."""
+    from merid.event_venues.kalshi.maker_taker_policy import (
+        MakerTakerPolicyEngine,
+        PolicyMode,
+        LiquidityRole as PolicyLiquidityRole,
+    )
+
+    decision = MakerTakerPolicyEngine().decide(
+        mode=PolicyMode.AGGRESSIVE_CONVICTION,
+        edge_pct=8.0,
+        price_cents=20,
+        market_best_bid_cents=88,
+        market_best_ask_cents=90,
+        contracts=1,
+        side="no",
+        action="buy",
+    )
+
+    assert decision.recommended_role == PolicyLiquidityRole.TAKER
+    assert decision.expected_role == PolicyLiquidityRole.TAKER

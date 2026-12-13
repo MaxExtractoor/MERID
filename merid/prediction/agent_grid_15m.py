@@ -4,7 +4,7 @@ from __future__ import annotations
 
 
 from datetime import datetime as dt, timezone, timedelta, datetime
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_UP, ROUND_FLOOR
 
 import hashlib
 
@@ -42,6 +42,12 @@ from utils.logger import get_logger
 
 # Live configuration singleton for freshness thresholds.
 from merid.config.live_config import get_resolved_live_config
+from merid.event_venues.kalshi.price_grid import (
+    adjacent_grid_price_cents,
+    grid_price_values_cents,
+    quantize_cents_noise,
+    quantize_price_to_grid_cents,
+)
 
 # Single source of truth for all-in cost / EV used in signal generation.
 # This keeps the signal/EV contract identical to the sizing Kelly calculator.
@@ -63,6 +69,28 @@ except ImportError:
     compute_fee_cents = None  # type: ignore
 
 
+def _exact_cents_or_zero(value: Any) -> float:
+    """Normalize decimal-cent book prices without integer truncation."""
+    cents = quantize_cents_noise(value)
+    return float(cents) if cents is not None else 0.0
+
+
+def _exact_complement_cents(value: Any) -> float:
+    """Return the exact 100c binary complement in decimal cents."""
+    cents = quantize_cents_noise(value)
+    if cents is None:
+        return 0.0
+    return float((Decimal("100") - cents).quantize(Decimal("0.0001")))
+
+
+def _dollar_price_to_decimal_cents(value: Any) -> Optional[float]:
+    """Convert a dollar-denominated binary price to decimal cents exactly."""
+    if value is None:
+        return None
+    cents = quantize_cents_noise(Decimal(str(value)) * Decimal("100"))
+    return float(cents) if cents is not None else None
+
+
 def _default_entry_contracts() -> float:
     """Configured per-entry contract target used to seed candidate["count"].
 
@@ -81,6 +109,86 @@ def _default_entry_contracts() -> float:
         return float(os.environ.get("MERID_MAX_CONTRACTS_PER_ORDER", "11"))
     except Exception:
         return 11.0
+
+
+def _approved_cc_to_contracts(approved_size_cc) -> float:
+    """Convert an integer centi-contract approval ceiling to contracts."""
+    try:
+        cc = Decimal(str(approved_size_cc))
+    except Exception:
+        return 0.0
+    if cc <= 0:
+        return 0.0
+    return float((cc / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_FLOOR))
+
+
+def _cap_fit_count(*, price_cents: int, cap_usd: float) -> float:
+    """Largest centi-contract count whose price-notional fits ``cap_usd``."""
+    try:
+        price_usd = Decimal(str(price_cents)) / Decimal("100")
+        cap = Decimal(str(cap_usd))
+    except Exception:
+        return 0.0
+    if price_usd <= 0 or cap <= 0:
+        return 0.0
+    return float((cap / price_usd).quantize(Decimal("0.01"), rounding=ROUND_FLOOR))
+
+
+def _contract_cap_to_cc(cap_contracts) -> int:
+    """Convert a fractional contract cap to centi-contracts without rounding up."""
+    try:
+        cap = Decimal(str(cap_contracts)) * Decimal("100")
+    except Exception:
+        return 0
+    if cap <= 0:
+        return 0
+    return int(cap.to_integral_value(rounding=ROUND_FLOOR))
+
+
+def _depth_floor_cc(depth_cc) -> int:
+    """Floor visible depth (already centi-contracts) to the executable grid."""
+    try:
+        depth = Decimal(str(depth_cc))
+    except Exception:
+        return 0
+    if depth <= 0:
+        return 0
+    return int(depth.to_integral_value(rounding=ROUND_FLOOR))
+
+
+def _role_fee_pair_cents(yes_ask: int, no_ask: int) -> tuple[float, float]:
+    """Return conservative pre-side taker/maker fee estimates in cents.
+
+    The active quadratic crypto series really charges zero maker fee.  Zero is
+    therefore a successful maker calculation, not evidence that the fee helper
+    failed; only an exception falls back to the legacy conservative estimates.
+    """
+    try:
+        taker_yes = float(_kalshi_fee_cents_exact(yes_ask / 100.0, 1, "taker"))
+        taker_no = float(_kalshi_fee_cents_exact(no_ask / 100.0, 1, "taker"))
+        maker_yes = float(_kalshi_fee_cents_exact(yes_ask / 100.0, 1, "maker"))
+        maker_no = float(_kalshi_fee_cents_exact(no_ask / 100.0, 1, "maker"))
+        return max(taker_yes, taker_no), max(maker_yes, maker_no)
+    except Exception:
+        return 2.0, 0.5
+
+
+def _scale_approved_size_cc(scale, approved_size_cc) -> int:
+    """Scale a centi-contract ceiling without restoring a whole-contract floor.
+
+    The executable quantum is one centi-contract.  A positive approval scaled
+    below that quantum keeps one centi-contract as the minimum *ceiling*; the
+    downstream dust/no-trade policy decides whether trading it is worthwhile.
+    """
+    try:
+        scale_dec = Decimal(str(scale))
+        approved_dec = Decimal(str(approved_size_cc))
+    except Exception:
+        return 0
+    if approved_dec <= 0 or scale_dec < 0:
+        return 0
+    scaled = int((scale_dec * approved_dec).to_integral_value(rounding=ROUND_FLOOR))
+    return max(1, scaled)
 
 
 def _bounded_lane_max_contracts() -> float:
@@ -470,7 +578,7 @@ def _write_shadow_telemetry(
             "confidence_regime_penalty": float(decision.confidence_regime_penalty) if decision.confidence_regime_penalty is not None else None,
             "selected_outcome": decision.selected_outcome,
             "selected_action": decision.selected_action,
-            "selected_outcome_price": int(round(float(decision.selected_outcome_price) * 100)) if decision.selected_outcome_price is not None else None,
+            "selected_outcome_price": _dollar_price_to_decimal_cents(decision.selected_outcome_price),
             "yes_bid_cents": float(yes_bid_cents),
             "yes_ask_cents": float(yes_ask_cents),
             "no_bid_cents": float(no_bid_cents),
@@ -1896,7 +2004,11 @@ def _lookup_displayed_depth(market_state: Any, signal_side: str, price_cents: in
         except Exception:
             pass
     # Fallback: scan the opposite-side bid ladder for the complementary price.
-    target_price = 100 - price_cents
+    _price_q = quantize_cents_noise(price_cents)
+    target_price = (
+        float((Decimal("100") - _price_q).quantize(Decimal("0.0001")))
+        if _price_q is not None else None
+    )
     raw = None
     if signal_side == "yes":
         raw = getattr(market_state, "no_bids", None) or []
@@ -1905,14 +2017,16 @@ def _lookup_displayed_depth(market_state: Any, signal_side: str, price_cents: in
     for item in raw:
         try:
             if isinstance(item, (list, tuple)) and len(item) >= 2:
-                level_price = int(item[0])
-                level_size = int(item[1])
+                _level_q = quantize_cents_noise(item[0])
+                level_price = float(_level_q) if _level_q is not None else None
+                level_size = float(item[1])
             elif isinstance(item, dict):
-                level_price = int(item.get("price", item.get("price_cents", 0)))
-                level_size = int(item.get("size", item.get("quantity", 0)))
+                _level_q = quantize_cents_noise(item.get("price", item.get("price_cents", 0)))
+                level_price = float(_level_q) if _level_q is not None else None
+                level_size = float(item.get("size", item.get("quantity", 0)))
             else:
                 continue
-            if level_price == target_price:
+            if level_price is not None and target_price is not None and abs(level_price - target_price) < 1e-8:
                 return level_size
         except Exception:
             continue
@@ -2041,10 +2155,11 @@ def _build_directional_trace_payload(
 
     hybrid_enabled = getattr(agent.config, "signal_mode", "") == "hybrid"
 
-    yes_bid_cents = int(best_bid)
-    yes_ask_cents = int(best_ask)
-    no_bid_cents = 100 - int(best_ask)
-    no_ask_cents = 100 - int(best_bid)
+    from merid.event_venues.kalshi.binary_price_space import yes_to_no_price as _y2n_trace
+    yes_bid_cents = float(best_bid)
+    yes_ask_cents = float(best_ask)
+    no_bid_cents = float(_y2n_trace(best_ask))
+    no_ask_cents = float(_y2n_trace(best_bid))
 
     quote_age_ms = getattr(market_state, "age_ms", None)
     book_sequence = getattr(market_state, "book_sequence", None)
@@ -6630,27 +6745,27 @@ class LeanAgent15m:
 
             if market_state:
 
-                best_bid = int(round(getattr(market_state, 'best_bid_cents', 0) or 0))
+                best_bid = _exact_cents_or_zero(getattr(market_state, 'best_bid_cents', 0) or 0)
 
-                best_ask = int(round(getattr(market_state, 'best_ask_cents', 0) or 0))
+                best_ask = _exact_cents_or_zero(getattr(market_state, 'best_ask_cents', 0) or 0)
 
                 # YES price is the ASK (price to *buy* YES)
                 yes_price_cents = best_ask if (1 <= best_ask <= 99) else 0
 
                 # NO price is the NO ask = 100 - best YES bid (only valid if YES bid is in [1, 99])
-                no_price_cents = (100 - best_bid) if (1 <= best_bid <= 99) else 0
+                no_price_cents = _exact_complement_cents(best_bid) if (1 <= best_bid <= 99) else 0
 
                 # 2026-12-05 (convergence-blindness fix, momentum path): same
                 # one-sided-book fallback as the main path — explicit NO-side
                 # ladder before declaring either side priceless.
                 if not yes_price_cents:
-                    _no_bid_fb = int(round(getattr(market_state, 'best_no_bid_cents', 0) or 0))
+                    _no_bid_fb = _exact_cents_or_zero(getattr(market_state, 'best_no_bid_cents', 0) or 0)
                     if 1 <= _no_bid_fb <= 99:
-                        yes_price_cents = 100 - _no_bid_fb
+                        yes_price_cents = _exact_complement_cents(_no_bid_fb)
                 if not no_price_cents:
-                    _no_ask_fb = int(round(getattr(market_state, 'best_no_ask_cents', 0) or 0))
+                    _no_ask_fb = _exact_cents_or_zero(getattr(market_state, 'best_no_ask_cents', 0) or 0)
                     if 1 <= _no_ask_fb <= 99:
-                        no_price_cents = _no_ask_fb
+                        no_price_cents = _exact_cents_or_zero(_no_ask_fb)
 
         except Exception as e:
 
@@ -7793,7 +7908,7 @@ class LeanAgent15m:
 
         # Kalshi contracts trade in whole cents.  Guard against any float or numpy
         # scalar leaking through from market-state arithmetic.
-        price_cents = int(round(clamped_price_cents))
+        price_cents = float(quantize_cents_noise(clamped_price_cents) or clamped_price_cents)
 
         # Recompute all-in cost and EV at the final rounded price so the signal
         # contract matches the price sent to the router. Fee is role-aware.
@@ -8873,23 +8988,7 @@ class LeanAgent15m:
         # the first EV computation, and the decision is recomputed with the
         # matching fee.  Using the max of the two side fees keeps the EV gate
         # conservative until the side is known.
-        taker_fee_yes_cents = 0.0
-        taker_fee_no_cents = 0.0
-        maker_fee_yes_cents = 0.0
-        maker_fee_no_cents = 0.0
-        try:
-            taker_fee_yes_cents = float(_kalshi_fee_cents_exact(yes_ask / 100.0, 1, "taker"))
-            taker_fee_no_cents = float(_kalshi_fee_cents_exact(no_ask / 100.0, 1, "taker"))
-            maker_fee_yes_cents = float(_kalshi_fee_cents_exact(yes_ask / 100.0, 1, "maker"))
-            maker_fee_no_cents = float(_kalshi_fee_cents_exact(no_ask / 100.0, 1, "maker"))
-        except Exception:
-            pass
-        taker_fee_cents = max(taker_fee_yes_cents, taker_fee_no_cents)
-        maker_fee_cents = max(maker_fee_yes_cents, maker_fee_no_cents)
-        if taker_fee_cents <= 0.0:
-            taker_fee_cents = 2.0
-        if maker_fee_cents <= 0.0:
-            maker_fee_cents = 0.5
+        taker_fee_cents, maker_fee_cents = _role_fee_pair_cents(yes_ask, no_ask)
 
         data_quality = getattr(market_state, "data_quality", "unknown") or "unknown"
         if not getattr(market_state, "book_initialized", False):
@@ -10659,7 +10758,7 @@ class LeanAgent15m:
                 ) * 100.0
                 _canon_ok = (
                     _wq_in_canon_range is None
-                    or _wq_in_canon_range(int(round(_cand_ask)), _wq_cand)
+                    or _wq_in_canon_range(float(_cand_ask), _wq_cand)
                 )
                 if (
                     _cand_ask >= 25.0
@@ -10705,11 +10804,11 @@ class LeanAgent15m:
                     # argmax stays in window_quota.argmax_side).
                     _wq_new_best = _wq_side
                 # Size up to MERID_WINDOW_QUOTA_MAX_CONTRACTS (default 11),
-                # bounded by visible whole-contract ask depth so
+                # bounded by visible ask depth on the centi-contract grid so
                 # submit_revalidation never rejects for partial_depth.
-                _wq_target_cc = int(round(_wq_quota.quota_max_contracts() * 100.0))
-                _wq_depth_whole_cc = max(100, (int(_wq_depth or 100) // 100) * 100)
-                _wq_size_cc = min(_wq_target_cc, _wq_depth_whole_cc)
+                _wq_target_cc = _contract_cap_to_cc(_wq_quota.quota_max_contracts())
+                _wq_depth_floor_cc = _depth_floor_cc(_wq_depth)
+                _wq_size_cc = min(_wq_target_cc, _wq_depth_floor_cc)
                 # 2026-10-19: negative or negligible claimed EV is the lane's telemetry
                 # signal — it buys order-flow data, not a strong model thesis.
                 # Scaling a zero/sub-2c claim to max contracts turned a 0.0c BTC
@@ -11183,7 +11282,7 @@ class LeanAgent15m:
                 "liquidity_role=%s -> %s post_only=%s tif=%s fee_cents=%.3f",
                 asset,
                 decision.selected_outcome,
-                int(round(float(decision.selected_outcome_price) * 100.0)) if decision.selected_outcome_price is not None else None,
+                _dollar_price_to_decimal_cents(decision.selected_outcome_price),
                 _decision_lane,
                 liquidity_role,
                 ("taker" if _cross_as_taker else "maker"),
@@ -11700,11 +11799,7 @@ class LeanAgent15m:
                         tte_bucket=(
                             _cbp.tte_band_label(_pcell) if _pcell else None
                         ),
-                        entry_price_cents=(
-                            int(round(float(decision.selected_outcome_price) * 100.0))
-                            if decision.selected_outcome_price is not None
-                            else None
-                        ),
+                        entry_price_cents=_dollar_price_to_decimal_cents(decision.selected_outcome_price),
                         decision_ev_cents=_ev_c,
                         required_ev_cents=_prov_req,
                         post_only=post_only,
@@ -11775,7 +11870,7 @@ class LeanAgent15m:
                     # bounded-lane cap — BTC@1.91t and ETH@3c on a $3.14
                     # account (2026-10-16) were this exact failure.
                     _lane_cap = min(_lane_cap, _probe_lane_max_contracts())
-                _bounded_cc = int(round(_lane_cap * 100))
+                _bounded_cc = _contract_cap_to_cc(_lane_cap)
                 if int(decision.approved_size_cc) > _bounded_cc:
                     decision.indicators["probe_size_cap"] = {
                         "lane": _decision_lane,
@@ -12001,7 +12096,7 @@ class LeanAgent15m:
             fvg_size_scale = max(0.0, min(1.0, fvg_size_scale))
             if fvg_size_scale < 1.0:
                 try:
-                    scaled_cc = max(100, int(Decimal(str(fvg_size_scale)) * decision.approved_size_cc))
+                    scaled_cc = _scale_approved_size_cc(fvg_size_scale, decision.approved_size_cc)
                     decision = replace(decision, approved_size_cc=Decimal(scaled_cc))
                     logger.info(
                         "[FVG-SIZE-SCALE] asset=%s scale=%.2f approved_size_cc=%d",
@@ -12014,11 +12109,11 @@ class LeanAgent15m:
         # Two independent levers reduce live exposure until out-of-sample component
         # validation passes:
         #   1. MERID_MODEL_CONTAINMENT_SIZE_SCALE (default 1.0) - applies to every
-        #      decision.  Set to 0.0 to force the minimum one-contract size, or 0.25
+        #      decision.  Set to 0.0 to force the minimum one-centi-contract ceiling, or 0.25
         #      for quarter-size canary.
         #   2. MERID_BACHELIER_ONLY_SIZE_SCALE (default 0.0) - extra reduction when
         #      MERID_HYBRID_BACHELIER_ONLY disables all deltas and the live signal is
-        #      the Bachelier baseline.  0.0 means one-contract minimum.
+        #      the Bachelier baseline.  0.0 means one-centi-contract minimum ceiling.
         for scale_env, scale_default, log_tag in (
             ("MERID_MODEL_CONTAINMENT_SIZE_SCALE", "1.0", "CONTAINMENT-SIZE"),
             ("MERID_BACHELIER_ONLY_SIZE_SCALE", "0.0" if bachelier_only_live else "1.0", "BACHELIER-ONLY-SIZE"),
@@ -12027,7 +12122,7 @@ class LeanAgent15m:
             size_scale = max(0.0, min(1.0, size_scale))
             if size_scale < 1.0 and decision.selected_outcome is not None and int(decision.approved_size_cc) > 0:
                 try:
-                    scaled_cc = max(100, int(Decimal(str(size_scale)) * decision.approved_size_cc))
+                    scaled_cc = _scale_approved_size_cc(size_scale, decision.approved_size_cc)
                     if scaled_cc != int(decision.approved_size_cc):
                         decision = replace(decision, approved_size_cc=Decimal(scaled_cc))
                         logger.info(
@@ -12119,7 +12214,7 @@ class LeanAgent15m:
             fee_per_contract_cents=float(fee_cents),
             p_yes_model=p_yes_model,
             selected_side=decision.selected_outcome,
-            selected_outcome_price_cents=int(round(float(decision.selected_outcome_price) * 100.0)) if decision.selected_outcome_price is not None else None,
+            selected_outcome_price_cents=_dollar_price_to_decimal_cents(decision.selected_outcome_price),
             selected_net_edge=float(decision.net_edge) if decision.net_edge is not None else None,
             annualized_vol=float(annualized_vol),
             velocity=getattr(self, "_last_velocity_value", None),
@@ -12245,7 +12340,12 @@ class LeanAgent15m:
             )
 
         action = "buy"
-        price_cents = int(round(float(decision.selected_outcome_price) * 100.0))
+        _selected_price_cents = _dollar_price_to_decimal_cents(decision.selected_outcome_price)
+        if _selected_price_cents is None:
+            raise ValueError(
+                f"missing_executable_selected_price asset={asset} decision_id={decision.decision_id}"
+            )
+        price_cents = _selected_price_cents
         model_prob = float(decision.p_selected) if decision.p_selected is not None else 0.0
         edge_pct = float(decision.net_edge) if decision.net_edge is not None else 0.0
         thesis_side = side
@@ -12419,9 +12519,9 @@ class LeanAgent15m:
                 _canon_band = _canon_lane_band(_ind.get("entry_lane"))
                 if _canon_band is not None:
                     _canon_ok = (
-                        int(_canon_band[0])
-                        <= int(price_cents)
-                        <= int(_canon_band[1])
+                        float(_canon_band[0])
+                        <= float(price_cents)
+                        <= float(_canon_band[1])
                     )
             except Exception:
                 _canon_ok = False
@@ -12545,7 +12645,7 @@ class LeanAgent15m:
             "confidence_valid": decision.confidence_valid,
             "confidence_source": decision.confidence_source,
             "confidence_reasons": decision.confidence_reasons,
-            "count": int(decision.approved_size_cc) // 100,
+            "count": _approved_cc_to_contracts(decision.approved_size_cc),
             "config_hash": decision.config_hash,
             "build_sha": decision.build_sha,
             "trade_decision": decision,
@@ -12621,7 +12721,7 @@ class LeanAgent15m:
                 ) if (decision.indicators or {}).get(f"evidence_{side}") else None,
             },
             "time_to_expiry_seconds": seconds_to_expiry,
-            "selected_outcome_price": int(round(float(decision.selected_outcome_price) * 100.0)) if decision.selected_outcome_price is not None else price_cents,
+            "selected_outcome_price": _dollar_price_to_decimal_cents(decision.selected_outcome_price) or price_cents,
             "settlement_input_price": float(settlement_input_price) if settlement_input_price is not None else float(strike),
             "cf_rti_basis": float(cf_rti_basis) if cf_rti_basis is not None else 0.0,
             # 2026-09-29: immutable probability inputs for the router's
@@ -12733,15 +12833,15 @@ class LeanAgent15m:
                     # Side-appropriate prices (not mid) for edge and side selection.
                     # YES price = best YES ask = cost to buy YES.
                     # NO price = best NO ask = 100 - best YES bid = cost to buy NO.
-                    best_bid = int(round(getattr(market_state, 'best_bid_cents', 0) or 0))
+                    best_bid = _exact_cents_or_zero(getattr(market_state, 'best_bid_cents', 0) or 0)
 
-                    best_ask = int(round(getattr(market_state, 'best_ask_cents', 0) or 0))
+                    best_ask = _exact_cents_or_zero(getattr(market_state, 'best_ask_cents', 0) or 0)
 
                     # Calculate spread width for observability
                     spread_width_cents = best_ask - best_bid if best_bid > 0 and best_ask > 0 else 0
 
                     yes_market_price_cents = best_ask if (1 <= best_ask <= 99) else (best_bid if (1 <= best_bid <= 99) else 0)
-                    no_market_price_cents = (100 - best_bid) if (1 <= best_bid <= 99) else ((100 - best_ask) if (1 <= best_ask <= 99) else 0)
+                    no_market_price_cents = _exact_complement_cents(best_bid) if (1 <= best_bid <= 99) else (_exact_complement_cents(best_ask) if (1 <= best_ask <= 99) else 0)
 
                     yes_market_price = yes_market_price_cents / 100.0
                     no_market_price = no_market_price_cents / 100.0
@@ -12975,7 +13075,7 @@ class LeanAgent15m:
 
         # Fee-aware executable edges separate raw edge from spread and fee drag
         # for maker-first routing decisions.
-        # Maker fee on Kalshi uses the parabolic 0.0175 rate, not zero.
+        # Active KX*15M series are plain quadratic: maker fee is zero.
         spread_pct = spread_width_cents / 100.0
         taker_fee_cents = float(_kalshi_fee_cents_exact(entry_price_cents / 100.0, 1, "taker"))
         maker_fee_cents = float(_kalshi_fee_cents_exact(entry_price_cents / 100.0, 1, "maker"))
@@ -13093,7 +13193,7 @@ class LeanAgent15m:
         model_prob = max(eps, min(1.0 - eps, model_prob))
 
         # All-in cost and EV gate (same helper as sizing).
-        entry_price_cents = int(round(entry_price_cents))
+        entry_price_cents = float(quantize_cents_noise(entry_price_cents) or entry_price_cents)
         all_in_cost_cents = compute_all_in_cost_cents(entry_price_cents) if _UNIFIED_SIZING_AVAILABLE else float(entry_price_cents)
         ev_net_cents = (model_prob * 100.0) - all_in_cost_cents
 
@@ -13163,7 +13263,7 @@ class LeanAgent15m:
 
         # If no prices exist in 10-75c range, drop the candidate (no trade).
 
-        raw_price_cents = int(round(entry_price_cents))
+        raw_price_cents = float(quantize_cents_noise(entry_price_cents) or entry_price_cents)
 
 
 
@@ -13388,7 +13488,7 @@ class LeanAgent15m:
 
 
         # CRITICAL FIX (2026-07-19): Include strategy_intent in signal for exposure validation
-        selected_price_cents = int(round(clamped_price_cents))
+        selected_price_cents = float(quantize_cents_noise(clamped_price_cents) or clamped_price_cents)
 
         settlement_input_price, cf_rti_basis, settlement_reference, cfb_observation = _get_settlement_input_price(
             asset,
@@ -16580,11 +16680,11 @@ class LeanAgent15m:
 
 
                 # YES price is the ASK (price to *buy* YES)
-                yes_price_cents = int(round(best_ask)) if (best_ask and 1.0 <= float(best_ask) <= 99.0) else 0
+                yes_price_cents = _exact_cents_or_zero(best_ask) if (best_ask and 1.0 <= float(best_ask) <= 99.0) else 0
 
                 # NO price is the NO ask = 100 - best YES bid
                 # In binary markets, YES + NO = 100 cents. If there is no valid YES bid in [1, 99], there is no valid NO ask.
-                no_price_cents = int(round(100.0 - float(best_bid))) if (best_bid and 1.0 <= float(best_bid) <= 99.0) else 0
+                no_price_cents = _exact_complement_cents(best_bid) if (best_bid and 1.0 <= float(best_bid) <= 99.0) else 0
 
                 # 2026-12-05 (convergence-blindness fix): the comment above is
                 # wrong — an explicit NO-side ladder exists independently of
@@ -16602,12 +16702,12 @@ class LeanAgent15m:
                 if not yes_price_cents:
                     _no_bid_fb = getattr(market_state, 'best_no_bid_cents', 0) or 0
                     if _no_bid_fb and 1.0 <= float(_no_bid_fb) <= 99.0:
-                        yes_price_cents = int(round(100.0 - float(_no_bid_fb)))
+                        yes_price_cents = _exact_complement_cents(_no_bid_fb)
                         _yes_src = "100-no_bid"
                 if not no_price_cents:
                     _no_ask_fb = getattr(market_state, 'best_no_ask_cents', 0) or 0
                     if _no_ask_fb and 1.0 <= float(_no_ask_fb) <= 99.0:
-                        no_price_cents = int(round(float(_no_ask_fb)))
+                        no_price_cents = _exact_cents_or_zero(_no_ask_fb)
                         _no_src = "no_ask"
 
 
@@ -19288,9 +19388,9 @@ class LeanAgent15m:
 
             if market_state:
 
-                best_bid = market_state.best_bid_cents if market_state.best_bid_cents else 0
+                best_bid = _exact_cents_or_zero(market_state.best_bid_cents)
 
-                best_ask = market_state.best_ask_cents if market_state.best_ask_cents else 0
+                best_ask = _exact_cents_or_zero(market_state.best_ask_cents)
 
                 price_source = "market_state_store"
 
@@ -20015,7 +20115,7 @@ class LeanAgent15m:
 
                 # YES: use YES mid-price
 
-                price_cents = int((best_bid + best_ask) / 2)
+                price_cents = float(quantize_price_to_grid_cents((Decimal(str(best_bid)) + Decimal(str(best_ask))) / Decimal("2"), direction="down", ticker=ticker) or 0)
 
             else:  # signal_side == "no"
 
@@ -20023,11 +20123,11 @@ class LeanAgent15m:
 
                 # NO_bid = 100 - YES_ask, NO_ask = 100 - YES_bid
 
-                no_bid = (100 - best_ask) if (best_ask and 1 <= best_ask <= 99) else 0
+                no_bid = _exact_complement_cents(best_ask) if (best_ask and 1 <= best_ask <= 99) else 0
 
-                no_ask = (100 - best_bid) if (best_bid and 1 <= best_bid <= 99) else 0
+                no_ask = _exact_complement_cents(best_bid) if (best_bid and 1 <= best_bid <= 99) else 0
 
-                price_cents = int((no_bid + no_ask) / 2) if (no_bid > 0 and no_ask > 0) else 0
+                price_cents = float(quantize_price_to_grid_cents((Decimal(str(no_bid)) + Decimal(str(no_ask))) / Decimal("2"), direction="down", ticker=ticker) or 0) if (no_bid > 0 and no_ask > 0) else 0
 
 
 
@@ -20308,7 +20408,7 @@ class LeanAgent15m:
 
         # Kalshi contracts trade in whole cents.  Guard against any float or numpy
         # scalar leaking through from market-state arithmetic.
-        price_cents = int(round(clamped_price_cents))
+        price_cents = float(quantize_cents_noise(clamped_price_cents) or clamped_price_cents)
 
 
 
@@ -20368,167 +20468,119 @@ class LeanAgent15m:
 
 
         def calculate_optimal_entry_price(
-
             side: str,
-
-            best_bid: int,
-
-            best_ask: int,
-
+            best_bid: float,
+            best_ask: float,
             minutes_to_expiry: float,
+            edge_pct: float,
+            ticker: Optional[str] = None,
+        ) -> Optional[float]:
+            """Maker-first entry price in the side's own price space.
 
-            edge_pct: float
+            Prices are decimal cents on the venue grid.  In the tapered crypto
+            tails the passive improvement step is 0.1c, not 1c; using whole-cent
+            arithmetic here either overpays for queue priority or destroys valid
+            executable prices such as 95.3c before the router ever sees them.
 
-        ) -> Optional[int]:
-
-            """
-
-            Maker-first entry price in the side's own price space.
-
-
-
-            Returns None when no entry inside the profile price_range [5c, 95c] is possible,
-
+            Returns None when no entry inside the profile price_range is possible,
             in which case the candidate must be skipped (no chasing).
-
             """
-
-            if best_bid <= 0 or best_ask <= 0:
-
+            yes_bid = quantize_price_to_grid_cents(best_bid, direction="nearest", ticker=ticker)
+            yes_ask = quantize_price_to_grid_cents(best_ask, direction="nearest", ticker=ticker)
+            if yes_bid is None or yes_ask is None or yes_bid <= 0 or yes_ask <= 0:
                 return None  # No two-sided book: cannot price a resting entry safely
 
-
-
-            # Convert to the traded side's price space
-
+            # Convert to the traded side's price space.  Decimal arithmetic keeps
+            # complements exact (for example YES bid 4.7c -> NO ask 95.3c).
             if side == "yes":
-
-                side_bid, side_ask = best_bid, best_ask
-
+                side_bid, side_ask = yes_bid, yes_ask
             else:  # NO space: no_bid = 100 - yes_ask, no_ask = 100 - yes_bid
-
-                side_bid, side_ask = 100 - best_ask, 100 - best_bid
-
-
+                side_bid, side_ask = Decimal("100") - yes_ask, Decimal("100") - yes_bid
 
             if side_bid <= 0 or side_ask <= 0 or side_ask <= side_bid:
+                # Preserve the legacy degenerate-book fallback, but construct the
+                # smallest valid uncrossed pair on the actual grid instead of
+                # assuming a one-cent minimum tick.
+                grid_values = grid_price_values_cents(ticker=ticker)
+                if not grid_values:
+                    return None
+                if side_bid <= 0 or side_bid >= Decimal("100"):
+                    side_bid = grid_values[0]
+                if side_ask <= side_bid or side_ask <= 0 or side_ask >= Decimal("100"):
+                    repaired_ask = adjacent_grid_price_cents(side_bid, direction="up", ticker=ticker)
+                    if repaired_ask is None:
+                        return None
+                    side_ask = repaired_ask
 
-                # Crossed/degenerate book in side space — join whatever bid exists
+            # Spread-aware execution: only cross tight spreads. On wide books the
+            # ask can be a phantom quote; resting nearer mid preserves price control.
+            spread_cents = float(side_ask - side_bid)
+            tight_spread_max_cents = 10.0
+            improve_bid = adjacent_grid_price_cents(side_bid, direction="up", ticker=ticker)
+            passive_cap = adjacent_grid_price_cents(side_ask, direction="down", ticker=ticker)
 
-                side_bid = max(1, min(side_bid, 99))
-
-                side_ask = max(side_bid + 1, min(max(side_ask, side_bid + 1), 99))
-
-
-
-            # Spread-aware execution: only cross TIGHT spreads. On wide books (thin
-
-            # early-window liquidity) the ask is a phantom quote — lifting it means
-
-            # paying far above fair value (e.g., side_bid=1 side_ask=69). Research:
-
-            # limit orders in thin markets get 23% better price control (PRED 2026).
-
-            spread_cents = side_ask - side_bid
-
-            TIGHT_SPREAD_MAX_CENTS = 10
-
-
-
-            if edge_pct >= MARKETABLE_EDGE_PCT and spread_cents <= TIGHT_SPREAD_MAX_CENTS:
-
-                # Strong edge on a tight book: pay the spread for a guaranteed fill (taker)
-
+            if edge_pct >= MARKETABLE_EDGE_PCT and spread_cents <= tight_spread_max_cents:
+                # Strong edge on a tight book: pay the exact displayed ask.
                 optimal_price = side_ask
-
                 entry_mode = "marketable"
-
             elif edge_pct >= MARKETABLE_EDGE_PCT:
-
-                # Strong edge but WIDE book: never lift a phantom ask. Rest at side-space
-
-                # mid — passive, cheap, and first in line as the book tightens toward us.
-
-                optimal_price = max(side_bid + 1, (side_bid + side_ask) // 2)
-
-                optimal_price = min(optimal_price, side_ask - 1)
-
+                # Strong edge but a wide book: rest near side-space mid without
+                # crossing.  Quantize downward so the buy cap never exceeds the
+                # midpoint the policy intended to pay.
+                midpoint = (side_bid + side_ask) / Decimal("2")
+                optimal_price = quantize_price_to_grid_cents(
+                    midpoint,
+                    direction="down",
+                    ticker=ticker,
+                ) or side_bid
+                if improve_bid is not None:
+                    optimal_price = max(optimal_price, improve_bid)
+                if passive_cap is not None:
+                    optimal_price = min(optimal_price, passive_cap)
                 entry_mode = "resting_mid_wide_spread"
-
             else:
-
-                # Normal edge (2-4%): rest at/near best bid — buy the swing cheap.
-
-                # Improve bid by 1c for queue priority, but never lift the ask.
-
-                optimal_price = min(side_bid + 1, side_ask - 1)
-
-                optimal_price = max(optimal_price, side_bid)  # never below best bid
-
+                # Normal edge: improve the best bid by one executable tick for
+                # queue priority, but never lift/cross the ask.  When the spread
+                # is already one tick this correctly degenerates to joining the bid.
+                if improve_bid is not None and passive_cap is not None:
+                    optimal_price = min(improve_bid, passive_cap)
+                else:
+                    optimal_price = side_bid
+                optimal_price = max(optimal_price, side_bid)
                 entry_mode = "resting"
 
-
-
-            # Sweet-spot band enforcement: entries must land in [10c, 75c].
-
-            if optimal_price < ENTRY_MIN_PRICE_CENTS:
-
-                # Too cheap = lottery zone (win rate ~10% below 30c per 2026-07-03 analysis).
-
-                # Allow lifting up to the band floor only if the ask is inside the band.
-
-                if ENTRY_MIN_PRICE_CENTS <= side_ask <= ENTRY_MAX_PRICE_CENTS:
-
-                    optimal_price = ENTRY_MIN_PRICE_CENTS
-
+            # Sweet-spot band enforcement: entries must land in the configured band.
+            band_min = Decimal(str(ENTRY_MIN_PRICE_CENTS))
+            band_max = Decimal(str(ENTRY_MAX_PRICE_CENTS))
+            if optimal_price < band_min:
+                # Too cheap = lottery zone.  Allow lifting to the band floor only
+                # if the exact ask is inside the band.
+                if band_min <= side_ask <= band_max:
+                    optimal_price = band_min
                 else:
-
                     logger.info(
-
-                        "[ENTRY-BAND-SKIP] side=%s side_bid=%d side_ask=%d below band [%d,%d] -> skip",
-
-                        side, side_bid, side_ask, ENTRY_MIN_PRICE_CENTS, ENTRY_MAX_PRICE_CENTS
-
+                        "[ENTRY-BAND-SKIP] side=%s side_bid=%s side_ask=%s below band [%s,%s] -> skip",
+                        side, side_bid, side_ask, band_min, band_max,
                     )
-
                     return None
-
-            elif optimal_price > ENTRY_MAX_PRICE_CENTS:
-
-                # Book has moved past our band: rest AT the band cap only if the bid is
-
-                # still inside the band (price may come back to us); otherwise skip.
-
-                if side_bid <= ENTRY_MAX_PRICE_CENTS:
-
-                    optimal_price = ENTRY_MAX_PRICE_CENTS
-
+            elif optimal_price > band_max:
+                # Book has moved past our band: rest at the band cap only if the
+                # bid is still inside it; otherwise do not chase.
+                if side_bid <= band_max:
+                    optimal_price = band_max
                     entry_mode = "resting_band_cap"
-
                 else:
-
                     logger.info(
-
-                        "[ENTRY-BAND-SKIP] side=%s side_bid=%d side_ask=%d above band [%d,%d] -> skip (no chasing)",
-
-                        side, side_bid, side_ask, ENTRY_MIN_PRICE_CENTS, ENTRY_MAX_PRICE_CENTS
-
+                        "[ENTRY-BAND-SKIP] side=%s side_bid=%s side_ask=%s above band [%s,%s] -> skip (no chasing)",
+                        side, side_bid, side_ask, band_min, band_max,
                     )
-
                     return None
-
-
 
             logger.info(
-
-                "[MAKER-FIRST-ENTRY] side=%s side_bid=%d side_ask=%d price=%d mode=%s edge=%.2f%% tte=%.1fmin",
-
-                side, side_bid, side_ask, optimal_price, entry_mode, edge_pct, minutes_to_expiry
-
+                "[MAKER-FIRST-ENTRY] side=%s side_bid=%s side_ask=%s price=%s mode=%s edge=%.2f%% tte=%.1fmin",
+                side, side_bid, side_ask, optimal_price, entry_mode, edge_pct, minutes_to_expiry,
             )
-
-            return int(optimal_price)
-
+            return float(optimal_price.quantize(Decimal("0.0001")))
 
 
         # Apply maker-first entry pricing
@@ -20545,7 +20597,8 @@ class LeanAgent15m:
 
                 minutes_to_expiry=minutes_to_expiry,
 
-                edge_pct=edge_pct
+                edge_pct=edge_pct,
+                ticker=ticker,
 
             )
 
@@ -22109,7 +22162,7 @@ class LeanAgent15m:
                 "p_selected": _signal_prob,
                 "gross_edge": _signal_gross,
                 "net_edge": _signal_net,
-                "selected_outcome_price": int(signal.get("price_cents", 0)),
+                "selected_outcome_price": float(quantize_cents_noise(signal.get("price_cents", 0)) or 0),
                 "settlement_reference": signal.get("settlement_reference") or "cf_rti_unavailable:unknown",
                 "confidence_valid": "cfb_rti_live" in (signal.get("settlement_reference") or ""),
                 "confidence_source": "uncertainty_engine" if "cfb_rti_live" in (signal.get("settlement_reference") or "") else "cf_rti_unavailable",
@@ -22406,9 +22459,14 @@ class LeanAgent15m:
 
             # Set price_cents and count in candidate for allocator
 
-            candidate["price_cents"] = int(signal.get("price_cents", 50))
+            _candidate_price = quantize_cents_noise(signal.get("price_cents", 50))
+            candidate["price_cents"] = float(_candidate_price) if _candidate_price is not None else 50.0
 
-            candidate["count"] = int(signal.get("count", 2))
+            try:
+                _candidate_count = Decimal(str(signal.get("count", 2))).quantize(Decimal("0.01"))
+                candidate["count"] = float(_candidate_count)
+            except Exception:
+                candidate["count"] = 2.0
 
 
 
@@ -22865,11 +22923,15 @@ class LeanAgentGrid15m:
 
                         # Convert average_entry_price from dollars to cents exactly.
                         # Preserve fractional contracts via quantity_cc / position_fp.
-                        avg_price_cents = (
-                            int((Decimal(str(pos.average_entry_price)) * Decimal("100")).to_integral_value(rounding=ROUND_HALF_UP))
-                            if pos.average_entry_price
-                            else 0
-                        )
+                        avg_price_cents = 0
+                        if pos.average_entry_price:
+                            from merid.event_venues.kalshi.price_grid import quantize_cents_noise as _qcn_ag
+                            _avg_q = _qcn_ag(Decimal(str(pos.average_entry_price)) * Decimal("100"))
+                            if _avg_q is not None:
+                                avg_price_cents = (
+                                    int(_avg_q) if _avg_q == _avg_q.to_integral_value()
+                                    else float(_avg_q)
+                                )
                         quantity_cc = int(Decimal(str(pos.size)) * Decimal("100"))
 
                         # CRITICAL FIX (2026-09-21): missing outcome_id must not
@@ -22935,22 +22997,28 @@ class LeanAgentGrid15m:
                                 continue
 
                             order_quantity_cc = int(Decimal(str(order.size)) * Decimal("100")) if order.size else 0
+                            order_remaining_size = order.remaining_size if order.remaining_size is not None else order.size
+                            order_remaining_quantity_cc = int(Decimal(str(order_remaining_size)) * Decimal("100")) if order_remaining_size is not None else order_quantity_cc
                             order_price_cents = (
-                                int((Decimal(str(order.price)) * Decimal("100")).to_integral_value(rounding=ROUND_HALF_UP))
+                                float(quantize_cents_noise(Decimal(str(order.price)) * Decimal("100")) or 0)
                                 if order.price
-                                else 0
+                                else 0.0
                             )
                             open_order_list.append({
 
                                 "market_id": order.market_id,
 
-                                # CRITICAL FIX (2026-09-21): missing order side stays
-                                # unknown rather than fabricating "yes".
-                                "side": order.side or "",
+                                # PlacedOrder.side is the user action (buy/sell);
+                                # outcome_id is the held YES/NO contract.
+                                "action": order.side or "",
+                                "side": order.outcome_id or "",
 
                                 "contracts": str(order.size) if order.size else "0",
+                                "initial_contracts": str(order.size) if order.size else "0",
+                                "remaining_contracts": str(order_remaining_size) if order_remaining_size is not None else "0",
 
                                 "quantity_cc": order_quantity_cc,
+                                "remaining_quantity_cc": order_remaining_quantity_cc,
 
                                 "price_cents": order_price_cents,
 
@@ -22995,6 +23063,22 @@ class LeanAgentGrid15m:
                 self._last_exchange_positions = rest_positions
 
                 self._last_open_orders = open_order_list
+
+                # The fixed-exposure slot allocator is process-local.  Rebuild
+                # or conservatively raise reservations for venue-open buy
+                # orders after every authoritative REST snapshot; this closes
+                # the restart gap where a working entry has no fill/position
+                # yet and would otherwise be invisible to the hard cap.
+                if open_orders_fetched_ok:
+                    try:
+                        from merid.risk.global_slot_allocator import get_global_slot_allocator
+
+                        get_global_slot_allocator().sync_with_open_orders(open_order_list)
+                    except Exception as _slot_sync_err:
+                        logger.warning(
+                            "[AGENT-GRID] open-order slot reconciliation failed: %s",
+                            _slot_sync_err,
+                        )
 
                 self._last_rest_sync_time = current_time
 
@@ -23059,6 +23143,24 @@ class LeanAgentGrid15m:
                     return asset
             return None
 
+        def _decimal_or_zero(value: Any) -> Decimal:
+            try:
+                if value is None or value == "":
+                    return Decimal("0")
+                return Decimal(str(value))
+            except Exception:
+                return Decimal("0")
+
+        def _order_contracts(row: Dict[str, Any], *, remaining: bool) -> Decimal:
+            """Parse exact fractional order quantity from the snapshot."""
+            cc_key = "remaining_quantity_cc" if remaining else "quantity_cc"
+            qty_cc = row.get(cc_key)
+            if qty_cc is not None:
+                return _decimal_or_zero(qty_cc) / Decimal("100")
+            if remaining:
+                return _decimal_or_zero(row.get("remaining_contracts", row.get("contracts", 0)))
+            return _decimal_or_zero(row.get("initial_contracts", row.get("contracts", 0)))
+
         for pos_ticker, pos_obj in positions.items():
             if not pos_obj or pos_obj.contracts <= 0:
                 continue
@@ -23071,7 +23173,8 @@ class LeanAgentGrid15m:
 
             # Pending open order on the same market / side.
             pending_order_open = False
-            pending_contracts = 0
+            pending_remaining_contracts = Decimal("0")
+            pending_initial_contracts = Decimal("0")
             pending_price_cents = pos_obj.avg_price_cents or pos_obj.current_price_cents or 0
             # CRITICAL FIX (2026-09-21): a position with no determinable side must
             # not be allocated as fabricated YES exposure.
@@ -23084,27 +23187,40 @@ class LeanAgentGrid15m:
                 continue
             if pos_ticker in open_orders_by_ticker:
                 for o in open_orders_by_ticker[pos_ticker]:
-                    if (o.get("side") or "").lower() == order_side:
-                        pending_order_open = True
-                        pending_contracts += o.get("contracts", 0)
-                        if o.get("price_cents"):
-                            pending_price_cents = o.get("price_cents")
-                        break
+                    if (o.get("side") or "").lower() != order_side:
+                        continue
+                    # Exit orders reduce risk and must not inflate entry exposure.
+                    # Legacy rows without action are treated as entry-shaped.
+                    if (o.get("action") or "buy").lower() != "buy":
+                        continue
+                    pending_order_open = True
+                    pending_remaining_contracts += _order_contracts(o, remaining=True)
+                    pending_initial_contracts += _order_contracts(o, remaining=False)
+                    if o.get("price_cents"):
+                        pending_price_cents = o.get("price_cents")
 
+            position_contracts = _decimal_or_zero(pos_obj.contracts)
             if pending_order_open:
-                contracts = max(pending_contracts, pos_obj.contracts)
+                # Filled quantity is already in the position cache; the resting
+                # remainder is additive.  Initial size is a conservative lower
+                # bound while a partial fill is still invisible to the cache.
+                contracts = max(
+                    position_contracts + pending_remaining_contracts,
+                    pending_initial_contracts,
+                    position_contracts,
+                )
                 price_cents = pending_price_cents or pos_obj.avg_price_cents or pos_obj.current_price_cents or 50
             else:
-                contracts = pos_obj.contracts
+                contracts = position_contracts
                 price_cents = pos_obj.avg_price_cents or pos_obj.current_price_cents or 50
 
-            notional = (contracts * price_cents) / 100.0
+            notional = float((contracts * Decimal(str(price_cents))) / Decimal("100"))
 
             canonical.append(CanonicalLivePosition(
                 asset=asset,
                 ticker=pos_ticker,
                 side=order_side,
-                contracts=contracts,
+                contracts=float(contracts),
                 avg_price_cents=price_cents,
                 notional_usd=notional,
                 exchange_confirmed_open=exchange_confirmed,
@@ -23122,7 +23238,7 @@ class LeanAgentGrid15m:
             if not asset:
                 continue
 
-            contracts = ep.get("contracts", 0)
+            contracts = _decimal_or_zero(ep.get("contracts", 0))
             price_cents = ep.get("avg_price_cents", 0) or 50
             # CRITICAL FIX (2026-09-21): unknown exchange side must not fabricate
             # a YES allocation.
@@ -23133,13 +23249,13 @@ class LeanAgentGrid15m:
                     ticker,
                 )
                 continue
-            notional = (contracts * price_cents) / 100.0
+            notional = float((contracts * Decimal(str(price_cents))) / Decimal("100"))
 
             canonical.append(CanonicalLivePosition(
                 asset=asset,
                 ticker=ticker,
                 side=side,
-                contracts=contracts,
+                contracts=float(contracts),
                 avg_price_cents=price_cents,
                 notional_usd=notional,
                 exchange_confirmed_open=True,
@@ -23158,7 +23274,15 @@ class LeanAgentGrid15m:
             if not asset:
                 continue
 
-            contracts = o.get("contracts", 0)
+            # Exit orders reduce risk and are not entry-exposure reservations.
+            if (o.get("action") or "buy").lower() != "buy":
+                continue
+            # Initial size conservatively covers partial fills not yet visible
+            # in the position cache; remaining size is exact once they are.
+            contracts = max(
+                _order_contracts(o, remaining=False),
+                _order_contracts(o, remaining=True),
+            )
             price_cents = o.get("price_cents", 0) or 50
             # CRITICAL FIX (2026-09-21): unknown resting-order side must not
             # fabricate a YES allocation.
@@ -23169,13 +23293,13 @@ class LeanAgentGrid15m:
                     ticker,
                 )
                 continue
-            notional = (contracts * price_cents) / 100.0
+            notional = float((contracts * Decimal(str(price_cents))) / Decimal("100"))
 
             canonical.append(CanonicalLivePosition(
                 asset=asset,
                 ticker=ticker,
                 side=side,
-                contracts=contracts,
+                contracts=float(contracts),
                 avg_price_cents=price_cents,
                 notional_usd=notional,
                 exchange_confirmed_open=False,
@@ -23906,6 +24030,19 @@ class LeanAgentGrid15m:
 
 
 
+                # Build canonical live positions before sizing candidates so the
+                # allocation pre-fit uses remaining account capacity, not the
+                # gross venue cap.  The builder depends only on exchange/cache
+                # snapshots, not on the candidate list.
+                canonical_live_positions: List[CanonicalLivePosition] = []
+                if self.position_cache:
+                    try:
+                        canonical_live_positions = self._build_canonical_live_positions(
+                            ['BTC', 'ETH', 'SOL', 'XRP', 'DOGE']
+                        )
+                    except Exception as e:
+                        logger.warning("[GLOBAL-ALLOCATOR] Failed to build canonical live positions: %s", e)
+
                 # Convert candidates to OrderCandidate objects
 
                 order_candidates = []
@@ -23934,7 +24071,8 @@ class LeanAgentGrid15m:
 
                     ticker = candidate.get('ticker', '')
 
-                    price_cents = int(candidate.get('price_cents', 50))
+                    _candidate_price = quantize_cents_noise(candidate.get('price_cents', 50))
+                    price_cents = float(_candidate_price) if _candidate_price is not None else 50.0
 
                     # Fail-closed: a candidate without a valid side is not executable.
                     try:
@@ -24046,21 +24184,14 @@ class LeanAgentGrid15m:
 
 
                     # Pre-fit the candidate size to the allocator's venue cap on
-                    # the centi-contract grid.  Sizing proper runs after allocation
-                    # in loop_15m, so a legacy count=1.0 default here would make a
-                    # 69c contract ($0.69) fail ASSET_CAP against a $0.09 account
-                    # even though 0.12 contracts is a perfectly valid Kalshi V2
-                    # count_fp order.  ROUND_DOWN so the fit never exceeds the cap.
+                    # the executable centi-contract grid.  This is only a ceiling
+                    # for allocation accounting; unified sizing re-computes the
+                    # authoritative Kelly/depth/fee size downstream.  Fractional
+                    # counts are valid for both normal and bounded lanes, so the
+                    # cap fit must not round to whole contracts or restore a 1ct
+                    # floor.  If the cap cannot afford one centi-contract, leave
+                    # count at zero and let the allocator reject it explicitly.
                     _pre_count = float(candidate.get('count', 0.0) or 0.0)
-                    # Bounded lanes (BOUNDED_POST_ONLY_LANES) are capped-size
-                    # instruments: never pre-shrink them to the cap fit.  The
-                    # allocator evaluates the full contract and rejects when it
-                    # does not fit — under-sizing here would let execution
-                    # submit a non-canonical quantity the lane's bookkeeping
-                    # cannot attribute.  Lane identity is decision_lane only:
-                    # cell ids are provenance stamped on cell-matched
-                    # admissions from any lane, so they must not switch a
-                    # non-lane candidate to the bounded reservation.
                     _bounded_lane = bool(
                         candidate.get('decision_lane')
                         in BOUNDED_POST_ONLY_LANES
@@ -24078,33 +24209,29 @@ class LeanAgentGrid15m:
                             if _pre_count > 0.0
                             else _b_max
                         )
+                    elif _pre_count <= 0.0:
+                        _pre_count = _default_entry_contracts()
                     try:
-                        from decimal import Decimal as _D, ROUND_DOWN as _RD
-                        _cap_usd = _D(str(getattr(allocator, "venue_cap_usd", 0.0) or 0.0))
-                        _price_usd = _D(price_cents) / _D(100)
-                        if _price_usd > 0 and _cap_usd > 0:
-                            if _bounded_lane:
-                                # Fit to whole contracts under the venue cap (min 1)
-                                # so a 3-contract candidate at e.g. 85c ($2.55) or
-                                # >$1.00 scales to whole contracts that fit instead
-                                # of failing BUDGET/KNAPSACK_CAP.
-                                _whole_fit = max(1, int(_cap_usd // _price_usd))
-                                if _pre_count > float(_whole_fit):
-                                    _pre_count = float(_whole_fit)
-                            else:
-                                _fit = (_cap_usd / _price_usd).quantize(_D("0.01"), rounding=_RD)
-                                if _pre_count <= 0.0 or _D(str(_pre_count)) > _fit:
-                                    _pre_count = float(_fit)
-                        if _pre_count <= 0.0:
-                            _pre_count = _default_entry_contracts()
+                        _existing_cap_usd = sum(
+                            float(p.position_value_usd)
+                            for p in canonical_live_positions
+                            if p.is_open
+                        )
+                        _remaining_cap_usd = max(
+                            0.0,
+                            float(getattr(allocator, "venue_cap_usd", 0.0) or 0.0)
+                            - _existing_cap_usd,
+                        )
+                        _fit = _cap_fit_count(
+                            price_cents=price_cents,
+                            cap_usd=_remaining_cap_usd,
+                        )
+                        if _fit <= 0.0:
+                            _pre_count = 0.0
+                        elif _pre_count > _fit:
+                            _pre_count = _fit
                     except Exception as _fit_err:
                         logger.debug("[GLOBAL-ALLOCATOR] cap pre-fit skipped: %s", _fit_err)
-                        if _pre_count <= 0.0:
-                            _pre_count = (
-                                _bounded_lane_max_contracts()
-                                if _bounded_lane
-                                else _default_entry_contracts()
-                            )
                     candidate['count'] = _pre_count
 
                     # Effective-quote ownership for degraded-mode accounting:
@@ -24184,24 +24311,6 @@ class LeanAgentGrid15m:
 
 
 
-                # Build canonical live positions: exchange-confirmed per-ticker exposure
-                # that prevents a stale asset-level position in a different window from
-                # blocking the current candidate.
-
-                canonical_live_positions: List[CanonicalLivePosition] = []
-
-                if self.position_cache:
-
-                    try:
-
-                        canonical_live_positions = self._build_canonical_live_positions(
-                            ['BTC', 'ETH', 'SOL', 'XRP', 'DOGE']
-                        )
-
-                    except Exception as e:
-
-                        logger.warning("[GLOBAL-ALLOCATOR] Failed to build canonical live positions: %s", e)
-
                 # Legacy current_positions fallback (ignored when canonical provided)
 
                 current_positions = {}
@@ -24216,9 +24325,13 @@ class LeanAgentGrid15m:
 
                             if pos_obj and pos_obj.contracts > 0:
 
-                                pos_price = pos_obj.current_price_cents if hasattr(pos_obj, 'current_price_cents') else 50
+                                pos_price = (
+                                    pos_obj.avg_price_cents
+                                    or getattr(pos_obj, 'current_price_cents', None)
+                                    or 50
+                                )
 
-                                pos_notional = (pos_obj.contracts * pos_price) / 100.0
+                                pos_notional = (float(pos_obj.contracts) * float(pos_price)) / 100.0
 
                                 for asset in ['BTC', 'ETH', 'SOL', 'XRP', 'DOGE']:
 

@@ -92,16 +92,17 @@ def _executable_ask(state: Any, side: str) -> tuple[Optional[int], Optional[int]
         depth = _f(getattr(state, "depth_10c_no", None))
         no_ask = getattr(state, "best_no_ask_cents", None)
         if no_ask is not None:
-            return int(no_ask), depth, "no_book"
+            return float(no_ask), depth, "no_book"
         yes_bid = getattr(state, "best_bid_cents", None)
         if yes_bid is not None:
-            return int(100 - int(yes_bid)), depth, "derived_no_ask"
+            from merid.event_venues.kalshi.binary_price_space import yes_to_no_price as _y2n_se
+            return float(_y2n_se(yes_bid)), depth, "derived_no_ask"
         return None, depth, "missing"
     # yes
     depth = _f(getattr(state, "depth_10c_yes", None))
     yes_ask = getattr(state, "best_ask_cents", None)
     if yes_ask is not None:
-        return int(yes_ask), depth, "yes_book"
+        return float(yes_ask), depth, "yes_book"
     return None, depth, "missing"
 
 
@@ -120,12 +121,12 @@ def _record_for_order(
     order: Any,
     *,
     bankroll_cents: int,
-    net_delta_cents: Optional[int],
+    net_delta_cents: Optional[float],
     now: float,
 ) -> Dict[str, Any]:
     ticker = getattr(order, "target_ticker", None)
     side = str(getattr(order, "side", "") or "").lower()
-    count = int(getattr(order, "count", 0) or 0)
+    count = _f(getattr(order, "count", 0)) or 0.0
     engine_px = _f(getattr(order, "price_cents", None))
 
     rec: Dict[str, Any] = {
@@ -248,14 +249,14 @@ def record_shadow_orders(
     try:
         now = time.time()
         # Best-effort per-cell net delta for grading context.
-        deltas: Dict[tuple, Optional[int]] = {}
+        deltas: Dict[tuple, Optional[float]] = {}
         if exposure is not None:
             try:
                 for o in orders:
                     key = (getattr(o, "asset", None), getattr(o, "timeframe", None))
                     if key not in deltas:
                         try:
-                            deltas[key] = int(exposure.net_delta_cents(*key))
+                            deltas[key] = _f(exposure.net_delta_cents(*key))
                         except Exception:
                             deltas[key] = None
             except Exception:

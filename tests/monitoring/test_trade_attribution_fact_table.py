@@ -194,3 +194,16 @@ async def test_record_without_initialization_is_noop():
     # These should not raise.
     table = TradeAttributionTable.get_instance()
     table.record_intent(_FakeIntent(), _FakeRequest())
+
+
+@pytest.mark.asyncio
+async def test_record_fill_preserves_fractional_fee_cents(attribution_table):
+    """Attribution analytics must not truncate sub-cent taker fees."""
+    table: TradeAttributionTable = attribution_table
+    fill = _FakeFill(fee_cost=Decimal("0.004725"))
+    table.record_fill(fill)
+    await table.flush()
+
+    events = await table.get_events_for_intent("intent-1")
+    assert len(events) == 1
+    assert events[0]["fee_cost_cents"] == pytest.approx(0.4725)

@@ -18,10 +18,10 @@ class KalshiFeeSchedule:
     version: str
     fee_type: Literal["quadratic"] = "quadratic"
     taker_rate: Decimal = Decimal("0.07")
-    maker_rate: Decimal = Decimal("0.0175")
+    maker_rate: Decimal = Decimal("0.0")
 
 
-DEFAULT_KALSHI_FEE_SCHEDULE = KalshiFeeSchedule(version="parabolic-default-2024")
+DEFAULT_KALSHI_FEE_SCHEDULE = KalshiFeeSchedule(version="parabolic-quadratic-taker-only-2026")
 
 
 def get_active_fee_schedule() -> KalshiFeeSchedule:

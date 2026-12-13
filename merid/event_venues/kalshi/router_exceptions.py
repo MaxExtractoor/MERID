@@ -19,9 +19,9 @@ class RepriceWouldCross(Exception):
         side: str,
         action: str,
         role: str,
-        attempted_price: int,
-        side_bid: int | None,
-        side_ask: int | None,
+        attempted_price: float,
+        side_bid: float | None,
+        side_ask: float | None,
         reason: str,
     ) -> None:
         super().__init__(

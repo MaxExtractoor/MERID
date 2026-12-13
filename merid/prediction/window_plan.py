@@ -131,9 +131,13 @@ def plan_max_qty_cc() -> int:
 
 
 def plan_min_qty_cc() -> int:
-    """Minimum fit the plan will spend a submission slot on — a fit below 1
-    contract is dust (sub-cent expected P&L), not depth."""
-    return int(_env_float("MERID_WINDOW_PLAN_MIN_QTY_CC", 100.0))
+    """Minimum fit the plan will spend a submission slot on.
+
+    Kalshi supports centi-contracts and the operator's fractional-Kelly floor
+    is 0.25 contracts.  Sizes below that are dust; 0.25-0.99ct positive-edge
+    sizes are deliberate fractional-Kelly orders, not legacy integer dust.
+    """
+    return int(_env_float("MERID_WINDOW_PLAN_MIN_QTY_CC", 25.0))
 
 
 def plan_per_asset_cap_usd() -> Decimal:
@@ -151,6 +155,24 @@ def plan_pending_ttl_s() -> float:
 
 def plan_lift_sizing() -> bool:
     return _env_flag("MERID_WINDOW_PLAN_LIFT_SIZING", True)
+
+
+def _kelly_ceiling_active() -> bool:
+    """True when Kelly sizing is the authoritative contract-count ceiling.
+
+    Window-plan lift exists for the legacy deterministic-cap policy.  When
+    fractional Kelly is enabled, raising a Kelly-sized order toward budget fit
+    would invert the operator contract ("Kelly can only shrink vs caps, never
+    exceed them").
+    """
+    try:
+        from merid.prediction.unified_sizing import kelly_sizing_enabled
+
+        return bool(kelly_sizing_enabled())
+    except Exception:
+        return os.environ.get("MERID_KELLY_SIZING_ENABLED", "0").strip().lower() in (
+            "1", "true", "yes", "on"
+        )
 
 
 def plan_enforce_basket_leader() -> bool:
@@ -621,8 +643,8 @@ def admit(
 
     fit_cc = int((room_usd / cost_per * _CC).to_integral_value(rounding=ROUND_DOWN))
     try:
-        from merid.risk.global_slot_allocator import MAX_CONTRACTS_PER_ORDER as _GLOBAL_CAP
-        global_cap_cc = int(_GLOBAL_CAP) * 100
+        from merid.risk.global_slot_allocator import get_max_contracts_per_order
+        global_cap_cc = int(get_max_contracts_per_order()) * 100
     except Exception:
         global_cap_cc = plan_max_qty_cc()
     if profile["order_contracts"] is not None:
@@ -653,10 +675,12 @@ def admit(
     # (deploy the committed room on this top-ranked admission); without it the
     # plan only clamps upstream sizing down.  allow_lift=False (bounded lanes)
     # keeps the plan clamp-only so a lane's own stamped cap is never exceeded.
-    final_cc = (
-        fit_cc if (plan_lift_sizing() and allow_lift) else min(requested_cc, fit_cc)
-    )
-    if final_cc <= 0:
+    kelly_ceiling_active = _kelly_ceiling_active()
+    lift_active = plan_lift_sizing() and allow_lift and not kelly_ceiling_active
+    detail["lift_active"] = lift_active
+    detail["kelly_ceiling_active"] = kelly_ceiling_active
+    final_cc = fit_cc if lift_active else min(requested_cc, fit_cc)
+    if final_cc <= 0 or final_cc < plan_min_qty_cc():
         return False, 0.0, "window_plan_no_size", detail
 
     final_contracts = float(Decimal(final_cc) / _CC)

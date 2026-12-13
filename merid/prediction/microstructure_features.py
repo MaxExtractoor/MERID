@@ -122,9 +122,9 @@ def kalshi_state_book_levels(
     return BookSnapshot(
         ts=ts,
         side=side,
-        bid_cents=int(bid_cents),
+        bid_cents=float(bid_cents),
         bid_size=int(bid_size),
-        ask_cents=int(ask_cents),
+        ask_cents=float(ask_cents),
         ask_size=int(ask_size),
     )
 

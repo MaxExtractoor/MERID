@@ -36,7 +36,7 @@ class OrderbookLevel:
     NO side mirrors: ``100 - yes_price`` due to Kalshi's binary duality.
     """
 
-    price_cents: int
+    price_cents: float
     size: float  # contracts available at this level (Kalshi fractional fp grid)
 
 
@@ -60,23 +60,29 @@ class OrderbookSnapshot:
     ts: float = 0.0  # unix epoch
 
     @property
-    def best_yes_bid(self) -> Optional[int]:
+    def best_yes_bid(self) -> Optional[float]:
         return self.yes_bids[0].price_cents if self.yes_bids else None
 
     @property
-    def best_yes_ask(self) -> Optional[int]:
+    def best_yes_ask(self) -> Optional[float]:
         """Best YES ask = 100 − best NO bid (Kalshi binary duality)."""
-        return (100 - self.no_bids[0].price_cents) if self.no_bids else None
+        if not self.no_bids:
+            return None
+        from merid.event_venues.kalshi.binary_price_space import no_to_yes_price
+        return no_to_yes_price(self.no_bids[0].price_cents)
 
     @property
-    def best_no_bid(self) -> Optional[int]:
+    def best_no_bid(self) -> Optional[float]:
         """Best NO bid (mirror of ``best_yes_bid``)."""
         return self.no_bids[0].price_cents if self.no_bids else None
 
     @property
-    def best_no_ask(self) -> Optional[int]:
+    def best_no_ask(self) -> Optional[float]:
         """Best NO ask = 100 − best YES bid (Kalshi binary duality)."""
-        return (100 - self.yes_bids[0].price_cents) if self.yes_bids else None
+        if not self.yes_bids:
+            return None
+        from merid.event_venues.kalshi.binary_price_space import yes_to_no_price
+        return yes_to_no_price(self.yes_bids[0].price_cents)
 
     @property
     def spread_cents(self) -> Optional[float]:

@@ -102,10 +102,10 @@ class PendingOrderRisk:
 
     ticker: str
     asset: str
-    contracts: int
-    entry_price_cents: int
+    contracts: float
+    entry_price_cents: float
     direction: str  # "long" or "short"
-    max_loss_cents: int
+    max_loss_cents: float
     edge: float = 0.0
 
 
@@ -820,8 +820,8 @@ def compute_intent_max_loss_cents(
     Only meaningful for ``action == "buy"``; sells reduce exposure and should
     not be passed through the guard.
     """
-    p = max(0, min(100, int(price_cents)))
-    n = max(0, int(count))
+    p = max(0.0, min(100.0, float(price_cents)))
+    n = max(0.0, float(count))
     return p * n
 
 
@@ -846,8 +846,8 @@ def check_intent(
     pending = PendingOrderRisk(
         ticker=ticker,
         asset=asset or "UNKNOWN",
-        contracts=int(count),
-        entry_price_cents=int(price_cents),
+        contracts=float(count),
+        entry_price_cents=float(price_cents),
         direction="long" if (side or "").lower() == "yes" else "short",
         max_loss_cents=max_loss,
         edge=float(edge),

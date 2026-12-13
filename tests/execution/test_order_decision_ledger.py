@@ -215,3 +215,65 @@ class TestOrderDecisionLedger:
         ledger1 = reset_order_decision_ledger(log_dir=tmp_path)
         ledger2 = get_order_decision_ledger()
         assert ledger1 is ledger2
+
+
+def test_fractional_tail_prices_survive_decision_ledger_round_trip(ledger: OrderDecisionLedger, tmp_path: Path):
+    record = OrderDecisionRecord(
+        decision_id="dec-frac-tail",
+        run_id="run-frac",
+        ticker="KXBTC15M-TAIL",
+        asset="BTC",
+        timestamp_utc=datetime.now(timezone.utc),
+        executable_price_cents=95.3,
+        selected_side="yes",
+    )
+    ledger.start(record)
+    ledger.record_submission(
+        "dec-frac-tail",
+        entry_mode="aggressive",
+        submitted_price_cents=95.3,
+        intended_qty_cc=150,
+    )
+    ledger.record_fill(
+        "dec-frac-tail",
+        FillEvent(
+            fill_id="fill-frac-tail",
+            fill_at=datetime.now(timezone.utc),
+            side="yes",
+            action="buy",
+            qty_cc=150,
+            price_cents=95.3,
+            fee_cents=0.07,
+        ),
+    )
+    ledger.record_markout(
+        "dec-frac-tail",
+        MarkoutEvent(
+            horizon_s=5,
+            observed_at=datetime.now(timezone.utc),
+            mid_cents=95.4,
+        ),
+    )
+    ledger.record_exit(
+        "dec-frac-tail",
+        ExitEvent(
+            exit_at=datetime.now(timezone.utc),
+            reason="exit_order_fill",
+            exit_price_cents=97.4,
+            qty_cc=150,
+        ),
+        realized_pnl_cents=3.15,
+    )
+
+    updated = ledger.get("dec-frac-tail")
+    assert updated.executable_price_cents == pytest.approx(95.3)
+    assert updated.submitted_price_cents == pytest.approx(95.3)
+    assert updated.fills[0].price_cents == pytest.approx(95.3)
+    assert updated.markouts[0].mid_cents == pytest.approx(95.4)
+    assert updated.exits[0].exit_price_cents == pytest.approx(97.4)
+
+    payloads = [
+        json.loads(line)["payload"]
+        for line in (tmp_path / "order_decisions.jsonl").read_text().splitlines()
+    ]
+    assert any(p.get("submitted_price_cents") == pytest.approx(95.3) for p in payloads)

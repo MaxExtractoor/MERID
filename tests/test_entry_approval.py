@@ -18,6 +18,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from merid.prediction.entry_approval import (
     ApprovalState,
     approval_enforced,
+    coerce_approved_size_ceiling_cc,
+    execution_approval_ceiling_cc,
     resolve_entry_approval,
 )
 
@@ -121,6 +123,15 @@ def test_fractional_centi_contracts_floor():
     assert a.ceiling_cc == 150
 
 
+def test_float_artifact_near_integer_centigrid_snaps_to_integer():
+    # Binary-float sizing can produce 74.999999cc for an intended 75cc
+    # ceiling.  Snap only within a sub-micro-lot tolerance; genuine fractional
+    # centi-contract dust still floors conservatively.
+    a = resolve_entry_approval({"trade_decision": _td(size_cc=Decimal("74.999999"))})
+    assert a.state is ApprovalState.APPROVED
+    assert a.ceiling_cc == 75
+
+
 def test_isoformat_timestamp_accepted():
     td = _td()
     td.timestamp_utc = (datetime.now(timezone.utc) - timedelta(seconds=3)).isoformat()
@@ -140,6 +151,29 @@ def test_candidate_decision_id_fallback():
     a = resolve_entry_approval({"trade_decision": td, "decision_id": "cand-did"})
     assert a.state is ApprovalState.APPROVED
     assert a.decision_id == "cand-did"
+
+
+def test_execution_ceiling_prefers_stamped_resolver_value():
+    td = _td(size_cc=Decimal("74.999999"))
+    assert resolve_entry_approval({"trade_decision": td}).ceiling_cc == 75
+    assert execution_approval_ceiling_cc({
+        "trade_decision": td,
+        "_entry_approval_ceiling_cc": 75,
+    }) == 75
+
+
+def test_execution_ceiling_present_none_is_not_raw_fallback():
+    td = _td(size_cc=Decimal("600"))
+    assert execution_approval_ceiling_cc({
+        "trade_decision": td,
+        "_entry_approval_ceiling_cc": None,
+    }) is None
+
+
+def test_execution_ceiling_legacy_fallback_uses_resolver_quantization():
+    td = _td(size_cc=Decimal("74.999999"))
+    assert execution_approval_ceiling_cc({"trade_decision": td}) == 75
+    assert coerce_approved_size_ceiling_cc(Decimal("150.9")) == 150
 
 
 def test_enforcement_flag(monkeypatch):

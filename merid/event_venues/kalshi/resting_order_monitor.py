@@ -78,6 +78,45 @@ def _toxic_mid_cross(
     return buy_toxic, sell_toxic
 
 
+def _passive_chase_price_cents(
+    *,
+    side_ask_cents: float,
+    cap_cents: float,
+    ceiling_cents: float,
+    ticker: Optional[str] = None,
+) -> Optional[float]:
+    """Highest strictly-passive tapered-grid buy chase inside the admission cap.
+
+    The chase price is one executable tick below the current side-aware ask,
+    then clamped by the admission economics.  Both the one-tick step and the
+    cap clamp round *down*: a buy must never become crossingly aggressive or
+    exceed the edge-preserving ceiling because of nearest-cent rounding.
+    """
+    from merid.event_venues.kalshi.price_grid import (
+        adjacent_grid_price_cents,
+        quantize_price_to_grid_cents,
+    )
+
+    strict_passive = adjacent_grid_price_cents(
+        side_ask_cents, direction="down", ticker=ticker,
+    )
+    cap_q = quantize_price_to_grid_cents(
+        min(float(cap_cents), float(ceiling_cents)),
+        direction="down",
+        ticker=ticker,
+    )
+    if strict_passive is None or cap_q is None:
+        return None
+    chase_q = quantize_price_to_grid_cents(
+        min(float(strict_passive), float(cap_q)),
+        direction="down",
+        ticker=ticker,
+    )
+    if chase_q is None:
+        return None
+    return int(chase_q) if chase_q == chase_q.to_integral_value() else float(chase_q)
+
+
 def _normalize_status(raw_status: str) -> str:
     """Normalize Kalshi API status to internal vocabulary.
     
@@ -236,7 +275,7 @@ class RestingOrderRecord:
     original_size: float = 0.0
     remaining_size: float = 0.0  # Tracked from portfolio endpoint, not calculated
     filled_size: float = 0.0  # Cumulative filled size (original_size - remaining_size)
-    price_cents: int = 0
+    price_cents: float = 0
     created_at: datetime = None
     asset: str = ""
     
@@ -253,8 +292,25 @@ class RestingOrderRecord:
     
     # Diagnostic fields (not primary keys)
     intent_id: str = ""  # For reconciling with original OrderIntent
-    client_order_id: Optional[str] = None  # For idempotency checks
+    client_order_id: Optional[str] = None  # Venue-wire idempotency key / canonical identity
+    # The pre-trade gate's deterministic local lifecycle key is intentionally
+    # different from the venue-wire client_order_id.  Terminal cancellation
+    # must use this key or the gate record is left non-terminal and blocks
+    # later entries even though the canonical/wire identities were cleaned up.
+    gate_client_order_id: Optional[str] = None
+    # Durable venue-wire client_order_id.  Canonical order identity and the
+    # fills ledger use this key; it is deliberately separate from the gate's
+    # deterministic local lifecycle key above.
+    wire_client_order_id: Optional[str] = None
+    # Durable order-attempt row owned by the wire identity.  Keeping the id
+    # avoids depending on client-order-id lookup shape when terminalizing the
+    # attempt after a venue-confirmed resting cancel/expiry.
+    order_attempt_id: Optional[str] = None
     decision_id: str = ""  # For releasing same-side strip concentration slots
+    # Pre-submit global-slot reservation handed off by the router.  A
+    # terminal zero-fill resting order must release this reservation; a
+    # terminal partial keeps it because the filled portion is a real position.
+    slot_id: Optional[str] = None
     
     # Original signal context
     original_minutes_to_expiry: Optional[float] = None
@@ -267,7 +323,7 @@ class RestingOrderRecord:
     # reprice ceiling.  A chase amend may never exceed this bound — it is the
     # only EV authority the monitor needs, so a requote cannot silently turn
     # a +EV maker entry into a −EV fill.
-    reprice_cap_cents: Optional[int] = None
+    reprice_cap_cents: Optional[float] = None
     reprice_count: int = 0
     last_reprice_monotonic: Optional[float] = None
     decision_lane: str = ""
@@ -276,9 +332,9 @@ class RestingOrderRecord:
     # that produced reprice_cap_cents, stamped at registration so every
     # requote can be audited against the economics that bounded it.  These
     # are admission-snapshot values — the monitor does not refresh the model.
-    economic_cap_cents: Optional[int] = None  # EV>=required price bound
-    lane_band_hi_cents: Optional[int] = None  # lane admission band ceiling
-    global_ceil_cents: Optional[int] = None  # MERID_RESTING_REPRICE_MAX_CENTS
+    economic_cap_cents: Optional[float] = None  # EV>=required price bound
+    lane_band_hi_cents: Optional[float] = None  # lane admission band ceiling
+    global_ceil_cents: Optional[float] = None  # MERID_RESTING_REPRICE_MAX_CENTS
     admission_p_selected: Optional[float] = None  # decision-time p (0-1)
     admission_ev_net_cents_per_contract: Optional[float] = None
     admission_min_required_edge: Optional[float] = None
@@ -309,7 +365,7 @@ class RecheckResult:
     current_regime: Optional[str] = None
     current_vol_tier: Optional[str] = None
     model_quality_good: Optional[bool] = None
-    new_price_cents: Optional[int] = None  # set when action == "adjust"
+    new_price_cents: Optional[float] = None  # set when action == "adjust"
 
 
 @dataclass
@@ -324,7 +380,7 @@ class ExitOrderState:
     asset: str  # Asset ticker (BTC, ETH, SOL, XRP, DOGE)
     side: str  # Order side (yes/no)
     action: str  # Order action (buy/sell)
-    base_price_cents: int  # Original exit price
+    base_price_cents: float  # Original exit price
     current_aggressiveness: float  # Current aggressiveness level (0.0-1.0)
     retries_left: int  # Remaining retry attempts
     last_action_ts: float  # Timestamp of last action (Unix time)
@@ -580,6 +636,93 @@ class RestingOrderMonitor:
         """All registered resting orders (heartbeat/liveness metrics read this)."""
         return list(self._resting_orders.values())
 
+    async def _refresh_terminal_fill_evidence(self, record: RestingOrderRecord) -> bool:
+        """Refresh cumulative fill evidence immediately after terminal cancel.
+
+        A cancel/fill race is decided in favor of the fill.  The resting
+        record's last portfolio sync can lag that fill by seconds, so using
+        only ``record.filled_size`` at the cancel ack can misclassify a real
+        terminal partial as zero-fill and release canonical/strip/slot state
+        for live exposure.  Query the venue order and the trusted fills ledger
+        before terminal cleanup; never derive filled size from
+        original-minus-remaining because terminal canceled orders report the
+        dead residual as zero remaining.
+
+        Returns True only when there is positive evidence or venue-authoritative
+        cumulative fill quantity (including an explicit zero).  An unavailable
+        venue lookup plus an empty local ledger is *not* zero-fill proof: the
+        ledger can lag ingestion, so callers must fail closed rather than
+        release exposure reservations.
+        """
+        venue_filled = None
+        try:
+            from merid.event_venues.kalshi.client import get_kalshi_client
+
+            client = get_kalshi_client()
+            order_data = await client.get_order(record.kalshi_order_id, record.ticker)
+            filled_raw = getattr(order_data, "filled_size", None)
+            if filled_raw is not None and str(filled_raw) != "":
+                try:
+                    parsed_filled = float(filled_raw)
+                    if parsed_filled >= 0:
+                        venue_filled = parsed_filled
+                except Exception:
+                    venue_filled = None
+            remaining_raw = getattr(order_data, "remaining_size", None)
+            if remaining_raw is not None and str(remaining_raw) != "":
+                try:
+                    record.remaining_size = float(remaining_raw)
+                except Exception:
+                    pass
+        except Exception as exc:
+            logger.debug(
+                "[RESTING-ORDER-TERMINAL-FILL-REFRESH] venue lookup failed for %s: %s",
+                record.kalshi_order_id, exc,
+            )
+
+        ledger_filled = 0.0
+        try:
+            from merid.event_venues.kalshi.fills_ledger import get_fills_ledger
+
+            oid = str(record.kalshi_order_id or "")
+            coids = {
+                str(record.client_order_id or ""),
+                str(record.wire_client_order_id or ""),
+            } - {""}
+            ledger_cc = 0.0
+            for fill in get_fills_ledger().get_canonical_fills(
+                market_ticker=record.ticker
+            ).authoritative:
+                if str(getattr(fill, "order_id", "") or "") == oid or (
+                    str(getattr(fill, "client_order_id", "") or "") in coids
+                ):
+                    ledger_cc += float(getattr(fill, "quantity_cc", 0) or 0)
+            ledger_filled = ledger_cc / 100.0
+        except Exception:
+            ledger_filled = 0.0
+
+        if venue_filled is not None:
+            record.filled_size = max(float(record.filled_size or 0.0), venue_filled, ledger_filled)
+            record.terminal_fill_evidence_source = "venue"
+            return True
+        if ledger_filled > 0:
+            # Positive trusted-fill evidence is sufficient to prove the order
+            # is not zero-fill, but it is only a lower bound until the venue
+            # snapshot catches up.  Cleanup may retain exposure; exact cost
+            # shrinkage is suppressed downstream unless venue evidence exists.
+            record.filled_size = max(float(record.filled_size or 0.0), ledger_filled)
+            record.terminal_fill_evidence_source = "ledger"
+            return True
+
+        record.terminal_fill_evidence_source = "unavailable"
+        logger.critical(
+            "[RESTING-ORDER-TERMINAL-FILL-UNKNOWN] order=%s ticker=%s — terminal "
+            "cancel acknowledged but neither venue nor trusted-fill evidence is "
+            "available; retaining exposure/lifecycle reservations fail-closed",
+            record.kalshi_order_id, record.ticker,
+        )
+        return False
+
     def _release_entry_dedupe_for_terminal(
         self, record: RestingOrderRecord, terminal_status: str
     ) -> None:
@@ -594,13 +737,277 @@ class RestingOrderMonitor:
         contract = "yes" if "YES" in side else ("no" if "NO" in side else None)
         if not contract or not record.ticker:
             return
+        evidence_source = getattr(record, "terminal_fill_evidence_source", "venue")
+        if evidence_source == "unavailable":
+            logger.critical(
+                "[RESTING-ORDER-TERMINAL-CLEANUP-BLOCKED] order=%s ticker=%s — "
+                "fill evidence unavailable; not releasing canonical/gate/strip/slot state",
+                record.kalshi_order_id, record.ticker,
+            )
+            return
         try:
             from merid.event_venues.kalshi.order_intent_contract import (
                 release_entry_idempotency,
             )
 
+            # Terminalize the pre-trade gate record as well as canonical
+            # entry idempotency.  These are separate authorities: releasing
+            # only the canonical record leaves the deterministic gate coid
+            # non-terminal, and the next distinct intent is then blocked as
+            # in-flight even though the venue order is canceled/expired.
+            try:
+                from merid.event_venues.kalshi.order_gate import get_pre_trade_gate
+
+                gate_coid = record.gate_client_order_id or record.client_order_id
+                if gate_coid:
+                    gate = get_pre_trade_gate()
+                    if (record.filled_size or 0) > 0:
+                        # Preserve cumulative partial-fill evidence before the
+                        # terminal cancel transition.  fill_id is deliberately
+                        # omitted: this is a cumulative venue snapshot, not one
+                        # fill event, and the gate's monotonic quantity guard is
+                        # the correct duplicate protection.
+                        gate.mark_filled(
+                            gate_coid,
+                            float(record.filled_size),
+                            fill_id=None,
+                            filled_qty_cc=int(round(float(record.filled_size) * 100.0)),
+                        )
+                    gate.mark_canceled(gate_coid)
+                    logger.info(
+                        "[RESTING-ORDER-GATE-RELEASE] ticker=%s contract=%s order=%s "
+                        "terminal=%s gate_coid=%s wire_coid=%s",
+                        record.ticker, contract, record.kalshi_order_id,
+                        terminal_status, gate_coid[:16], (record.client_order_id or "")[:16],
+                    )
+            except Exception as _gate_err:
+                logger.warning(
+                    "[RESTING-ORDER-GATE-RELEASE] failed for %s gate_coid=%s wire_coid=%s: %s",
+                    record.kalshi_order_id,
+                    ((record.gate_client_order_id or record.client_order_id) or "")[:16],
+                    (record.client_order_id or "")[:16],
+                    _gate_err,
+                )
+
+            # Any venue-terminal order is no longer pending, whether it filled
+            # partially or not at all.  Clear the allocator marker before the
+            # zero/partial split so a terminal partial cannot suppress a fresh
+            # qualified entry while fill processing catches up.  Ownership is
+            # enforced inside the allocator by venue/client identity.
+            try:
+                from config.kalshi_crypto_config import kalshi_ticker_to_asset
+                from merid.risk.profiles.global_allocator import get_global_allocator
+
+                allocator = get_global_allocator()
+                asset = kalshi_ticker_to_asset(record.ticker)
+                if allocator and asset:
+                    allocator.clear_pending_order(
+                        asset, record.kalshi_order_id, reason="resting_terminal"
+                    )
+            except Exception as _alloc_err:
+                logger.debug(
+                    "[RESTING-ORDER-ALLOCATOR-RELEASE] failed for %s: %s",
+                    record.kalshi_order_id, _alloc_err,
+                )
+
+            zero_fill = (record.filled_size or 0) <= 0
+
+            # Mirror the venue-confirmed terminal state into the durable
+            # order-attempt ledger.  ACKNOWLEDGED otherwise remains nonterminal
+            # forever for maker orders canceled by this monitor, even though no
+            # residual can fill.  Partial terminal attempts are FILLED (the
+            # entry lifecycle has no separate terminal-partial state); zero-fill
+            # attempts are CANCELED.  The guard inside terminalize_entry_attempt
+            # prevents this reconciliation path from downgrading a row already
+            # terminalized by fill evidence.
+            try:
+                from merid.event_venues.kalshi.order_attempt_store import OrderAttemptStore
+
+                wire_coid = record.wire_client_order_id or record.client_order_id
+                if record.order_attempt_id or wire_coid:
+                    attempt_store = OrderAttemptStore()
+                    attempt = (
+                        attempt_store.get_by_order_attempt_id(record.order_attempt_id)
+                        if record.order_attempt_id
+                        else None
+                    )
+                    if attempt is None and wire_coid:
+                        attempt = attempt_store.get_by_client_order_id(wire_coid)
+                    if attempt is not None:
+                        attempt_store.terminalize_entry_attempt(
+                            attempt.order_attempt_id,
+                            "CANCELED" if zero_fill else "FILLED",
+                            "resting_order_monitor",
+                            f"venue_terminal_{terminal_status}",
+                            evidence={
+                                "ticker": record.ticker,
+                                "kalshi_order_id": record.kalshi_order_id,
+                                "terminal_status": terminal_status,
+                                "filled_size": record.filled_size,
+                                "remaining_size": record.remaining_size,
+                                "wire_client_order_id": wire_coid,
+                                "gate_client_order_id": record.gate_client_order_id or record.client_order_id,
+                            },
+                        )
+            except Exception as _attempt_err:
+                logger.debug(
+                    "[RESTING-ORDER-ATTEMPT-TERMINALIZE] failed for %s: %s",
+                    record.kalshi_order_id, _attempt_err,
+                )
+
+            if not zero_fill:
+                # A partially filled order is economically real: the canonical
+                # entry record and same-side strip exposure must remain until
+                # position settlement.  The gate still had to be terminalized
+                # above because no order residual is working any longer.  Mark
+                # canonical execution as a backstop for fills that arrived
+                # after the original create response.
+                try:
+                    from merid.event_venues.kalshi.order_intent_contract import (
+                        mark_entry_idempotency_executed,
+                    )
+
+                    mark_entry_idempotency_executed(
+                        market_ticker=record.ticker,
+                        contract=contract,
+                        client_order_id=(
+                            record.wire_client_order_id or record.client_order_id
+                        ),
+                        fill_id=f"{record.kalshi_order_id}-terminal",
+                    )
+                except Exception as _exec_err:
+                    logger.debug(
+                        "[RESTING-ORDER-CANONICAL-EXECUTED] failed for %s: %s",
+                        record.kalshi_order_id, _exec_err,
+                    )
+                # Resolve actual weighted execution economics from the trusted
+                # fills ledger when available.  The resting limit price is the
+                # fallback; price improvement must not overstate the surviving
+                # slot/strip exposure.
+                _executed_cost = (
+                    float(record.filled_size) * float(record.price_cents) / 100.0
+                    if record.filled_size and record.price_cents
+                    else None
+                )
+                _executed_price_cents = (
+                    float(record.price_cents) if record.price_cents else 0
+                )
+                try:
+                    from merid.event_venues.kalshi.fills_ledger import get_fills_ledger
+
+                    _oid = str(record.kalshi_order_id or "")
+                    _coids = {
+                        str(record.client_order_id or ""),
+                        str(record.wire_client_order_id or ""),
+                    } - {""}
+                    _qty_cc = 0.0
+                    _cost_usd = 0.0
+                    for _f in get_fills_ledger().get_canonical_fills(
+                        market_ticker=record.ticker
+                    ).authoritative:
+                        if not (
+                            str(getattr(_f, "order_id", "") or "") == _oid
+                            or str(getattr(_f, "client_order_id", "") or "") in _coids
+                        ):
+                            continue
+                        _fqty = float(getattr(_f, "quantity_cc", 0) or 0)
+                        _fpx = getattr(_f, "canonical_leg_price_cents", None)
+                        if _fpx is None:
+                            _fpx = getattr(_f, "execution_price_cents", None)
+                        if _fpx is None:
+                            _fpx = record.price_cents
+                        _qty_cc += _fqty
+                        _cost_usd += _fqty * float(_fpx or 0) / 10000.0
+                    # Ledger cost is authoritative only when it accounts for
+                    # the entire terminal cumulative quantity.  A partial
+                    # ledger snapshot is a lower bound; blending it with the
+                    # venue-complete quantity would understate the surviving
+                    # exposure.  In that case retain the conservative resting
+                    # limit-price cost computed above.
+                    _expected_qty_cc = float(record.filled_size or 0.0) * 100.0
+                    if _qty_cc > 0 and abs(_qty_cc - _expected_qty_cc) <= 1e-6:
+                        _executed_cost = _cost_usd
+                        _avg_px = Decimal(str(_cost_usd)) * Decimal("10000") / Decimal(str(_qty_cc))
+                        _executed_price_cents = (
+                            int(_avg_px) if _avg_px == _avg_px.to_integral_value() else float(_avg_px)
+                        )
+                except Exception:
+                    pass
+
+                # Likewise, shrink the pre-submit fixed-exposure slot from the
+                # full submitted quantity to the cumulative executed quantity.
+                # While the order was working, full size was the correct
+                # reservation because the residual could fill; once terminal,
+                # the dead residual is no longer exposure.
+                if evidence_source == "venue":
+                    try:
+                        from merid.risk.global_slot_allocator import get_global_slot_allocator
+
+                        allocator = get_global_slot_allocator()
+                        if record.slot_id:
+                            allocator.update_slot_fill_price(
+                                slot_id=record.slot_id,
+                                fill_price_cents=float(_executed_price_cents or 0),
+                                filled_count=float(record.filled_size),
+                                exact_cost_usd=_executed_cost,
+                            )
+                        else:
+                            # Restart-recovered orders do not carry the original
+                            # process-local slot id.  Fall back to the ticker-owned
+                            # reservation reconstructed from the venue snapshot.
+                            allocator.update_slot_by_ticker(
+                                record.ticker,
+                                float(_executed_price_cents or 0),
+                                float(record.filled_size),
+                                exact_cost_usd=_executed_cost,
+                            )
+                    except Exception as _slot_adj_err:
+                        logger.debug(
+                            "[RESTING-ORDER-SLOT-ADJUST] failed for %s slot=%s: %s",
+                            record.kalshi_order_id, record.slot_id, _slot_adj_err,
+                        )
+                else:
+                    logger.warning(
+                        "[RESTING-ORDER-SLOT-ADJUST] deferred for %s: only lower-bound "
+                        "ledger fill evidence is available; retaining full pre-submit reservation",
+                        record.kalshi_order_id,
+                    )
+
+                # The strip entry stays open because the filled quantity is a
+                # real position, but the terminal residual no longer reserves
+                # working-order notional.  Shrink the same-side correlated
+                # dollar cost to the executed portion.  The monitor only has
+                # the resting order price, not a weighted fill average; this
+                # is consistent with the submission-time strip cost basis.
+                if evidence_source == "venue":
+                    try:
+                        from merid.prediction import directional_regime as _dr
+
+                        _dr.adjust_strip_entry_cost(record.decision_id, _executed_cost)
+                    except Exception as _strip_adj_err:
+                        logger.debug(
+                            "[STRIP-ENTRY-COST-ADJUST] failed for %s: %s",
+                            record.kalshi_order_id, _strip_adj_err,
+                        )
+                else:
+                    logger.warning(
+                        "[STRIP-ENTRY-COST-ADJUST] deferred for %s: only lower-bound "
+                        "ledger fill evidence is available; retaining full strip reservation",
+                        record.kalshi_order_id,
+                    )
+                logger.info(
+                    "[RESTING-ORDER-DEDUPE-RELEASE] skipped for executed terminal order=%s "
+                    "filled_size=%s terminal=%s",
+                    record.kalshi_order_id, record.filled_size, terminal_status,
+                )
+                return
+
             released = release_entry_idempotency(
-                market_ticker=record.ticker, contract=contract,
+                market_ticker=record.ticker,
+                contract=contract,
+                client_order_id=(
+                    record.wire_client_order_id or record.client_order_id
+                ),
             )
             logger.info(
                 "[RESTING-ORDER-DEDUPE-RELEASE] ticker=%s contract=%s order=%s "
@@ -625,6 +1032,29 @@ class RestingOrderMonitor:
                 logger.debug(
                     "[STRIP-ENTRY-RELEASE] failed for %s: %s",
                     record.kalshi_order_id, _strip_err,
+                )
+
+            # The router allocates the fixed-exposure slot before submission so
+            # concurrent candidates cannot race.  A zero-fill terminal order no
+            # longer has either position or working-order exposure, so release
+            # that reservation here; partial fills deliberately retain it until
+            # the position exit path releases by ticker.
+            try:
+                from merid.risk.global_slot_allocator import get_global_slot_allocator
+
+                allocator = get_global_slot_allocator()
+                if record.slot_id:
+                    allocator.release_slot(record.slot_id)
+                else:
+                    # Restart-recovered orders do not carry the original
+                    # process-local slot id.  A terminal zero-fill order owns no
+                    # residual exposure, so release the ticker-keyed reservation
+                    # reconstructed from the venue-open-order snapshot.
+                    allocator.release_slot_by_ticker(record.ticker)
+            except Exception as _slot_err:
+                logger.debug(
+                    "[RESTING-ORDER-SLOT-RELEASE] failed for %s slot=%s: %s",
+                    record.kalshi_order_id, record.slot_id, _slot_err,
                 )
             if released:
                 self._released_slots[(record.ticker, contract)] = {
@@ -1079,7 +1509,7 @@ class RestingOrderMonitor:
                             _is_no = "NO" in _side
                             _yes_mid = (float(_yb) + float(_ya)) / 2.0
                             _side_mid = 100.0 - _yes_mid if _is_no else _yes_mid
-                            _lim = int(record.price_cents or 0)
+                            _lim = float(record.price_cents or 0)
                             # 2026-11-23: require a real adverse move, not
                             # equality.  ``mid <= limit`` fired on the very
                             # first recheck for any entry resting at the
@@ -1287,7 +1717,7 @@ class RestingOrderMonitor:
             try:
                 import os as _os2
                 if _os2.environ.get("MERID_RESTING_REPRICE_ENABLED", "1").strip().lower() in ("1", "true", "yes"):
-                    _lim = int(record.price_cents or 0)
+                    _lim = float(record.price_cents or 0)
                     _act = (record.action or "").lower()
                     _is_buy = "buy" in _act
                     _cap = record.reprice_cap_cents
@@ -1295,7 +1725,7 @@ class RestingOrderMonitor:
                         _is_buy
                         and _lim > 0
                         and _cap is not None
-                        and int(_cap) > _lim
+                        and float(_cap) > _lim
                     ):
                         _trigger = float(_os2.environ.get("MERID_RESTING_REPRICE_TRIGGER_CENTS", "3"))
                         _max_n = int(_os2.environ.get("MERID_RESTING_REPRICE_MAX", "2"))
@@ -1347,15 +1777,20 @@ class RestingOrderMonitor:
                                     _is_no = "no" in (record.side or "").lower()
                                     # Side-aware ask: a NO buyer's ask is
                                     # 100 - yes_bid.
-                                    _side_ask = (100.0 - float(_yb)) if _is_no else float(_ya)
+                                    if _is_no:
+                                        from merid.event_venues.kalshi.binary_price_space import yes_to_no_price
+                                        _side_ask = float(yes_to_no_price(_yb))
+                                    else:
+                                        _side_ask = float(_ya)
                                     _gap = _side_ask - _lim
                                     if _gap >= _trigger:
-                                        _new_px = int(min(
-                                            _side_ask - 1.0,
-                                            float(int(_cap)),
-                                            float(_ceil),
-                                        ))
-                                        if _new_px > _lim and _new_px < _side_ask:
+                                        _new_px = _passive_chase_price_cents(
+                                            side_ask_cents=_side_ask,
+                                            cap_cents=float(_cap),
+                                            ceiling_cents=float(_ceil),
+                                            ticker=record.ticker,
+                                        )
+                                        if _new_px is not None and _new_px > _lim and _new_px < _side_ask:
                                             # 2026-11-06: emit the economics
                                             # that authorized the chase — cap
                                             # decomposition + recomputed edge
@@ -1366,15 +1801,15 @@ class RestingOrderMonitor:
                                             _cap_src = (
                                                 "economic_cap"
                                                 if record.economic_cap_cents is not None
-                                                and int(record.economic_cap_cents) == int(_cap)
+                                                and abs(float(record.economic_cap_cents) - float(_cap)) < 0.00001
                                                 else (
                                                     "lane_band_hi"
                                                     if record.lane_band_hi_cents is not None
-                                                    and int(record.lane_band_hi_cents) == int(_cap)
+                                                    and abs(float(record.lane_band_hi_cents) - float(_cap)) < 0.00001
                                                     else (
                                                         "global_ceil"
                                                         if record.global_ceil_cents is not None
-                                                        and int(record.global_ceil_cents) == int(_cap)
+                                                        and float(record.global_ceil_cents) == float(_cap)
                                                         else "unknown"
                                                     )
                                                 )
@@ -1389,13 +1824,13 @@ class RestingOrderMonitor:
                                             )
                                             logger.info(
                                                 "[RESTING-ORDER-CHASE] kalshi_order_id=%s ticker=%s "
-                                                "side=%s limit=%dc -> %dc side_ask=%.1fc gap=%.1fc "
-                                                "cap=%dc cap_src=%s cap_decomp=econ:%s/band:%s/ceil:%s "
+                                                "side=%s limit=%sc -> %sc side_ask=%sc gap=%sc "
+                                                "cap=%sc cap_src=%s cap_decomp=econ:%s/band:%s/ceil:%s "
                                                 "edge_at_new_px_admission_p=%sc auth=%s model_revalidated=%s "
                                                 "age=%.1fs reprice#%d lane=%s",
                                                 record.kalshi_order_id, record.ticker,
                                                 record.side, _lim, _new_px, _side_ask, _gap,
-                                                int(_cap), _cap_src,
+                                                float(_cap), _cap_src,
                                                 record.economic_cap_cents,
                                                 record.lane_band_hi_cents,
                                                 record.global_ceil_cents,
@@ -1514,6 +1949,7 @@ class RestingOrderMonitor:
                     cc = filled * 100
                     if not filled.is_finite() or filled < 0 or cc != cc.to_integral_value():
                         raise ValueError("invalid filled quantity")
+                    record.terminal_fill_evidence_source = "venue"
                 except (InvalidOperation, TypeError, ValueError):
                     logger.error(
                         "[RESTING_ORDER_MONITOR] Terminal order %s has missing or invalid "
@@ -1541,13 +1977,16 @@ class RestingOrderMonitor:
             try:
                 from merid.event_venues.kalshi.fills_ledger import get_fills_ledger
                 _oid = str(record.kalshi_order_id or "")
-                _coid = str(record.client_order_id or "")
+                _coids = {
+                    str(record.client_order_id or ""),
+                    str(record.wire_client_order_id or ""),
+                } - {""}
                 _ledger_cc = 0.0
                 for _f in get_fills_ledger().get_canonical_fills(
                     market_ticker=record.ticker
                 ).authoritative:
                     if str(getattr(_f, "order_id", "") or "") == _oid or (
-                        _coid and str(getattr(_f, "client_order_id", "") or "") == _coid
+                        str(getattr(_f, "client_order_id", "") or "") in _coids
                     ):
                         _ledger_cc += float(getattr(_f, "quantity_cc", 0) or 0)
                 _ledger_filled = _ledger_cc / 100.0
@@ -1665,7 +2104,6 @@ class RestingOrderMonitor:
                 # the venue having freed the slot.
                 if (
                     status in ("canceled", "expired", "rejected")
-                    and (record.filled_size or 0) <= 0
                     and record.kalshi_order_id not in self._exit_states
                 ):
                     self._release_entry_dedupe_for_terminal(record, status)
@@ -1793,19 +2231,26 @@ class RestingOrderMonitor:
                             "RESTING_ORDER_CANCEL_FAILED_TERMINAL",
                             record, trigger=result.reason, verified_status=_ostatus,
                         )
-                        self.unregister_order(record.kalshi_order_id)
-                        # 2026-11-21: same dedupe-release gap as the ack path —
-                        # once unregistered the venue-terminal poll can no
-                        # longer observe this order, so an unfilled canceled/
-                        # expired ENTRY must free its (ticker, contract)
-                        # idempotency record here or re-entries die as
-                        # duplicate_entry for the rest of the window.
-                        if (
-                            _ostatus in ("canceled", "expired")
-                            and (record.filled_size or 0) <= 0
-                            and record.kalshi_order_id not in self._exit_states
-                        ):
-                            self._release_entry_dedupe_for_terminal(record, _ostatus)
+                        _terminal_evidence_ok = await self._refresh_terminal_fill_evidence(record)
+                        if not _terminal_evidence_ok:
+                            logger.critical(
+                                "[RESTING_ORDER_MONITOR] Terminal cancel evidence unavailable; "
+                                "keeping order registered for reconciliation: %s",
+                                record.kalshi_order_id,
+                            )
+                        else:
+                            self.unregister_order(record.kalshi_order_id)
+                            # 2026-11-21: same dedupe-release gap as the ack path —
+                            # once unregistered the venue-terminal poll can no
+                            # longer observe this order, so an unfilled canceled/
+                            # expired ENTRY must free its (ticker, contract)
+                            # idempotency record here or re-entries die as
+                            # duplicate_entry for the rest of the window.
+                            if (
+                                _ostatus in ("canceled", "expired")
+                                and record.kalshi_order_id not in self._exit_states
+                            ):
+                                self._release_entry_dedupe_for_terminal(record, _ostatus)
                     else:
                         _emit_resting_lifecycle(
                             "RESTING_ORDER_CANCEL_FAILED",
@@ -1820,25 +2265,36 @@ class RestingOrderMonitor:
                     _emit_resting_lifecycle(
                         "RESTING_ORDER_CANCEL_ACKNOWLEDGED", record, trigger=result.reason,
                     )
-                    # Unregister only after a confirmed cancel
-                    self.unregister_order(record.kalshi_order_id)
-                    # 2026-11-21: a confirmed cancel of an unfilled ENTRY order
-                    # must release the canonical (ticker, contract)
-                    # idempotency record.  The venue-terminal poll can no
-                    # longer observe this order after unregister_order, so
-                    # without this the record stayed "submitted" for its 900s
-                    # TTL and every re-entry intent raised duplicate_entry
-                    # for the remainder of the 15-min window (live:
-                    # settlement_convergence BUY_YES@96c rejected ~90s after
-                    # a toxic-mid cancel of the 53c bid, 2026-11-21).
-                    # release_entry_idempotency() still refuses when the
-                    # record shows has_execution, and the filled_size /
-                    # _exit_states guards mirror the venue-terminal path.
-                    if (
-                        (record.filled_size or 0) <= 0
-                        and record.kalshi_order_id not in self._exit_states
-                    ):
-                        self._release_entry_dedupe_for_terminal(record, "canceled")
+                    # Refresh terminal fill evidence before local cleanup.  A
+                    # successful cancel can still be a terminal partial because
+                    # fills racing the cancel win over the cancel.
+                    _terminal_evidence_ok = await self._refresh_terminal_fill_evidence(record)
+                    if not _terminal_evidence_ok:
+                        logger.critical(
+                            "[RESTING_ORDER_MONITOR] Confirmed cancel lacks fill evidence; "
+                            "keeping order registered for reconciliation: %s",
+                            record.kalshi_order_id,
+                        )
+                    else:
+                        # Unregister only after a confirmed cancel with authoritative
+                        # zero/partial fill evidence.
+                        self.unregister_order(record.kalshi_order_id)
+                        # 2026-11-21: a confirmed cancel of an unfilled ENTRY order
+                        # must release the canonical (ticker, contract)
+                        # idempotency record.  The venue-terminal poll can no
+                        # longer observe this order after unregister_order, so
+                        # without this the record stayed "submitted" for its 900s
+                        # TTL and every re-entry intent raised duplicate_entry
+                        # for the remainder of the 15-min window (live:
+                        # settlement_convergence BUY_YES@96c rejected ~90s after
+                        # a toxic-mid cancel of the 53c bid, 2026-11-21).
+                        # release_entry_idempotency() still refuses when the
+                        # record shows has_execution, and the filled_size /
+                        # _exit_states guards mirror the venue-terminal path.
+                        if (
+                            record.kalshi_order_id not in self._exit_states
+                        ):
+                            self._release_entry_dedupe_for_terminal(record, "canceled")
             elif result.action == "adjust" and result.new_price_cents:
                 # Bounded chase requote: amend price in place via the Kalshi
                 # amend endpoint (keeps order_id/intent lineage and fill
@@ -1848,21 +2304,68 @@ class RestingOrderMonitor:
                 # cancel/fill race surfaces as an amend error or a
                 # validation failure; the order is kept and the next
                 # portfolio poll reconciles the terminal state.
-                _new_px = int(result.new_price_cents)
-                _old_px = int(record.price_cents or 0)
+                _new_px = float(result.new_price_cents)
+                _old_px = float(record.price_cents or 0)
                 self._reprice_count += 1
                 _amend_ok = False
+                # A price-increasing chase also increases the worst-case cash
+                # reserved by the pre-submit exposure slot.  Validate/install
+                # that larger reservation before touching the venue; if it
+                # cannot be reserved atomically, decline the chase.  The local
+                # reservation is intentionally not rolled back on an amend
+                # error because the venue mutation may be uncertain and the
+                # higher value is the conservative bound.  Price decreases are
+                # installed only after venue confirmation.
+                _slot_reservation_error = None
+                _slot_preupdated_upward = False
+                _is_entry_buy = (
+                    record.kalshi_order_id not in self._exit_states
+                    and (record.action or "").lower() == "buy"
+                )
+                _slot_count = float(
+                    record.original_size or record.remaining_size or 0.0
+                )
+                if _is_entry_buy and _new_px > _old_px:
+                    if _slot_count <= 0:
+                        _slot_reservation_error = "unknown_order_quantity"
+                    else:
+                        try:
+                            from merid.risk.global_slot_allocator import get_global_slot_allocator
+
+                            _slot_allocator = get_global_slot_allocator()
+                            if record.slot_id:
+                                _slot_ok, _slot_reject = _slot_allocator.update_slot_reservation(
+                                    record.slot_id, _new_px, _slot_count,
+                                )
+                            else:
+                                _slot_ok, _slot_reject = _slot_allocator.update_slot_reservation_by_ticker(
+                                    record.ticker, _new_px, _slot_count,
+                                )
+                            if _slot_ok:
+                                _slot_preupdated_upward = True
+                            else:
+                                _slot_reservation_error = _slot_reject
+                        except Exception as _slot_exc:
+                            _slot_reservation_error = str(_slot_exc)
+                    if _slot_reservation_error is not None:
+                        logger.critical(
+                            "[RESTING-ORDER-CHASE-SLOT-VETO] order=%s ticker=%s %dc->%dc "
+                            "count=%s reason=%s - declining price-increasing amend",
+                            record.kalshi_order_id, record.ticker, _old_px, _new_px,
+                            _slot_count, _slot_reservation_error,
+                        )
                 try:
-                    from merid.event_venues.kalshi.client import get_kalshi_client
-                    client = get_kalshi_client()
-                    _is_no = "no" in (record.side or "").lower()
-                    await client.amend_order_and_validate(
-                        order_id=record.kalshi_order_id,
-                        expected_ticker=record.ticker,
-                        no_price=_new_px if _is_no else None,
-                        yes_price=None if _is_no else _new_px,
-                    )
-                    _amend_ok = True
+                    if _slot_reservation_error is None:
+                        from merid.event_venues.kalshi.client import get_kalshi_client
+                        client = get_kalshi_client()
+                        _is_no = "no" in (record.side or "").lower()
+                        await client.amend_order_and_validate(
+                            order_id=record.kalshi_order_id,
+                            expected_ticker=record.ticker,
+                            no_price=_new_px if _is_no else None,
+                            yes_price=None if _is_no else _new_px,
+                        )
+                        _amend_ok = True
                 except Exception as _amend_exc:
                     logger.warning(
                         "[RESTING-ORDER-CHASE] amend failed: kalshi_order_id=%s "
@@ -1871,6 +2374,34 @@ class RestingOrderMonitor:
                         _old_px, _new_px, _amend_exc,
                     )
                 if _amend_ok:
+                    if (
+                        _is_entry_buy
+                        and not _slot_preupdated_upward
+                        and _slot_count > 0
+                    ):
+                        try:
+                            from merid.risk.global_slot_allocator import get_global_slot_allocator
+
+                            _slot_allocator = get_global_slot_allocator()
+                            if record.slot_id:
+                                _slot_ok, _slot_reject = _slot_allocator.update_slot_reservation(
+                                    record.slot_id, _new_px, _slot_count,
+                                )
+                            else:
+                                _slot_ok, _slot_reject = _slot_allocator.update_slot_reservation_by_ticker(
+                                    record.ticker, _new_px, _slot_count,
+                                )
+                            if not _slot_ok:
+                                logger.critical(
+                                    "[RESTING-ORDER-CHASE-SLOT-UPDATE-FAILED] order=%s ticker=%s "
+                                    "venue amend confirmed but slot update failed: %s",
+                                    record.kalshi_order_id, record.ticker, _slot_reject,
+                                )
+                        except Exception as _slot_exc:
+                            logger.critical(
+                                "[RESTING-ORDER-CHASE-SLOT-UPDATE-FAILED] order=%s ticker=%s: %s",
+                                record.kalshi_order_id, record.ticker, _slot_exc,
+                            )
                     record.price_cents = _new_px
                     record.reprice_count += 1
                     record.last_reprice_monotonic = time.monotonic()
@@ -2170,12 +2701,28 @@ class RestingOrderMonitor:
         # More aggressive = more likely to fill:
         # - Sell orders (both YES and NO): lower price
         # - Buy orders (both YES and NO): higher price
+        try:
+            from merid.event_venues.kalshi.price_grid import quantize_price_to_grid_cents as _qpg_retry
+        except Exception:
+            _qpg_retry = None
         if state.action == "sell":
             # Sell orders: lower price = more aggressive (more likely to hit bids)
-            new_price_cents = max(1, int(base * (1 - aggressiveness_delta)))
+            _raw_px = float(base) * (1.0 - aggressiveness_delta)
+            _q = _qpg_retry(_raw_px, direction="sell_floor", ticker=getattr(state, "ticker", None)) if _qpg_retry else None
+            new_price_cents = (
+                int(_q) if _q is not None and _q == _q.to_integral_value()
+                else float(_q) if _q is not None
+                else max(1.0, _raw_px)
+            )
         else:
             # Buy orders: higher price = more aggressive (more likely to hit asks)
-            new_price_cents = int(base * (1 + aggressiveness_delta))
+            _raw_px = float(base) * (1.0 + aggressiveness_delta)
+            _q = _qpg_retry(_raw_px, direction="buy_cap", ticker=getattr(state, "ticker", None)) if _qpg_retry else None
+            new_price_cents = (
+                int(_q) if _q is not None and _q == _q.to_integral_value()
+                else float(_q) if _q is not None
+                else _raw_px
+            )
 
         # Schedule retry after backoff
         delay_ms = self._exit_retry_interval_ms * (

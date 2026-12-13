@@ -176,7 +176,7 @@ def port_fill_to_ledger_dict(fill: Fill) -> Dict[str, Any]:
         if fill.price_cents is None:
             raise PortLedgerAdapterError("fill.price_cents is missing and no exact price_dollars available", field="price_cents", value=fill.price_cents)
         try:
-            price_dollars = Decimal(fill.price_cents) / Decimal("100")
+            price_dollars = Decimal(str(fill.price_cents)) / Decimal("100")
         except Exception as exc:
             raise PortLedgerAdapterError(
                 f"fill.price_cents={fill.price_cents!r} is not a valid price",
@@ -262,10 +262,10 @@ def port_position_to_ledger_dict(position: Position) -> Dict[str, Any]:
             value=position.average_entry_price_cents,
         )
     try:
-        avg_price_cents = int(position.average_entry_price_cents)
+        avg_price_cents = float(position.average_entry_price_cents)
     except Exception as exc:
         raise PortLedgerAdapterError(
-            f"position.average_entry_price_cents={position.average_entry_price_cents!r} is not a valid integer",
+            f"position.average_entry_price_cents={position.average_entry_price_cents!r} is not a valid price",
             field="average_entry_price_cents",
             value=position.average_entry_price_cents,
         ) from exc

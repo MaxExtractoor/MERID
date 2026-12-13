@@ -246,9 +246,8 @@ def test_contract_spec_absent_fee_metadata_unverified_not_rejected():
 
 
 def test_contract_spec_maker_verified_on_declared_quadratic():
-    """fee_type="quadratic" = Kalshi's taker-only schedule: resting orders pay
-    zero maker fee, so the modeled 0.0175*P*(1-P) maker rate is a conservative
-    upper bound.  The lane may run."""
+    """fee_type="quadratic" is Kalshi's taker-only schedule: resting orders
+    pay zero maker fee, matching the active crypto-15m economics."""
     fields = dict(_RTI_MEAN_RULES)
     fields["fee_type"] = "quadratic"
     spec = evaluate_market_contract(
@@ -258,15 +257,20 @@ def test_contract_spec_maker_verified_on_declared_quadratic():
     assert spec.maker_fee_verified is True
 
 
-def test_contract_spec_maker_verified_on_declared_maker_fees():
-    """quadratic_with_maker_fees = makers pay the modeled 0.0175 rate exactly."""
+def test_contract_spec_maker_fees_schedule_demotes_maker_lane():
+    """quadratic_with_maker_fees violates the active zero-maker-fee model.
+
+    The market remains compatible for taker flow, but maker entries must be
+    demoted/disabled rather than sized with a zero maker cost.
+    """
     fields = dict(_RTI_MEAN_RULES)
     fields["fee_type"] = "quadratic_with_maker_fees"
     spec = evaluate_market_contract(
         fields, ticker="KXBTC15M-T8b", maker_entries_enabled=True
     )
     assert spec.compatible is True
-    assert spec.maker_fee_verified is True
+    assert spec.maker_fee_verified is False
+    assert any(r.startswith("maker_fees_unverified") for r in spec.reasons)
 
 
 def test_contract_spec_maker_unverified_when_fee_type_absent():

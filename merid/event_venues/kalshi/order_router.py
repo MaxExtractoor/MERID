@@ -58,7 +58,7 @@ from merid.config.observe_only import is_observe_only
 from merid.event_venues.kalshi.rate_limiter import get_rate_limiter
 from merid.event_venues.kalshi.models import KalshiMarketState
 from merid.event_venues.kalshi.port import CreateOrderResponse
-from merid.risk.global_slot_allocator import MAX_CONTRACTS_PER_ORDER
+from merid.risk.global_slot_allocator import get_fixed_exposure_cap_usd, get_max_contracts_per_order
 from merid.prediction.trade_decision import (
     TRADE_DECISION_MIN_P_SELECTED,
 )
@@ -66,6 +66,14 @@ from merid.event_venues.kalshi.order_identity import (
     create_replacement_attempt,
     finalize_order_identity,
     OrderIdentityError,
+)
+from merid.event_venues.kalshi.price_grid import (
+    adjacent_grid_price_cents,
+    grid_price_values_cents,
+    grid_step_cents,
+    price_is_on_grid,
+    quantize_cents_noise,
+    quantize_price_to_grid_cents,
 )
 
 # Canonical Kalshi direction/primitives.  These are used by _build_create_order_request
@@ -314,11 +322,16 @@ def _finalize_attempt_store_for_result(
                 "ACKNOWLEDGED",
             ):
                 target = "FILLED"
+        elif result_status in ("unfilled_ioc", "canceled", "expired"):
+            # Terminal zero-fill outcomes are not acknowledgements of working
+            # liquidity.  They are terminal canceled attempts and must not
+            # masquerade as live/in-flight rows in the durable attempt ledger.
+            if record.status in ("PERSISTED", "SUBMITTING", "SUBMISSION_UNKNOWN", "ACKNOWLEDGED"):
+                target = "CANCELED"
         elif result_status in (
             "accepted_live",
             "submitted_live",
             "resting",
-            "unfilled_ioc",
         ):
             if record.status in ("PERSISTED", "SUBMITTING"):
                 target = "ACKNOWLEDGED"
@@ -377,8 +390,13 @@ def _finalize_attempt_store_for_result(
             # the outcome (route timeout/cancel/exception) — treat as unknown.
             target = "SUBMISSION_UNKNOWN"
 
-        if target is None or target == record.status:
-            return
+        if target is None:
+            # A current ACKNOWLEDGED/SUBMISSION_UNKNOWN row often already has
+            # the correct lifecycle status when post-route cleanup runs (the
+            # in-route ack path may have marked it first).  That must not drop
+            # the final wire economics: status can be a no-op while the merged
+            # payload still carries the authoritative count/price/TIF/result.
+            target = record.status
 
         try:
             payload = json.loads(record.payload_json or "{}")
@@ -386,6 +404,57 @@ def _finalize_attempt_store_for_result(
                 payload = {}
         except Exception:
             payload = {}
+        _result_fill = getattr(result, "fill", None) if result is not None else None
+        if not isinstance(_result_fill, dict):
+            _result_fill = {}
+        try:
+            _exec_contract_for_wire = dict(_execution_contract(intent))
+        except Exception:
+            _exec_contract_for_wire = {}
+        _wire_order = {
+            "ticker": getattr(intent, "ticker", None),
+            "side": getattr(intent, "side", None),
+            "action": getattr(intent, "action", None),
+            "limit_price_cents": getattr(
+                intent, "_final_wire_price_cents", getattr(intent, "price_cents", None)
+            ),
+            "requested_count_fp": getattr(
+                intent,
+                "_final_wire_count_fp",
+                (
+                    str(getattr(intent, "count_fp", None))
+                    if getattr(intent, "count_fp", None) is not None
+                    else str(getattr(intent, "count", None))
+                ),
+            ),
+            "tif": getattr(intent, "_final_wire_tif", getattr(intent, "time_in_force", None)),
+            "order_type": getattr(intent, "_final_wire_order_type", getattr(intent, "order_type", None)),
+            "post_only": getattr(intent, "_final_wire_post_only", getattr(intent, "post_only", None)),
+            "reduce_only": getattr(intent, "_final_wire_reduce_only", getattr(intent, "reduce_only", None)),
+            "liquidity_role": getattr(intent, "liquidity_role", None),
+            "execution_mode": getattr(intent, "execution_mode", None),
+            "estimated_fee_cents": getattr(intent, "estimated_fee_cents", None),
+            "ev_net_cents": getattr(intent, "ev_net_cents", None),
+            "economic_cap_cents": _exec_contract_for_wire.get("economic_cap"),
+            "chase_cap_cents": _exec_contract_for_wire.get("chase_cap"),
+            "wire_client_order_id": (
+                getattr(result, "wire_client_order_id", None) if result is not None else None
+            ) or getattr(intent, "_final_wire_client_order_id", None),
+        }
+        _execution_result = {
+            "order_id": getattr(result, "order_id", None) if result is not None else None,
+            "status": result_status or None,
+            "venue_status": _result_fill.get("status"),
+            "fill_price_cents": _result_fill.get("price_cents"),
+            "filled_count": _result_fill.get("count"),
+            "filled_count_fp": _result_fill.get("count_fp"),
+            "filled_quantity_cc": _result_fill.get("quantity_cc"),
+            "requested_count": _result_fill.get("requested_count"),
+            "remaining_count": _result_fill.get("remaining_count"),
+            "remaining_count_fp": _result_fill.get("remaining_count_fp"),
+            "remaining_quantity_cc": _result_fill.get("remaining_quantity_cc"),
+            "fee_cents": _result_fill.get("fee_cents"),
+        }
         payload.update(
             {
                 "terminalized_by": "post_route_cleanup",
@@ -395,6 +464,11 @@ def _finalize_attempt_store_for_result(
                     or None
                 ),
                 "submission_attempted": getattr(result, "submission_attempted", None),
+                "exchange_request_sent": getattr(result, "exchange_request_sent", None),
+                "exchange_ack_received": getattr(result, "exchange_ack_received", None),
+                "submission_certainty": getattr(result, "submission_certainty", None),
+                "wire_order": _wire_order,
+                "execution_result": _execution_result,
             }
         )
         try:
@@ -1306,6 +1380,132 @@ def _resolve_execution_mode(intent: OrderIntent) -> str:
     return _resolve_execution_mode_with_reason(intent)[0]
 
 
+def _exact_entry_execution_price_cost_usd(
+    intent: "OrderIntent",
+    raw_fill: Optional[Dict[str, Any]],
+    filled_count_fp: Decimal,
+) -> Tuple[Optional[Decimal], Optional[Decimal]]:
+    """Exact held-outcome execution price and acquisition cost for an entry fill.
+
+    Kalshi reports ``average_fill_price`` as a decimal dollar price in YES
+    space.  For cross-leg entries the economically held outcome is not always
+    the traded outcome: ``SELL_YES`` opens long NO and ``SELL_NO`` opens long
+    YES.  Exposure must therefore convert the YES-space VWAP into the *held*
+    outcome's price before multiplying by the exact filled quantity.  Returns
+    ``(price_dollars, cost_usd)`` or ``(None, None)`` when exact evidence is
+    absent/invalid; callers retain the integer-cent fallback in that case.
+    """
+    try:
+        raw_fill = raw_fill or {}
+        yes_space_raw = (
+            raw_fill.get("average_fill_price")
+            or raw_fill.get("merid_yes_space_price_dollars")
+        )
+        if yes_space_raw is None:
+            return None, None
+        yes_space_price = Decimal(str(yes_space_raw))
+        quantity = Decimal(str(filled_count_fp))
+        if (
+            not yes_space_price.is_finite()
+            or not (Decimal("0") < yes_space_price < Decimal("1"))
+            or quantity <= 0
+        ):
+            return None, None
+
+        from merid.event_venues.kalshi.binary_price_space import (
+            parse_kalshi_side,
+            to_kalshi_side,
+        )
+
+        side_text = str(getattr(intent, "side", "") or "")
+        action_text = str(getattr(intent, "action", "") or "").lower()
+        try:
+            outcome, entry_action = parse_kalshi_side(side_text)
+        except Exception:
+            try:
+                outcome, entry_action = parse_kalshi_side(
+                    to_kalshi_side(side_text.lower(), action_text)
+                )
+            except Exception:
+                return None, None
+        if entry_action == "sell":
+            held_outcome = "yes" if outcome == "no" else "no"
+        else:
+            held_outcome = outcome
+
+        held_price = (
+            Decimal("1") - yes_space_price
+            if held_outcome == "no"
+            else yes_space_price
+        )
+        return held_price, quantity * held_price
+    except Exception:
+        return None, None
+
+
+def _refresh_wire_fee_estimate(
+    intent: "OrderIntent",
+    *,
+    price_cents: Optional[float] = None,
+    post_only: Optional[bool] = None,
+    time_in_force: Optional[str] = None,
+) -> bool:
+    """Refresh exact fractional total-order fee telemetry for the final wire.
+
+    ``estimated_fee_cents`` is total-order telemetry/reconciliation input, not
+    the per-contract fee used in Kelly economics.  Late router mutations (stake
+    clipping, passivity repricing, maker→taker conversion, and pinned-fav taker
+    enforcement) can change price, count, role, and TIF after the earlier
+    sizing pass; without a refresh the durable wire payload and provisional-fill
+    accounting describe the pre-mutation order.  This helper is deliberately
+    non-blocking: telemetry failure must not change order routing, but
+    successful refresh keeps fee truth centi-cent exact.
+    """
+    try:
+        from merid.event_venues.kalshi.parabolic_fees import kalshi_fee_cents_exact
+
+        qty_fp = (
+            Decimal(str(intent.count_fp))
+            if getattr(intent, "count_fp", None) is not None
+            else Decimal(str(getattr(intent, "count", 0) or 0))
+        )
+        px_dec = quantize_cents_noise(
+            price_cents
+            if price_cents is not None
+            else (getattr(intent, "price_cents", 0) or 0)
+        )
+        if px_dec is None or qty_fp <= 0 or not (Decimal("0") < px_dec < Decimal("100")):
+            return False
+        px = float(px_dec)
+
+        # Prefer the actual request semantics when the caller supplies them.
+        # A post-only order cannot execute as taker; a terminal IOC/FOK wire is
+        # marketable by construction.  This matters for maker→taker conversion,
+        # which rebuilds the request with IOC semantics without mutating every
+        # admission-time execution field on the intent.
+        tif_l = str(
+            time_in_force
+            if time_in_force is not None
+            else (getattr(intent, "time_in_force", "") or "")
+        ).strip().lower()
+        if post_only is True:
+            role = "maker"
+        elif tif_l in ("ioc", "fok", "immediate_or_cancel", "fill_or_kill"):
+            role = "taker"
+        else:
+            mode = _resolve_execution_mode(intent)
+            role = "maker" if mode in ("maker", "passive_quote") else "taker"
+        fee_cents = kalshi_fee_cents_exact(
+            Decimal(str(px)) / Decimal("100"), qty_fp, role
+        )
+        intent.estimated_fee_cents = float(fee_cents)
+        intent.expected_fee_role = role
+        return True
+    except Exception as exc:
+        logger.debug("[WIRE-FEE-ESTIMATE] refresh failed for intent_id=%s: %s", getattr(intent, "intent_id", None), exc)
+        return False
+
+
 def _registers_entry_provenance(intent: "OrderIntent") -> bool:
     """Whether ``register_tp_targets`` should run for this intent.
 
@@ -1830,11 +2030,11 @@ def _check_duplicate_order(intent: OrderIntent) -> Optional[str]:
     return None
 
 
-def _record_order_placed(intent: OrderIntent) -> None:
+def _record_order_placed(intent: OrderIntent) -> tuple:
     """Record that an order was placed for duplicate detection.
-    
-    Args:
-        intent: OrderIntent that was placed
+
+    Returns the exact tracker key/timestamp owned by this intent so a
+    pre-send rejection can roll back only its own optimistic marker.
     """
     # Extract price in cents (OrderIntent uses price_cents, not price)
     price_cents = intent.price_cents if hasattr(intent, 'price_cents') else 0
@@ -1855,6 +2055,22 @@ def _record_order_placed(intent: OrderIntent) -> None:
         "[DUPLICATE-ORDER-TRACK] ticker=%s side=%s action=%s price=%d¢ recorded at ts=%.0f",
         ticker_normalized, side_normalized, action_normalized, price_cents, current_ts
     )
+    return duplicate_key, current_ts
+
+
+def _unrecord_order_placed(intent: OrderIntent) -> None:
+    """Roll back the optimistic duplicate marker when no wire request was sent."""
+    key_ts = getattr(intent, "_duplicate_order_placed_key_ts", None)
+    if not key_ts:
+        return
+    duplicate_key, recorded_ts = key_ts
+    with _duplicate_order_lock:
+        if _duplicate_order_tracker.get(duplicate_key) == recorded_ts:
+            _duplicate_order_tracker.pop(duplicate_key, None)
+    try:
+        intent._duplicate_order_placed_key_ts = None
+    except Exception:
+        pass
 
 
 def check_and_cancel_stale_orders() -> List[str]:
@@ -2101,10 +2317,10 @@ class PositionLifecyclePlan:
     stop_loss_disabled_reason: str = "disabled_by_policy"
     hold_to_settlement_enabled: bool = False
     take_profit_enabled: bool = False
-    take_profit_price_cents: Optional[int] = None
+    take_profit_price_cents: Optional[float] = None
     profit_trail_enabled: bool = False
-    trail_activation_price_cents: Optional[int] = None
-    trail_floor_price_cents: Optional[int] = None
+    trail_activation_price_cents: Optional[float] = None
+    trail_floor_price_cents: Optional[float] = None
     trail_distance_cents: Optional[int] = None
     min_locked_profit_cents: int = MIN_LOCKED_PROFIT_CENTS
     exit_order_ttl_seconds: Optional[int] = None
@@ -2173,24 +2389,52 @@ def _truthy_flag(value: Any) -> bool:
     return bool(value)
 
 
-def _profit_trail_params(asset: Optional[str], entry_price_cents: Optional[int]) -> Dict[str, Optional[int]]:
+def _profit_trail_params(
+    asset: Optional[str],
+    entry_price_cents: Optional[float],
+    size: Any = None,
+    ticker: Optional[str] = None,
+) -> Dict[str, Optional[float]]:
     """Resolve profit-lock trail params: activation price, initial floor, distance.
 
     floor = entry + expected_exit_fee + min_locked_profit (never below).
+    Decimal entry prices remain exact; the floor is quantized upward onto the
+    executable grid because it is a sell-side minimum acceptable price.
     """
     params = _PROFIT_TRAIL_DEFAULTS.get(asset or "", _DEFAULT_TRAIL_PARAMS)
     activation_price = None
     floor_price = None
-    if entry_price_cents is not None and 0 < int(entry_price_cents) < 100:
-        entry = int(entry_price_cents)
+    try:
+        entry = float(entry_price_cents) if entry_price_cents is not None else 0.0
+    except Exception:
+        entry = 0.0
+    if 0 < entry < 100:
         activation_price = min(99, entry + int(params["activation_offset_cents"]))
-        est_exit_fee = 0
+        est_exit_fee = 0.0
         try:
-            from merid.event_venues.kalshi.fees import calculate_kalshi_fee_cents
-            est_exit_fee = int(calculate_kalshi_fee_cents(1, activation_price))
+            from merid.event_venues.kalshi.fees import compute_taker_fee_per_contract_cents
+            _trail_size = size if size is not None else Decimal("1")
+            est_exit_fee = float(
+                compute_taker_fee_per_contract_cents(
+                    activation_price, _trail_size
+                )
+            )
         except Exception:
-            est_exit_fee = 0
-        floor_price = min(99, entry + est_exit_fee + MIN_LOCKED_PROFIT_CENTS)
+            est_exit_fee = 0.0
+        continuous_floor = min(99, entry + est_exit_fee + MIN_LOCKED_PROFIT_CENTS)
+        try:
+            _floor_q = quantize_price_to_grid_cents(
+                continuous_floor,
+                direction="up",
+                ticker=ticker,
+            )
+            floor_price = (
+                int(_floor_q)
+                if _floor_q is not None and _floor_q == _floor_q.to_integral_value()
+                else float(_floor_q) if _floor_q is not None else continuous_floor
+            )
+        except Exception:
+            floor_price = continuous_floor
     return {
         "activation_price_cents": activation_price,
         "floor_price_cents": floor_price,
@@ -2230,12 +2474,16 @@ def derive_lifecycle_plan(intent: "OrderIntent") -> PositionLifecyclePlan:
 
     plan = PositionLifecyclePlan(
         take_profit_enabled=bool(tp_enabled),
-        take_profit_price_cents=int(tp_price) if (tp_enabled and tp_price is not None) else None,
+        take_profit_price_cents=float(tp_price) if (tp_enabled and tp_price is not None) else None,
         profit_trail_enabled=bool(trail_enabled),
         exit_order_ttl_seconds=policy.get("max_hold_seconds"),
     )
     if trail_enabled:
-        params = _profit_trail_params(asset, entry_price)
+        _trail_size = (
+            intent.count_fp if getattr(intent, "count_fp", None) is not None
+            else getattr(intent, "count", None)
+        )
+        params = _profit_trail_params(asset, entry_price, size=_trail_size, ticker=intent.ticker)
         plan.trail_activation_price_cents = params["activation_price_cents"]
         plan.trail_floor_price_cents = params["floor_price_cents"]
         plan.trail_distance_cents = params["distance_cents"]
@@ -2528,8 +2776,14 @@ def resolve_exit_policy(
     if edge_cents is not None and edge_cents > 0 and entry_price_cents is not None and 0 < entry_price_cents < 100 and entry_model_probability is not None:
         try:
             fair_value_cents = max(1, min(99, round(float(entry_model_probability) * 100.0)))
-            from merid.event_venues.kalshi.fees import calculate_kalshi_fee_cents
-            estimated_exit_fee_cents = calculate_kalshi_fee_cents(1, fair_value_cents)
+            from decimal import ROUND_CEILING
+            from merid.event_venues.kalshi.fees import compute_taker_fee_per_contract_cents
+            _tp_size = strip_context.get("entry_count") or 1
+            estimated_exit_fee_cents = int(
+                compute_taker_fee_per_contract_cents(
+                    fair_value_cents, _tp_size
+                ).to_integral_value(rounding=ROUND_CEILING)
+            )
             safety_buffer_cents = 1
             max_executable_tp_cents = fair_value_cents - estimated_exit_fee_cents - safety_buffer_cents
             
@@ -3741,7 +3995,7 @@ class OrderIntent:
         trace_id: TradeTrace ID for feed lag calibration (P1)
     """
     ticker: str
-    price_cents: int
+    price_cents: float
     count: float
     count_fp: Optional[Decimal] = None
     side: str = ""
@@ -3799,7 +4053,7 @@ class OrderIntent:
     p_selected: Optional[float] = None
     gross_edge: Optional[float] = None
     net_edge_pretrade: Optional[float] = None
-    selected_outcome_price_cents: Optional[int] = None
+    selected_outcome_price_cents: Optional[float] = None
     rationale: Optional[str] = None
     parent_intent_id: Optional[str] = None
     leg_index: Optional[int] = None
@@ -3910,7 +4164,7 @@ class OrderIntent:
     liquidity_role: Optional[str] = None  # Liquidity role: "maker", "taker", or "auto" (from kalshi_maker_taker_contract.LiquidityRole)
     expected_role: Optional[str] = None  # DEPRECATED: Use liquidity_role instead. Expected liquidity role: "maker" or "taker"
     fee_type: Optional[str] = None  # Fee type: "maker" or "taker"
-    estimated_fee_cents: Optional[int] = None  # Estimated fee in cents
+    estimated_fee_cents: Optional[float] = None  # Exact fractional TOTAL-order fee estimate in cents (telemetry/reconciliation; not per-contract sizing economics)
     edge_net_of_fees_pct: Optional[float] = None  # Edge after deducting estimated fees
     should_execute: Optional[bool] = None  # CRITICAL FIX (2026-08-01): Policy engine execution decision - if False, order should be rejected
     policy_mode: Optional[str] = None  # Policy mode used: "NEUTRAL_MM", "AGGRESSIVE_CONVICTION", "ARB_LEG"
@@ -3933,7 +4187,7 @@ class OrderIntent:
 
     # CANONICAL ORDER-INTENT CONTRACT (2026-08-10)
     allow_short: Optional[bool] = None  # Allow a sell to open/increase a negative YES position
-    expected_realized_pnl_cents: Optional[int] = None  # Predicted close PnL in cents
+    expected_realized_pnl_cents: Optional[float] = None  # Predicted close PnL in exact fractional cents
     strategy_signal: Optional[str] = None  # "up" or "down" market signal
 
     # Kalshi exchange shard index (e.g. 2 for crypto 15m markets). None means unresolved.
@@ -4024,21 +4278,42 @@ class OrderIntent:
             if self.reduce_only is True or self.entry_or_exit == "exit":
                 self.is_exit_order = True
 
-        # Kalshi price is always an integer number of cents.  Contract *count*
-        # is a fractional value (Kalshi V2 supports 0.01-contract granularity),
-        # so preserve it to 2 decimals.  ``count_fp`` is the canonical Decimal
-        # authority and must be initialized from ``count`` when missing, before
-        # ``count`` is coerced to float.
-        self.price_cents = int(round(self.price_cents))
+        # Kalshi crypto 15m contracts use a tapered price grid: whole cents in
+        # the 10-90c body and 0.1c in the tails.  Preserve decimal-cent prices;
+        # quantize only to the executable grid and in the economic-limit-safe
+        # direction (buy caps down, sell floors up).  Contract *count* remains
+        # fractional on the separate centi-contract grid.
+        _raw_price_cents = quantize_cents_noise(self.price_cents)
+        if _raw_price_cents is not None:
+            _price_direction = "buy_cap" if (self.action or "").lower() == "buy" else "sell_floor"
+            _grid_price_cents = quantize_price_to_grid_cents(
+                _raw_price_cents,
+                direction=_price_direction,
+                ticker=self.ticker,
+            )
+            if _grid_price_cents is not None:
+                if _grid_price_cents != _raw_price_cents:
+                    logger.info(
+                        "[ORDER-PRICE-GRID] ticker=%s price_cents %s -> %s direction=%s",
+                        self.ticker, _raw_price_cents, _grid_price_cents, _price_direction,
+                    )
+                self.price_cents = float(_grid_price_cents)
+            else:
+                self.price_cents = float(_raw_price_cents)
 
         # Use str() to avoid binary-float Decimal artifacts (e.g. 0.15 -> 0.1499...).
         if self.count_fp is None:
             if self.count is not None:
-                self.count_fp = Decimal(str(self.count))
+                _raw_count_fp = Decimal(str(self.count))
             else:
-                self.count_fp = Decimal("0")
+                _raw_count_fp = Decimal("0")
         else:
-            self.count_fp = Decimal(str(self.count_fp))
+            _raw_count_fp = Decimal(str(self.count_fp))
+        _grid_count_fp = _raw_count_fp.quantize(Decimal("0.01"), rounding=ROUND_FLOOR)
+        # Preserve the caller's decimal representation when it is already
+        # grid-aligned (1.0 stays "1.0" in durable telemetry); rewrite only
+        # dustier values onto the executable centi-contract grid.
+        self.count_fp = _grid_count_fp if _grid_count_fp != _raw_count_fp else _raw_count_fp
 
         if self.count is not None:
             self.count = float(self.count_fp)
@@ -4047,13 +4322,37 @@ class OrderIntent:
 
         self.size_contracts = int(round(self.size_contracts))
         if self.take_profit_price_cents is not None:
-            self.take_profit_price_cents = int(round(self.take_profit_price_cents))
+            _tp_q = quantize_cents_noise(self.take_profit_price_cents)
+            self.take_profit_price_cents = float(_tp_q) if _tp_q is not None else float(self.take_profit_price_cents)
         if self.stop_loss_price_cents is not None:
-            self.stop_loss_price_cents = int(round(self.stop_loss_price_cents))
+            _sl_q = quantize_cents_noise(self.stop_loss_price_cents)
+            self.stop_loss_price_cents = float(_sl_q) if _sl_q is not None else float(self.stop_loss_price_cents)
         if self.pre_position_size is not None:
             self.pre_position_size = int(round(self.pre_position_size))
         if self.expected_post_position_size is not None:
             self.expected_post_position_size = int(round(self.expected_post_position_size))
+
+
+def _set_intent_count_fp(intent: OrderIntent, count_fp: Decimal) -> None:
+    """Update an intent's fractional count without desynchronizing schemas.
+
+    ``count`` is the legacy float/display field while ``count_fp`` is the
+    canonical fixed-point executable quantity.  Every mutation must update both;
+    assigning only ``count`` leaves the wire builder/sizing contract reading a
+    stale ``count_fp``.
+    """
+    quantized = Decimal(str(count_fp)).quantize(Decimal("0.01"), rounding=ROUND_FLOOR)
+    intent.count_fp = quantized
+    intent.count = float(quantized)
+
+
+def _count_fp_for_notional_usd(notional_usd: float, price_cents: int) -> Decimal:
+    """Convert a dollar notional cap to floor-aligned centi-contracts."""
+    price = Decimal(str(price_cents or 0))
+    if price <= 0:
+        return Decimal("0.00")
+    contracts = (Decimal(str(notional_usd)) * Decimal("100")) / price
+    return contracts.quantize(Decimal("0.01"), rounding=ROUND_FLOOR)
 
 
 def _resolve_kalshi_side(intent: OrderIntent) -> Optional[str]:
@@ -4085,8 +4384,8 @@ def _resolve_kalshi_side(intent: OrderIntent) -> Optional[str]:
 
 
 def _exit_conversion_price_cents(
-    action: str, limit_cents: int, bid_cents: int, ask_cents: int
-) -> Optional[int]:
+    action: str, limit_cents: float, bid_cents: float, ask_cents: float
+) -> Optional[float]:
     """Marketable price for a crossed reduce-only exit, else None.
 
     A post-only exit rejected as crossed means the book moved through our
@@ -4099,6 +4398,32 @@ def _exit_conversion_price_cents(
     if action == "buy":
         return ask_cents if 0 < ask_cents <= limit_cents else None
     return None
+
+
+def _aggregate_positions_by_side(positions: List[Any]) -> Tuple[Decimal, Decimal]:
+    """Return aggregate long YES/NO contract counts for canonical positions.
+
+    ``CachedPosition.contracts`` is a positive display quantity for both YES
+    and NO inventory; signed exposure lives in ``_yes_exposure()``.  Legacy
+    recovery paths may still carry a negative NO count, so use magnitude while
+    keying the bucket on the explicit position side.  Treating positive NO
+    inventory as zero silently disables the per-side NO cap.
+    """
+    yes_total = Decimal("0")
+    no_total = Decimal("0")
+    for pos in positions or []:
+        try:
+            qty = abs(Decimal(str(getattr(pos, "contracts", 0) or 0)))
+        except Exception:
+            continue
+        if qty <= 0:
+            continue
+        side = str(getattr(pos, "side", "") or "").lower()
+        if side == "yes":
+            yes_total += qty
+        elif side == "no":
+            no_total += qty
+    return yes_total, no_total
 
 
 def _is_exit_order(intent: OrderIntent) -> bool:
@@ -4472,24 +4797,37 @@ def _canonical_yes_book_from_state(state: Optional[Any]) -> Optional[Any]:
         ask = getattr(state, 'best_ask_cents', None)
         if bid is None or ask is None:
             return None
+        bid_q = quantize_cents_noise(bid)
+        ask_q = quantize_cents_noise(ask)
+        if bid_q is None or ask_q is None:
+            return None
         return CanonicalBook(
-            yes_bid_cents=int(round(bid)),
-            yes_ask_cents=int(round(ask)),
+            yes_bid_cents=float(bid_q),
+            yes_ask_cents=float(ask_q),
             observed_at=datetime.now(timezone.utc),
             sequence=int(getattr(state, 'sequence', 0) or 0),
+            ticker=(
+                getattr(state, 'ticker', None)
+                or getattr(state, 'market_id', None)
+                or getattr(state, 'market_ticker', None)
+            ),
         )
     except Exception:
         return None
 
 
-def _as_int(value: Any) -> Optional[int]:
-    """Safely coerce a numeric to int, returning None for missing/invalid."""
-    if value is None:
+def _as_price_cents(value: Any) -> Optional[float]:
+    """Safely coerce a numeric price to noise-free decimal cents."""
+    price = quantize_cents_noise(value)
+    return float(price) if price is not None else None
+
+
+def _price_complement_cents(value: Any) -> Optional[float]:
+    """Compute a 100c binary complement without binary-float noise."""
+    price = quantize_cents_noise(value)
+    if price is None:
         return None
-    try:
-        return int(round(float(value)))
-    except (TypeError, ValueError):
-        return None
+    return float((Decimal("100") - price).quantize(Decimal("0.0001")))
 
 
 def _snapshot_book(state: Optional[Any]) -> Optional[Any]:
@@ -4516,20 +4854,20 @@ def _snapshot_book(state: Optional[Any]) -> Optional[Any]:
         no_bids = list(getattr(state, 'no_bids', None) or [])
 
         # Derive NO BBO from YES duality if explicit NO fields are missing.
-        yes_bid = _as_int(getattr(state, 'best_bid_cents', None))
-        yes_ask = _as_int(getattr(state, 'best_ask_cents', None))
-        no_bid = _as_int(getattr(state, 'best_no_bid_cents', None))
-        no_ask = _as_int(getattr(state, 'best_no_ask_cents', None))
+        yes_bid = _as_price_cents(getattr(state, 'best_bid_cents', None))
+        yes_ask = _as_price_cents(getattr(state, 'best_ask_cents', None))
+        no_bid = _as_price_cents(getattr(state, 'best_no_bid_cents', None))
+        no_ask = _as_price_cents(getattr(state, 'best_no_ask_cents', None))
         if no_bid is None and yes_ask is not None:
-            no_bid = 100 - yes_ask
+            no_bid = _price_complement_cents(yes_ask)
         if no_ask is None and yes_bid is not None:
-            no_ask = 100 - yes_bid
+            no_ask = _price_complement_cents(yes_bid)
 
         # Executable top-of-book: scan the ladder for the first non-empty level.
         def _first_non_empty(levels):
             for price, size in levels:
                 if size and size > 0:
-                    return _as_int(price), int(size)
+                    return _as_price_cents(price), int(size)
             return None, 0
 
         _yes_bid_price, _yes_bid_size = _first_non_empty(yes_bids)
@@ -4539,7 +4877,7 @@ def _snapshot_book(state: Optional[Any]) -> Optional[Any]:
             yes_bid = _yes_bid_price
         if _no_bid_price is not None:
             # NO ask is the cheapest NO you can buy = 100 - best YES bid.
-            no_ask = 100 - _no_bid_price
+            no_ask = _price_complement_cents(_no_bid_price)
             no_ask_size = _no_bid_size
         else:
             no_ask_size = int(getattr(state, 'best_bid_size', 0) or 0)
@@ -4555,9 +4893,9 @@ def _snapshot_book(state: Optional[Any]) -> Optional[Any]:
             no_bid = None
             no_ask = None
 
-        mid_cents = _as_int(getattr(state, 'mid_cents', None))
+        mid_cents = _as_price_cents(getattr(state, 'mid_cents', None))
         if mid_cents is None and yes_bid is not None and yes_ask is not None:
-            mid_cents = _as_int((yes_bid + yes_ask) / 2.0)
+            mid_cents = _as_price_cents((yes_bid + yes_ask) / 2.0)
 
         return SimpleNamespace(
             best_bid_cents=yes_bid,
@@ -4603,12 +4941,12 @@ def _canonical_yes_book_from_port(ob_result: Any) -> Optional[Dict[str, Any]]:
 
     if ob_result.yes_levels:
         try:
-            yes_bid_cents = int(max(level.price_cents for level in ob_result.yes_levels))
+            yes_bid_cents = _as_price_cents(max(level.price_cents for level in ob_result.yes_levels))
         except Exception:
             pass
     if ob_result.no_levels:
         try:
-            no_bid_cents = int(max(level.price_cents for level in ob_result.no_levels))
+            no_bid_cents = _as_price_cents(max(level.price_cents for level in ob_result.no_levels))
         except Exception:
             pass
 
@@ -4617,8 +4955,8 @@ def _canonical_yes_book_from_port(ob_result: Any) -> Optional[Dict[str, Any]]:
 
     # A 1¢ locked or min-tick book is still tradable, but anything outside [1,99]
     # or an inverted BBO means the REST snapshot is not authoritative.
-    yes_ask_cents = 100 - no_bid_cents
-    no_ask_cents = 100 - yes_bid_cents
+    yes_ask_cents = _price_complement_cents(no_bid_cents)
+    no_ask_cents = _price_complement_cents(yes_bid_cents)
 
     timestamp = getattr(ob_result, "timestamp", None)
     if timestamp is None:
@@ -4659,17 +4997,17 @@ def _rest_cache_book_from_store(ticker: str) -> Optional[Dict[str, Any]]:
     upd = getattr(st, "last_rest_quote_update_ts", 0.0) or 0.0
     if bid is None or ask is None or upd <= 0:
         return None
-    if not (1 <= bid < ask <= 99):
+    if not (0.0 < float(bid) < float(ask) < 100.0):
         return None
     max_age_s = float(os.environ.get("MERID_REVALIDATE_REST_CACHE_MAX_AGE_S", "2.0"))
     age_s = _time.monotonic() - upd
     if age_s > max_age_s:
         return None
     return {
-        "yes_bid_cents": int(bid),
-        "yes_ask_cents": int(ask),
-        "no_bid_cents": 100 - int(ask),
-        "no_ask_cents": 100 - int(bid),
+        "yes_bid_cents": _as_price_cents(bid),
+        "yes_ask_cents": _as_price_cents(ask),
+        "no_bid_cents": _price_complement_cents(ask),
+        "no_ask_cents": _price_complement_cents(bid),
         "timestamp": replay_time() - age_s,
         "raw_yes_levels": 0,
         "raw_no_levels": 0,
@@ -4699,22 +5037,46 @@ def _live_book_from_store(ticker: str) -> Optional[Dict[str, Any]]:
     upd = getattr(st, "last_update_ts", 0.0) or 0.0
     if bid is None or ask is None or upd <= 0:
         return None
-    if not (1 <= bid < ask <= 99):
+    if not (0.0 < float(bid) < float(ask) < 100.0):
         return None
     max_age_s = float(os.environ.get("MERID_REVALIDATE_REST_CACHE_MAX_AGE_S", "2.0"))
     age_s = _time.monotonic() - upd
     if age_s > max_age_s:
         return None
     return {
-        "yes_bid_cents": int(bid),
-        "yes_ask_cents": int(ask),
-        "no_bid_cents": 100 - int(ask),
-        "no_ask_cents": 100 - int(bid),
+        "yes_bid_cents": _as_price_cents(bid),
+        "yes_ask_cents": _as_price_cents(ask),
+        "no_bid_cents": _price_complement_cents(ask),
+        "no_ask_cents": _price_complement_cents(bid),
         "timestamp": replay_time() - age_s,
         "raw_yes_levels": 0,
         "raw_no_levels": 0,
         "source": "live_store",
     }
+
+
+def _outcome_side_for_sizing(side: Optional[str]) -> str:
+    """Normalize canonical/router side vocabulary to YES/NO outcome space.
+
+    Router intents often carry Kalshi-style sides such as BUY_NO or SELL_YES.
+    Downstream sizing controls (notably the correlated same-side strip cap)
+    key strictly on ``yes``/``no``; passing the raw wire vocabulary would
+    silently disable those controls inside the router's final sizing clamp.
+    """
+    normalized = (side or "").strip().lower()
+    if normalized in ("yes", "no"):
+        return normalized
+    try:
+        extracted = extract_outcome_side(normalized)
+        if extracted in ("yes", "no"):
+            return extracted
+    except Exception:
+        pass
+    if "yes" in normalized:
+        return "yes"
+    if "no" in normalized:
+        return "no"
+    return normalized or "yes"
 
 
 def _side_aware_book_for_intent(book: Dict[str, Any], side: Optional[str]) -> Dict[str, int]:
@@ -4738,9 +5100,63 @@ def _side_aware_book_for_intent(book: Dict[str, Any], side: Optional[str]) -> Di
 
 def _classify_venue_order_status(
     status: str, filled: Decimal, remaining: Decimal, size: Decimal, tif: str,
+    ioc_create_ack: bool = False,
 ) -> str:
     status = (status or "").lower()
     is_ioc = (tif or "").upper() in ("IOC", "FOK", "IMMEDIATE_OR_CANCEL", "FILL_OR_KILL")
+
+    # IOC/FOK orders are immediate-or-cancel: once the create-order response
+    # returns, no quantity can still be working.  Kalshi may report the
+    # envelope status as ``accepted`` even when the unfilled remainder was
+    # canceled, so terminality must be derived from the TIF plus quantities,
+    # not from the presence of a successful ack.
+    if is_ioc:
+        # On the create-order ack Kalshi reports the post-cancel remainder,
+        # so filled=0/remaining=0 is conclusively terminal even when the
+        # envelope says accepted.  A later snapshot can be inconsistent or
+        # race the cancel application; when it still reports positive working
+        # remainder and a nonterminal status, keep the reservation open rather
+        # than risking a duplicate order.  Explicit terminal venue statuses
+        # remain authoritative even if their remainder field is stale.
+        terminal_status = status in (
+            "canceled", "cancelled", "expired", "unfilled", "rejected"
+        )
+        if filled <= 0 and (remaining <= 0 or terminal_status or ioc_create_ack):
+            if status == "rejected":
+                return "rejected"
+            return "unfilled_ioc"
+        if filled > 0 and ioc_create_ack:
+            # The create-response remainder for IOC/FOK is post-cancel final
+            # state.  Even if an inconsistent adapter payload still carries a
+            # positive remainder field, no residual can keep working after the
+            # ack; preserve the partial execution as terminal exposure.
+            if size > 0 and filled >= size:
+                return "filled_live"
+            return "partial_live"
+
+    # Zero filled plus zero working remainder is terminal regardless of the
+    # transport status.  A successful GTC ack does not imply a resting order;
+    # if nothing remains working there is no live order to retain.
+    if filled <= 0 and remaining <= 0:
+        if status == "rejected":
+            return "rejected"
+        if status == "expired":
+            return "expired"
+        return "canceled"
+
+    # A partial fill with zero working remainder is terminal even if the
+    # transport envelope still says accepted/pending.  This happens when the
+    # venue fills part of a GTC/IOC request and cancels the residual; it must
+    # not be misclassified as a live order merely because the ack succeeded.
+    if filled > 0:
+        if size > 0 and filled >= size and remaining <= 0:
+            return "filled_live"
+        if remaining <= 0 and (
+            size <= 0 or filled < size
+            or status in ("filled", "executed", "canceled", "cancelled", "expired", "rejected")
+        ):
+            return "partial_live"
+
     if status in ("resting", "open"):
         return "resting"
     if status in ("pending", "accepted", "partially_filled"):
@@ -4748,19 +5164,19 @@ def _classify_venue_order_status(
     if filled > 0 and status in (
         "filled", "executed", "canceled", "cancelled", "expired", "rejected"
     ):
-        return "partial_live" if remaining > 0 or (size > 0 and filled < size) else "filled_live"
+        return "partial_live" if (size > 0 and filled < size) else "filled_live"
     if status in ("canceled", "cancelled"):
-        return "unfilled_ioc" if is_ioc else "canceled"
+        return "canceled"
     if status == "rejected":
-        return "unfilled_ioc" if is_ioc else "rejected"
+        return "rejected"
     if status == "expired":
-        return "unfilled_ioc" if is_ioc else "expired"
+        return "expired"
     if status == "unfilled":
         # A terminal zero-fill report (simulator/adapter vocabulary — Kalshi
         # proper returns "canceled").  Must not fall through to
         # ``submitted_live``: that implies the order may still fill and would
         # retain the gate slot and exposure reservations forever.
-        return "unfilled_ioc" if is_ioc else "canceled"
+        return "canceled"
     return "submitted_live"
 
 
@@ -4821,7 +5237,7 @@ def _order_snapshot_to_reconciled_result(
         "ticker": intent.ticker,
         "side": _side,
         "action": _action,
-        "price_cents": int(_price_cents),
+        "price_cents": float(quantize_cents_noise(_price_cents) or 0),
         "count": _filled_count,
         "count_fp": str(_filled),
         "requested_count": _requested_count,
@@ -4895,8 +5311,14 @@ def _apply_reconciled_order(
             logger.debug("[SUBMISSION-RECONCILE] cache mapping failed: %s", _cache_err)
 
     # Promote the durable attempt record out of SUBMISSION_UNKNOWN.
+    # Canceled/expired/unfilled terminal orders are completed requests, not
+    # venue rejections; the attempt store uses CANCELED for zero-fill terminal
+    # outcomes so execution truth remains distinguishable from a pre-accept
+    # reject.
     if _result.is_terminal and _result.has_execution:
         _attempt_status = "FILLED"
+    elif _result.is_terminal and _result.status in ("unfilled_ioc", "canceled", "expired"):
+        _attempt_status = "CANCELED"
     elif _result.is_terminal:
         _attempt_status = "REJECTED"
     else:
@@ -4914,19 +5336,22 @@ def _apply_reconciled_order(
         if _filled_cc > 0:
             _ptg.mark_filled(
                 _gate_client_order_id,
-                _filled_cc // 100,
+                _filled_cc / 100.0,
                 fill_id=None,
                 filled_qty_cc=_filled_cc,
             )
-            if _status_raw in ("canceled", "cancelled", "expired", "rejected"):
+            # A terminal partial still transitions out of PARTIAL because its
+            # residual cannot fill; a full fill is already terminal FILLED.
+            if _result.status == "partial_live" or _status_raw in (
+                "canceled", "cancelled", "expired", "rejected"
+            ):
                 _ptg.mark_canceled(_gate_client_order_id)
-        elif _status_raw in ("resting", "open"):
+        elif _result.status in ("resting", "submitted_live"):
             _ptg.store.mark_live(_gate_client_order_id, _order_id)
-        elif _status_raw in ("canceled", "cancelled"):
+        elif _result.status in ("unfilled_ioc", "canceled", "expired"):
             _ptg.mark_canceled(_gate_client_order_id)
-        else:
-            if _result.is_terminal:
-                _ptg.mark_rejected(_gate_client_order_id, _status_raw or "reconciled")
+        elif _result.status == "rejected" or _result.is_terminal:
+            _ptg.mark_rejected(_gate_client_order_id, _status_raw or "reconciled")
     except Exception as _gate_err:
         logger.debug("[SUBMISSION-RECONCILE] pre-trade gate update failed: %s", _gate_err)
 
@@ -5303,11 +5728,10 @@ def _is_marketable_against_book(intent: OrderIntent, book_side: Dict[str, Any]) 
     if order_price is None or bid_cents is None or ask_cents is None:
         return False
 
-    try:
-        order_price = int(order_price)
-        bid_cents = int(bid_cents)
-        ask_cents = int(ask_cents)
-    except Exception:
+    order_price = _as_price_cents(order_price)
+    bid_cents = _as_price_cents(bid_cents)
+    ask_cents = _as_price_cents(ask_cents)
+    if order_price is None or bid_cents is None or ask_cents is None:
         return False
 
     action = (getattr(intent, "action", "") or "").lower()
@@ -5331,7 +5755,7 @@ def _is_marketable_against_book(intent: OrderIntent, book_side: Dict[str, Any]) 
 
 def _post_only_strict_passivity(
     intent: "OrderIntent", side_book: Dict[str, Any]
-) -> Tuple[Optional[int], Optional[str]]:
+) -> Tuple[Optional[float], Optional[str]]:
     """Strict-passivity evaluation for a ``post_only`` order against a fresh BBO.
 
     A post-only order must rest *strictly* inside the book — a buy strictly
@@ -5350,24 +5774,30 @@ def _post_only_strict_passivity(
     ask_cents = side_book.get("ask_cents")
     if price is None or bid_cents is None or ask_cents is None:
         return None, None
-    try:
-        price, bid_cents, ask_cents = int(price), int(bid_cents), int(ask_cents)
-    except Exception:
+    price = _as_price_cents(price)
+    bid_cents = _as_price_cents(bid_cents)
+    ask_cents = _as_price_cents(ask_cents)
+    if price is None or bid_cents is None or ask_cents is None:
         return None, None
 
     action = (getattr(intent, "action", "") or "").lower()
     if action == "buy":
         if ask_cents <= 0 or price < ask_cents:
             return None, None  # already strictly passive
-        new_px = ask_cents - 1
+        _new_px_grid = adjacent_grid_price_cents(
+            ask_cents, direction="down", ticker=intent.ticker
+        )
+        if _new_px_grid is None:
+            return None, f"post_only_no_passive_price:ask={ask_cents}"
+        new_px = float(_new_px_grid)
         cap = _max_edge_preserving_buy_price(intent)
         sel_px = getattr(intent, "selected_outcome_price_cents", None)
-        if sel_px is not None and int(sel_px) > 0:
-            chase = int(sel_px) + int(
+        if sel_px is not None and float(sel_px) > 0:
+            chase = float(sel_px) + float(
                 os.environ.get("MERID_ENTRY_MAX_CHASE_CENTS", "5")
             )
             cap = min(cap, chase) if cap is not None else chase
-        if new_px < 1:
+        if new_px <= 0:
             return None, f"post_only_no_passive_price:ask={ask_cents}"
         if cap is not None and new_px > cap:
             return None, (
@@ -5397,8 +5827,13 @@ def _post_only_strict_passivity(
     if action == "sell":
         if bid_cents <= 0 or price > bid_cents:
             return None, None
-        new_px = bid_cents + 1
-        if new_px > 99:
+        _new_px_grid = adjacent_grid_price_cents(
+            bid_cents, direction="up", ticker=intent.ticker
+        )
+        if _new_px_grid is None:
+            return None, f"post_only_no_passive_price:bid={bid_cents}"
+        new_px = float(_new_px_grid)
+        if new_px >= 100:
             return None, f"post_only_no_passive_price:bid={bid_cents}"
         return new_px, None
     return None, None
@@ -5606,13 +6041,49 @@ def _pf_taker_enforce_plan(
             return None
         _cap = _drg.pf_taker_enforce_max_contracts()
         _count = min(float(_q.get("count") or 1.0), float(_cap))
+        _taker_px = quantize_cents_noise(_q["taker_ask"])
+        if _taker_px is None:
+            return None
+        _taker_px = quantize_price_to_grid_cents(
+            _taker_px,
+            direction="up",
+            ticker=getattr(intent, "ticker", "") or "",
+        )
         return {
             **_q,
-            "taker_price_cents": int(math.ceil(float(_q["taker_ask"]))),
+            "taker_price_cents": float(_taker_px),
             "enforce_count": _count,
         }
     except Exception:
         return None
+
+
+def _apply_pf_taker_wire_enforcement(intent: "OrderIntent", plan: Dict[str, Any]) -> None:
+    """Apply the pinned-fav taker enforcement plan as final wire truth.
+
+    The enforcement path is not merely a price/count tweak: it replaces a
+    post-only maker resting order with a marketable IOC taker.  Every execution
+    field that downstream pricing, fill-fee accounting, STP resolution, and
+    durable attempt telemetry read must therefore be mutated together.
+    """
+    taker_price = float(plan["taker_price_cents"])
+    taker_count_fp = Decimal(str(plan["enforce_count"]))
+    if taker_count_fp <= 0 or not (0.0 < taker_price < 100.0):
+        raise ValueError(f"invalid pf taker enforcement plan price={taker_price} count={taker_count_fp}")
+
+    intent.price_cents = taker_price
+    intent.count_fp = taker_count_fp
+    intent.count = float(taker_count_fp)
+    intent.liquidity_role = "taker"
+    intent.expected_role = "taker"
+    intent.fee_type = "taker"
+    intent.execution_mode = "taker"
+    intent.post_only = False
+    intent.aggressiveness = 1.0
+    intent.order_type = "limit"
+    intent.time_in_force = "ioc"
+    intent.self_trade_prevention_type = "taker_at_cross"
+    _refresh_wire_fee_estimate(intent)
 
 
 def _pf_taker_shadow_note(
@@ -5923,9 +6394,9 @@ async def _revalidate_entry_economics(
     # A resting maker fill can never cost more than its limit; a taker pays
     # the fresh ask/bid.
     _exec_px = (
-        int(getattr(intent, "price_cents", 0) or 0)
+        _as_price_cents(getattr(intent, "price_cents", 0) or 0)
         if _is_maker
-        else (_side_book["ask_cents"] if _action == "buy" else _side_book["bid_cents"])
+        else _as_price_cents(_side_book["ask_cents"] if _action == "buy" else _side_book["bid_cents"])
     )
     _prov.update(
         action=_action,
@@ -5935,7 +6406,15 @@ async def _revalidate_entry_economics(
         routed_px=getattr(intent, "price_cents", None),
         revalidation_kind="partial_price_revalidation",
     )
-    if not isinstance(_exec_px, int) or _exec_px <= 0:
+    try:
+        _exec_px_valid = (
+            _exec_px is not None
+            and math.isfinite(float(_exec_px))
+            and 0.0 < float(_exec_px) < 100.0
+        )
+    except (TypeError, ValueError, OverflowError):
+        _exec_px_valid = False
+    if not _exec_px_valid:
         return _rej("stale_decision_refresh_failed:no_exec_price")
 
     # 2026-11-27 (pf fade/book gates): pinned_fav candidates get the same
@@ -6228,7 +6707,10 @@ async def _revalidate_entry_economics(
             pass
 
     # 3) Net-EV recompute: price delta + (when available) probability delta.
-    _delta_px = (int(_sel_px) - _exec_px) if _action == "buy" else (_exec_px - int(_sel_px))
+    _sel_px_exact = _as_price_cents(_sel_px)
+    if _sel_px_exact is None:
+        return _rej("stale_decision_refresh_failed:no_selected_price")
+    _delta_px = (_sel_px_exact - float(_exec_px)) if _action == "buy" else (float(_exec_px) - _sel_px_exact)
     _delta_p = (
         (_p_sel_fresh - _p_sel0_f) * 100.0
         if (_p_sel_fresh is not None and _p_sel0_f is not None)
@@ -6274,8 +6756,9 @@ async def _revalidate_entry_economics(
     if _action == "buy":
         _cap = _max_edge_preserving_buy_price(intent)
         _sel = getattr(intent, "selected_outcome_price_cents", None)
-        if _sel is not None and int(_sel) > 0:
-            _chase = int(_sel) + int(os.environ.get("MERID_ENTRY_MAX_CHASE_CENTS", "5"))
+        _sel_exact = _as_price_cents(_sel)
+        if _sel_exact is not None and _sel_exact > 0:
+            _chase = _sel_exact + float(os.environ.get("MERID_ENTRY_MAX_CHASE_CENTS", "5"))
             _cap = min(_cap, _chase) if _cap is not None else _chase
         if _cap is not None and _exec_px > _cap:
             _stem = (
@@ -6327,17 +6810,17 @@ async def _revalidate_entry_economics(
     # book seconds later; without an economics-verified anchor it cannot
     # tell a genuine price improvement from a market that repriced
     # against the thesis after revalidation.
-    intent._reval_side_bid_cents = int(_side_book["bid_cents"])
-    intent._reval_side_ask_cents = int(_side_book["ask_cents"])
+    intent._reval_side_bid_cents = _as_price_cents(_side_book["bid_cents"])
+    intent._reval_side_ask_cents = _as_price_cents(_side_book["ask_cents"])
     logger.info(
         "[EXEC-REVALIDATION] intent_id=%s ticker=%s side=%s action=%s role=%s "
-        "candidate_px=%dc routed_px=%dc exec_px=%dc side_bid=%dc side_ask=%dc "
+        "candidate_px=%s routed_px=%s exec_px=%s side_bid=%s side_ask=%s "
         "max_px=%s net_ev_before=%.1f net_ev_recomputed=%.1f req_ev=%.1f "
         "p_sel_before=%s p_sel_fresh=%s tte_now=%s tte_regime_changed=%s "
         "spot=%s revalidation=%s model_recompute=%s decision=ALLOW",
         intent.intent_id, intent.ticker, intent.side, _action,
         "maker" if _is_maker else "taker",
-        int(_sel_px), int(getattr(intent, "price_cents", 0) or 0), _exec_px,
+        _sel_px_exact, getattr(intent, "price_cents", None), _exec_px,
         _side_book["bid_cents"], _side_book["ask_cents"],
         _cap if _cap is not None else "na",
         float(_ev0), _ev_new, _req_cents,
@@ -6461,7 +6944,7 @@ def _favorable_drift_rejection(
         if not decision_px or trusted_ask_cents is None:
             return None
         max_improvement = int(os.environ.get("MERID_ENTRY_MAX_IMPROVEMENT_CENTS", "8"))
-        drift = int(decision_px) - int(trusted_ask_cents)
+        drift = float(decision_px) - float(trusted_ask_cents)
         if drift <= max_improvement:
             return None
         logger.warning(
@@ -6608,8 +7091,8 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
     ws_state: Optional[KalshiMarketState] = None
     market_state_store: Optional[Any] = None
     ws_snapshot: Optional[Any] = None
-    ws_bid: Optional[int] = None
-    ws_ask: Optional[int] = None
+    ws_bid: Optional[float] = None
+    ws_ask: Optional[float] = None
     try:
         from merid.event_venues.kalshi.market_state import get_kalshi_market_state_store
         market_state_store = get_kalshi_market_state_store()
@@ -6630,8 +7113,11 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
         # may update it while we are awaiting the REST book, producing an
         # inconsistent guard decision and misleading telemetry.  All WS values
         # used after this point come from the snapshot.
-        ws_bid = int(round(ws_state.best_bid_cents))
-        ws_ask = int(round(ws_state.best_ask_cents))
+        ws_bid = _as_price_cents(ws_state.best_bid_cents)
+        ws_ask = _as_price_cents(ws_state.best_ask_cents)
+        if ws_bid is None or ws_ask is None:
+            setattr(intent, "_submit_quote_source", "ws_only")
+            return None
         ws_snapshot = SimpleNamespace(
             best_bid_cents=ws_bid,
             best_ask_cents=ws_ask,
@@ -6648,8 +7134,8 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
             {
                 "yes_bid_cents": ws_bid,
                 "yes_ask_cents": ws_ask,
-                "no_bid_cents": 100 - ws_ask,
-                "no_ask_cents": 100 - ws_bid,
+                "no_bid_cents": _price_complement_cents(ws_ask),
+                "no_ask_cents": _price_complement_cents(ws_bid),
             },
             intent.side,
         )
@@ -6854,8 +7340,8 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
                 and getattr(_ws2, "best_ask_cents", None) is not None
             ):
                 ws_bbo_post = (
-                    int(round(_ws2.best_bid_cents)),
-                    int(round(_ws2.best_ask_cents)),
+                    _as_price_cents(_ws2.best_bid_cents),
+                    _as_price_cents(_ws2.best_ask_cents),
                 )
         except Exception:
             ws_bbo_post = None
@@ -6980,11 +7466,11 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
                 # and the entry is rejected rather than paying the top of the
                 # model's tolerance range.
                 _sel_px = getattr(intent, "selected_outcome_price_cents", None)
-                if _sel_px is not None and int(_sel_px) > 0:
-                    _chase = int(_sel_px) + int(
+                if _sel_px is not None and float(_sel_px) > 0:
+                    _chase = float(_sel_px) + float(
                         os.environ.get("MERID_ENTRY_MAX_CHASE_CENTS", "5")
                     )
-                    _epc = min(_epc, _chase) if _epc is not None else None
+                    _epc = min(_epc, Decimal(str(_chase))) if _epc is not None else None
                 if _epc is not None and _fresh_ask <= _epc:
                     old_px = getattr(intent, "price_cents", None)
                     intent.price_cents = min(99, _epc)
@@ -7041,7 +7527,7 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
                 if _epc is not None and _sel_px is not None and int(_sel_px) > 0:
                     _epc = min(_epc, int(_sel_px) + int(os.environ.get("MERID_ENTRY_MAX_CHASE_CENTS", "5")))
                     if rest_book_side["ask_cents"] <= _epc:
-                        intent.price_cents = min(99, _epc)
+                        intent.price_cents = float(min(Decimal("99"), _epc))
                         rest_marketable = True
                         logger.info(
                             "[WS-REST-DIVERGENCE] bounded_reprice_locked ticker=%s price=%dc",
@@ -7231,7 +7717,7 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
                     _buy_taker and rest_usable and not rest_marketable
                     and _epc is not None
                     and _epc >= rest_book_side["ask_cents"]
-                    and _epc > int(getattr(intent, "price_cents", 0) or 0)
+                    and _epc > Decimal(str(float(getattr(intent, "price_cents", 0) or 0)))
                 ):
                     old_px = getattr(intent, "price_cents", None)
                     intent.price_cents = min(99, _epc)
@@ -7265,9 +7751,9 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
                     if (rest_comparable or rest_usable) else ws_book["ask_cents"]
                 )
                 if _epc is not None and _cover_ask <= _epc:
-                    if _epc > int(getattr(intent, "price_cents", 0) or 0):
+                    if _epc > Decimal(str(float(getattr(intent, "price_cents", 0) or 0))):
                         old_px = getattr(intent, "price_cents", None)
-                        intent.price_cents = min(99, _epc)
+                        intent.price_cents = float(min(Decimal("99"), _epc))
                         logger.info(
                             "EXECUTION-QUOTE-MODE ticker=%s mode=REPRICED_WITHIN_EDGE decision=ALLOW "
                             "reason=bounded_reprice_ws price=%dc->%dc cover_ask=%dc edge_budget=%dc "
@@ -7420,7 +7906,7 @@ def _validate_outcome_price_placement(
         return False, "book_unavailable_or_invalid"
     if not bool(getattr(snapshot, "book_initialized", False)):
         return False, "book_unavailable_or_invalid"
-    if not (1 <= int(price_cents) <= 99):
+    if not (0.0 < float(price_cents) < 100.0):
         return False, f"price_out_of_range:{price_cents}c"
 
     price_space = _intent_price_side(intent)
@@ -7443,14 +7929,14 @@ def _validate_outcome_price_placement(
     is_taker = role_lower in ("taker", "aggressive")
 
     if is_taker:
-        if action == "buy" and int(price_cents) < int(ask) - micro_tolerance_cents:
+        if action == "buy" and float(price_cents) < float(ask) - micro_tolerance_cents:
             return False, f"Taker buy price {price_cents}c below best {price_space} ask {ask}c - won't cross"
-        if action == "sell" and int(price_cents) > int(bid) + micro_tolerance_cents:
+        if action == "sell" and float(price_cents) > float(bid) + micro_tolerance_cents:
             return False, f"Taker sell price {price_cents}c above best {price_space} bid {bid}c - won't cross"
     else:
-        if action == "buy" and int(price_cents) >= int(ask) - micro_tolerance_cents:
+        if action == "buy" and float(price_cents) >= float(ask) - micro_tolerance_cents:
             return False, f"Maker buy price {price_cents}c at/above best {price_space} ask {ask}c - would cross"
-        if action == "sell" and int(price_cents) <= int(bid) + micro_tolerance_cents:
+        if action == "sell" and float(price_cents) <= float(bid) + micro_tolerance_cents:
             return False, f"Maker sell price {price_cents}c at/below best {price_space} bid {bid}c - would cross"
 
     return True, None
@@ -7503,8 +7989,8 @@ def _book_diverged(
     if snap_bid is None or snap_ask is None or cur_bid is None or cur_ask is None:
         return True
     if (
-        abs(int(cur_bid) - int(snap_bid)) > threshold_cents
-        or abs(int(cur_ask) - int(snap_ask)) > threshold_cents
+        abs(float(cur_bid) - float(snap_bid)) > threshold_cents
+        or abs(float(cur_ask) - float(snap_ask)) > threshold_cents
     ):
         return True
     return False
@@ -7594,7 +8080,7 @@ def _resolve_self_trade_prevention_type(intent: "OrderIntent") -> str:
 
 def _compute_max_execution_cost_cents(
     intent: "OrderIntent",
-    final_price_cents: int,
+    final_price_cents: float,
 ) -> Optional[int]:
     """Fee-aware EV-derived cost cap for marketable orders.
 
@@ -7659,7 +8145,7 @@ def _build_create_order_request(
     *,
     ticker: str,
     exchange_index: Optional[int],
-    final_price_cents: int,
+    final_price_cents: float,
     effective_order_type: str,
     effective_tif: str,
     expiration_ts: Optional[int],
@@ -7732,11 +8218,11 @@ def _build_create_order_request(
     # recompute these from the same canonical primitives, but logging them here
     # lets us compare intent against fill in one place.
     _expected_book_side = None
-    _expected_yes_space_price_cents: Optional[int] = None
+    _expected_yes_space_price_cents: Optional[float] = None
     if KALSHI_PRICE_SPACE_AVAILABLE:
         try:
             _expected_book_side, _expected_yes_space_price_cents = legacy_to_v2(
-                side, outcome, int(final_price_cents)
+                side, outcome, final_price_cents
             )
         except Exception:
             _expected_book_side, _expected_yes_space_price_cents = None, None
@@ -7790,13 +8276,32 @@ def _build_create_order_request(
     except Exception:
         pass
 
+    price: Optional[float] = None
     if (effective_order_type or "limit") != "market":
-        price = int(final_price_cents)
-        if not (1 <= price <= 99):
+        _raw_final_price = quantize_cents_noise(final_price_cents)
+        if _raw_final_price is None:
             raise ValueError(
-                f"invalid_price_cents:{price}:must_be_1-99_cents "
+                f"invalid_price_cents:{final_price_cents!r}:not_numeric "
                 f"(ticker={intent.ticker})"
             )
+        _price_direction = "buy_cap" if side == "buy" else "sell_floor"
+        _grid_final_price = quantize_price_to_grid_cents(
+            _raw_final_price,
+            direction=_price_direction,
+            ticker=intent.ticker,
+        )
+        if _grid_final_price is None:
+            raise ValueError(
+                f"invalid_price_cents:{final_price_cents}:must_be_1-99_cents "
+                f"(ticker={intent.ticker})"
+            )
+        if _grid_final_price != _raw_final_price:
+            logger.info(
+                "[KALSHI-WIRE-PRICE-GRID] intent_id=%s ticker=%s price_cents %s -> %s direction=%s",
+                intent.intent_id, intent.ticker, _raw_final_price,
+                _grid_final_price, _price_direction,
+            )
+        price = float(_grid_final_price)
         # Sub-10c is an entry guard only; reduce-only exits may close lower.
         if not (_is_exit_order(intent) or getattr(intent, "reduce_only", False)):
             if price < min_entry_cents or price > max_entry_cents:
@@ -7805,6 +8310,45 @@ def _build_create_order_request(
                     f"not_in[{min_entry_cents},{max_entry_cents}] "
                     f"(ticker={intent.ticker})"
                 )
+        intent.price_cents = price
+
+    # ── Quantity grid invariant ──────────────────────────────────────────
+    # Kalshi fractional count_fp has exactly two decimal places (centi-
+    # contracts).  Sizing and every late mutation are supposed to floor onto
+    # that grid, but the wire builder is the final invariant boundary: never
+    # let sub-centi dust reach the transport layer where string formatting
+    # would silently round it.  Floor is the conservative direction — it can
+    # only reduce authorized quantity — and the intent is mutated before
+    # metadata/fee capture so durable telemetry describes the actual wire.
+    raw_canonical_count = (
+        intent.count_fp
+        if intent.count_fp is not None
+        else Decimal(str(intent.count or 0))
+    )
+    try:
+        canonical_count = Decimal(str(raw_canonical_count)).quantize(
+            Decimal("0.01"), rounding=ROUND_FLOOR
+        )
+    except Exception as exc:
+        raise ValueError(
+            f"invalid_count_fp:{raw_canonical_count!r}:not_decimal "
+            f"(ticker={intent.ticker})"
+        ) from exc
+    if canonical_count != raw_canonical_count:
+        logger.warning(
+            "[KALSHI-WIRE-QTY-GRID] intent_id=%s ticker=%s count_fp %s -> %s "
+            "(floored to centi-contract grid before wire)",
+            intent.intent_id, intent.ticker, raw_canonical_count, canonical_count,
+        )
+    # Normalize even when the numeric value is already on-grid: a legacy
+    # float-only intent otherwise re-enters the request builder as exponent-1
+    # Decimal("1.5") rather than the canonical fixed-point Decimal("1.50").
+    _set_intent_count_fp(intent, canonical_count)
+    if canonical_count < Decimal("0.01"):
+        raise ValueError(
+            f"invalid_count_fp:{canonical_count}:below_one_centi_contract "
+            f"(ticker={intent.ticker})"
+        )
 
     # ── Correlation metadata ─────────────────────────────────────────────
     metadata: Dict[str, Any] = {
@@ -7821,7 +8365,8 @@ def _build_create_order_request(
         "action": intent.action,
         "count": intent.count,
         "count_fp": str(intent.count_fp) if intent.count_fp is not None else str(intent.count),
-        "price_cents": int(final_price_cents),
+        "price_cents": price,
+        "price_cents_exact": f"{price:.4f}" if price is not None else None,
         "snapshot_ts": intent.snapshot_ts,
         "data_version": getattr(intent, "data_version", None),
         "policy_version": getattr(intent, "policy_version", None) or getattr(intent, "policy_mode", None),
@@ -7841,17 +8386,16 @@ def _build_create_order_request(
             f"client_order_id not finalized for intent_id={intent.intent_id}"
         )
 
-    canonical_count = (
-        intent.count_fp
-        if intent.count_fp is not None
-        else Decimal(str(intent.count or 0))
-    )
-
     # Resolve a deliberate STP mode; never leave it unset.
     stp = _resolve_self_trade_prevention_type(intent)
 
-    # Fee-aware EV-derived maximum execution cost cap.
-    max_execution_cost_cents = _compute_max_execution_cost_cents(intent, final_price_cents)
+    # Fee-aware EV-derived maximum execution cost cap.  The cap uses the
+    # final grid-aligned wire price, not the pre-quantized candidate.
+    max_execution_cost_cents = (
+        _compute_max_execution_cost_cents(intent, price)
+        if price is not None
+        else None
+    )
 
     # cancel_order_on_pause: fail-closed default from settings; intent may override.
     from merid.settings import settings
@@ -7865,13 +8409,26 @@ def _build_create_order_request(
     metadata["ev_net_cents"] = getattr(intent, "ev_net_cents", None)
     metadata["all_in_cost_cents"] = getattr(intent, "all_in_cost_cents", None)
 
-    return CreateOrderRequest(
+    # Final-wire fee truth: every CreateOrderRequest construction — initial,
+    # passivity-repriced, retry, or maker→taker conversion — refreshes exact
+    # total-order fee telemetry from the final count/price/request semantics.
+    # This is telemetry only and must never block routing.
+    _refresh_wire_fee_estimate(
+        intent,
+        price_cents=price,
+        post_only=bool(post_only),
+        time_in_force=tif,
+    )
+    metadata["estimated_fee_cents"] = getattr(intent, "estimated_fee_cents", None)
+    metadata["expected_fee_role"] = getattr(intent, "expected_fee_role", None)
+
+    request = CreateOrderRequest(
         ticker=ticker,
         exchange_index=exchange_index,
         side=side,
         outcome=outcome,
         size=canonical_count,
-        price_cents=int(final_price_cents) if (effective_order_type or "limit") != "market" else None,
+        price_cents=price if (effective_order_type or "limit") != "market" else None,
         order_type=effective_order_type or "limit",
         time_in_force=tif,
         expiration_ts=expiration_ts,
@@ -7892,6 +8449,19 @@ def _build_create_order_request(
         stop_loss_price_cents=intent.stop_loss_price_cents,
         metadata=metadata,
     )
+    # The durable order-attempt ledger must describe the request actually
+    # dispatched, not the pre-routing candidate.  Repricing, TIF conversion,
+    # maker→taker conversion, and quantity-grid flooring all converge in this
+    # builder, so stamp the normalized terminal request here for post-route
+    # payload reconciliation.  Retries/rebuilds deliberately overwrite it.
+    intent._final_wire_price_cents = request.price_cents
+    intent._final_wire_count_fp = str(request.size)
+    intent._final_wire_tif = request.time_in_force
+    intent._final_wire_order_type = request.order_type
+    intent._final_wire_post_only = bool(request.post_only)
+    intent._final_wire_reduce_only = bool(request.reduce_only)
+    intent._final_wire_client_order_id = request.client_order_id
+    return request
 
 
 def _price_for_side(
@@ -9179,6 +9749,26 @@ def _prepare_retry_wire_attempt(intent: "OrderIntent", request: Any, response: A
     if not store.claim_confirmed_rejection_for_replacement(parent.order_attempt_id):
         raise ValueError("replacement parent was not exclusively claimed")
 
+    # The logical intent now is the replacement wire semantics.  Keep the
+    # original object truthful as well as the copied wire identity: post-route
+    # finalization, fee telemetry, and reconciliation read the original
+    # intent, so leaving maker/GTC labels behind after a maker→taker conversion
+    # would persist economics for an order that was never sent.
+    intent.time_in_force = request.time_in_force
+    intent.post_only = request.post_only
+    _retry_tif = str(getattr(request, "time_in_force", "") or "").strip().lower()
+    if bool(getattr(request, "post_only", False)):
+        intent.execution_mode = "maker"
+        intent.liquidity_role = "maker"
+        intent.expected_role = "maker"
+        intent.fee_type = "maker"
+    elif _retry_tif in ("ioc", "fok", "immediate_or_cancel", "fill_or_kill"):
+        intent.execution_mode = "taker"
+        intent.liquidity_role = "taker"
+        intent.expected_role = "taker"
+        intent.fee_type = "taker"
+        intent.aggressiveness = 1.0
+
     wire_intent = copy.copy(intent)
     wire_intent.time_in_force = request.time_in_force
     wire_intent.post_only = request.post_only
@@ -9192,6 +9782,11 @@ def _prepare_retry_wire_attempt(intent: "OrderIntent", request: Any, response: A
     request.metadata["client_order_id"] = wire_intent.client_order_id
     intent.order_attempt_id = wire_intent.order_attempt_id
     intent._wire_client_order_id = wire_intent.client_order_id
+    # ``_build_create_order_request`` stamped the pre-replacement coid.  The
+    # replacement identity is the actual wire key after this point, so keep the
+    # final-wire telemetry and post-route attempt payload on the same coid.
+    wire_intent._final_wire_client_order_id = wire_intent.client_order_id
+    intent._final_wire_client_order_id = wire_intent.client_order_id
     if not store.claim_for_submission(wire_intent.order_attempt_id):
         raise ValueError("replacement submission claim failed")
     return wire_intent.client_order_id
@@ -9229,7 +9824,7 @@ def _retain_unknown_submission(intent: "OrderIntent") -> None:
         gate = get_pre_trade_gate()
         gate.mark_submitted(intent.client_tag or "", None)
         gate.mark_submission_unknown(intent.client_tag or "")
-        _mark_canonical_entry_submitted(intent, order_id=None)
+        _mark_canonical_entry_reconciliation_required(intent, reason="submission_unknown")
     except Exception:
         logger.exception("[SUBMISSION-UNKNOWN] Failed to retain gate state")
 
@@ -9667,7 +10262,10 @@ def _check_intent_risk(intent: OrderIntent) -> Optional[str]:
     if intent.count_fp is not None:
         qty_cc = int(intent.count_fp * Decimal("100"))
     else:
-        qty_cc = int((intent.count or 0) * 100)
+        # Decimal(str(...)) avoids binary-float artifacts such as
+        # int(0.29 * 100) == 28; int() remains a conservative floor for any
+        # malformed off-grid legacy count.
+        qty_cc = int(Decimal(str(intent.count or 0)) * Decimal("100"))
 
     if qty_cc <= 0:
         _log_structured_block(intent, OrderStage.ROUTER_VALIDATION, "non_positive_size")
@@ -9678,11 +10276,12 @@ def _check_intent_risk(intent: OrderIntent) -> Optional[str]:
     # Fractional sizes <= 2 contracts are allowed; exits can exceed 2 contracts only
     # when closing a larger prior position. The $2 notional cap is enforced by the
     # global slot allocator after count validation.
-    if not _is_exit_order(intent) and qty_cc > (MAX_CONTRACTS_PER_ORDER * 100):
+    _max_contracts_per_order = get_max_contracts_per_order()
+    if not _is_exit_order(intent) and qty_cc > (_max_contracts_per_order * 100):
         logger.error(
             "[ROUTER-VALIDATION] Entry order exceeds %d contract cap: "
             "ticker=%s qty_cc=%d action=%s side=%s - REJECTING",
-            MAX_CONTRACTS_PER_ORDER, intent.ticker, qty_cc, intent.action, intent.side
+            _max_contracts_per_order, intent.ticker, qty_cc, intent.action, intent.side
         )
         _log_structured_block(intent, OrderStage.ROUTER_VALIDATION, "entry_count_exceeds_one")
         _increment_validation_gate_metric("ROUTER_VALIDATION", "entry_count_exceeds_one")
@@ -9901,19 +10500,19 @@ def _check_intent_risk(intent: OrderIntent) -> Optional[str]:
             # Exit orders bypass this check to allow position closure
             # CRITICAL FIX (2026-08-18): Use canonical qty_cc so fractional sizes are
             # included in the exposure math instead of being rounded to 0 contracts.
-            price_cents_int = int(intent.price_cents) if intent.price_cents is not None else 0
+            price_cents_exact = float(quantize_cents_noise(intent.price_cents) or 0) if intent.price_cents is not None else 0.0
             qty_cc = int(intent.count_fp * Decimal("100")) if intent.count_fp is not None else int(Decimal(str(intent.count or 0)) * Decimal("100"))
 
             if not _is_exit_order(intent):
                 current_exposure = slot_allocator.get_total_exposure()
-                order_notional = (qty_cc * price_cents_int) / 10000.0
+                order_notional = (qty_cc * price_cents_exact) / 10000.0
                 fixed_exposure_cap = float(os.getenv('MERID_FIXED_EXPOSURE_CAP_USD', '11.00'))
 
                 # CRITICAL FIX (2026-07-31): Log contract count enforcement for the fixed-cap rule
                 logger.info(
                     "[HARD-EXPOSURE-CAP] Checking fixed cap with count constraint: "
-                    "asset=%s qty_cc=%d price=%dc notional=$%.4f current_exposure=$%.2f cap=$%.2f",
-                    asset, qty_cc, price_cents_int, order_notional, current_exposure, fixed_exposure_cap
+                    "asset=%s qty_cc=%d price=%sc notional=$%.4f current_exposure=$%.2f cap=$%.2f",
+                    asset, qty_cc, price_cents_exact, order_notional, current_exposure, fixed_exposure_cap
                 )
 
                 # CRITICAL FIX (2026-08-24): Round the sum to 2 decimals before
@@ -9937,16 +10536,16 @@ def _check_intent_risk(intent: OrderIntent) -> Optional[str]:
             # Get current position for this ticker using actual position cache API
             current_position_obj = position_cache.get_position(ticker)
             current_quantity_cc = current_position_obj.quantity_cc if current_position_obj else 0
-            current_notional = (current_quantity_cc * price_cents_int) / 10000.0
+            current_notional = (current_quantity_cc * price_cents_exact) / 10000.0
 
             # Calculate new position notional after this order using canonical quantity_cc.
             # CRITICAL FIX (2026-07-20): Exit orders REDUCE exposure.
             if _is_exit_order(intent):
                 new_quantity_cc = max(0, current_quantity_cc - qty_cc)
-                new_notional = (new_quantity_cc * price_cents_int) / 10000.0
+                new_notional = (new_quantity_cc * price_cents_exact) / 10000.0
             else:
                 new_quantity_cc = current_quantity_cc + qty_cc
-                new_notional = (new_quantity_cc * price_cents_int) / 10000.0
+                new_notional = (new_quantity_cc * price_cents_exact) / 10000.0
 
             # Check total position limit across all assets using actual position cache API (fallback)
             all_positions = position_cache.get_all_positions(validate_freshness=False)
@@ -10606,8 +11205,8 @@ def _validate_signal_metadata(intent: OrderIntent) -> Optional[str]:
                     intent.no_ask_cents = gate_no_ask_cents
 
                     # Derive NO prices from YES prices using Kalshi duality
-                    no_bid_cents = 100 - gate_yes_ask_cents if gate_yes_ask_cents else None
-                    no_ask_cents = 100 - gate_yes_bid_cents if gate_yes_bid_cents else None
+                    no_bid_cents = _price_complement_cents(gate_yes_ask_cents) if gate_yes_ask_cents else None
+                    no_ask_cents = _price_complement_cents(gate_yes_bid_cents) if gate_yes_bid_cents else None
                     
                     # CRITICAL FIX: Populate depth from market state if not already in intent
                     # This prevents the microstructure gate from failing due to default depth=1
@@ -11369,18 +11968,19 @@ def _validate_deep_otm_policy(intent: OrderIntent) -> Optional[str]:
 
 def _max_edge_preserving_buy_price(
     intent: OrderIntent, execution_role: Optional[str] = None
-) -> Optional[int]:
-    """Return the highest integer buy price that preserves per-contract net edge.
+) -> Optional[float]:
+    """Return the highest executable-grid buy price preserving net edge.
 
-    Uses the signal's pre-computed ``ev_net_cents`` and ``selected_outcome_price_cents``
-    plus the Kalshi fee schedule.  The search is exact: it finds the largest
-    whole-cent price such that the realized net edge at that fill price is at
-    least ``min_required_edge`` cents.  Returns ``None`` when the required
-    provenance is missing, allowing callers to fall back to less precise caps.
+    Uses the signal's pre-computed ``ev_net_cents`` and
+    ``selected_outcome_price_cents`` plus the exact Kalshi fee schedule.  The
+    search evaluates the market's real price grid — including 0.1c crypto-15m
+    tail levels — because whole-cent caps unnecessarily donate up to 0.9c of
+    edge in the tapered tails.  Returns ``None`` when required provenance is
+    missing, allowing callers to fall back to less precise caps.
     """
     basis = getattr(intent, "selected_outcome_price_cents", None)
     ev_net = getattr(intent, "ev_net_cents", None)
-    if basis is None or ev_net is None or int(basis) <= 0:
+    if basis is None or ev_net is None or float(basis) <= 0:
         return None
 
     min_required_edge = getattr(intent, "min_required_edge", None)
@@ -11417,12 +12017,11 @@ def _max_edge_preserving_buy_price(
     if not all(value.is_finite() for value in (basis, ev_net, threshold_cents, fee_basis)):
         return None
 
-    # Start from the linear (fee-ignored) cap and walk down until the fee-aware
-    # net-edge condition holds.  The walk is at most a few cents because the fee
-    # difference between adjacent prices is bounded by the Kalshi per-contract fee.
-    start_cap = int((basis + ev_net + fee_basis - threshold_cents).to_integral_value(rounding=ROUND_FLOOR))
-    # Never price above the model's fair value minus 1c; buying at or above fair
-    # value has negative gross edge regardless of reserves.
+    # The exact cap cannot be derived by integer rounding the linear
+    # (fee-ignored) bound: Kalshi's quadratic fee rises through mid-prices but
+    # falls again in deep tails, so the exact fee-aware cap can be *higher*
+    # than the linear estimate there.  Evaluate the executable grid directly.
+    theoretical_max: Optional[Decimal] = None
     p_selected = getattr(intent, "p_selected", None)
     if p_selected is not None:
         p_selected = Decimal(str(p_selected))
@@ -11430,22 +12029,19 @@ def _max_edge_preserving_buy_price(
             return None
         _lane = getattr(intent, "decision_lane", None)
         if _lane == "settlement_convergence":
-            # 2026-11-23: settlement_convergence explicitly trades the 98-99c sure-bet
-            # tail. Clamping to p_selected*100 - 1 capped every 99c entry at 98c (since
-            # p_selected < 1.0 -> theoretical_max = 98), rejecting valid 99c convergence
-            # orders as "side_ask 99c exceeds edge budget 98c". Allow up to the lane ceiling
-            # (99c) as long as the fee-aware net edge walk below clears threshold_cents.
-            theoretical_max = 99
+            # settlement_convergence explicitly trades the deep sure-bet tail;
+            # keep its lane ceiling while the exact net-edge test remains the
+            # binding economic constraint.
+            theoretical_max = Decimal("99")
         else:
-            theoretical_max = int((p_selected * 100 - 1).to_integral_value(rounding=ROUND_FLOOR))
-        if theoretical_max < 1:
+            # Preserve the longstanding 1c model-uncertainty margin below
+            # fair value, without flooring that continuous bound to a cent.
+            theoretical_max = p_selected * Decimal("100") - Decimal("1")
+        if theoretical_max <= 0:
             return None
-        # Bounded lanes with a stamped negative floor (window_quota etc.)
-        # explicitly authorize buying at-or-above model fair value — the
-        # linear start_cap above already enforces net edge >= the lane floor
-        # at every fill price.  Re-imposing the fair-minus-tick clamp here
-        # silently restored a positive-edge bound the lane waived upstream
-        # (live: XRP YES@93, ask improved to 92, cap 91 -> reprice reject).
+        # Bounded lanes with a stamped negative floor explicitly authorize
+        # buying at-or-above model fair value; the exact net-edge inequality
+        # below is the sole economic cap for those lanes.
         _lane_negative_floor = False
         try:
             from merid.prediction.trade_decision import (
@@ -11457,27 +12053,21 @@ def _max_edge_preserving_buy_price(
             )
         except Exception:
             _lane_negative_floor = False
-        if not _lane_negative_floor:
-            start_cap = min(start_cap, theoretical_max)
-    start_cap = max(1, min(99, start_cap))
+        if _lane_negative_floor:
+            theoretical_max = None
 
-    # CRITICAL FIX (2026-08-21): Search the full 1c-99c range from the computed cap
-    # downward.  The previous stop at ``basis - 1`` produced an empty range whenever
-    # ``start_cap < basis`` (i.e. the signal's fair value was already below the
-    # target entry price), so the edge-preserving cap returned ``None``.  That caused
-    # the taker repricer to fall back to the slippage budget and ignore the model
-    # edge, overpaying for contracts.  Walking to 1c ensures we always return the
-    # highest price that preserves the required net edge, even when that price is
-    # below the original selected price.
-    for fill_price in range(start_cap, 0, -1):
-        fee_fill = kalshi_fee_cents_exact(Decimal(fill_price) / 100, quantity, role) / quantity
-        new_net = ev_net - (Decimal(fill_price) - basis) - (fee_fill - fee_basis)
+    grid_values = grid_price_values_cents(ticker=intent.ticker)
+    for fill_price in reversed(grid_values):
+        if theoretical_max is not None and fill_price > theoretical_max:
+            continue
+        fee_fill = kalshi_fee_cents_exact(fill_price / Decimal("100"), quantity, role) / quantity
+        new_net = ev_net - (fill_price - basis) - (fee_fill - fee_basis)
         if new_net >= threshold_cents:
-            return fill_price
+            return float(fill_price)
     return None
 
 
-def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any]) -> int:
+def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any]) -> float:
     """Adjust limit order price closer to mid price for better fill rates.
     
     For limit orders, adjusts the price to be more aggressive (closer to mid)
@@ -11561,7 +12151,7 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
             side=("no" if "no" in (intent.side or "").lower() else "yes"),
             action=intent.action or "buy",
             role="taker",
-            attempted_price=int(round(intent.price_cents)),
+            attempted_price=float(quantize_cents_noise(intent.price_cents) or 0),
             side_bid=getattr(state, 'best_bid_cents', None),
             side_ask=getattr(state, 'best_ask_cents', None),
             reason="book_not_initialized",
@@ -11573,7 +12163,7 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
             side=("no" if "no" in (intent.side or "").lower() else "yes"),
             action=intent.action or "buy",
             role="taker",
-            attempted_price=int(round(intent.price_cents)),
+            attempted_price=float(quantize_cents_noise(intent.price_cents) or 0),
             side_bid=getattr(state, 'best_bid_cents', None),
             side_ask=getattr(state, 'best_ask_cents', None),
             reason=f"stale_snapshot: age_ms={_snapshot_age_ms} > max={_max_snapshot_age_ms}",
@@ -11604,11 +12194,11 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
     # Recomputing here prevents false ``book_unavailable_or_invalid`` rejections.
     if mid_cents is None:
         if best_bid_cents is not None and best_ask_cents is not None:
-            mid_cents = int(round((best_bid_cents + best_ask_cents) / 2.0))
+            mid_cents = _as_price_cents((best_bid_cents + best_ask_cents) / 2.0)
         else:
             last_mid = getattr(state, 'last_good_mid_cents', None)
             if last_mid is not None:
-                mid_cents = last_mid
+                mid_cents = _as_price_cents(last_mid)
 
     # Fail closed if the book does not carry a valid mid price.  A missing or
     # None mid indicates an uninitialized/absent snapshot and must never be
@@ -11624,31 +12214,35 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
             side=("no" if "no" in (intent.side or "").lower() else "yes"),
             action=intent.action or "buy",
             role=(intent.liquidity_role if intent.liquidity_role in ("maker", "taker") else "taker"),
-            attempted_price=int(round(intent.price_cents)),
+            attempted_price=float(quantize_cents_noise(intent.price_cents) or 0),
             side_bid=best_bid_cents,
             side_ask=best_ask_cents,
             reason="book_unavailable_or_invalid",
         )
 
-    # Kalshi contract prices are whole cents; derived mid-prices from the orderbook
-    # may be floats (e.g. 32.5c). Round them to the nearest integer cent so all
-    # downstream price arithmetic stays integral and we do not submit fractional
-    # limit prices like 31.5c.
-    mid_cents = int(round(mid_cents))
+    # Preserve the book's decimal-cent precision.  Crypto 15m tails use 0.1c
+    # executable levels; rounding the BBO here both misprices the touch and
+    # corrupts the YES/NO complement.
+    mid_cents = _as_price_cents(mid_cents)
     if best_bid_cents is not None:
-        best_bid_cents = int(round(best_bid_cents))
+        best_bid_cents = _as_price_cents(best_bid_cents)
     if best_ask_cents is not None:
-        best_ask_cents = int(round(best_ask_cents))
+        best_ask_cents = _as_price_cents(best_ask_cents)
 
     # Slippage budget: never cross more than max_slippage cents away from the
     # fair value (market mid).  For NO-side orders this is the NO-side mid.
     max_slippage_cents = _resolve_max_slippage_cents()
 
-    def _next_valid_tick_at_or_above(value: float) -> int:
-        return int(math.ceil(value))
+    def _next_valid_tick_at_or_above(value: float) -> Optional[float]:
+        quantized = quantize_price_to_grid_cents(value, direction="up", ticker=intent.ticker)
+        return float(quantized) if quantized is not None else None
 
-    def _next_valid_tick_at_or_below(value: float) -> int:
-        return int(math.floor(value))
+    def _next_valid_tick_at_or_below(value: float) -> Optional[float]:
+        quantized = quantize_price_to_grid_cents(value, direction="down", ticker=intent.ticker)
+        return float(quantized) if quantized is not None else None
+
+    def _grid_tick_at(value: float) -> float:
+        return float(grid_step_cents(value, ticker=intent.ticker))
 
     # CRITICAL FIX (2026-07-31): Use side-appropriate mid-price for NO orders
     # For NO orders, use NO mid-price (100 - YES_mid) instead of YES mid-price
@@ -11659,7 +12253,7 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
     if is_no_side:
         # For NO orders, use NO mid-price for price adjustment logic
         original_yes_mid = mid_cents
-        mid_cents = 100 - mid_cents
+        mid_cents = _price_complement_cents(mid_cents)
         logger.debug(
             "[PRICE-ADJUSTMENT] ticker=%s side=%s using NO mid=%dc (YES mid=%dc) for price adjustment",
             intent.ticker, intent.side, mid_cents, original_yes_mid
@@ -11672,10 +12266,10 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
     if is_no_side:
         side_bid = _snapshot_best_no_bid
         side_ask = _snapshot_best_no_ask
-        if side_ask is None and best_bid_cents is not None and 1 <= best_bid_cents <= 99:
-            side_ask = 100 - best_bid_cents
-        if side_bid is None and best_ask_cents is not None and 1 <= best_ask_cents <= 99:
-            side_bid = 100 - best_ask_cents
+        if side_ask is None and best_bid_cents is not None and 0 < best_bid_cents < 100:
+            side_ask = _price_complement_cents(best_bid_cents)
+        if side_bid is None and best_ask_cents is not None and 0 < best_ask_cents < 100:
+            side_bid = _price_complement_cents(best_ask_cents)
     else:
         side_bid = best_bid_cents
         side_ask = best_ask_cents
@@ -11702,7 +12296,7 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
     def _first_non_empty(levels):
         for price, size in levels:
             if size and size > 0:
-                return int(round(price)), int(size)
+                return _as_price_cents(price), int(size)
         return None, 0
 
     _ladder_bid = None
@@ -11717,7 +12311,7 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
             _ladder_bid = _yes_bid_price
             _ladder_bid_size = _yes_bid_size
         if _no_bid_price is not None:
-            _ladder_ask = 100 - _no_bid_price
+            _ladder_ask = _price_complement_cents(_no_bid_price)
             _ladder_ask_size = _no_bid_size
     else:
         _no_bid_price, _no_bid_size = _first_non_empty(no_bids)
@@ -11726,7 +12320,7 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
             _ladder_bid = _no_bid_price
             _ladder_bid_size = _no_bid_size
         if _yes_bid_price is not None:
-            _ladder_ask = 100 - _yes_bid_price
+            _ladder_ask = _price_complement_cents(_yes_bid_price)
             _ladder_ask_size = _yes_bid_size
 
     if _ladder_bid is not None and _ladder_ask is not None and _ladder_bid <= _ladder_ask:
@@ -11734,7 +12328,7 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
         side_ask = _ladder_ask
         displayed_bid_size = _ladder_bid_size
         displayed_ask_size = _ladder_ask_size
-        mid_cents = int(round((side_bid + side_ask) / 2.0))
+        mid_cents = _as_price_cents((side_bid + side_ask) / 2.0)
         logger.debug(
             "[PRICE-ADJUSTMENT] ticker=%s outcome=%s executable ladder bid=%d/%d ask=%d/%d mid=%d",
             intent.ticker, outcome_side, side_bid, displayed_bid_size, side_ask, displayed_ask_size, mid_cents
@@ -11753,13 +12347,13 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
             side=outcome_side,
             action=intent.action,
             role=(intent.liquidity_role if intent.liquidity_role in ("maker", "taker") else "maker"),
-            attempted_price=int(round(intent.price_cents)),
+            attempted_price=float(quantize_cents_noise(intent.price_cents) or 0),
             side_bid=side_bid,
             side_ask=side_ask,
             reason=f"crossed_book: side_bid={side_bid}c > side_ask={side_ask}c",
         )
 
-    original_price = int(round(intent.price_cents))
+    original_price = _as_price_cents(intent.price_cents)
     adjusted_price = original_price
 
     # CRITICAL FIX 2026-08-09: Resolve the intended execution mode once, before any
@@ -11856,11 +12450,11 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
     if role == "maker":
         adjustment_factor = 0.25
         if is_buy and original_price < mid_cents:
-            adjusted_price = int(original_price + (mid_cents - original_price) * adjustment_factor)
-            adjusted_price = min(adjusted_price, mid_cents - 1)
+            adjusted_price = original_price + (mid_cents - original_price) * adjustment_factor
+            adjusted_price = min(adjusted_price, mid_cents - _grid_tick_at(mid_cents))
         elif not is_buy and original_price > mid_cents:
-            adjusted_price = int(original_price - (original_price - mid_cents) * adjustment_factor)
-            adjusted_price = max(adjusted_price, mid_cents + 1)
+            adjusted_price = original_price - (original_price - mid_cents) * adjustment_factor
+            adjusted_price = max(adjusted_price, mid_cents + _grid_tick_at(mid_cents))
 
         # CRITICAL FIX 2026-08-20: Buy-side maker prices must stay inside the edge
         # budget.  Resting above the budget would create a position at a loss if hit.
@@ -11880,12 +12474,14 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
     intent.time_in_force = effective_tif
     try:
         from merid.prediction.kalshi_maker_taker_contract import (
-            compute_expected_fee,
+            compute_fee_estimate,
             LiquidityRole,
         )
-        intent.estimated_fee_cents = int(round(compute_expected_fee(
-            LiquidityRole(role), intent.price_cents, getattr(intent, 'count', 1) or 1
-        )))
+        _qty_cc = int((intent.count_fp if intent.count_fp is not None else Decimal(str(getattr(intent, 'count', 1) or 1))) * Decimal("100"))
+        _fee_est = compute_fee_estimate(
+            LiquidityRole(role), intent.price_cents, Decimal(_qty_cc)
+        )
+        intent.estimated_fee_cents = float(_fee_est.fee_cents)
         intent.fee_type = role
     except Exception:
         pass
@@ -11987,28 +12583,33 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
                             side_ask=side_ask,
                             reason=f"taker buy: side_ask {side_ask}c exceeds edge budget {edge_preserve_cap}c",
                         )
-                    taker_cap = min(min(_ceil, int(side_ask) + _ask_buf), edge_preserve_cap)
+                    taker_cap = min(min(_ceil, side_ask + _ask_buf), edge_preserve_cap)
                 else:
                     _buffered_ask_cap = min(
                         fair_cap,
-                        max(int(side_ask), min(_ceil, int(side_ask) + _ask_buf)),
+                        max(side_ask, min(_ceil, side_ask + _ask_buf)),
                     )
                     taker_cap = _buffered_ask_cap
                     p_selected = getattr(intent, "p_selected", None)
                     if p_selected is not None and getattr(intent, "decision_lane", None) not in ("window_quota", "pinned_fav", "settlement_convergence"):
-                        fee = getattr(intent, "estimated_fee_cents", None)
-                        if fee is None:
-                            try:
-                                from merid.prediction.kalshi_maker_taker_contract import (
-                                    compute_expected_fee,
-                                    LiquidityRole,
-                                )
-                                fee = int(round(compute_expected_fee(
-                                    LiquidityRole.TAKER, side_ask, getattr(intent, 'count', 1) or 1
-                                )))
-                            except Exception:
-                                fee = 2
-                        edge_cap = int(round(float(p_selected) * 100.0)) - fee - 1
+                        # fee_cents is the decision-layer PER-CONTRACT exact
+                        # fee; estimated_fee_cents is total-order telemetry and
+                        # must not be subtracted as a per-contract price buffer.
+                        # Evaluate the parabolic fee at the displayed touch that
+                        # this cap is constraining; the decision-price fee is
+                        # only a fallback because repricing changes the fee.
+                        try:
+                            from merid.event_venues.kalshi.parabolic_fees import kalshi_fee_cents_exact
+                            fee = float(kalshi_fee_cents_exact(
+                                Decimal(str(side_ask)) / Decimal("100"), Decimal("1"), "taker"
+                            ))
+                        except Exception:
+                            fee = getattr(intent, "fee_cents", None)
+                            fee = float(fee) if fee is not None else 2.0
+                        # Keep the fee-adjusted edge budget continuous; the
+                        # final grid quantizer rounds buy caps downward only
+                        # after all economic constraints have been applied.
+                        edge_cap = float(p_selected) * 100.0 - float(fee) - 1.0
                         if edge_cap < side_ask:
                             raise RepriceWouldCross(
                                 ticker=intent.ticker,
@@ -12030,16 +12631,14 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
                 adjusted_price = taker_cap
 
                 try:
-                    from merid.prediction.kalshi_maker_taker_contract import (
-                        compute_expected_fee,
-                        LiquidityRole,
-                    )
-                    taker_fee_cents = int(round(compute_expected_fee(
-                        LiquidityRole.TAKER, adjusted_price, getattr(intent, 'count', 1) or 1
-                    )))
+                    _tf_qty = intent.count_fp if intent.count_fp is not None else Decimal(str(getattr(intent, 'count', 1) or 1))
+                    from merid.event_venues.kalshi.parabolic_fees import kalshi_fee_cents_exact
+                    taker_fee_cents = float(kalshi_fee_cents_exact(
+                        Decimal(str(adjusted_price)) / Decimal("100"), _tf_qty, "taker"
+                    ))
                     logger.info(
                         "[PRICE-ADJUSTMENT] ticker=%s taker BUY at %dc (side_ask=%dc cap=%dc ask_size=%s) "
-                        "expected_fee_cents=%d buffer_to_cap=%dc fair_cap=%dc edge_budget=%s",
+                        "expected_fee_cents=%.4f buffer_to_cap=%dc fair_cap=%dc edge_budget=%s",
                         intent.ticker, adjusted_price, side_ask, taker_cap, displayed_ask_size,
                         taker_fee_cents, max(0, adjusted_price - side_ask), fair_cap,
                         edge_preserve_cap
@@ -12125,19 +12724,22 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
                 taker_floor = fair_floor
                 p_selected = getattr(intent, "p_selected", None)
                 if p_selected is not None:
-                    fee = getattr(intent, "estimated_fee_cents", None)
-                    if fee is None:
-                        try:
-                            from merid.prediction.kalshi_maker_taker_contract import (
-                                compute_expected_fee,
-                                LiquidityRole,
-                            )
-                            fee = int(round(compute_expected_fee(
-                                LiquidityRole.TAKER, side_bid, getattr(intent, 'count', 1) or 1
-                            )))
-                        except Exception:
-                            fee = 2
-                    edge_floor = int(round(float(p_selected) * 100.0)) + fee + 1
+                    # fee_cents is per-contract decision economics;
+                    # estimated_fee_cents is total-order telemetry.  Evaluate
+                    # the parabolic fee at the displayed touch being constrained;
+                    # use the decision fee only if local recomputation fails.
+                    try:
+                        from merid.event_venues.kalshi.parabolic_fees import kalshi_fee_cents_exact
+                        fee = float(kalshi_fee_cents_exact(
+                            Decimal(str(side_bid)) / Decimal("100"), Decimal("1"), "taker"
+                        ))
+                    except Exception:
+                        fee = getattr(intent, "fee_cents", None)
+                        fee = float(fee) if fee is not None else 2.0
+                    # Keep the fee-adjusted edge floor continuous; the final
+                    # grid quantizer rounds sell floors upward only after all
+                    # economic constraints have been applied.
+                    edge_floor = float(p_selected) * 100.0 + float(fee) + 1.0
                     if edge_floor > side_bid:
                         raise RepriceWouldCross(
                             ticker=intent.ticker,
@@ -12159,16 +12761,14 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
                 adjusted_price = taker_floor
 
                 try:
-                    from merid.prediction.kalshi_maker_taker_contract import (
-                        compute_expected_fee,
-                        LiquidityRole,
-                    )
-                    taker_fee_cents = int(round(compute_expected_fee(
-                        LiquidityRole.TAKER, adjusted_price, getattr(intent, 'count', 1) or 1
-                    )))
+                    _tf_qty = intent.count_fp if intent.count_fp is not None else Decimal(str(getattr(intent, 'count', 1) or 1))
+                    from merid.event_venues.kalshi.parabolic_fees import kalshi_fee_cents_exact
+                    taker_fee_cents = float(kalshi_fee_cents_exact(
+                        Decimal(str(adjusted_price)) / Decimal("100"), _tf_qty, "taker"
+                    ))
                     logger.info(
                         "[PRICE-ADJUSTMENT] ticker=%s taker SELL at %dc (side_bid=%dc floor=%dc bid_size=%s) "
-                        "expected_fee_cents=%d buffer_to_floor=%dc fair_floor=%dc",
+                        "expected_fee_cents=%.4f buffer_to_floor=%dc fair_floor=%dc",
                         intent.ticker, adjusted_price, side_bid, taker_floor, displayed_bid_size,
                         taker_fee_cents, max(0, side_bid - adjusted_price), fair_floor
                     )
@@ -12367,9 +12967,9 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
                 )
                 if _crng_band is not None:
                     _in_canonical = (
-                        int(_crng_band[0])
-                        <= int(adjusted_price)
-                        <= int(_crng_band[1])
+                        float(_crng_band[0])
+                        <= float(adjusted_price)
+                        <= float(_crng_band[1])
                     )
             except Exception:
                 pass
@@ -12379,7 +12979,7 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
                 "[PRICE-ADJUSTMENT] ticker=%s adjusted price %dc outside canonical range for side=%s - suppressing adjustment, using original price %dc",
                 intent.ticker, adjusted_price, canonical_side, original_price
             )
-            return int(round(original_price))  # Suppress adjustment, return original price as whole cents
+            return original_price  # Suppress adjustment; the original intent price is already grid-aligned
 
     # Build a single, immutable snapshot that the repricer and all downstream
     # validators will share.  This closes the book race where the repricer and
@@ -12394,32 +12994,32 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
     else:
         yes_bid = side_bid
         yes_ask = side_ask
-        no_bid = 100 - yes_ask if yes_ask is not None else _as_int(getattr(state, 'best_no_bid_cents', None))
-        no_ask = 100 - yes_bid if yes_bid is not None else _as_int(getattr(state, 'best_no_ask_cents', None))
+        no_bid = _price_complement_cents(yes_ask) if yes_ask is not None else _as_price_cents(getattr(state, 'best_no_bid_cents', None))
+        no_ask = _price_complement_cents(yes_bid) if yes_bid is not None else _as_price_cents(getattr(state, 'best_no_ask_cents', None))
         yes_bid_size = displayed_bid_size
         yes_ask_size = displayed_ask_size
 
     # If explicit NO BBO fields are on the state and more current than the
     # duality-derived values, prefer them.
-    _state_no_bid = _as_int(getattr(state, 'best_no_bid_cents', None))
-    _state_no_ask = _as_int(getattr(state, 'best_no_ask_cents', None))
+    _state_no_bid = _as_price_cents(getattr(state, 'best_no_bid_cents', None))
+    _state_no_ask = _as_price_cents(getattr(state, 'best_no_ask_cents', None))
     if _state_no_bid is not None:
         no_bid = _state_no_bid
     if _state_no_ask is not None:
         no_ask = _state_no_ask
 
     snapshot = SimpleNamespace(
-        best_bid_cents=_as_int(yes_bid),
-        best_ask_cents=_as_int(yes_ask),
-        best_no_bid_cents=_as_int(no_bid),
-        best_no_ask_cents=_as_int(no_ask),
+        best_bid_cents=_as_price_cents(yes_bid),
+        best_ask_cents=_as_price_cents(yes_ask),
+        best_no_bid_cents=_as_price_cents(no_bid),
+        best_no_ask_cents=_as_price_cents(no_ask),
         best_bid_size=int(yes_bid_size or 0),
         best_ask_size=int(yes_ask_size or 0),
         best_no_bid_size=int(displayed_bid_size if is_no_side else (yes_ask_size or 0)),
         best_no_ask_size=int(displayed_ask_size if is_no_side else (yes_bid_size or 0)),
         yes_bids=_snapshot_yes_bids,
         no_bids=_snapshot_no_bids,
-        mid_cents=_as_int(mid_cents),
+        mid_cents=_as_price_cents(mid_cents),
         sequence=int(getattr(state, 'sequence', 0) or 0),
         last_book_update_wall_ts=float(getattr(state, 'last_book_update_wall_ts', 0.0) or 0.0),
         age_ms=int(_snapshot_age_ms if _snapshot_age_ms is not None else 0),
@@ -12445,7 +13045,29 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
             reason=error or "final_validate_price_placement_invariant_failed",
         )
 
-    return int(round(adjusted_price))
+    _final_direction = "buy_cap" if is_buy else "sell_floor"
+    _grid_adjusted_price = quantize_price_to_grid_cents(
+        adjusted_price,
+        direction=_final_direction,
+        ticker=intent.ticker,
+    )
+    if _grid_adjusted_price is None:
+        raise RepriceWouldCross(
+            ticker=intent.ticker,
+            side=outcome_side,
+            action=intent.action,
+            role=role,
+            attempted_price=adjusted_price,
+            side_bid=side_bid,
+            side_ask=side_ask,
+            reason=f"adjusted_price_off_executable_grid:{adjusted_price}",
+        )
+    if _grid_adjusted_price != quantize_cents_noise(adjusted_price):
+        logger.info(
+            "[PRICE-GRID-QUANTIZE] ticker=%s adjusted price %s -> %s direction=%s",
+            intent.ticker, adjusted_price, _grid_adjusted_price, _final_direction,
+        )
+    return float(_grid_adjusted_price)
 
 
 def _round_trip_net_of_cost_gate(intent: OrderIntent) -> Optional[str]:
@@ -12485,7 +13107,7 @@ def _round_trip_net_of_cost_gate(intent: OrderIntent) -> Optional[str]:
         return "net_of_cost:zero_or_negative_edge"
 
     price_cents = intent.price_cents
-    if not (1 <= price_cents <= 99):
+    if not (0.0 < float(price_cents) < 100.0):
         return "net_of_cost:invalid_price"
 
     count = getattr(intent, "count_fp", None) or getattr(intent, "count", None)
@@ -12575,7 +13197,7 @@ def _round_trip_net_of_cost_gate(intent: OrderIntent) -> Optional[str]:
         maker_round_trip_cents = maker_fee
         taker_round_trip_cents = taker_fee + spread_cents
     else:
-        maker_round_trip_cents = 2 * maker_fee
+        maker_round_trip_cents = maker_fee + taker_fee
         taker_round_trip_cents = 2 * taker_fee + spread_cents
 
     maker_net = gross_edge_cents - maker_round_trip_cents
@@ -12679,7 +13301,7 @@ def _check_market_liquidity(intent: OrderIntent, state: Optional[Any]) -> Option
     mid_cents = getattr(state, 'mid_cents', 50) or 50  # Default to 50c if not available or None
     if is_no_side:
         # For NO orders, use NO mid-price for liquidity calculation
-        mid_cents = 100 - mid_cents
+        mid_cents = _price_complement_cents(mid_cents)
         logger.debug(
             "[LIQUIDITY-CHECK] ticker=%s side=%s using NO mid=%dc (YES mid=%dc) for liquidity calculation",
             intent.ticker, intent.side, mid_cents, 100 - mid_cents
@@ -12773,7 +13395,7 @@ def _validate_price_against_orderbook(intent: OrderIntent, state: Optional[Any],
     validation_mid_cents = mid_cents
     if outcome_side == "no":
         # Calculate NO mid-price using Kalshi duality: NO_mid = 100 - YES_mid
-        validation_mid_cents = 100 - mid_cents
+        validation_mid_cents = _price_complement_cents(mid_cents)
         logger.info(
             "[PRICE-VALIDATION-SIDE-AWARE] ticker=%s outcome_side=%s YES_mid=%dc -> NO_mid=%dc for validation",
             intent.ticker, outcome_side, mid_cents, validation_mid_cents
@@ -12804,10 +13426,10 @@ def _validate_price_against_orderbook(intent: OrderIntent, state: Optional[Any],
     validation_ask_cents = best_ask_cents
     validation_bid_cents = best_bid_cents
     if outcome_side == "no":
-        if best_bid_cents is not None and 1 <= best_bid_cents <= 99:
-            validation_ask_cents = 100 - best_bid_cents  # NO ask = 100 - YES bid
-        if best_ask_cents is not None and 1 <= best_ask_cents <= 99:
-            validation_bid_cents = 100 - best_ask_cents  # NO bid = 100 - YES ask
+        if best_bid_cents is not None and 0 < float(best_bid_cents) < 100:
+            validation_ask_cents = _price_complement_cents(best_bid_cents)  # NO ask = 100 - YES bid
+        if best_ask_cents is not None and 0 < float(best_ask_cents) < 100:
+            validation_bid_cents = _price_complement_cents(best_ask_cents)  # NO bid = 100 - YES ask
         logger.info(
             "[PRICE-VALIDATION-NO-SPACE] ticker=%s YES_ask=%dc YES_bid=%dc -> NO_ask=%dc NO_bid=%dc",
             intent.ticker, best_ask_cents, best_bid_cents, validation_ask_cents, validation_bid_cents
@@ -12846,16 +13468,26 @@ def _validate_price_against_orderbook(intent: OrderIntent, state: Optional[Any],
                 # order_price=95c). A whole-cent limit of 95c is non-marketable against 95.3c.
                 # If order_price is within 1 tick of the ask and rounding up to ceil clears
                 # the edge budget/max price, snap to ceil(validation_ask_cents) so the IOC fills.
-                _ceil_ask = int(math.ceil(float(validation_ask_cents)))
-                if _ceil_ask == order_price + 1 and _ceil_ask <= 99:
+                _snap_ask_dec = quantize_price_to_grid_cents(
+                    validation_ask_cents,
+                    direction="up",
+                    ticker=intent.ticker,
+                )
+                _snap_ask = float(_snap_ask_dec) if _snap_ask_dec is not None else None
+                _legacy_whole_cent_ceiling = int(math.ceil(float(validation_ask_cents)))
+                if (
+                    _snap_ask is not None
+                    and _legacy_whole_cent_ceiling == order_price + 1
+                    and _snap_ask < 100
+                ):
                     _epc = _max_edge_preserving_buy_price(intent)
-                    if _epc is None or _ceil_ask <= _epc:
+                    if _epc is None or _snap_ask <= _epc:
                         logger.info(
-                            "[PRICE-VALIDATION] ticker=%s snapping sub-cent taker BUY price %dc -> %dc for ask=%.1fc",
-                            intent.ticker, order_price, _ceil_ask, float(validation_ask_cents),
+                            "[PRICE-VALIDATION] ticker=%s snapping sub-cent taker BUY price %dc -> %sc for ask=%sc",
+                            intent.ticker, order_price, _snap_ask, validation_ask_cents,
                         )
-                        order_price = _ceil_ask
-                        intent.price_cents = _ceil_ask
+                        order_price = _snap_ask
+                        intent.price_cents = _snap_ask
             if validation_ask_cents is not None and order_price < validation_ask_cents:
                 logger.warning(
                     "[PRICE-VALIDATION] ticker=%s taker BUY price=%dc below ask=%dc (non-marketable IOC)",
@@ -12947,35 +13579,140 @@ def _apply_depth_based_order_sizing(intent: OrderIntent, state: Optional[Any]) -
         )
         return requested_count_fp
 
-    # Slot-based model enforces MAX_CONTRACTS_PER_ORDER per order; cap large requests.
-    if requested_count_fp > MAX_CONTRACTS_PER_ORDER:
+    # Slot-based model enforces the resolved per-order cap; cap large requests.
+    _max_contracts_per_order = get_max_contracts_per_order()
+    if requested_count_fp > _max_contracts_per_order:
         logger.warning(
             "[DEPTH-BASED-SIZING] ticker=%s requested_count=%s exceeds slot limit of %d, capping to %d",
-            intent.ticker, requested_count_fp, MAX_CONTRACTS_PER_ORDER, MAX_CONTRACTS_PER_ORDER,
+            intent.ticker, requested_count_fp, _max_contracts_per_order, _max_contracts_per_order,
         )
-        requested_count_fp = Decimal(MAX_CONTRACTS_PER_ORDER)
+        requested_count_fp = Decimal(_max_contracts_per_order)
 
     if state is None:
         return requested_count_fp
 
-    top_of_book_size = getattr(state, 'top_of_book_size', 0)
-    if top_of_book_size <= 0:
+    # A post-only/maker entry provides liquidity instead of consuming it.
+    # Visible executable depth is therefore not a risk/size cap for that order:
+    # its queue position and fill probability belong in the admission/fill-rate
+    # model, while terminal partial-fill accounting owns whatever quantity does
+    # execute.  Clamp only liquidity-taking orders.
+    _role_text = " ".join(
+        str(v or "").lower()
+        for v in (
+            getattr(intent, "liquidity_role", None),
+            getattr(intent, "execution_mode", None),
+        )
+    )
+    _post_only = bool(getattr(intent, "post_only", False))
+    _aggressiveness = float(getattr(intent, "aggressiveness", 0.0) or 0.0)
+    _is_maker_entry = (
+        ("maker" in _role_text or "passive" in _role_text or (_post_only and _aggressiveness == 0.0))
+        and "taker" not in _role_text
+        and _aggressiveness <= 0.0
+    )
+    if _is_maker_entry:
+        logger.debug(
+            "[DEPTH-BASED-SIZING] maker/post-only entry bypasses taker-depth clamp: ticker=%s count_fp=%s",
+            intent.ticker, requested_count_fp,
+        )
+        return requested_count_fp
+
+    # Side-aware marketable depth.  Kalshi stores YES bids and NO bids; the
+    # ask for one outcome is the complement of the opposite outcome's bid.
+    # The legacy top_of_book_size is bid+ask liquidity summed together and is
+    # not side-aware, so it can make a one-lot touch look like deep liquidity.
+    outcome_side = _outcome_side_for_sizing(intent.side)
+    action = (getattr(intent, "action", "") or "").strip().lower()
+    limit_price = _as_price_cents(getattr(intent, "price_cents", 0) or 0)
+    yes_bids = list(getattr(state, "yes_bids", None) or [])
+    no_bids = list(getattr(state, "no_bids", None) or [])
+
+    def _level_px_size(level):
+        try:
+            return _as_price_cents(level[0]), float(level[1] or 0)
+        except Exception:
+            return None, 0.0
+
+    executable_depth = None
+    if yes_bids or no_bids:
+        executable_depth = 0.0
+        if action == "buy":
+            if outcome_side == "yes":
+                # YES ask = 100 - NO bid.  It is marketable when ask <= limit.
+                for level in no_bids:
+                    no_px, size = _level_px_size(level)
+                    if no_px is not None and size > 0 and (_price_complement_cents(no_px) or 0.0) <= limit_price:
+                        executable_depth += size
+            else:
+                # NO ask = 100 - YES bid.
+                for level in yes_bids:
+                    yes_px, size = _level_px_size(level)
+                    if yes_px is not None and size > 0 and (_price_complement_cents(yes_px) or 0.0) <= limit_price:
+                        executable_depth += size
+        elif action == "sell":
+            if outcome_side == "yes":
+                for level in yes_bids:
+                    yes_px, size = _level_px_size(level)
+                    if yes_px is not None and size > 0 and yes_px >= limit_price:
+                        executable_depth += size
+            else:
+                for level in no_bids:
+                    no_px, size = _level_px_size(level)
+                    if no_px is not None and size > 0 and no_px >= limit_price:
+                        executable_depth += size
+        else:
+            executable_depth = None
+
+    if executable_depth is not None:
+        visible_size = executable_depth
+        depth_source = "side_aware_marketable"
+    else:
+        visible_size = float(getattr(state, 'top_of_book_size', 0) or 0)
+        depth_source = "legacy_top_of_book_sum"
+
+    if visible_size <= 0 and executable_depth is None:
         return requested_count_fp
 
     # Cap order size at available liquidity with a safety margin (80% of available).
-    max_size = Decimal(str(top_of_book_size * 0.8)).quantize(Decimal("0.01"))
+    max_size = Decimal(str(visible_size * 0.8)).quantize(Decimal("0.01"), rounding=ROUND_FLOOR)
 
     # Never allow the allowed size to exceed the per-order slot cap.
-    max_size = min(max_size, Decimal(MAX_CONTRACTS_PER_ORDER))
+    max_size = min(max_size, Decimal(_max_contracts_per_order))
 
     if requested_count_fp > max_size:
         logger.info(
-            "[DEPTH-BASED-SIZING] ticker=%s capping order size from %s to %s based on available liquidity (top_of_book_size=%s)",
-            intent.ticker, requested_count_fp, max_size, top_of_book_size,
+            "[DEPTH-BASED-SIZING] ticker=%s capping order size from %s to %s based on available liquidity (%s=%s)",
+            intent.ticker, requested_count_fp, max_size, depth_source, visible_size,
         )
         return max_size
 
     return requested_count_fp
+
+
+def _apply_risk_then_depth_order_sizing(
+    intent: OrderIntent,
+    state: Optional[Any],
+) -> Decimal:
+    """Apply risk sizing first, then depth sizing to that risk-capped size.
+
+    Depth sizing is clamp-only and monotonic: once risk sizing has reduced the
+    request, a smaller depth-clamped quantity cannot violate the exposure,
+    cash, Kelly, or contract caps already satisfied.  The intermediate risk
+    count must therefore be written onto the intent before depth is evaluated;
+    otherwise depth clamps the stale original request and a later risk pass can
+    silently undo the depth clamp.
+    """
+    risked_fp = _apply_risk_based_order_sizing(intent)
+    if risked_fp is None or risked_fp <= 0:
+        return Decimal("0") if risked_fp is None else risked_fp
+
+    _set_intent_count_fp(intent, risked_fp)
+    depth_fp = _apply_depth_based_order_sizing(intent, state)
+    if depth_fp is None:
+        return risked_fp
+    final_fp = min(risked_fp, depth_fp)
+    _set_intent_count_fp(intent, final_fp)
+    return final_fp
 
 
 def _apply_risk_based_order_sizing(
@@ -13078,38 +13815,34 @@ def _apply_risk_based_order_sizing(
         model_prob = getattr(intent, 'model_prob', None)
         
         # Get side for Kelly calculation (2026-07-13)
-        side = intent.side if intent.side else "yes"
+        side = _outcome_side_for_sizing(intent.side)
         
         # Get metadata from intent for sweet spot price adjustment tracking (2026-07-31)
         intent_metadata = getattr(intent, 'metadata', None) or {}
 
         # 2026-11-XX: unified economic basis — the router's Kelly gate must use
-        # the same fee-aware all-in cost as the loop's sizing call.  Prefer the
-        # decision-carried ``intent.fee_cents`` (the exact value the loop fed
-        # ``compute_order_size``, truncated to int the same way); only when the
-        # intent carries no fee do we recompute from the effective liquidity
-        # role.  Previously the router re-checked edge fee-free and could
-        # disagree with the upstream gate.
-        _estimated_fee_cents: Optional[int] = None
+        # the same exact fee-aware all-in cost model as the loop's sizing call,
+        # but evaluated at the FINAL router price and effective liquidity role.
+        # Repricing can move the parabolic fee materially even when the move is
+        # only one cent; carrying the decision-price fee forward would make the
+        # last risk gate disagree with the economics of the wire order.  The
+        # decision-carried fee is only a fallback if local recomputation fails.
+        _estimated_fee_cents: Optional[float] = None
         try:
-            _intent_fee = getattr(intent, "fee_cents", None)
-            if _intent_fee is not None:
-                _estimated_fee_cents = int(float(_intent_fee))
-            else:
-                from merid.prediction.unified_sizing import compute_fee_cents as _compute_fee_cents
-                _exec_mode = str(getattr(intent, "execution_mode", "") or "").lower()
-                _liq_role = str(getattr(intent, "liquidity_role", "") or "").lower()
-                _is_maker = (
-                    "maker" in _exec_mode
-                    or "maker" in _liq_role
-                    or "passive" in _exec_mode
-                    or "passive" in _liq_role
-                    or (bool(getattr(intent, "post_only", False))
-                        and float(getattr(intent, "aggressiveness", 0.0) or 0.0) == 0.0)
-                )
-                _estimated_fee_cents = int(_compute_fee_cents(int(price_cents), "maker" if _is_maker else "taker"))
+            from merid.prediction.unified_sizing import compute_fee_cents as _compute_fee_cents
+            # Use the same canonical role resolution as wire construction.
+            # In particular, an IOC/FOK with post_only=False and positive
+            # aggressiveness is marketable even if upstream maker labels were
+            # not refreshed after repricing; treating those stale labels as
+            # authoritative under-charges the taker fee in Kelly/cash sizing.
+            _resolved_mode = str(_resolve_execution_mode(intent) or "").lower()
+            _is_maker = _resolved_mode in ("maker", "passive_quote")
+            _estimated_fee_cents = float(_compute_fee_cents(
+                float(price_cents), "maker" if _is_maker else "taker"
+            ))
         except Exception:
-            _estimated_fee_cents = None
+            _intent_fee = getattr(intent, "fee_cents", None)
+            _estimated_fee_cents = float(_intent_fee) if _intent_fee is not None else None
 
         # Compute order size using unified_sizing (enforces $1 fixed exposure cap)
         # 2026-07-12: Kelly Criterion integration - pass model_prob for edge filtering
@@ -13161,6 +13894,7 @@ def _apply_risk_based_order_sizing(
             # pre_window (forecast-p) fraction instead of the in_window
             # (banked-p) one.
             decision_lane=_intent_lane,
+            liquidity_role=("maker" if _is_maker else "taker"),
             tte_seconds=getattr(intent, "time_to_expiry_seconds", None),
         )
         
@@ -13206,6 +13940,7 @@ def _apply_risk_based_order_sizing(
                         flb_position_multiplier=flb_position_multiplier,
                         consider_fee_impact=True,
                         estimated_fee_cents=_estimated_fee_cents,
+                        liquidity_role=("maker" if _is_maker else "taker"),
                     )
                     if count > 0:
                         max_count_fp = Decimal(str(count))
@@ -13374,8 +14109,8 @@ def _determine_dynamic_order_type(intent: OrderIntent, state: Optional[Any]) -> 
         bid_cents = getattr(state, 'bid_cents', None)
         
         if is_no_side:
-            no_ask_cents = (100 - bid_cents) if (bid_cents is not None and 1 <= bid_cents <= 99) else None
-            no_bid_cents = (100 - ask_cents) if (ask_cents is not None and 1 <= ask_cents <= 99) else None
+            no_ask_cents = _price_complement_cents(bid_cents) if (bid_cents is not None and 0 < float(bid_cents) < 100) else None
+            no_bid_cents = _price_complement_cents(ask_cents) if (ask_cents is not None and 0 < float(ask_cents) < 100) else None
             logger.debug(
                 "[SWEET-SPOT-EXECUTION] ticker=%s side=%s using NO prices (ask=%dc, bid=%dc) derived from YES (ask=%dc, bid=%dc)",
                 intent.ticker, intent.side, no_ask_cents, no_bid_cents, ask_cents, bid_cents
@@ -14157,17 +14892,17 @@ def _check_fill_adjusted_edge(
         if not _fqty.is_finite() or _fqty <= 0:
             _fqty = _Dec("1")
         _frole = "maker" if _resolve_execution_mode(intent) in ("maker", "passive_quote") else "taker"
-        def _role_fee(_px: int) -> float:
-            return float(kalshi_fee_cents_exact(_Dec(int(_px)) / _Dec(100), _fqty, _frole) / _fqty)
+        def _role_fee(_px: float) -> float:
+            return float(kalshi_fee_cents_exact(_Dec(str(float(_px))) / _Dec(100), _fqty, _frole) / _fqty)
     except Exception:
-        def _role_fee(_px: int) -> float:
-            return float(calculate_kalshi_fee_cents(contracts=1, price_cents=int(_px)))
+        def _role_fee(_px: float) -> float:
+            return float(calculate_kalshi_fee_cents(contracts=1, price_cents=float(_px)))
     fee_basis = getattr(intent, "fee_cents", None)
     if fee_basis is None or float(fee_basis) <= 0:
-        fee_basis = _role_fee(int(basis))
+        fee_basis = _role_fee(float(basis))
     else:
         fee_basis = float(fee_basis)
-    fee_fill = _role_fee(int(fill_price))
+    fee_fill = _role_fee(float(fill_price))
 
     net_edge_at_fill = float(ev_net_cents) - (float(fill_price) - float(basis)) - (fee_fill - fee_basis)
     if net_edge_at_fill < threshold_cents - 1e-9:
@@ -14225,14 +14960,14 @@ def _compute_net_edge_at_fill(intent: OrderIntent, fill_price_cents: int) -> Opt
         if not _fqty.is_finite() or _fqty <= 0:
             _fqty = _Dec("1")
         _frole = "maker" if _resolve_execution_mode(intent) in ("maker", "passive_quote") else "taker"
-        def _role_fee(_px: int) -> float:
-            return float(kalshi_fee_cents_exact(_Dec(int(_px)) / _Dec(100), _fqty, _frole) / _fqty)
+        def _role_fee(_px: float) -> float:
+            return float(kalshi_fee_cents_exact(_Dec(str(float(_px))) / _Dec(100), _fqty, _frole) / _fqty)
         fee_basis = getattr(intent, "fee_cents", None)
         if fee_basis is None or float(fee_basis) <= 0:
-            fee_basis = _role_fee(int(basis))
+            fee_basis = _role_fee(float(basis))
         else:
             fee_basis = float(fee_basis)
-        fee_fill = _role_fee(int(fill_price_cents))
+        fee_fill = _role_fee(float(fill_price_cents))
         return float(ev_net_cents) - (float(fill_price_cents) - float(basis)) - (fee_fill - fee_basis)
     except Exception:
         return None
@@ -14242,7 +14977,7 @@ def _compute_fill_quality(
     ticker: str,
     side: str,
     action: str,
-    fill_price_cents: int,
+    fill_price_cents: float,
 ) -> Optional[Dict[str, Any]]:
     """Compute signed fill quality relative to the on-fill book snapshot.
 
@@ -14267,8 +15002,8 @@ def _compute_fill_quality(
             return None
 
         # Derive NO book from YES duality.
-        no_bid = 100 - yes_ask
-        no_ask = 100 - yes_bid
+        no_bid = _price_complement_cents(yes_ask)
+        no_ask = _price_complement_cents(yes_bid)
 
         is_yes = "yes" in side
         bid_cents = yes_bid if is_yes else no_bid
@@ -14304,13 +15039,33 @@ def _compute_fill_quality(
         return None
 
 
+def _executed_markout_qty_contracts(filled_count: Any, executed_quantity_cc: Any) -> float:
+    """Return exact executed contracts for markout scheduling.
+
+    Legacy ``filled_count`` is a whole-contract floor, while
+    ``executed_quantity_cc`` is the canonical centi-contract quantity.  Use the
+    exact cc value whenever present so sub-1ct fills still produce markouts.
+    """
+    legacy = 0.0
+    try:
+        legacy = float(filled_count or 0)
+    except (TypeError, ValueError):
+        legacy = 0.0
+    exact = 0.0
+    try:
+        exact = float(executed_quantity_cc or 0) / 100.0
+    except (TypeError, ValueError):
+        exact = 0.0
+    return max(legacy, exact)
+
+
 def _schedule_markouts(
     decision_id: str,
     ticker: str,
     side: str,
     action: str,
     fill_price_cents: int,
-    qty_contracts: int,
+    qty_contracts: float,
     horizons: Tuple[int, ...] = (1, 5, 15, 30, 60),
 ) -> None:
     """Fire-and-forget markout observations at fixed horizons after a fill.
@@ -14366,7 +15121,7 @@ def _schedule_markouts(
                 pnl_per_contract = mid_cents - fill_price_cents
             else:
                 pnl_per_contract = fill_price_cents - mid_cents
-            pnl_cents = int(round(pnl_per_contract * qty_contracts))
+            pnl_cents = pnl_per_contract * float(qty_contracts)
 
             ledger = get_order_decision_ledger()
             ledger.record_markout(
@@ -14374,7 +15129,7 @@ def _schedule_markouts(
                 MarkoutEvent(
                     horizon_s=horizon_s,
                     observed_at=datetime.now(timezone.utc),
-                    mid_cents=int(round(mid_cents)),
+                    mid_cents=float(quantize_cents_noise(mid_cents) or 0),
                     own_side_bid_cents=bid_cents,
                     own_side_ask_cents=ask_cents,
                     pnl_cents=pnl_cents,
@@ -14384,7 +15139,7 @@ def _schedule_markouts(
                 "[MARKOUT] decision_id=%s ticker=%s side=%s action=%s horizon=%ds "
                 "mid_cents=%s fill_cents=%s pnl_cents=%s",
                 decision_id, ticker, side, action, horizon_s,
-                int(round(mid_cents)), fill_price_cents, pnl_cents,
+                float(quantize_cents_noise(mid_cents) or 0), fill_price_cents, pnl_cents,
             )
         except Exception as e:
             logger.debug("[MARKOUT] failed for decision_id=%s horizon=%ds: %s", decision_id, horizon_s, e)
@@ -14461,7 +15216,7 @@ async def _apply_order_result_to_canonical_state(
         from merid.event_venues.kalshi.position_cache import get_position_cache
 
         ledger = get_fills_ledger()
-        fill_price_dollars = Decimal(str(int(fill_price))) / Decimal("100")
+        fill_price_dollars = Decimal(str(float(quantize_cents_noise(fill_price) or fill_price))) / Decimal("100")
         if canonical_side == "yes":
             yes_price_dollars = fill_price_dollars
             no_price_dollars = Decimal("1") - fill_price_dollars
@@ -14543,7 +15298,7 @@ async def _apply_order_result_to_canonical_state(
             entry_or_exit=getattr(intent, "entry_or_exit", "exit" if is_exit else "entry"),
             canonical_position_side=canonical_side,
             canonical_position_action=canonical_action,
-            canonical_leg_price_cents=int(fill_price),
+            canonical_leg_price_cents=float(quantize_cents_noise(fill_price) or fill_price),
             canonical_yes_delta_cc=yes_delta_cc,
             canonicalization_state=canonicalization_state,
             confirmed_by_rest=(status in {"filled_mock", "filled_paper"}),
@@ -14563,7 +15318,7 @@ async def _apply_order_result_to_canonical_state(
             thesis_side=getattr(intent, "thesis_side", None),
             execution_outcome_side=canonical_side,
             execution_action=canonical_action,
-            execution_price_cents=int(fill_price),
+            execution_price_cents=float(quantize_cents_noise(fill_price) or fill_price),
         )
         ledger.on_fill(kalshi_fill)
 
@@ -14571,9 +15326,9 @@ async def _apply_order_result_to_canonical_state(
         if cache:
             await cache.on_fill(
                 market_id=intent.ticker,
-                contracts=int(filled_count_fp),
-                price_cents=int(fill_price),
-                fee_cents=int(fill.get("fee_cents", 0) or 0),
+                contracts=float(filled_count_fp),
+                price_cents=float(quantize_cents_noise(fill_price) or fill_price),
+                fee_cents=float(fill.get("fee_cents", 0) or 0),
                 side=canonical_side,
                 client_order_id=client_order_id,
                 fill_id=str(fill_id),
@@ -14581,6 +15336,8 @@ async def _apply_order_result_to_canonical_state(
                 is_exit=is_exit,
                 quantity_cc=quantity_cc,
                 canonicalization_state=canonicalization_state,
+                yes_price_cents=float(yes_price_dollars * Decimal("100")),
+                no_price_cents=float(no_price_dollars * Decimal("100")),
                 proceeds_dollars=proceeds_dollars,
             )
     except Exception as e:
@@ -14598,7 +15355,7 @@ def _route_sync_non_live(intent: OrderIntent, mode: TradingMode, t0: float) -> O
     _selected_price = getattr(intent, "selected_outcome_price_cents", None)
     logger.info(
         "[ORDER-CONSTRUCTION-AUDIT] "
-        "intent_id=%s ticker=%s side=%s action=%s price_cents=%d count=%s "
+        "intent_id=%s ticker=%s side=%s action=%s price_cents=%s count=%s "
         "agent_id=%s source=%s rationale=%s edge_pct=%s mode=%s "
         "p_yes=%s p_no=%s p_selected=%s selected_price_cents=%s gross_edge=%s net_edge=%s "
         "edge_audit=\"p_selected - price - all_in_costs = net_edge\"",
@@ -14748,7 +15505,11 @@ def _release_allocated_slot(intent: OrderIntent) -> None:
                 
                 slot_allocator.release_slot(slot_id)
                 released = True
-                
+                try:
+                    intent._allocated_slot_id = None
+                except Exception:
+                    pass
+
                 # Log slot allocator state after release for verification
                 slot_summary_after = slot_allocator.get_summary()
                 logger.info(
@@ -14783,6 +15544,54 @@ def _release_allocated_slot(intent: OrderIntent) -> None:
             )
     else:
         logger.debug("[order-router] No slot_id to release for ticker=%s (slot may not have been allocated)", intent.ticker)
+
+
+def _revalidate_allocated_slot_reservation(
+    intent: OrderIntent,
+    *,
+    price_cents: Optional[float] = None,
+    count_fp: Optional[Decimal] = None,
+) -> Optional[str]:
+    """Revalidate the pre-submit slot after late wire price/count mutation.
+
+    Allocation happens before last-moment passivity repricing and before
+    maker→taker/pinned-fav enforcement can replace the wire economics.  The
+    reservation must track the final maximum cash at risk without reopening
+    the fixed-cap check as a non-atomic mutation.  Returns ``None`` when the
+    reservation is valid, otherwise a fail-closed rejection reason.
+    """
+    if _is_exit_order(intent):
+        return None
+    slot_id = getattr(intent, "_allocated_slot_id", None)
+    if not slot_id:
+        return "slot_reservation_missing_after_wire_mutation"
+    try:
+        resolved_count_fp = (
+            Decimal(str(count_fp))
+            if count_fp is not None
+            else (
+                Decimal(str(intent.count_fp))
+                if getattr(intent, "count_fp", None) is not None
+                else Decimal(str(getattr(intent, "count", 0) or 0))
+            )
+        )
+        resolved_price_cents = float(
+            quantize_cents_noise(
+                price_cents
+                if price_cents is not None
+                else (getattr(intent, "price_cents", 0) or 0)
+            ) or 0
+        )
+        from merid.risk.global_slot_allocator import get_global_slot_allocator
+
+        ok, reason = get_global_slot_allocator().update_slot_reservation(
+            slot_id, resolved_price_cents, float(resolved_count_fp)
+        )
+        if not ok:
+            return f"slot_reservation_revalidation_failed:{reason}"
+        return None
+    except Exception as exc:
+        return f"slot_reservation_revalidation_error:{exc}"
 
 
 def _release_canonical_entry_idempotency(intent: OrderIntent) -> None:
@@ -14902,7 +15711,20 @@ def _terminalize_rejected_intent(
     force removal can race another order's reservation.
     """
     _release_canonical_entry_idempotency(intent)
-    _release_gate_record(intent, result.reason or "post_route_terminal_reject")
+    # Preserve terminal truth in the gate as well as the canonical store:
+    # unfilled/canceled venue outcomes are cancellations, not exchange/local
+    # rejects.  Both are terminal for idempotency, but downstream auditors use
+    # the gate status to distinguish no-fill cancellations from true rejects.
+    _gate_terminal_state = (
+        "canceled"
+        if result.status in ("unfilled_ioc", "canceled", "expired")
+        else "rejected"
+    )
+    _release_gate_record(
+        intent,
+        result.reason or "post_route_terminal_reject",
+        terminal_state=_gate_terminal_state,
+    )
 
     # Defensive invariant: the canonical idempotency record must not be a stale
     # PENDING/no-order_id/no-execution record after terminalization.
@@ -14941,6 +15763,30 @@ def _post_route_canonical_idempotency_cleanup(
     released only when we are certain no exchange order is in flight.
     Ambiguous / submission-unknown outcomes are marked for reconciliation.
     """
+    # A locally suppressed exact retry is not a new outcome for the original
+    # durable attempt.  When order identity rebound the pre-existing attempt,
+    # finalizing this no-wire result would corrupt the owner row (for example
+    # SUBMITTING -> SUBMISSION_UNKNOWN/REJECTED) even though the original
+    # exchange order may be live.  Leave every authority owned by the original
+    # attempt untouched; the duplicate itself inserted no gate record and
+    # allocated no slot because the gate fired before allocation.
+    _reason_l = str(getattr(result, "reason", "") or "").lower() if result is not None else ""
+    _exact_gate_duplicate = (
+        result is not None
+        and result.status == "not_submitted"
+        and (
+            _reason_l.startswith("gate:duplicate:")
+            or _reason_l.startswith("gate:idempotent_duplicate:")
+        )
+    )
+    if _exact_gate_duplicate and getattr(intent, "_order_attempt_reused", False):
+        logger.info(
+            "[ORDER-ATTEMPT-DEDUP] exact duplicate suppressed without mutating owner attempt_id=%s coid=%s",
+            getattr(intent, "order_attempt_id", None),
+            getattr(intent, "client_order_id", None),
+        )
+        return
+
     # Durable attempt-store reconciliation: a record still PERSISTED here
     # provably never reached the venue (REJECTED), and a record still
     # SUBMITTING without a resolved outcome is promoted to SUBMISSION_UNKNOWN
@@ -14962,7 +15808,18 @@ def _post_route_canonical_idempotency_cleanup(
         return
 
     if result.status in ("accepted_live", "submitted_live", "resting"):
-        _mark_canonical_entry_submitted(intent, order_id=result.order_id)
+        if result.order_id:
+            _mark_canonical_entry_submitted(intent, order_id=result.order_id)
+        elif result.submission_attempted or result.exchange_request_sent:
+            _mark_canonical_entry_reconciliation_required(
+                intent, reason=result.reason or "accepted_without_venue_order_id"
+            )
+        else:
+            logger.warning(
+                "[ENTRY-IDEMPOTENCY-SUBMIT-SKIPPED] ticker=%s intent=%s status=%s "
+                "has no venue order_id and no exchange request; canonical record left unsubmitted",
+                intent.ticker, intent.intent_id, result.status,
+            )
         return
 
     if result.status in ("submission_unknown", "duplicate_unknown") or result.requires_recovery:
@@ -15022,7 +15879,11 @@ def _post_route_canonical_idempotency_cleanup(
     # Unknown status: treat conservatively as reconciliation-required.
 
 
-def _release_gate_record(intent: OrderIntent, reason: str = "") -> None:
+def _release_gate_record(
+    intent: OrderIntent,
+    reason: str = "",
+    terminal_state: str = "rejected",
+) -> None:
     """Mark the pre-trade gate record as REJECTED so the slot is freed.
 
     Must be called on every early-exit path in _route_live that rejects
@@ -15038,7 +15899,12 @@ def _release_gate_record(intent: OrderIntent, reason: str = "") -> None:
     """
     # CRITICAL FIX (2026-07-12): Release allocated slot if present
     _release_allocated_slot(intent)
-    
+    # The duplicate tracker is optimistic pre-submit state.  When this path
+    # proves the logical order never became live exposure, remove only the
+    # marker owned by this intent so a requalified candidate is not blocked
+    # by a phantom pre-send rejection.
+    _unrecord_order_placed(intent)
+
     # CRASH-013: Use intent_id as fallback for gate cleanup
     tag = intent.client_tag or intent.intent_id
     if not tag:
@@ -15049,8 +15915,15 @@ def _release_gate_record(intent: OrderIntent, reason: str = "") -> None:
         return
     try:
         from merid.event_venues.kalshi.order_gate import get_pre_trade_gate
-        get_pre_trade_gate().mark_rejected(tag, reason or "unknown")
-        logger.debug("[order-router] Released gate record for %s: %s", tag[:32], reason[:50])
+        gate = get_pre_trade_gate()
+        if terminal_state == "canceled":
+            gate.mark_canceled(tag)
+        else:
+            gate.mark_rejected(tag, reason or "unknown")
+        logger.debug(
+            "[order-router] Released gate record for %s: %s terminal_state=%s",
+            tag[:32], reason[:50], terminal_state,
+        )
     except Exception as e:
         logger.debug(f"[CRASH-013] Failed to release gate record for {tag[:32]}: {e}")
 
@@ -15066,6 +15939,8 @@ def _record_price_execution(intent: OrderIntent) -> None:
     1. Price execution history in the order gate (prevents repeat price execution)
     2. Slot-based exposure tracking in global_slot_allocator (tracks fixed $1 exposure cap)
     """
+    if _is_exit_order(intent):
+        return
     try:
         from merid.event_venues.kalshi.order_gate import get_pre_trade_gate
         _ptg = get_pre_trade_gate()
@@ -15447,15 +16322,10 @@ def _prepare_order_for_gate(
         except Exception as _pm_err:
             logger.debug("[PRICE-MUTATION] emit failed for %s: %s", intent.ticker, _pm_err)
 
-    # Sizing: risk before depth, then risk again to cap.
-    # Work in fixed-point contracts; ``count`` is kept as the display floor.
-    sized_fp = _apply_risk_based_order_sizing(intent)
-    if sized_fp and sized_fp > 0:
-        sized_fp = _apply_depth_based_order_sizing(intent, state)
-        sized_fp = _apply_risk_based_order_sizing(intent)
-    if sized_fp is not None:
-        intent.count_fp = sized_fp
-        intent.count = float(sized_fp)
+    # Sizing: risk first, then depth on the risk-capped quantity.  Depth is
+    # clamp-only, so a second risk pass is unnecessary and must not resurrect
+    # size that executable depth just removed.
+    sized_fp = _apply_risk_then_depth_order_sizing(intent, state)
 
     if sized_fp is None or sized_fp <= 0:
         latency = (_time.monotonic() - t0) * 1000
@@ -15478,7 +16348,7 @@ def _prepare_order_for_gate(
             intent.price_cents,
             Decimal(_qty_cc),
         )
-        intent.estimated_fee_cents = int(round(_fee.fee_cents))
+        intent.estimated_fee_cents = float(_fee.fee_cents)
     except Exception:
         pass
 
@@ -15592,7 +16462,10 @@ def _prepare_order_for_gate(
                     ), None
 
                 current_exposure = slot_allocator.get_total_exposure()
-                max_total_notional = float(getattr(slot_allocator, "MAX_EXPOSURE_USD", 1.0))
+                max_total_notional = float(
+                    getattr(slot_allocator, "max_exposure_usd", 0.0)
+                    or get_fixed_exposure_cap_usd()
+                )
                 order_notional = (qty_cc * intent.price_cents) / 10000.0
                 if current_exposure + order_notional > max_total_notional:
                     latency = (_time.monotonic() - t0) * 1000
@@ -15641,7 +16514,7 @@ def _prepare_order_for_gate(
     return None, state
 
 
-async def _route_live(
+async def _route_live_impl(
     intent: OrderIntent,
     mode: TradingMode,
     t0: float,
@@ -15706,7 +16579,7 @@ async def _route_live(
     _exec_contract = _execution_contract(intent)
     logger.info(
         "[ORDER-CONSTRUCTION-AUDIT] "
-        "intent_id=%s ticker=%s side=%s action=%s price_cents=%d count=%s "
+        "intent_id=%s ticker=%s side=%s action=%s price_cents=%s count=%s "
         "agent_id=%s source=%s rationale=%s edge_pct=%s mode=%s snapshot_age=%.1fs "
         "p_yes=%s p_no=%s p_selected=%s selected_price_cents=%s gross_edge=%s net_edge=%s "
         "admission_lane=%s resolved_exec_mode=%s exec_resolution=%s post_only=%s tif=%s "
@@ -16268,7 +17141,7 @@ async def _route_live(
 
     # 🚨 SEV-0: CRITICAL INVARIANT CHECKS - Prevent semantic bug mixing spot prices with contract prices
     # Validate order price is in valid Kalshi contract range (1-99 cents)
-    if not (1 <= intent.price_cents <= 99):
+    if not (0.0 < float(intent.price_cents) < 100.0):
         latency = (_time.monotonic() - t0) * 1000
         logger.critical(
             "[SEV-0-PRICE-INVARIANT] INVALID ORDER PRICE: ticker=%s price_cents=%d side=%s action=%s "
@@ -16283,27 +17156,23 @@ async def _route_live(
             latency_ms=round(latency, 2),
         )
     
-    # Validate price is an integer (cents must be whole numbers)
-    # TEMPORARY: Accept any numeric value that is effectively an integer to avoid type rejection
-    # This handles numpy ints and floats that are mathematically integers
-    if not (isinstance(intent.price_cents, int) or 
-            (isinstance(intent.price_cents, (float, int)) and intent.price_cents == int(intent.price_cents))):
+    # Validate the price is representable on the market's executable grid.
+    # Crypto 15m tails legitimately use 0.1c prices; integer-only validation
+    # was based on an outdated whole-cent venue assumption and destroyed
+    # executable edge at deep favorites.
+    if not price_is_on_grid(intent.price_cents, ticker=intent.ticker):
         latency = (_time.monotonic() - t0) * 1000
         logger.critical(
-            "[SEV-0-PRICE-INVARIANT] NON-INTEGER ORDER PRICE: ticker=%s price_cents=%s type=%s side=%s action=%s "
-            "Kalshi contracts must be integer cents. This indicates floating-point contamination from spot prices.",
+            "[SEV-0-PRICE-INVARIANT] OFF-GRID ORDER PRICE: ticker=%s price_cents=%s type=%s side=%s action=%s",
             intent.ticker, intent.price_cents, type(intent.price_cents).__name__, intent.side, intent.action
         )
-        _release_gate_record(intent, f"non_integer_price_cents:{intent.price_cents}")
+        _release_gate_record(intent, f"off_grid_price_cents:{intent.price_cents}")
         return OrderResult(
             status="rejected",
             mode=mode,
-            reason=f"non_integer_price_cents:{intent.price_cents}:must_be_integer",
+            reason=f"off_grid_price_cents:{intent.price_cents}",
             latency_ms=round(latency, 2),
         )
-    
-    # Force convert to Python int to ensure type consistency
-    intent.price_cents = int(intent.price_cents)
     
     # CRITICAL FIX: Reject extreme prices that indicate data corruption
     # Prices < 5¢ or > 99¢ are indicative of bad market data or illiquid markets
@@ -16880,7 +17749,7 @@ async def _route_live(
 
     try:
         from merid.event_venues.kalshi.client import get_kalshi_client
-        from merid.event_venues.kalshi.order_group_manager import OrderGroupRiskManager
+        from merid.event_venues.kalshi.order_group_manager import get_order_group_risk_manager
         from merid.event_venues.kalshi.port import get_kalshi_execution_port
 
         # All account-affecting order lifecycle operations (create / lookup /
@@ -16981,8 +17850,8 @@ async def _route_live(
                                 if _bid is None and _ask is None:
                                     _yes_bid = getattr(_st, "best_bid_cents", None)
                                     _yes_ask = getattr(_st, "best_ask_cents", None)
-                                    _bid = 100 - _yes_ask if _yes_ask is not None else None
-                                    _ask = 100 - _yes_bid if _yes_bid is not None else None
+                                    _bid = _price_complement_cents(_yes_ask) if _yes_ask is not None else None
+                                    _ask = _price_complement_cents(_yes_bid) if _yes_bid is not None else None
                     except Exception:
                         pass
 
@@ -16999,31 +17868,37 @@ async def _route_live(
                         if _bid is None and _ask is None:
                             _yes_bid = getattr(_mkt, "best_bid_cents", None) or getattr(_mkt, "best_bid", None)
                             _yes_ask = getattr(_mkt, "best_ask_cents", None) or getattr(_mkt, "best_ask", None)
-                            _bid = 100 - _yes_ask if _yes_ask is not None else None
-                            _ask = 100 - _yes_bid if _yes_bid is not None else None
+                            _bid = _price_complement_cents(_yes_ask) if _yes_ask is not None else None
+                            _ask = _price_complement_cents(_yes_bid) if _yes_bid is not None else None
 
                 # 4) Last resort: use the raw market data returned by get_market.
                 if (_bid is None or _ask is None) and _mkt is not None:
                     _raw = getattr(_mkt, "raw_data", None)
                     if _raw:
                         if _canonical_side == "yes":
-                            if _bid is None:
-                                _bid = _raw.get("yes_bid_dollars") and int(_raw["yes_bid_dollars"] * 100)
-                            if _ask is None:
-                                _ask = _raw.get("yes_ask_dollars") and int(_raw["yes_ask_dollars"] * 100)
+                            if _bid is None and _raw.get("yes_bid_dollars") is not None:
+                                _bid = _as_price_cents(Decimal(str(_raw["yes_bid_dollars"])) * Decimal("100"))
+                            if _ask is None and _raw.get("yes_ask_dollars") is not None:
+                                _ask = _as_price_cents(Decimal(str(_raw["yes_ask_dollars"])) * Decimal("100"))
                         else:
-                            if _bid is None:
-                                _bid = _raw.get("no_bid_dollars") and int(_raw["no_bid_dollars"] * 100)
-                            if _ask is None:
-                                _ask = _raw.get("no_ask_dollars") and int(_raw["no_ask_dollars"] * 100)
+                            if _bid is None and _raw.get("no_bid_dollars") is not None:
+                                _bid = _as_price_cents(Decimal(str(_raw["no_bid_dollars"])) * Decimal("100"))
+                            if _ask is None and _raw.get("no_ask_dollars") is not None:
+                                _ask = _as_price_cents(Decimal(str(_raw["no_ask_dollars"])) * Decimal("100"))
                             if _bid is None and _ask is None:
                                 _yes_bid = _raw.get("yes_bid_dollars")
                                 _yes_ask = _raw.get("yes_ask_dollars")
-                                _bid = 100 - int(_yes_ask * 100) if _yes_ask is not None else None
-                                _ask = 100 - int(_yes_bid * 100) if _yes_bid is not None else None
+                                _bid = (
+                                    _price_complement_cents(Decimal(str(_yes_ask)) * Decimal("100"))
+                                    if _yes_ask is not None else None
+                                )
+                                _ask = (
+                                    _price_complement_cents(Decimal(str(_yes_bid)) * Decimal("100"))
+                                    if _yes_bid is not None else None
+                                )
 
-                _bid = int(_bid or 0)
-                _ask = int(_ask or 0)
+                _bid = _as_price_cents(_bid) or 0.0
+                _ask = _as_price_cents(_ask) or 0.0
                 _spread = (_ask - _bid) if (_bid > 0 and _ask > 0) else 0
                 _vol = int(getattr(_mkt, "volume", 0) or 0)
                 _oi = int(getattr(_mkt, "open_interest", 0) or 0)
@@ -17048,7 +17923,7 @@ async def _route_live(
                 # max(bid, limit) for sells; the far-side quote remains the
                 # fallback when the intent carries no limit.
                 try:
-                    _eff_limit = int(getattr(intent, "price_cents", None) or 0)
+                    _eff_limit = float(getattr(intent, "price_cents", None) or 0)
                 except (TypeError, ValueError):
                     _eff_limit = 0
                 if 0 < _eff_limit < 100:
@@ -17176,10 +18051,11 @@ async def _route_live(
                         Decimal(str(intent.count_fp)) if intent.count_fp is not None
                         else Decimal(str(intent.count or 0))
                     )
-                    _gate_price = int(intent.price_cents or 0)
+                    _gate_price = float(intent.price_cents or 0)
+                    _gate_price_dec = Decimal(str(_gate_price))
                     from merid.event_venues.kalshi.parabolic_fees import kalshi_fee_cents_exact
-                    _gate_fee_cents = kalshi_fee_cents_exact(_gate_price / 100.0, _gate_count_fp, "taker")
-                    _need = (Decimal(_gate_price) * _gate_count_fp + _gate_fee_cents) / 100
+                    _gate_fee_cents = kalshi_fee_cents_exact(_gate_price_dec / Decimal("100"), _gate_count_fp, "taker")
+                    _need = (_gate_price_dec * _gate_count_fp + _gate_fee_cents) / 100
                     # 2026-10-30: global stake-at-risk cap.  A binary entry's
                     # maximum loss is its premium (price x count); cap it as a
                     # fraction of trading-shard cash so the same tail exposure
@@ -17190,7 +18066,7 @@ async def _route_live(
                     _stake_pct_s = os.getenv("MERID_MAX_STAKE_PCT_SHARD_CASH", "0.35")
                     _stake_pct = float(_stake_pct_s) if _stake_pct_s else 0.35
                     if _stake_pct > 0 and _shard_cash > 0:
-                        _stake = (Decimal(_gate_price) * _gate_count_fp) / 100
+                        _stake = (_gate_price_dec * _gate_count_fp) / 100
                         _stake_cap = (_shard_cash * Decimal(str(_stake_pct))).quantize(
                             Decimal("0.0001")
                         )
@@ -17208,10 +18084,10 @@ async def _route_live(
                             _requested_fp = _gate_count_fp
                             if _gate_price > 0:
                                 _max_centi_stake = int(
-                                    (_stake_cap * Decimal(10000)) / Decimal(_gate_price)
+                                    (_stake_cap * Decimal(10000)) / _gate_price_dec
                                 )
                                 _max_centi_cash = int(
-                                    (_shard_cash * Decimal(10000)) / Decimal(_gate_price)
+                                    (_shard_cash * Decimal(10000)) / _gate_price_dec
                                 )
                                 _req_centi = int(
                                     (_requested_fp * 100).to_integral_value(rounding=ROUND_FLOOR)
@@ -17221,11 +18097,11 @@ async def _route_live(
                                 while _clipped_centi > 0:
                                     _cand_fp = Decimal(_clipped_centi) / Decimal(100)
                                     _cand_fee = kalshi_fee_cents_exact(
-                                        _gate_price / 100.0, _cand_fp, "taker"
+                                        _gate_price_dec / Decimal("100"), _cand_fp, "taker"
                                     )
                                     if (
-                                        Decimal(_gate_price) * _cand_fp / 100 <= _stake_cap
-                                        and (Decimal(_gate_price) * _cand_fp + _cand_fee) / 100
+                                        _gate_price_dec * _cand_fp / 100 <= _stake_cap
+                                        and (_gate_price_dec * _cand_fp + _cand_fee) / 100
                                         <= _shard_cash
                                     ):
                                         _clipped_fp = _cand_fp
@@ -17248,11 +18124,12 @@ async def _route_live(
                             # re-derive the gate economics used below.
                             intent.count_fp = _clipped_fp
                             intent.count = float(_clipped_fp)
+                            _refresh_wire_fee_estimate(intent)
                             _gate_count_fp = _clipped_fp
                             _gate_fee_cents = kalshi_fee_cents_exact(
-                                _gate_price / 100.0, _clipped_fp, "taker"
+                                _gate_price_dec / Decimal("100"), _clipped_fp, "taker"
                             )
-                            _need = (Decimal(_gate_price) * _clipped_fp + _gate_fee_cents) / 100
+                            _need = (_gate_price_dec * _clipped_fp + _gate_fee_cents) / 100
                             logger.warning(
                                 "[order-router] stake_at_risk_clip ticker=%s intent_id=%s requested_fp=%s clipped_fp=%s "
                                 "pct=%.2f cap=$%s shard_cash=$%.4f shard=%s",
@@ -17298,57 +18175,6 @@ async def _route_live(
             except Exception as _shard_exc:
                 logger.debug("[order-router] shard collateral gate skipped: %s", _shard_exc)
 
-        # ── Order Group Risk Check ─────────────────────────────────────────
-        # A3/RISK-05: track og_manager and whether a debit was recorded so we
-        # can reverse it if the exchange rejects the order.
-        # Note: _og_manager and _og_debited are initialized at function start
-
-        # EXIT ORDERS BYPASS: Order group checks for exits - they REDUCE exposure
-        if intent.order_group_id and not _is_exit:
-            _og_manager = OrderGroupRiskManager(client)
-            # P0-5 FIX: Populate cache before lookup so group is found and rollbacks work
-            try:
-                await _og_manager.refresh_all()
-            except Exception as _refresh_err:
-                logger.warning(f"[order-router] Failed to refresh order groups: {_refresh_err}")
-            group = _og_manager.get_group(intent.order_group_id)
-
-            if not group:
-                latency = (_time.monotonic() - t0) * 1000
-                _release_gate_record(intent, f"order_group_not_found:{intent.order_group_id}")
-                return OrderResult(
-                    status="rejected",
-                    mode=mode,
-                    reason=f"order_group_not_found:{intent.order_group_id}",
-                    latency_ms=round(latency, 2),
-                )
-
-            if not group.is_active():
-                latency = (_time.monotonic() - t0) * 1000
-                _release_gate_record(intent, f"order_group_not_active:{intent.order_group_id}")
-                return OrderResult(
-                    status="rejected",
-                    mode=mode,
-                    reason=f"order_group_not_active:{intent.order_group_id}:status={group.status}",
-                    latency_ms=round(latency, 2),
-                )
-
-            if not group.can_add_contracts(intent.count):
-                latency = (_time.monotonic() - t0) * 1000
-                _release_gate_record(intent, f"order_group_limit_exceeded:{intent.order_group_id}")
-                return OrderResult(
-                    status="rejected",
-                    mode=mode,
-                    reason=f"order_group_limit_exceeded:{intent.order_group_id}:used={group.used_contracts}:limit={group.contracts_limit}:requested={intent.count}",
-                    latency_ms=round(latency, 2),
-                )
-
-            # Record optimistic usage — must be reversed if exchange rejects
-            _og_manager.record_new_order(intent.order_group_id, intent.count)
-            _og_debited = True
-        elif intent.order_group_id and _is_exit:
-            logger.info("[order-router] EXIT ORDER: %s — bypassing order group risk checks (reduces exposure)", intent.ticker)
-
         # client_tag was already set by _run_pre_trade_gate (called by
         # route_order_async before _route_live).  Fallback only if caller
         # invoked _route_live directly without the gate (e.g. tests).
@@ -17392,8 +18218,8 @@ async def _route_live(
                     _yb = getattr(base_state, 'best_bid_cents', None)
                     _ya = getattr(base_state, 'best_ask_cents', None)
                     if _yb is not None and _ya is not None:
-                        best_bid_cents = int(round(_yb))
-                        best_ask_cents = int(round(_ya))
+                        best_bid_cents = _as_price_cents(_yb)
+                        best_ask_cents = _as_price_cents(_ya)
             except Exception as _state_err:
                 logger.debug("[ASSERTION] Failed to fetch market state for post_only validation: %s", _state_err)
 
@@ -17401,8 +18227,8 @@ async def _route_live(
                 _yes_book = {
                     "yes_bid_cents": best_bid_cents,
                     "yes_ask_cents": best_ask_cents,
-                    "no_bid_cents": 100 - best_ask_cents,
-                    "no_ask_cents": 100 - best_bid_cents,
+                    "no_bid_cents": _price_complement_cents(best_ask_cents),
+                    "no_ask_cents": _price_complement_cents(best_bid_cents),
                 }
                 try:
                     _side_book = _side_aware_book_for_intent(_yes_book, getattr(intent, "side", None))
@@ -17412,24 +18238,21 @@ async def _route_live(
                     _sbid = _sask = None
                 _px = getattr(intent, "price_cents", None)
                 if _px is not None and _sbid is not None and _sask is not None:
-                    try:
-                        _px_i = int(_px)
-                    except Exception:
-                        _px_i = None
-                    if _px_i is not None:
+                    _px_exact = _as_price_cents(_px)
+                    if _px_exact is not None:
                         # A resting (post-only) order crosses when a BUY reaches
                         # the ask or a SELL reaches the bid (equality crosses on
                         # Kalshi — see _post_only_strict_passivity).
                         _crossed = (
-                            (_px_i >= _sask and (getattr(intent, "action", "") or "").lower() == "buy")
-                            or (_px_i <= _sbid and (getattr(intent, "action", "") or "").lower() == "sell")
+                            (_px_exact >= float(_sask) and (getattr(intent, "action", "") or "").lower() == "buy")
+                            or (_px_exact <= float(_sbid) and (getattr(intent, "action", "") or "").lower() == "sell")
                         )
                         if _crossed:
                             logger.warning(
                                 "[ASSERTION-FAIL] post_only=True but price crosses spread: "
-                                "%s @ %dc vs side-aware bid/ask %d/%dc | ticker=%s | "
+                                "%s @ %sc vs side-aware bid/ask %s/%sc | ticker=%s | "
                                 "This order may execute as taker despite post_only flag",
-                                getattr(intent, "action", ""), _px_i, _sbid, _sask, intent.ticker
+                                getattr(intent, "action", ""), _px_exact, _sbid, _sask, intent.ticker
                             )
         
         # RISK GATE: Check if trading is currently allowed (cooldown, drawdown limits)
@@ -17486,8 +18309,8 @@ async def _route_live(
                             is_no_side = "NO" in side_upper
                             if is_no_side:
                                 # NO-space book: no_bid = 100 - yes_ask, no_ask = 100 - yes_bid
-                                best_bid_cents = 100 - yes_ask_cents
-                                best_ask_cents = 100 - yes_bid_cents
+                                best_bid_cents = _price_complement_cents(yes_ask_cents)
+                                best_ask_cents = _price_complement_cents(yes_bid_cents)
                                 side_space = "NO"
                             else:
                                 best_bid_cents = yes_bid_cents
@@ -17552,13 +18375,12 @@ async def _route_live(
                             # For buy orders: cross spread by setting price >= best_ask
                             if effective_action == "buy":
                                 # Calculate how many ticks to cross based on aggressiveness
-                                spread_width = best_ask_cents - best_bid_cents
-                                cross_ticks = int(spread_width * intent.aggressiveness)
-                                if cross_ticks < 1:
-                                    cross_ticks = 1  # At least cross 1 tick if aggressive
+                                spread_width = float(best_ask_cents) - float(best_bid_cents)
+                                _tick = float(grid_step_cents(best_ask_cents, ticker=intent.ticker))
+                                cross_ticks = max(_tick, spread_width * float(intent.aggressiveness or 0.0))
                                 
                                 # Set price at or above best_ask to ensure immediate execution
-                                adjusted_price = best_ask_cents + cross_ticks
+                                adjusted_price = float(best_ask_cents) + cross_ticks
                                 
                                 # Cap at original price + 10 ticks to allow crossing wide spreads
                                 max_acceptable = original_price + 10
@@ -17586,13 +18408,12 @@ async def _route_live(
                             
                             # For sell orders: cross spread by setting price <= best_bid
                             elif effective_action == "sell":
-                                spread_width = best_ask_cents - best_bid_cents
-                                cross_ticks = int(spread_width * intent.aggressiveness)
-                                if cross_ticks < 1:
-                                    cross_ticks = 1
+                                spread_width = float(best_ask_cents) - float(best_bid_cents)
+                                _tick = float(grid_step_cents(best_bid_cents, ticker=intent.ticker))
+                                cross_ticks = max(_tick, spread_width * float(intent.aggressiveness or 0.0))
                                 
                                 # Set price at or below best_bid to ensure immediate execution
-                                adjusted_price = best_bid_cents - cross_ticks
+                                adjusted_price = float(best_bid_cents) - cross_ticks
                                 
                                 # Cap at original price - 10 ticks to allow crossing wide spreads
                                 min_acceptable = original_price - 10
@@ -17624,7 +18445,13 @@ async def _route_live(
                             # This matches the CRASH-007 hard range used downstream
                             # and avoids degenerate 1-4 cent prices that the venue
                             # rejects anyway.
-                            adjusted_price = max(5, min(95, adjusted_price))
+                            adjusted_price = max(1.0, min(99.0, float(adjusted_price)))
+                            _q_dir = "up" if effective_action == "buy" else "down"
+                            _q_price = quantize_price_to_grid_cents(
+                                adjusted_price, direction=_q_dir, ticker=intent.ticker
+                            )
+                            if _q_price is not None:
+                                adjusted_price = float(_q_price)
                             
                             # Update intent price with marketable adjustment
                             intent.price_cents = adjusted_price
@@ -17857,7 +18684,7 @@ async def _route_live(
                 post_only=effective_post_only,
             )
             _exec_stamp(intent, "wire_constructed")
-        except ValueError as _req_err:
+        except (ValueError, OrderIdentityError) as _req_err:
             latency = (_time.monotonic() - t0) * 1000
             logger.error(
                 "[order-router] CreateOrderRequest validation failed: %s", _req_err,
@@ -18264,12 +19091,16 @@ async def _route_live(
                     agent_id=intent.agent_id or intent.source or "unknown",
                     asset=asset or "UNKNOWN",
                     ticker=intent.ticker,
-                    entry_price_cents=intent.price_cents,
+                    entry_price_cents=float(final_price_cents or intent.price_cents),
                     edge_pct=getattr(intent, 'edge_pct', 0.0),
                     spread_cents=0,
                     confidence=getattr(intent, 'confidence', 0.5),
                     is_exit_order=False,
-                    count=intent.count,  # CRITICAL FIX (2026-07-31): Pass contract count for validation
+                    count=(
+                        float(intent.count_fp)
+                        if getattr(intent, "count_fp", None) is not None
+                        else intent.count
+                    ),  # CRITICAL FIX (2026-07-31): Pass contract count for validation
                     # 2026-10-20: bounded lanes (pinned_fav 92-98c, quota
                     # 5-97c, settlement <=97c) carry their own verified
                     # price band; the profile 25-80c range would reject
@@ -18314,7 +19145,7 @@ async def _route_live(
         # CRITICAL FIX: Record order placement for duplicate detection BEFORE submission
         # This prevents race condition where multiple identical orders can be submitted
         # before the first one is recorded in the duplicate tracker
-        _record_order_placed(intent)
+        intent._duplicate_order_placed_key_ts = _record_order_placed(intent)
 
         # CRITICAL FIX (2026-07-19): Map liquidity_role to self_trade_prevention_type if not set
         # This ensures maker/taker intent is properly communicated to the venue
@@ -18331,7 +19162,7 @@ async def _route_live(
         # Log order intent before API call for lifecycle traceability
         trace_id = intent.client_tag or uuid.uuid4().hex
         logger.info(
-            "[SUBMIT-ORDER-INTENT] trace_id=%s asset=%s market_id=%s side=%s action=%s price_cents=%d count=%s notional_cents=%d client_tag=%s order_group_id=%s liquidity_role=%s stp=%s snapshot_ts=%.3f snapshot_age_ms=%.0f expected_fee_role=%s expected_fee_rate_bps=%.2f expected_fee_cents=%d",
+            "[SUBMIT-ORDER-INTENT] trace_id=%s asset=%s market_id=%s side=%s action=%s price_cents=%d count=%s notional_cents=%d client_tag=%s order_group_id=%s liquidity_role=%s stp=%s snapshot_ts=%.3f snapshot_age_ms=%.0f expected_fee_role=%s expected_fee_rate_bps=%.2f expected_fee_cents=%.4f",
             trace_id,
             intent.ticker.split("-")[0][2:] if intent.ticker.startswith("KX") else "UNKNOWN",
             intent.ticker,
@@ -18364,6 +19195,7 @@ async def _route_live(
                     "[ROUTER-INVARIANT-FAIL] ticker=%s side=%s p_hat_side_cents=%s (must be 0-100) - REJECTING ORDER",
                     intent.ticker, intent.side, p_hat_side_cents
                 )
+                _release_gate_record(intent, f"router_invariant_fail:invalid_p_hat_{p_hat_side_cents}")
                 return OrderResult(
                     status="rejected",
                     mode=get_venue_gate().mode,
@@ -18400,6 +19232,7 @@ async def _route_live(
                     "REJECTING ORDER (model does not believe selected side)",
                     intent.ticker, intent.side, p_hat_side_cents, min_p_hat_cents
                 )
+                _release_gate_record(intent, f"router_invariant_fail:p_hat_below_{min_p_hat_cents:.0f}_cost_basis_override")
                 return OrderResult(
                     status="rejected",
                     mode=get_venue_gate().mode,
@@ -18416,6 +19249,7 @@ async def _route_live(
                     "REJECTING ORDER",
                     intent.ticker, intent.side
                 )
+                _release_gate_record(intent, "router_invariant_fail:invalid_confidence")
                 return OrderResult(
                     status="rejected",
                     mode=get_venue_gate().mode,
@@ -18429,6 +19263,7 @@ async def _route_live(
                     "REJECTING ORDER (confidence must come from uncertainty_engine)",
                     intent.ticker, intent.side, getattr(intent, 'confidence_source', '')
                 )
+                _release_gate_record(intent, "router_invariant_fail:untrusted_confidence_source")
                 return OrderResult(
                     status="rejected",
                     mode=get_venue_gate().mode,
@@ -18443,6 +19278,7 @@ async def _route_live(
                     "REJECTING ORDER (only cfb_rti_live is permitted for entry)",
                     intent.ticker, intent.side, getattr(intent, 'settlement_reference', '')
                 )
+                _release_gate_record(intent, "router_invariant_fail:invalid_settlement_reference")
                 return OrderResult(
                     status="rejected",
                     mode=get_venue_gate().mode,
@@ -18460,6 +19296,7 @@ async def _route_live(
                         "REJECTING ORDER (confidence must come from uncertainty engine)",
                         intent.ticker, intent.side
                     )
+                    _release_gate_record(intent, "router_invariant_fail:reserved_default_confidence_0_95")
                     return OrderResult(
                         status="rejected",
                         mode=get_venue_gate().mode,
@@ -18494,15 +19331,15 @@ async def _route_live(
                         {
                             "yes_bid_cents": yes_bid,
                             "yes_ask_cents": yes_ask,
-                            "no_bid_cents": 100 - yes_ask,
-                            "no_ask_cents": 100 - yes_bid,
+                            "no_bid_cents": _price_complement_cents(yes_ask),
+                            "no_ask_cents": _price_complement_cents(yes_bid),
                         },
                         "yes" if is_yes_side else "no",
                     )
                     spread_cents = max(0, side_book["ask_cents"] - side_book["bid_cents"])
                 else:
                     spread_cents = None
-                side_price_cents = int(round(intent.price_cents))
+                side_price_cents = float(quantize_cents_noise(intent.price_cents) or 0)
                 min_executable_edge_cents = required_edge_cents(
                     price_cents=side_price_cents,
                     liquidity_role=intent.liquidity_role,
@@ -18517,10 +19354,11 @@ async def _route_live(
                 edge_cents = (canonical_edge_side_frac or 0.0) * 100.0
                 if canonical_edge_side_frac is not None and edge_cents < min_executable_edge_cents:
                     logger.error(
-                        "[ROUTER-INVARIANT-FAIL] ticker=%s side=%s edge_cents=%.2f < min_executable_edge_cents=%d (role=%s spread=%d) - REJECTING ORDER",
+                        "[ROUTER-INVARIANT-FAIL] ticker=%s side=%s edge_cents=%.2f < min_executable_edge_cents=%d (role=%s spread=%s) - REJECTING ORDER",
                         intent.ticker, intent.side, edge_cents, min_executable_edge_cents,
                         intent.liquidity_role, spread_cents
                     )
+                    _release_gate_record(intent, f"router_invariant_fail:edge_below_threshold_{edge_cents:.2f}c")
                     return OrderResult(
                         status="rejected",
                         mode=get_venue_gate().mode,
@@ -18539,6 +19377,7 @@ async def _route_live(
                         "[ROUTER-INVARIANT-FAIL] ticker=%s side=%s canonical_edge_side_frac=%.4f < min_executable_edge_frac=%.4f - REJECTING ORDER",
                         intent.ticker, intent.side, canonical_edge_side_frac, min_executable_edge_frac
                     )
+                    _release_gate_record(intent, f"router_invariant_fail:edge_below_threshold_{canonical_edge_side_frac}")
                     return OrderResult(
                         status="rejected",
                         mode=get_venue_gate().mode,
@@ -18573,6 +19412,10 @@ async def _route_live(
         # and canonical YES/NO book logging.
         divergence_rejection = await _ws_rest_divergence_guard(intent, port, mode, t0)
         if divergence_rejection is not None:
+            _release_gate_record(
+                intent,
+                getattr(divergence_rejection, "reason", None) or "ws_rest_divergence",
+            )
             return divergence_rejection
 
         # Legacy try/except wrapper kept for minimal diff; the inline logic is now a no-op.
@@ -18616,13 +19459,13 @@ async def _route_live(
                         rest_best_ask_cents = None
                         if rest_yes_levels:
                             # Bids are sorted ascending in API, take highest price (max)
-                            rest_best_bid_cents = int(max(p for p, s in rest_yes_levels) * 100)
+                            rest_best_bid_cents = _as_price_cents(max(p for p, s in rest_yes_levels) * 100)
                         if rest_no_levels:
                             # NO bids are sorted ascending in API, take highest price (max)
                             # Best NO bid is the highest NO price (closest to 100c)
-                            best_no_bid_cents = int(max(p for p, s in rest_no_levels) * 100)
+                            best_no_bid_cents = _as_price_cents(max(p for p, s in rest_no_levels) * 100)
                             # Derive YES ask from NO bid: YES_ask = 100 - NO_bid
-                            rest_best_ask_cents = 100 - best_no_bid_cents
+                            rest_best_ask_cents = _price_complement_cents(best_no_bid_cents)
                         
                         # DIAGNOSTIC: Log calculated bid/ask for debugging
                         logger.info(
@@ -18645,13 +19488,13 @@ async def _route_live(
                             
                             if is_no_side:
                                 # NO-space: no_bid = 100 - yes_ask, no_ask = 100 - yes_bid
-                                ws_bid_for_compare = 100 - ws_state.best_ask_cents
-                                ws_ask_for_compare = 100 - ws_state.best_bid_cents
+                                ws_bid_for_compare = _price_complement_cents(ws_state.best_ask_cents)
+                                ws_ask_for_compare = _price_complement_cents(ws_state.best_bid_cents)
                                 compare_space = "NO"
                                 
                                 # Also convert REST prices to NO-space for consistency
-                                rest_bid_for_compare = 100 - rest_best_ask_cents
-                                rest_ask_for_compare = 100 - rest_best_bid_cents
+                                rest_bid_for_compare = _price_complement_cents(rest_best_ask_cents)
+                                rest_ask_for_compare = _price_complement_cents(rest_best_bid_cents)
                             else:
                                 rest_bid_for_compare = rest_best_bid_cents
                                 rest_ask_for_compare = rest_best_ask_cents
@@ -18911,14 +19754,15 @@ async def _route_live(
                     and getattr(_ps_state, "best_bid_cents", None) is not None
                     and getattr(_ps_state, "best_ask_cents", None) is not None
                 ):
-                    _yb = int(round(float(_ps_state.best_bid_cents)))
-                    _ya = int(round(float(_ps_state.best_ask_cents)))
-                    _ps_book = {
-                        "yes_bid_cents": _yb,
-                        "yes_ask_cents": _ya,
-                        "no_bid_cents": 100 - _ya,
-                        "no_ask_cents": 100 - _yb,
-                    }
+                    _yb = _as_price_cents(_ps_state.best_bid_cents)
+                    _ya = _as_price_cents(_ps_state.best_ask_cents)
+                    if _yb is not None and _ya is not None:
+                        _ps_book = {
+                            "yes_bid_cents": _yb,
+                            "yes_ask_cents": _ya,
+                            "no_bid_cents": _price_complement_cents(_ya),
+                            "no_ask_cents": _price_complement_cents(_yb),
+                        }
                     _lb = getattr(_ps_state, "last_book_update_ts", 0.0) or 0.0
                     if _lb > 0:
                         _ps_age_ms = max(0.0, (_time.monotonic() - _lb) * 1000.0)
@@ -18958,9 +19802,9 @@ async def _route_live(
                         latency = (_time.monotonic() - t0) * 1000
                         logger.warning(
                             "[PRE-SUBMIT-PASSIVITY] ticker=%s decision=BLOCKED reason=%s "
-                            "price=%dc book_bid=%dc book_ask=%dc book_age_ms=%.0f",
+                            "price=%sc book_bid=%sc book_ask=%sc book_age_ms=%.0f",
                             intent.ticker, _po_rej,
-                            int(getattr(intent, "price_cents", 0) or 0),
+                            getattr(intent, "price_cents", None),
                             _ps_side["bid_cents"], _ps_side["ask_cents"], _ps_age_ms,
                         )
                         _release_gate_record(intent, f"pre_submit_passivity:{_po_rej}")
@@ -18972,9 +19816,9 @@ async def _route_live(
                             latency_ms=round(latency, 2),
                         )
                     if _po_px is not None:
-                        _old_ps_px = int(getattr(intent, "price_cents", 0) or 0)
+                        _old_ps_px = float(getattr(intent, "price_cents", 0) or 0)
                         intent.price_cents = _po_px
-                        final_price_cents = int(final_price_cents) + (_po_px - _old_ps_px)
+                        final_price_cents = float(final_price_cents) + (_po_px - _old_ps_px)
                         create_request = _build_create_order_request(
                             intent,
                             ticker=_wire_ticker,
@@ -18985,9 +19829,23 @@ async def _route_live(
                             expiration_ts=resolved_tif.expiration_time,
                             post_only=effective_post_only,
                         )
+                        _slot_reject = _revalidate_allocated_slot_reservation(
+                            intent,
+                            price_cents=float(final_price_cents),
+                        )
+                        if _slot_reject is not None:
+                            latency = (_time.monotonic() - t0) * 1000
+                            _release_gate_record(intent, _slot_reject)
+                            _release_allocated_slot(intent)
+                            return OrderResult(
+                                status="rejected",
+                                mode=mode,
+                                reason=_slot_reject,
+                                latency_ms=round(latency, 2),
+                            )
                         logger.info(
-                            "[PRE-SUBMIT-PASSIVITY] ticker=%s repriced %dc->%dc on pre-submit book "
-                            "bid=%dc ask=%dc age_ms=%.0f — strictly passive within edge budget",
+                            "[PRE-SUBMIT-PASSIVITY] ticker=%s repriced %sc->%sc on pre-submit book "
+                            "bid=%sc ask=%sc age_ms=%.0f — strictly passive within edge budget",
                             intent.ticker, _old_ps_px, _po_px,
                             _ps_side["bid_cents"], _ps_side["ask_cents"], _ps_age_ms,
                         )
@@ -19032,16 +19890,24 @@ async def _route_live(
                 _pf_taker_shadow_note(intent, _ps_side)
                 _pf_taker_plan = _pf_taker_enforce_plan(intent, _ps_side)
                 if _pf_taker_plan is not None:
-                    _tk_px = int(_pf_taker_plan["taker_price_cents"])
+                    _tk_px = float(_pf_taker_plan["taker_price_cents"])
                     _tk_ct = float(_pf_taker_plan["enforce_count"])
-                    try:
-                        intent.price_cents = _tk_px
-                        if hasattr(intent, "count_fp"):
-                            intent.count_fp = _tk_ct
-                        elif hasattr(intent, "count"):
-                            intent.count = _tk_ct
-                    except Exception:
-                        pass
+                    _slot_reject = _revalidate_allocated_slot_reservation(
+                        intent,
+                        price_cents=_tk_px,
+                        count_fp=Decimal(str(_tk_ct)),
+                    )
+                    if _slot_reject is not None:
+                        latency = (_time.monotonic() - t0) * 1000
+                        _release_gate_record(intent, _slot_reject)
+                        _release_allocated_slot(intent)
+                        return OrderResult(
+                            status="rejected",
+                            mode=mode,
+                            reason=_slot_reject,
+                            latency_ms=round(latency, 2),
+                        )
+                    _apply_pf_taker_wire_enforcement(intent, _pf_taker_plan)
                     create_request = _build_create_order_request(
                         intent,
                         ticker=_wire_ticker,
@@ -19055,7 +19921,7 @@ async def _route_live(
                     _pf_taker_enforce_record()
                     logger.warning(
                         "[PF-TAKER-ENFORCE] ticker=%s intent_id=%s ask=%.1fc -> "
-                        "IOC limit=%dc count=%.2f p_sel=%.4f ev=%.3fc/ct "
+                        "IOC limit=%sc count=%.2f p_sel=%.4f ev=%.3fc/ct "
                         "fade=%s — taker fill instead of resting maker bid "
                         "(day_count=%d)",
                         intent.ticker, intent.intent_id,
@@ -19072,12 +19938,12 @@ async def _route_live(
         denial = _pre_settlement_entry_denial(intent)
         if denial is not None:
             _mark_attempt_status(intent, "REJECTED")
-            _release_allocated_slot(intent)
+            _release_gate_record(intent, denial)
             return OrderResult(status="rejected", mode=mode, reason=denial, latency_ms=0.0)
         stop_denial = _is_stop_loss_exit_denied(intent)
         if stop_denial is not None:
             _mark_attempt_status(intent, "REJECTED")
-            _release_allocated_slot(intent)
+            _release_gate_record(intent, stop_denial)
             logger.warning(
                 "[STOP-LOSS-EXIT-REJECTED] ticker=%s intent_id=%s reason=%s - stop loss exit rejected by policy",
                 getattr(intent, "ticker", ""),
@@ -19085,11 +19951,73 @@ async def _route_live(
                 getattr(intent, "exit_reason", "") or getattr(intent, "reason", ""),
             )
             return OrderResult(status="rejected", mode=mode, reason=stop_denial, latency_ms=0.0)
+
+        # ── Order Group Risk Check ─────────────────────────────────────────
+        # A3/RISK-05: track og_manager and whether a debit was recorded so we
+        # can reverse it if the exchange rejects the order.
+        # Note: _og_manager and _og_debited are initialized at function start
+
+        # EXIT ORDERS BYPASS: Order group checks for exits - they REDUCE exposure
+        if intent.order_group_id and not _is_exit:
+            _og_manager = get_order_group_risk_manager(client)
+            # P0-5 FIX: Populate cache before lookup so group is found and rollbacks work
+            try:
+                await _og_manager.refresh_all()
+            except Exception as _refresh_err:
+                logger.warning(f"[order-router] Failed to refresh order groups: {_refresh_err}")
+            group = _og_manager.get_group(intent.order_group_id)
+
+            if not group:
+                latency = (_time.monotonic() - t0) * 1000
+                _release_gate_record(intent, f"order_group_not_found:{intent.order_group_id}")
+                return OrderResult(
+                    status="rejected",
+                    mode=mode,
+                    reason=f"order_group_not_found:{intent.order_group_id}",
+                    latency_ms=round(latency, 2),
+                )
+
+            if not group.is_active():
+                latency = (_time.monotonic() - t0) * 1000
+                _release_gate_record(intent, f"order_group_not_active:{intent.order_group_id}")
+                return OrderResult(
+                    status="rejected",
+                    mode=mode,
+                    reason=f"order_group_not_active:{intent.order_group_id}:status={group.status}",
+                    latency_ms=round(latency, 2),
+                )
+
+            if not group.can_add_contracts(intent.count):
+                latency = (_time.monotonic() - t0) * 1000
+                _release_gate_record(intent, f"order_group_limit_exceeded:{intent.order_group_id}")
+                return OrderResult(
+                    status="rejected",
+                    mode=mode,
+                    reason=f"order_group_limit_exceeded:{intent.order_group_id}:used={group.used_contracts}:limit={group.contracts_limit}:requested={intent.count}",
+                    latency_ms=round(latency, 2),
+                )
+
+            # Record optimistic usage — must be reversed if exchange rejects
+            _og_manager.record_new_order(intent.order_group_id, intent.count)
+            _og_debited = True
+        elif intent.order_group_id and _is_exit:
+            logger.info("[order-router] EXIT ORDER: %s — bypassing order group risk checks (reduces exposure)", intent.ticker)
+
         if not _mark_attempt_status(intent, "SUBMITTING"):
             logger.error(
                 "[ORDER-ATTEMPT-STATUS] submission claim failed for intent_id=%s; not sending",
                 intent.intent_id,
             )
+            if _og_debited and _og_manager and intent.order_group_id:
+                try:
+                    _og_manager.release_reservation(intent.order_group_id, intent.count)
+                except Exception as _ogr:
+                    logger.warning("[order-router] og debit rollback (submission claim) failed: %s", _ogr)
+            # This path returns before any network request is sent.  The gate
+            # and canonical records are deliberately left untouched because a
+            # duplicate attempt may own them, but this intent's pre-submit
+            # fixed-exposure reservation is unique to it and must not leak.
+            _release_allocated_slot(intent)
             return OrderResult(
                 status="submission_unknown",
                 mode=mode,
@@ -19134,7 +20062,7 @@ async def _route_live(
                 # SUBMISSION_UNKNOWN is only reachable from SUBMITTED.
                 _ptg_unknown.mark_submitted(intent.client_tag or "", None)
                 _ptg_unknown.mark_submission_unknown(intent.client_tag or "")
-                _mark_canonical_entry_submitted(intent, order_id=None)
+                _mark_canonical_entry_reconciliation_required(intent, reason="submission_unknown")
             except Exception as _su_err:
                 logger.debug("[order-router] mark_submission_unknown failed (non-fatal): %s", _su_err)
             try:
@@ -19263,14 +20191,14 @@ async def _route_live(
                 if _cb_book is None:
                     return False
                 _cb_side = _side_aware_book_for_intent(_cb_book, intent.side)
-                _cb_ask = int(_cb_side.get("ask_cents") or 0)
-                _cb_bid = int(_cb_side.get("bid_cents") or 0)
+                _cb_ask = float(_as_price_cents(_cb_side.get("ask_cents") or 0) or 0.0)
+                _cb_bid = float(_as_price_cents(_cb_side.get("bid_cents") or 0) or 0.0)
             except Exception:
                 return False
             if _exit:
                 _conv_px = _exit_conversion_price_cents(
                     _act,
-                    int(getattr(intent, "price_cents", 0) or 0),
+                    float(getattr(intent, "price_cents", 0) or 0),
                     _cb_bid,
                     _cb_ask,
                 )
@@ -19302,30 +20230,41 @@ async def _route_live(
                 if _verified_ask is None:
                     if (getattr(intent, "side", "") or "").lower() == "no":
                         _yb = getattr(intent, "yes_bid_cents", None)
-                        _verified_ask = 100 - int(_yb) if _yb is not None else None
+                        _verified_ask = _price_complement_cents(_yb) if _yb is not None else None
                     else:
                         _ya = getattr(intent, "yes_ask_cents", None)
-                        _verified_ask = int(_ya) if _ya is not None else None
+                        _verified_ask = float(_ya) if _ya is not None else None
                 if (
                     _verified_ask is not None
-                    and (int(_verified_ask) - _cb_ask) >= _drift_veto_c
+                    and (float(_verified_ask) - _cb_ask) >= _drift_veto_c
                 ):
                     logger.warning(
                         "[MAKER->TAKER-VETO] intent_id=%s ticker=%s "
                         "verified_ask=%dc fresh_ask=%dc drift=%dc>=%.0fc — "
                         "book repriced against the thesis since the last "
                         "verified quote; declining IOC conversion",
-                        intent.intent_id, intent.ticker, int(_verified_ask),
-                        _cb_ask, int(_verified_ask) - _cb_ask, _drift_veto_c,
+                        intent.intent_id, intent.ticker, float(_verified_ask),
+                        _cb_ask, float(_verified_ask) - _cb_ask, _drift_veto_c,
                     )
                     return False
                 _conv_px = min(_cb_ask, _cap)
+            _conv_old_px = float(getattr(intent, "price_cents", 0) or 0)
+            _conv_final_px = float(final_price_cents) + (_conv_px - _conv_old_px)
+            _slot_reject = _revalidate_allocated_slot_reservation(
+                intent,
+                price_cents=_conv_final_px,
+            )
+            if _slot_reject is not None:
+                logger.warning(
+                    "[MAKER->TAKER-SLOT-VETO] intent_id=%s ticker=%s price=%dc reason=%s",
+                    intent.intent_id, intent.ticker, int(_conv_final_px), _slot_reject,
+                )
+                return False
             intent._postonly_converted_taker = True
-            _conv_old_px = int(getattr(intent, "price_cents", 0) or 0)
             intent.price_cents = _conv_px
             # The wire price is derived from final_price_cents, not
             # intent.price_cents — track the same delta the reprice path uses.
-            final_price_cents = int(final_price_cents) + (_conv_px - _conv_old_px)
+            final_price_cents = _conv_final_px
             try:
                 _conv_req = _build_create_order_request(
                     intent,
@@ -19392,9 +20331,9 @@ async def _route_live(
                     _rt_side = _side_aware_book_for_intent(_rt_book, intent.side)
                     _rt_px, _rt_rej = _post_only_strict_passivity(intent, _rt_side)
                     if _rt_px is not None:
-                        _rt_old = int(getattr(intent, "price_cents", 0) or 0)
+                        _rt_old = float(getattr(intent, "price_cents", 0) or 0)
                         intent.price_cents = _rt_px
-                        final_price_cents = int(final_price_cents) + (_rt_px - _rt_old)
+                        final_price_cents = float(final_price_cents) + (_rt_px - _rt_old)
                         create_request = _build_create_order_request(
                             intent,
                             ticker=_wire_ticker,
@@ -19405,6 +20344,20 @@ async def _route_live(
                             expiration_ts=resolved_tif.expiration_time,
                             post_only=effective_post_only,
                         )
+                        _slot_reject = _revalidate_allocated_slot_reservation(
+                            intent,
+                            price_cents=float(final_price_cents),
+                        )
+                        if _slot_reject is not None:
+                            latency = (_time.monotonic() - t0) * 1000
+                            _release_gate_record(intent, _slot_reject)
+                            _release_allocated_slot(intent)
+                            return OrderResult(
+                                status="rejected",
+                                mode=mode,
+                                reason=_slot_reject,
+                                latency_ms=round(latency, 2),
+                            )
                         _rt_old_res = placed_res
                         try:
                             _previous_wire_id = (
@@ -19553,11 +20506,14 @@ async def _route_live(
                         placed_res.order_id,
                         intent.client_order_id or intent.client_tag or intent.intent_id,
                     )
-                from merid.event_venues.kalshi.order_gate import get_pre_trade_gate
-                _ptg = get_pre_trade_gate()
-                if _ptg:
-                    _ptg.mark_submitted(intent.client_tag or "", placed_res.order_id)
-                    _mark_canonical_entry_submitted(intent, order_id=placed_res.order_id)
+                # Lifecycle promotion is deliberately deferred until the
+                # create response has been classified.  A successful envelope
+                # can still be a terminal zero-fill IOC/FOK (or a canceled
+                # zero-remainder GTC); marking gate/canonical state submitted
+                # here would make the later terminal release unreachable and
+                # poison same-side re-entry exactly as in the 2026-12-11 live
+                # duplicate-entry cascade.  This block is only for order-id
+                # observability/mapping, not lifecycle state.
             except Exception as _bind_err:
                 logger.debug("[order-router] Immediate order_id binding failed (non-fatal): %s", _bind_err)
 
@@ -19889,8 +20845,20 @@ async def _route_live(
                             order_data.status,
                         )
                         # Terminal does not imply zero fills (canceled orders
-                        # can be partially filled). Retain reservations and
-                        # reconcile by the original client order id.
+                        # can be partially filled), but the normalized snapshot
+                        # carries exact size/filled/remaining quantities.  Use
+                        # the same classifier as every other reconciliation
+                        # path: zero-fill terminal duplicates release cleanly,
+                        # partial terminal duplicates preserve execution, and
+                        # only inconsistent/unparseable evidence falls back to
+                        # duplicate_unknown for manual/background recovery.
+                        wire_intent = copy.copy(intent)
+                        wire_intent.client_order_id = _wire_coid
+                        reconciled = _apply_reconciled_order(
+                            order_data, wire_intent, mode, latency,
+                        )
+                        if reconciled is not None:
+                            return reconciled
                         return _duplicate_terminal_recovery_result(order_data, mode, latency)
                     if _dup_status in ("resting", "open", "pending", "accepted", "partially_filled"):
                         wire_intent = copy.copy(intent)
@@ -20120,19 +21088,52 @@ async def _route_live(
             _intended_outcome = (intent.side or "").lower()
         if placed_res.average_price_cents is not None:
             if _intended_outcome == "no":
-                fill_price_cents = 100 - placed_res.average_price_cents
+                fill_price_cents = _price_complement_cents(placed_res.average_price_cents)
             else:
                 fill_price_cents = placed_res.average_price_cents
         elif placed_res.price_cents is not None:
             if _intended_outcome == "no":
-                fill_price_cents = 100 - placed_res.price_cents
+                fill_price_cents = _price_complement_cents(placed_res.price_cents)
             else:
                 fill_price_cents = placed_res.price_cents
         else:
-            fill_price_cents = int(intent.price_cents)
-        # Fee is computed on the exact fixed-point count.
-        fee_cents = calculate_kalshi_fee_cents(filled_count_fp, fill_price_cents)
+            fill_price_cents = float(_as_price_cents(intent.price_cents) or 0.0)
+        # Fee is computed on the exact fixed-point count and exact fractional
+        # cent schedule.  The venue fill fee remains authoritative when it
+        # arrives; this estimate must not round 0.07/0.46/1.68-cent fees to
+        # whole cents because the provisional fill feeds cash and risk state.
+        # When Kalshi provides exact YES-space sub-cent VWAP evidence, use it
+        # directly: p*(1-p) is complement-invariant, and rounding 0.995 to the
+        # integer display price can clamp it to 0.99 and materially overstate
+        # deep-tail taker cost.
+        try:
+            from merid.event_venues.kalshi.parabolic_fees import kalshi_fee_cents_exact
+            _fee_price_dollars = Decimal(str(float(fill_price_cents))) / Decimal("100")
+            _raw_fill_for_fee = getattr(placed_res, "raw_data", None) or {}
+            _exact_yes_for_fee = (
+                _raw_fill_for_fee.get("average_fill_price")
+                or _raw_fill_for_fee.get("merid_yes_space_price_dollars")
+            )
+            if _exact_yes_for_fee is not None:
+                try:
+                    _exact_fee_px = Decimal(str(_exact_yes_for_fee))
+                    if _exact_fee_px.is_finite() and Decimal("0") < _exact_fee_px < Decimal("1"):
+                        _fee_price_dollars = _exact_fee_px
+                except Exception:
+                    pass
+            _fee_role = "maker" if _resolve_execution_mode(intent) in ("maker", "passive_quote") else "taker"
+            fee_cents = float(kalshi_fee_cents_exact(
+                _fee_price_dollars, filled_count_fp, _fee_role
+            ))
+        except Exception:
+            fee_cents = calculate_kalshi_fee_cents(filled_count_fp, fill_price_cents)
         _venue_oid = placed_res.order_id or "unknown"
+        # Exact terminal execution economics in the user's held-outcome space.
+        # ``fill_price_cents`` remains the integer display/fallback value; these
+        # decimals preserve mixed-price fractional executions for downstream
+        # exposure and audit consumers.
+        _executed_exact_cost_usd: Optional[Decimal] = None
+        _executed_exact_price_dollars: Optional[Decimal] = None
 
         # CRITICAL FIX (2026-07-13): Notify global_allocator of order submission for pending order tracking
         # This prevents the global_allocator from allowing duplicate orders for the same asset
@@ -20147,7 +21148,15 @@ async def _route_live(
                 import re
                 asset = re.sub(r'(15M|H1|D1|W1|1M|Y)$', '', asset)
                 order_notional = (intent.count * intent.price_cents) / 100.0
-                allocator.record_order_submitted(asset, _venue_oid, order_notional)
+                allocator.record_order_submitted(
+                    asset,
+                    _venue_oid,
+                    order_notional,
+                    client_order_id=(
+                        getattr(intent, "_wire_client_order_id", None)
+                        or intent.client_order_id or intent.client_tag
+                    ),
+                )
                 logger.info(
                     "[GLOBAL-ALLOCATOR-NOTIFY] Order submitted: asset=%s order_id=%s notional=$%.2f",
                     asset, _venue_oid, order_notional
@@ -20291,7 +21300,7 @@ async def _route_live(
                     ticker=intent.ticker,
                     side=intent.side,
                     filled_count=float(filled_count_fp),
-                    price_cents=fill_price_cents,
+                    price_cents=float(fill_price_cents),
                     strategy_group=intent.source or "default",
                 )
                 if not _ok:
@@ -20321,19 +21330,82 @@ async def _route_live(
             # Non-blocking: log but don't fail the order
             logger.debug("[order-router] Sanity checker registration failed: %s", _sanity_exc)
 
-        # Update idempotent order store: submitted → filled/live
+        # Classify the router result BEFORE mutating idempotency state.  A
+        # terminal zero-fill IOC/GTC must never first be promoted to
+        # ``submitted``: the canonical release helper intentionally only
+        # releases pre-submit records, so that ordering would make the
+        # terminal cleanup unreachable and poison later entries.
+        _resp_status = (placed_res.status or "").lower()
+        _tif_upper = (effective_tif or intent.time_in_force or "").upper()
+        status = _classify_venue_order_status(
+            _resp_status, filled_count_fp, remaining_count_fp,
+            _intent_count_fp, _tif_upper,
+            ioc_create_ack=True,
+        )
+
+        # Update idempotent order store: submitted → filled/live.  Terminal
+        # no-fill outcomes instead transition the gate directly to a terminal
+        # state and release the canonical pre-submit record.
+        _terminal_no_fill = (not _has_fill) and status in (
+            "unfilled_ioc", "canceled", "expired", "rejected"
+        )
         try:
             from merid.event_venues.kalshi.order_gate import get_pre_trade_gate as _get_ptg
             _ptg = _get_ptg()
-            _ptg.mark_submitted(intent.client_tag or "", _venue_oid)
-            _mark_canonical_entry_submitted(intent, order_id=_venue_oid)
-            if _has_fill:
-                _ptg.mark_filled(intent.client_tag or "", float(filled_count_fp), fill_id=f"{_venue_oid}-0", filled_qty_cc=_filled_quantity_cc)
-                _mark_canonical_entry_executed(intent, fill_id=f"{_venue_oid}-0")
-                # CRITICAL: Record price execution to prevent repeat price execution
-                _record_price_execution(intent)
+            if _terminal_no_fill:
+                if status in ("unfilled_ioc", "canceled", "expired"):
+                    _ptg.mark_canceled(intent.client_tag or "")
+                else:
+                    _ptg.mark_rejected(intent.client_tag or "", status.upper())
+                _release_canonical_entry_idempotency(intent)
+            else:
+                _ptg.mark_submitted(intent.client_tag or "", _venue_oid)
+                _mark_canonical_entry_submitted(intent, order_id=_venue_oid)
+                if _has_fill:
+                    _ptg.mark_filled(intent.client_tag or "", float(filled_count_fp), fill_id=f"{_venue_oid}-0", filled_qty_cc=_filled_quantity_cc)
+                    # IOC/FOK residual quantity is terminal once the create
+                    # response returns.  Preserve the partial fill quantity in
+                    # the gate record but transition the order out of PARTIAL;
+                    # otherwise the dead residual blocks later entries as if
+                    # it were still a working order.
+                    if status == "partial_live":
+                        _ptg.mark_canceled(intent.client_tag or "")
+                    _mark_canonical_entry_executed(intent, fill_id=f"{_venue_oid}-0")
+                    # CRITICAL: Record price execution to prevent repeat price execution
+                    _record_price_execution(intent)
         except Exception as e:
-            logger.debug(f"Gate mark submitted/filled failed: {e}")
+            logger.debug(f"Gate terminal/submitted/filled update failed: {e}")
+
+        # Keep the optimistic order-group cache on the same terminal-partial
+        # contract as the rest of the router.  Filled quantity moves from
+        # reserved/used to matched.  For a terminal partial (IOC/FOK, or a
+        # venue terminal status) the unfilled residual is dead and must be
+        # released rather than left in used_contracts; for a working partial
+        # the residual correctly remains reserved because it can still fill.
+        if _og_debited and _og_manager and intent.order_group_id and filled_count_fp > 0:
+            try:
+                _og_manager.record_fill(intent.order_group_id, float(filled_count_fp))
+                if status == "partial_live":
+                    # ``partial_live`` is terminal.  The dead residual is the
+                    # unexecuted portion of the request, regardless of whether
+                    # the post-cancel create payload reports that quantity in
+                    # its remainder field.  In particular, remainder=0 must
+                    # still release requested-filled from the optimistic used
+                    # reservation or the order group overstates working usage.
+                    _dead_residual_fp = max(
+                        Decimal("0"), requested_count_fp - filled_count_fp
+                    )
+                    if _dead_residual_fp > 0:
+                        _og_manager.release_reservation(
+                            intent.order_group_id, float(_dead_residual_fp)
+                        )
+                        logger.info(
+                            "[order-router] Released terminal-partial order-group residual "
+                            "for %s: filled=%s released=%s",
+                            intent.order_group_id, filled_count_fp, _dead_residual_fp,
+                        )
+            except Exception as _ogr:
+                logger.warning("[order-router] og fill/residual accounting failed: %s", _ogr)
 
         # CRITICAL FIX (2026-07-07): Removed duplicate window exposure recording.
         # position_cache.on_fill() is the canonical source for execution exposure.
@@ -20346,7 +21418,7 @@ async def _route_live(
         _fill_pct = float(filled_count_fp / requested_count_fp * 100) if requested_count_fp > 0 else 0.0
         logger.info(
             "[DRY-RUN-TRACE] fill_reconcile | router_path=order_router ticker=%s side=%s action=%s | "
-            "requested_C=%s filled_C=%s avg_price=%d¢ partial=%s fill_pct=%.1f%% | fee_expected=%d¢ fee_actual=%d¢",
+            "requested_C=%s filled_C=%s avg_price=%d¢ partial=%s fill_pct=%.1f%% | fee_expected=%.4f¢ fee_actual=%.4f¢",
             intent.ticker, intent.side, intent.action,
             requested_count_fp, filled_count_fp, fill_price_cents, _partial, _fill_pct,
             _fee_pre, fee_cents
@@ -20383,17 +21455,6 @@ async def _route_live(
             except Exception as feedback_err:
                 logger.debug("[EXECUTION-FEEDBACK] Failed to update metrics: %s", feedback_err)
 
-        # Classify the router result from the normalized port outcome.
-        _resp_status = (placed_res.status or "").lower()
-        _tif_upper = (effective_tif or intent.time_in_force or "").upper()
-
-        # The TIF alone cannot prove terminality. Use the same venue-status
-        # classification as reconciliation, retaining any working remainder.
-        status = _classify_venue_order_status(
-            _resp_status, filled_count_fp, remaining_count_fp,
-            _intent_count_fp, _tif_upper,
-        )
-        
         # CRITICAL FIX (2026-07-18): Window is now set on SUBMISSION, not on fill
         # This prevents multiple submissions even if orders don't fill immediately
         # The fill handler no longer needs to update the window
@@ -20437,11 +21498,13 @@ async def _route_live(
             # The remaining contracts were never executed, so no exposure is recorded
             # for them and no resting reservation is retained (IOC/FOK are terminal
             # here; GTC partial fills will be tracked by the resting-order monitor).
-        elif status == "unfilled_ioc":
-            # IOC order returned with fill_count=0 and remaining_count > 0.
-            # This is NOT a rejection and NOT a resting order.  Release all
-            # pending/pessimistic local reservations, clear the allocator pending
-            # slot, and allow a fresh signal on the next cycle.
+        elif status in ("unfilled_ioc", "canceled", "expired", "rejected"):
+            # Terminal zero-fill outcome (IOC/FOK terminal remainder, or a GTC
+            # ack/lookup that proves no quantity is working).  This is NOT a
+            # resting order.  Release all pending/pessimistic local
+            # reservations, clear the allocator pending slot, and allow a
+            # fresh signal on the next cycle.
+            _release_allocated_slot(intent)
             try:
                 # Extract asset from ticker
                 asset = intent.ticker.split("-")[0][2:] if intent.ticker.startswith("KX") else "UNKNOWN"
@@ -20449,20 +21512,31 @@ async def _route_live(
                 from merid.risk.profiles.global_allocator import get_global_allocator
                 allocator = get_global_allocator()
                 if allocator:
-                    allocator.record_order_rejected(asset, _venue_oid)
+                    # The pending marker is registered under both the venue
+                    # order id and the wire client_order_id.  When the venue id
+                    # is missing/"unknown", ownership-aware clearing correctly
+                    # fails closed unless we also present the wire alias.
+                    _terminal_wire_coid = (
+                        getattr(intent, "_wire_client_order_id", None)
+                        or intent.client_order_id or intent.client_tag
+                    )
+                    for _terminal_identity in dict.fromkeys(
+                        str(v) for v in (_venue_oid, _terminal_wire_coid) if v
+                    ):
+                        allocator.record_order_rejected(asset, _terminal_identity)
                     logger.info(
-                        "[GLOBAL-ALLOCATOR-NOTIFY] IOC no-fill: asset=%s order_id=%s released pending slot",
-                        asset, _venue_oid,
+                        "[GLOBAL-ALLOCATOR-NOTIFY] terminal no-fill: asset=%s order_id=%s wire_coid=%s status=%s released pending slot",
+                        asset, _venue_oid, (_terminal_wire_coid or "")[:16], status,
                     )
             except Exception as alloc_err:
-                logger.warning("[GLOBAL-ALLOCATOR-NOTIFY] Failed to release IOC no-fill allocator slot: %s", alloc_err)
+                logger.warning("[GLOBAL-ALLOCATOR-NOTIFY] Failed to release terminal no-fill allocator slot: %s", alloc_err)
 
             # Reverse the optimistic order-group reservation.
             if _og_debited and _og_manager and intent.order_group_id:
                 try:
                     _og_manager.release_reservation(intent.order_group_id, intent.count)
                     logger.debug(
-                        "[order-router] Released order-group reservation for IOC no-fill %s: %d contracts",
+                        "[order-router] Released order-group reservation for terminal no-fill %s: %d contracts",
                         intent.order_group_id, intent.count,
                     )
                 except Exception as _ogr:
@@ -20473,22 +21547,22 @@ async def _route_live(
                 try:
                     _exp_tracker.release(_reserved_category, _reserved_underlying, _reserved_notional)
                 except Exception as _re:
-                    logger.debug("[order-router] exposure release (IOC no-fill) failed: %s", _re)
+                    logger.debug("[order-router] exposure release (terminal no-fill) failed: %s", _re)
 
             # Update the pre-trade gate so the client_order_id slot is freed.
             try:
                 from merid.event_venues.kalshi.order_gate import get_pre_trade_gate
-                get_pre_trade_gate().mark_rejected(intent.client_tag or "", "UNFILLED_IOC")
+                get_pre_trade_gate().mark_canceled(intent.client_tag or "")
             except Exception as e:
-                logger.debug("Gate mark rejected (UNFILLED_IOC) failed: %s", e)
+                logger.debug("Gate terminal no-fill update failed: %s", e)
 
             # Release the canonical entry idempotency record; this was a
             # completed (zero-fill) IOC and should not block a new entry.
             _release_canonical_entry_idempotency(intent)
 
             logger.info(
-                "[UNFILLED-IOC] ticker=%s order_id=%s requested=%d remaining=%d — no exposure recorded, slot released",
-                intent.ticker, _venue_oid, requested_count, remaining_count,
+                "[TERMINAL-NO-FILL] ticker=%s status=%s order_id=%s requested=%d remaining=%d — no exposure recorded, slot released",
+                intent.ticker, status, _venue_oid, requested_count, remaining_count,
             )
         # Record executed notional in UnifiedRiskManager.  Buys add open exposure;
         # sells reduce it.  No pre-submission reservation is made, so there is no
@@ -20501,7 +21575,7 @@ async def _route_live(
                     unified_risk.release(
                         ticker=intent.ticker,
                         contracts=filled_count_fp,
-                        price_cents=fill_price_cents,
+                        price_cents=float(fill_price_cents),
                         category=_reserved_category,
                         underlying=_reserved_underlying
                     )
@@ -20513,7 +21587,7 @@ async def _route_live(
                     unified_risk.record_fill(
                         ticker=intent.ticker,
                         contracts=filled_count_fp,
-                        price_cents=fill_price_cents,
+                        price_cents=float(fill_price_cents),
                         category=_reserved_category,
                         underlying=_reserved_underlying
                     )
@@ -20521,31 +21595,75 @@ async def _route_live(
                         "[UNIFIED-RISK] Buy fill recorded exposure: ticker=%s contracts=%s price=%dc",
                         intent.ticker, filled_count_fp, fill_price_cents
                     )
+            except Exception as _rr:
+                logger.debug("UnifiedRiskManager fill accounting failed (non-fatal): %s", _rr)
 
-                # CRITICAL FIX 2026-08-21: Keep the slot allocator's view of
-                # exposure in sync with the actual fill price.  The slot was
-                # created at the requested limit price, but the real notional
-                # consumed is ``filled_count * fill_price_cents``.
+        # CRITICAL FIX 2026-08-21: Keep the slot allocator's view of entry
+        # exposure in sync with the actual fill price once execution quantity is
+        # terminal.  This accounting is deliberately independent of
+        # UnifiedRiskManager: a failure in the latter must not leave the fixed
+        # exposure reservation stale.  A terminal partial shrinks the slot to
+        # the executed quantity because its residual can never fill.  A working
+        # partial retains the full reservation because its residual can still
+        # consume that capacity.  Exit fills are excluded here: they reduce an
+        # existing position, so mutating the slot to the exit-fill quantity
+        # would understate residual exposure after a partial exit.  Residual
+        # slot shrinkage belongs to position_cache after the position ledger is
+        # updated; full close releases the slot there.
+        if _filled_quantity_cc > 0 and not _is_exit:
+            _execution_quantity_final = (
+                status in ("filled_live", "partial_live")
+                or (requested_count_fp > 0 and filled_count_fp >= requested_count_fp)
+            )
+            if _execution_quantity_final:
                 try:
                     from merid.risk.global_slot_allocator import get_global_slot_allocator
                     slot_allocator = get_global_slot_allocator()
                     slot_id = getattr(intent, "_allocated_slot_id", None)
+                    # Kalshi reports average_fill_price as an exact decimal
+                    # dollar price in YES space.  The integer-cent fill price
+                    # above is only a display/fallback quantity; preserve the
+                    # exact volume-weighted cash cost for exposure accounting
+                    # so mixed-price fractional executions are not requantized.
+                    (
+                        _executed_exact_price_dollars,
+                        _executed_exact_cost_usd,
+                    ) = _exact_entry_execution_price_cost_usd(
+                        intent,
+                        getattr(placed_res, "raw_data", None) or {},
+                        filled_count_fp,
+                    )
+                    exact_cost_usd = (
+                        float(_executed_exact_cost_usd)
+                        if _executed_exact_cost_usd is not None
+                        else None
+                    )
                     if slot_id:
                         slot_allocator.update_slot_fill_price(
                             slot_id=slot_id,
-                            fill_price_cents=int(fill_price_cents),
+                            fill_price_cents=float(fill_price_cents),
                             filled_count=float(filled_count_fp),
+                            exact_cost_usd=exact_cost_usd,
                         )
                     else:
                         slot_allocator.update_slot_by_ticker(
                             ticker=intent.ticker,
-                            fill_price_cents=int(fill_price_cents),
+                            fill_price_cents=float(fill_price_cents),
                             filled_count=float(filled_count_fp),
+                            exact_cost_usd=exact_cost_usd,
                         )
                 except Exception as _sa:
                     logger.debug("GlobalSlotAllocator fill-price update failed (non-fatal): %s", _sa)
-            except Exception as _rr:
-                logger.debug("UnifiedRiskManager fill accounting failed (non-fatal): %s", _rr)
+            else:
+                logger.info(
+                    "[SLOT-ALLOCATOR] working partial retains full reservation: ticker=%s order=%s filled=%s requested=%s status=%s",
+                    intent.ticker, _venue_oid, filled_count_fp, requested_count_fp, status,
+                )
+        elif _filled_quantity_cc > 0 and _is_exit:
+            logger.debug(
+                "[SLOT-ALLOCATOR] exit fill leaves entry slot unchanged in router: ticker=%s order=%s filled=%s status=%s",
+                intent.ticker, _venue_oid, filled_count_fp, status,
+            )
 
         logger.info(
             "[KALSHI_ORDER_RESULT] ticker=%s status=%s order_id=%s filled=%s source=order_router",
@@ -20593,7 +21711,7 @@ async def _route_live(
                             from merid.risk.global_slot_allocator import _lane_entry_band_cents
                             _rq_band = _lane_entry_band_cents(_rq_lane or None)
                             if _rq_band:
-                                _rq_band_hi = int(_rq_band[1])
+                                _rq_band_hi = float(_rq_band[1])
                         except Exception:
                             _rq_band_hi = None
                         _rq_ceil = int(os.environ.get("MERID_RESTING_REPRICE_MAX_CENTS", "98"))
@@ -20606,10 +21724,10 @@ async def _route_live(
                             _reprice_cap = None
                         else:
                             _rq_bounds = [
-                                int(c) for c in (_rq_band_hi, _rq_ceil)
+                                float(c) for c in (_rq_band_hi, _rq_ceil)
                                 if c is not None
                             ]
-                            _reprice_cap = min([int(_rq_econ)] + _rq_bounds)
+                            _reprice_cap = min([float(_rq_econ)] + _rq_bounds)
                         if (
                             _reprice_cap is not None
                             and str(getattr(intent, "action", "") or "").lower() != "buy"
@@ -20625,23 +21743,33 @@ async def _route_live(
                             kalshi_order_id=kalshi_order_id,
                             intent_id=intent.intent_id,
                             client_order_id=intent.client_tag,
+                            gate_client_order_id=intent.client_tag,
+                            wire_client_order_id=intent.client_order_id,
+                            order_attempt_id=getattr(intent, "order_attempt_id", None),
                             decision_id=str(getattr(intent, "decision_id", "") or ""),
+                            slot_id=getattr(intent, "_allocated_slot_id", None),
                             ticker=intent.ticker,
                             side=intent.side,
                             action=intent.action,
-                            original_size=float(remaining_count_fp),
+                            # original_size is the total requested quantity,
+                            # not merely the residual handed to the monitor.
+                            # Venue/fill-ledger filled_size is cumulative for
+                            # the whole order; mixing those bases makes an
+                            # initial partial fill collapse live remainder.
+                            original_size=float(requested_count_fp),
                             remaining_size=float(remaining_count_fp),
+                            filled_size=float(filled_count_fp),
                             price_cents=intent.price_cents,
                             asset=asset,
                             reprice_cap_cents=_reprice_cap,
                             economic_cap_cents=(
-                                int(_rq_econ) if _rq_econ is not None else None
+                                float(_rq_econ) if _rq_econ is not None else None
                             ),
                             lane_band_hi_cents=(
-                                int(_rq_band_hi)
+                                float(_rq_band_hi)
                                 if _rq_band_hi is not None else None
                             ),
-                            global_ceil_cents=int(_rq_ceil),
+                            global_ceil_cents=float(_rq_ceil),
                             admission_p_selected=_rq_pi.get("p_selected"),
                             admission_ev_net_cents_per_contract=getattr(
                                 intent, "ev_net_cents", None
@@ -20710,6 +21838,7 @@ async def _route_live(
             "filled_mock",
             "filled_paper",
             "filled_live",
+            "partial_live",
             "partial_fill",
             "accepted_live",
             "submitted_live",
@@ -20731,9 +21860,18 @@ async def _route_live(
                 "side": intent.side,
                 "action": intent.action,
                 "price_cents": fill_price_cents,
+                "executed_price_dollars": (
+                    str(_executed_exact_price_dollars)
+                    if _executed_exact_price_dollars is not None else None
+                ),
+                "executed_cost_usd": (
+                    str(_executed_exact_cost_usd)
+                    if _executed_exact_cost_usd is not None else None
+                ),
                 "count": filled_count,
                 "count_fp": str(filled_count_fp),
                 "requested_count": requested_count,
+                "requested_count_fp": str(requested_count_fp),
                 "remaining_count": remaining_count,
                 "remaining_count_fp": str(remaining_count_fp),
                 "quantity_cc": _filled_quantity_cc,
@@ -20808,6 +21946,39 @@ async def _route_live(
             reason=f"live_execution_error:{exc}",
             latency_ms=round(latency, 2),
         )
+
+
+async def _route_live(
+    intent: OrderIntent,
+    mode: TradingMode,
+    t0: float,
+    prepared_state: Optional[Any] = None,
+    plan_done: bool = False,
+) -> OrderResult:
+    """Route a live intent and enforce the pre-submit cleanup invariant.
+
+    ``_route_live_impl`` is a long validation/execution pipeline.  Every
+    production invocation reaches it only after the pre-trade gate and
+    canonical entry-idempotency records have been created, so a terminal
+    ``rejected`` result with no execution must never leave those records
+    pending.  Individual paths still perform their domain-specific rollback;
+    this wrapper is the fail-closed final owner for the gate/slot/canonical
+    lifecycle.  Explicit post-send ambiguity does not use ``rejected`` and is
+    therefore not affected here.
+    """
+    result = await _route_live_impl(
+        intent,
+        mode,
+        t0,
+        prepared_state=prepared_state,
+        plan_done=plan_done,
+    )
+    if getattr(result, "status", None) == "rejected":
+        _release_gate_record(
+            intent,
+            getattr(result, "reason", None) or "live_route_rejected",
+        )
+    return result
 
 
 def _route_order_impl(intent: OrderIntent) -> OrderResult:
@@ -21389,61 +22560,67 @@ def _run_pre_trade_gate(
         )
         if not verdict.allowed:
             latency = (_time.monotonic() - t0) * 1000
-            
-            # 2026 IDEMPOTENCY STANDARD: If the gate returns an idempotent duplicate,
-            # return a synthetic success instead of rejection. The order is already
-            # known (PENDING/SUBMITTED/LIVE/FILLED), so treat this as a no-op success.
+
+            # Distinct-order suppressions are not idempotent retries.  A
+            # resting-order match or an in-flight contract+side guard means
+            # THIS intent was never sent; returning accepted_live here both
+            # misreports the outcome upstream and lets post-route cleanup
+            # promote a no-wire canonical record to submitted.  Return an
+            # explicit pre-submit outcome so the current intent is terminalized
+            # without disturbing the older gate record that caused the block.
+            _distinct_duplicate_suppression = (
+                verdict.is_duplicate
+                and (
+                    verdict.reason == "in_flight_entry_exists"
+                    or verdict.reason.startswith("resting_duplicate:")
+                )
+            )
+            if _distinct_duplicate_suppression:
+                logger.warning(
+                    "[order-router] DISTINCT DUPLICATE SUPPRESSED: ticker=%s coid=%s reason=%s "
+                    "agent=%s strategy=%s side=%s action=%s count=%s price=%dc intent_id=%s",
+                    intent.ticker, verdict.client_order_id[:16], verdict.reason,
+                    _agent, _strategy, intent.side, intent.action, intent.count, intent.price_cents,
+                    intent.intent_id,
+                )
+                return OrderResult(
+                    status="not_submitted",
+                    mode=mode,
+                    reason=f"gate:{verdict.reason}",
+                    latency_ms=round(latency, 2),
+                    submission_attempted=False,
+                    exchange_request_sent=False,
+                    exchange_ack_received=False,
+                    submission_certainty="not_submitted",
+                )
+
+            # The deterministic gate coid is a LOCAL lifecycle key, not the
+            # venue wire client_order_id.  A duplicate verdict therefore proves
+            # only that this intent must not create another local reservation;
+            # it does not prove a fill, a resting order, or even that any wire
+            # request reached Kalshi.  Fabricating filled_live/accepted_live
+            # here both double-counted terminal fills and promoted no-wire
+            # canonical state.  Suppress the duplicate as a pre-submit no-op;
+            # the original attempt remains authoritative and reconciles itself.
             if verdict.is_duplicate:
                 logger.info(
-                    "[order-router] IDEMPOTENT DUPLICATE: ticker=%s coid=%s status=%s reason=%s "
-                    "agent=%s strategy=%s side=%s action=%s count=%s price=%dc (returning synthetic success)",
+                    "[order-router] IDEMPOTENT DUPLICATE SUPPRESSED: ticker=%s coid=%s status=%s reason=%s "
+                    "agent=%s strategy=%s side=%s action=%s count=%s price=%dc intent_id=%s",
                     intent.ticker, verdict.client_order_id[:16], verdict.existing_status, verdict.reason,
                     _agent, _strategy, intent.side, intent.action, intent.count, intent.price_cents,
+                    intent.intent_id,
                 )
-                # Return synthetic success based on existing status
-                # FILLED/PARTIAL → filled_live, SUBMITTED/LIVE → accepted_live
-                if verdict.existing_status in ("filled", "partial"):
-                    return OrderResult(
-                        status="filled_live",
-                        mode=mode,
-                        fill={
-                            "ticker": intent.ticker,
-                            "side": intent.side,
-                            "action": intent.action,
-                            "price_cents": intent.price_cents,
-                            "count": intent.count,
-                            "requested_count": intent.count,
-                            "remaining_count": 0,
-                            "fee_cents": 0,
-                            "order_id": verdict.client_order_id,
-                            "status": verdict.existing_status,
-                            "ts": datetime.now(timezone.utc).isoformat(),
-                            "simulated": False,
-                        },
-                        latency_ms=round(latency, 2),
-                    )
-                else:
-                    # PENDING/SUBMITTED/LIVE → treat as accepted
-                    return OrderResult(
-                        status="accepted_live",
-                        mode=mode,
-                        fill={
-                            "ticker": intent.ticker,
-                            "side": intent.side,
-                            "action": intent.action,
-                            "price_cents": intent.price_cents,
-                            "count": 0,
-                            "requested_count": intent.count,
-                            "remaining_count": intent.count,
-                            "fee_cents": 0,
-                            "order_id": verdict.client_order_id,
-                            "status": verdict.existing_status,
-                            "ts": datetime.now(timezone.utc).isoformat(),
-                            "simulated": False,
-                        },
-                        latency_ms=round(latency, 2),
-                    )
-            
+                return OrderResult(
+                    status="not_submitted",
+                    mode=mode,
+                    reason=f"gate:{verdict.reason}",
+                    latency_ms=round(latency, 2),
+                    submission_attempted=False,
+                    exchange_request_sent=False,
+                    exchange_ack_received=False,
+                    submission_certainty="not_submitted",
+                )
+
             # Non-idempotent rejection (risk check, etc.) → reject as before
             # CRITICAL FIX (2026-07-12): Release slot on gate rejection
             # CRITICAL FIX (2026-08-01): Use enhanced _release_allocated_slot with retry mechanism
@@ -21625,7 +22802,7 @@ def _run_shared_risk_guard_and_dedup(
         allowed, reason = guard.check_order(
             ticker=intent.ticker,
             contracts=float(intent.count or 0),
-            price_cents=int(intent.price_cents),
+            price_cents=float(intent.price_cents),
             category="crypto",
             underlying=asset,
         )
@@ -21637,6 +22814,7 @@ def _run_shared_risk_guard_and_dedup(
                 get_order_dedup_registry().release(intent.ticker, intent.side, intent.action)
             except Exception:
                 pass
+            _release_gate_record(intent, f"unified_risk_manager:{reason[:200]}")
             return OrderResult(
                 status="rejected",
                 mode=mode,
@@ -21652,6 +22830,7 @@ def _run_shared_risk_guard_and_dedup(
         logger.error(
             "[UNIFIED-RISK-MANAGER] infrastructure failure — fail-closed: %s", _guard_exc,
         )
+        _release_gate_record(intent, f"unified_risk_manager:infra_error:{type(_guard_exc).__name__}")
         return OrderResult(
             status="rejected",
             mode=mode,
@@ -21677,7 +22856,7 @@ def _run_shared_risk_guard_and_dedup(
             and not getattr(intent, "reduce_only", False)
             and intent.price_cents
         ):
-            price = int(intent.price_cents)
+            price = float(intent.price_cents)
 
             # Prefer the signal generator's pre-computed net EV.  Bounded
             # lanes admit intentionally weak/negative-EV probes sized by
@@ -21704,6 +22883,7 @@ def _run_shared_risk_guard_and_dedup(
                         "[NET-EDGE-FILTER] Rejecting %s: ev_net_cents=%.4f <= 0",
                         intent.ticker, ev_net_cents,
                     )
+                    _release_gate_record(intent, f"net_edge_non_positive:{ev_net_cents:.4f}")
                     return OrderResult(
                         status="rejected",
                         mode=mode,
@@ -21718,8 +22898,20 @@ def _run_shared_risk_guard_and_dedup(
 
                 fee_cents = getattr(intent, "fee_cents", None)
                 if fee_cents is None:
-                    contracts = Decimal(str(intent.count or 0))
-                    fee_cents = calculate_kalshi_fee_cents(contracts, price)
+                    # ``edge_cents`` and slippage are per-contract economics.
+                    # The fallback must therefore use the exact average fee per
+                    # contract for this fractional order, not the legacy
+                    # whole-cent total-order helper (which both double-counts
+                    # multi-contract orders and over-charges sub-contracts).
+                    from merid.event_venues.kalshi.fees import (
+                        compute_taker_fee_per_contract_cents,
+                    )
+                    contracts = (
+                        Decimal(str(intent.count_fp))
+                        if getattr(intent, "count_fp", None) is not None
+                        else Decimal(str(intent.count or 0))
+                    )
+                    fee_cents = float(compute_taker_fee_per_contract_cents(price, contracts))
 
                 slippage_cents = getattr(intent, "slippage_cents", None)
                 if slippage_cents is None:
@@ -21734,6 +22926,10 @@ def _run_shared_risk_guard_and_dedup(
                         fee_cents + slippage_cents,
                         fee_cents,
                         slippage_cents,
+                    )
+                    _release_gate_record(
+                        intent,
+                        f"net_edge_insufficient:{edge_cents:.4f}<={fee_cents + slippage_cents:.4f}",
                     )
                     return OrderResult(
                         status="rejected",
@@ -22016,14 +23212,14 @@ async def _route_order_async_impl(intent: OrderIntent) -> OrderResult:
             # gone out with its original non-executable limit.  Apply it here;
             # for exits that were not repriced this is a no-op
             # (approved == canonical.limit_cents == intent.price_cents).
-            _approved_px = int(getattr(decision, "approved_limit_cents", 0) or 0)
-            if 1 <= _approved_px <= 99 and _approved_px != int(intent.price_cents):
+            _approved_px = float(getattr(decision, "approved_limit_cents", 0) or 0)
+            if 0 < _approved_px < 100 and _approved_px != float(intent.price_cents):
                 logger.info(
                     "[FIREWALL-APPLY-LIMIT] intent_id=%s ticker=%s %dc -> %dc "
                     "(firewall-approved exit price)",
                     intent.intent_id,
                     intent.ticker,
-                    int(intent.price_cents),
+                    float(intent.price_cents),
                     _approved_px,
                 )
                 intent.price_cents = _approved_px
@@ -22303,8 +23499,14 @@ async def _route_order_async_impl(intent: OrderIntent) -> OrderResult:
                                 "original=$%.0f adjusted=$%.0f tier=%s",
                                 intent.ticker, order_size_usd, adjusted_size, score.tier.value
                             )
-                            # Update intent count based on adjusted size
-                            intent.count = int(adjusted_size / (intent.price_cents / 100.0))
+                            # Update both count schemas on the executable centi-contract
+                            # grid.  The legacy int() conversion truncated every
+                            # fractional order to zero contracts while leaving the
+                            # canonical fixed-point count unchanged.
+                            adjusted_count_fp = _count_fp_for_notional_usd(
+                                adjusted_size, intent.price_cents
+                            )
+                            _set_intent_count_fp(intent, adjusted_count_fp)
                 except Exception as exc:
                     logger.warning("[LIQUIDITY-FALLBACK] Liquidity fallback error: %s - proceeding with caution", exc)
     
@@ -22400,11 +23602,18 @@ async def _route_order_async_impl(intent: OrderIntent) -> OrderResult:
 
     # ── PRICING VALIDATION: Ensure valid price format ─────────────────────
     # Guardrail: Prevent dollar amounts being passed as prices
-    # First check if price_cents is an integer (not string or float)
-    if not isinstance(intent.price_cents, int):
+    # Price must be numeric, finite, inside the binary contract domain, and
+    # representable on the market's executable grid.  Crypto 15m tails use
+    # deci-cent prices; the legacy integer-only check predates that grid.
+    try:
+        _async_price = float(intent.price_cents)
+        _async_price_valid = math.isfinite(_async_price) and 0.0 < _async_price < 100.0
+    except (TypeError, ValueError, OverflowError):
+        _async_price_valid = False
+    if not _async_price_valid:
         latency = (_time.monotonic() - t0) * 1000
         logger.error(
-            f"[INVALID-PRICE] Order rejected: price_cents={intent.price_cents} (must be integer) | "
+            f"[INVALID-PRICE] Order rejected: price_cents={intent.price_cents} (outside 0-100c) | "
             f"ticker={intent.ticker} | side={intent.side} | count={intent.count}"
         )
         logger.info(
@@ -22417,19 +23626,17 @@ async def _route_order_async_impl(intent: OrderIntent) -> OrderResult:
         return OrderResult(
             status="rejected",
             mode=get_venue_gate().mode,
-            reason="invalid_price:price_not_integer",
+            reason=f"invalid_price:price_cents={intent.price_cents}",
             latency_ms=round(latency, 2),
         )
-    
-    # Then check if price is in valid range (1-99 cents)
-    if not (1 <= intent.price_cents <= 99):
+    if not price_is_on_grid(intent.price_cents, ticker=intent.ticker):
         latency = (_time.monotonic() - t0) * 1000
         logger.error(
-            f"[INVALID-PRICE] Order rejected: price_cents={intent.price_cents} (must be 1-99) | "
+            f"[INVALID-PRICE] Order rejected: price_cents={intent.price_cents} (off executable grid) | "
             f"ticker={intent.ticker} | side={intent.side} | count={intent.count}"
         )
         logger.info(
-            "[ORDER-BLOCKED] ticker=%s reason=INVALID_PRICE side=%s count=%s price_cents=%d",
+            "[ORDER-BLOCKED] ticker=%s reason=INVALID_PRICE side=%s count=%s price_cents=%s",
             intent.ticker,
             intent.side,
             intent.count,
@@ -22438,7 +23645,7 @@ async def _route_order_async_impl(intent: OrderIntent) -> OrderResult:
         return OrderResult(
             status="rejected",
             mode=get_venue_gate().mode,
-            reason=f"invalid_price:price_cents={intent.price_cents}",
+            reason=f"off_grid_price_cents:{intent.price_cents}",
             latency_ms=round(latency, 2),
         )
     
@@ -22472,25 +23679,19 @@ async def _route_order_async_impl(intent: OrderIntent) -> OrderResult:
             latency_ms=round(latency, 2),
         )
     
-    # Additional price validation: ensure it's an integer (no floating point cents)
-    # TEMPORARY: Accept any numeric value that is effectively an integer to avoid type rejection
-    # This handles numpy ints and floats that are mathematically integers
-    if not (isinstance(intent.price_cents, int) or 
-            (isinstance(intent.price_cents, (float, int)) and intent.price_cents == int(intent.price_cents))):
+    # Additional price validation: executable grid, not integer-only cents.
+    if not price_is_on_grid(intent.price_cents, ticker=intent.ticker):
         latency = (_time.monotonic() - t0) * 1000
         logger.error(
-            f"[INVALID-PRICE] Order rejected: price_cents not integer ({type(intent.price_cents)}) | "
+            f"[INVALID-PRICE] Order rejected: price_cents off executable grid ({type(intent.price_cents)}) | "
             f"ticker={intent.ticker} | side={intent.side} | value={intent.price_cents}"
         )
         return OrderResult(
             status="rejected",
             mode=get_venue_gate().mode,
-            reason=f"invalid_price:price_not_integer",
+            reason=f"invalid_price:price_off_grid",
             latency_ms=round(latency, 2),
         )
-    
-    # Force convert to Python int to ensure type consistency
-    intent.price_cents = int(intent.price_cents)
 
     # ── ORDER AGGRESSIVENESS COMPUTATION (UNIFIED EDGE THRESHOLD SYSTEM) ─────
     # Compute aggressiveness from edge, asset, and time-to-expiry
@@ -22951,12 +24152,7 @@ async def _route_order_async_impl(intent: OrderIntent) -> OrderResult:
 
             if asset:
                 asset_positions = get_position_cache().get_positions_by_asset(asset)
-                for pos in asset_positions:
-                    _pos_contracts = Decimal(str(getattr(pos, "contracts", 0) or 0))
-                    if pos.side.lower() == "yes" and _pos_contracts > 0:
-                        existing_yes += _pos_contracts
-                    elif pos.side.lower() == "no" and _pos_contracts < 0:
-                        existing_no += abs(_pos_contracts)
+                existing_yes, existing_no = _aggregate_positions_by_side(asset_positions)
             
             # Check per-side limit
             # CRITICAL FIX (2026-07-24): Extract outcome_side from intent.side to handle both formats
@@ -23246,7 +24442,7 @@ async def route_order_async(intent: OrderIntent) -> OrderResult:
                     "MERID_SETTLEMENT_ASK_CHASE_ENABLED", "1"
                 ).strip().lower() not in ("0", "false", "no")
             ):
-                _chase_limit_cents = int(_dec.permitted_limit_cents)
+                _chase_limit_cents = float(_dec.permitted_limit_cents)
             if _dec is None or (
                 _dec.outcome != SUBMIT_EDGE_VALID
                 or _dec.permitted_qty_cc != _rin.qty_cc
@@ -23553,7 +24749,7 @@ async def route_order_async(intent: OrderIntent) -> OrderResult:
             ticker=intent.ticker,
             side=(getattr(intent, "side", "") or "").lower(),
             action=(getattr(intent, "action", "") or "").lower(),
-            fill_price_cents=int(_fill_price),
+            fill_price_cents=float(_fill_price),
         )
         if _fq:
             logger.info(
@@ -23574,9 +24770,9 @@ async def route_order_async(intent: OrderIntent) -> OrderResult:
 
         # 2026-08-29: Schedule markout observations at fixed horizons after a fill.
         _decision_id = getattr(intent, "decision_id", None)
-        _qty_contracts = max(
+        _qty_contracts = _executed_markout_qty_contracts(
             _filled_count,
-            getattr(result, "executed_quantity_cc", 0) // 100,
+            getattr(result, "executed_quantity_cc", 0),
         )
         if _decision_id and _qty_contracts > 0:
             _schedule_markouts(
@@ -23584,7 +24780,7 @@ async def route_order_async(intent: OrderIntent) -> OrderResult:
                 ticker=intent.ticker,
                 side=(getattr(intent, "side", "") or "").lower(),
                 action=(getattr(intent, "action", "") or "").lower(),
-                fill_price_cents=int(_fill_price),
+                fill_price_cents=float(quantize_cents_noise(_fill_price) or 0),
                 qty_contracts=_qty_contracts,
             )
 
@@ -23635,7 +24831,7 @@ async def route_order_async(intent: OrderIntent) -> OrderResult:
                                 ticker=getattr(intent, "ticker", "") or "",
                                 asset=getattr(intent, "asset", "") or "",
                                 selected_side=_selected_side,
-                                executable_price_cents=int(getattr(intent, "price_cents", 0) or 0) or None,
+                                executable_price_cents=float(quantize_cents_noise(getattr(intent, "price_cents", 0) or 0) or 0) or None,
                                 parent_decision_id=getattr(intent, "parent_decision_id", None),
                                 signal_source="exit_guard",
                             )
@@ -23661,7 +24857,7 @@ async def route_order_async(intent: OrderIntent) -> OrderResult:
             ledger.record_submission(
                 _decision_id,
                 entry_mode=_entry_mode,
-                submitted_price_cents=int(getattr(intent, "price_cents", 0) or 0),
+                submitted_price_cents=float(quantize_cents_noise(getattr(intent, "price_cents", 0) or 0) or 0),
                 intended_qty_cc=(getattr(intent, "count", 0) or 0) * 100,
                 client_order_id=getattr(intent, "client_order_id", None),
                 order_id=result.order_id,
@@ -23693,7 +24889,7 @@ async def route_order_async(intent: OrderIntent) -> OrderResult:
                     or getattr(intent, "price_cents", 0)
                     or 0
                 )
-                _fee_cents = int(_fill.get("fee_cents") or _fill.get("fee") or 0)
+                _fee_cents = float(_fill.get("fee_cents") or _fill.get("fee") or 0)
 
                 # Canonical side is the outcome side (yes/no), not Kalshi book side.
                 _intent_side = (getattr(intent, "side", "") or "").lower()
@@ -23726,7 +24922,7 @@ async def route_order_async(intent: OrderIntent) -> OrderResult:
                         side=_ledger_side,
                         action=_ledger_action,
                         qty_cc=result.executed_quantity_cc,
-                        price_cents=int(_fill_price),
+                        price_cents=float(quantize_cents_noise(_fill_price) or 0),
                         fee_cents=_fee_cents,
                         order_id=result.order_id,
                         client_order_id=getattr(intent, "client_order_id", None),
@@ -23744,10 +24940,10 @@ async def route_order_async(intent: OrderIntent) -> OrderResult:
                         if _parent_record:
                             _entry_price = (
                                 _parent_record.executable_price_cents
-                                or int(getattr(intent, "selected_outcome_price_cents", 0) or 0)
+                                or float(quantize_cents_noise(getattr(intent, "selected_outcome_price_cents", 0) or 0) or 0)
                             )
-                            _exit_price = int(_fill_price)
-                            _qty_contracts = result.executed_quantity_cc // 100
+                            _exit_price = float(quantize_cents_noise(_fill_price) or 0)
+                            _qty_contracts = result.executed_quantity_cc / 100.0
                             _realized_pnl = None
                             if _entry_price and _exit_price:
                                 if _parent_record.selected_side == "no":
@@ -23820,6 +25016,7 @@ async def _execute_scaled_order(
         OrderResult if scaling was applied, None if scaling not applicable
     """
     if _is_live_mode(mode):
+        _release_gate_record(intent, "scaled_live_execution_not_validated")
         return OrderResult(
             status="rejected", mode=mode,
             reason="scaled_live_execution_not_validated", latency_ms=0.0,
@@ -23844,7 +25041,7 @@ async def _execute_scaled_order(
                 outcome_side = side_lower
             market_depth = intent.yes_depth if outcome_side == "yes" else intent.no_depth or 0
             logger.info(
-                "[ORDER-SCALING-SIDE-AWARE] ticker=%s outcome_side=%s selected depth=%d (yes_depth=%d no_depth=%d)",
+                "[ORDER-SCALING-SIDE-AWARE] ticker=%s outcome_side=%s selected depth=%s (yes_depth=%s no_depth=%s)",
                 intent.ticker, outcome_side, market_depth, intent.yes_depth, intent.no_depth
             )
         else:
@@ -23911,13 +25108,20 @@ async def _execute_scaled_order(
         )
         scaler = get_order_scaler(config)
         
-        # Create scaling plan
+        # Create scaling plan from the canonical fixed-point quantity.  Using
+        # only the display float can drift from count_fp after late sizing clips.
+        target_count_fp = (
+            Decimal(str(intent.count_fp))
+            if getattr(intent, "count_fp", None) is not None
+            else Decimal(str(intent.count or 0))
+        )
+        target_count = float(target_count_fp)
         plan = scaler.create_scaling_plan(
             ticker=intent.ticker,
             side=intent.side.lower(),
             action=intent.action.lower(),
             price_cents=intent.price_cents,
-            total_contracts=intent.count,
+            total_contracts=target_count,
             edge_pct=edge_pct,
             market_depth=market_depth,
             parent_intent_id=intent.intent_id,
@@ -23932,21 +25136,41 @@ async def _execute_scaled_order(
             return None
         
         logger.info(
-            "[ORDER-SCALING] Executing scaled order: strategy=%s parent=%s total=%d children=%d",
+            "[ORDER-SCALING] Executing scaled order: strategy=%s parent=%s total=%.2f children=%d",
             plan.strategy.value, plan.parent_intent_id, plan.total_contracts, len(plan.child_orders)
         )
         
-        # Execute child orders sequentially with delays
-        total_filled = 0
-        total_rejected = 0
+        # Execute child orders sequentially with delays.  Track actual filled
+        # quantity exactly: a partial child fill is not a full child fill and
+        # its residual is unfilled, not executed exposure.
+        total_filled_fp = Decimal("0")
+        total_rejected_fp = Decimal("0")
         first_result = None
+
+        def _child_filled_count_fp(result: OrderResult, child_count_fp: Decimal) -> Decimal:
+            fill = getattr(result, "fill", None)
+            if isinstance(fill, dict):
+                try:
+                    if fill.get("count_fp") is not None:
+                        return max(Decimal("0"), Decimal(str(fill.get("count_fp"))))
+                    if fill.get("quantity_cc") is not None:
+                        return max(Decimal("0"), Decimal(str(fill.get("quantity_cc"))) / Decimal("100"))
+                    if fill.get("filled_contracts") is not None:
+                        return max(Decimal("0"), Decimal(str(fill.get("filled_contracts"))))
+                    if fill.get("count") is not None:
+                        return max(Decimal("0"), Decimal(str(fill.get("count"))))
+                except Exception:
+                    pass
+            if getattr(result, "status", "") in ("filled_live", "filled_paper", "filled_mock"):
+                return child_count_fp
+            return Decimal("0")
         
         for i, child in enumerate(plan.child_orders):
             # PRODUCTION SAFETY: Check if we've already filled the target
-            if total_filled >= intent.count:
+            if total_filled_fp >= target_count_fp:
                 logger.info(
-                    "[ORDER-SCALING] Target filled early: filled=%d target=%d, skipping remaining %d child orders",
-                    total_filled, intent.count, len(plan.child_orders) - i
+                    "[ORDER-SCALING] Target filled early: filled=%.2f target=%.2f, skipping remaining %d child orders",
+                    float(total_filled_fp), target_count, len(plan.child_orders) - i
                 )
                 break
             
@@ -23954,9 +25178,16 @@ async def _execute_scaled_order(
             if child.delay_seconds > 0:
                 await asyncio.sleep(child.delay_seconds)
             
-            # Create child intent
+            # Create child intent.  The scaler emits centi-grid quantities;
+            # carry them in the canonical fixed-point field as well as the
+            # display float so wire construction cannot resurrect the parent's
+            # full size through a stale copied count_fp.
+            child_count_fp = Decimal(str(child.count)).quantize(
+                Decimal("0.01"), rounding=ROUND_FLOOR
+            )
             child_intent = _dc_replace(intent)
-            child_intent.count = child.count
+            child_intent.count = float(child_count_fp)
+            child_intent.count_fp = child_count_fp
             child_intent.intent_id = f"{intent.intent_id}_child_{i}"
             child_intent.parent_intent_id = intent.intent_id
             child_intent.leg_index = i
@@ -23988,22 +25219,25 @@ async def _execute_scaled_order(
             if first_result is None:
                 first_result = child_result
             
-            # Track fills
-            if child_result.status in ("filled_live", "filled_paper", "filled_mock"):
-                total_filled += child.count
-            else:
-                total_rejected += child.count
+            # Track fills.  ``count`` in a full-fill result without a detailed
+            # payload is the child quantity; detailed partial quantities always
+            # win when present.
+            child_filled_fp = min(child_count_fp, _child_filled_count_fp(child_result, child_count_fp))
+            child_unfilled_fp = max(Decimal("0"), child_count_fp - child_filled_fp)
+            total_filled_fp += child_filled_fp
+            total_rejected_fp += child_unfilled_fp
             
             logger.info(
-                "[ORDER-SCALING] Child %d/%d: status=%s count=%s cumulative_filled=%d",
-                i + 1, len(plan.child_orders), child_result.status, child.count, total_filled
+                "[ORDER-SCALING] Child %d/%d: status=%s count=%s filled=%s cumulative_filled=%.2f",
+                i + 1, len(plan.child_orders), child_result.status, child.count,
+                child_filled_fp, float(total_filled_fp)
             )
         
         # Return aggregate result
         latency = (_time.monotonic() - t0) * 1000
-        if total_filled >= intent.count:
+        if total_filled_fp >= target_count_fp:
             status = "filled_live" if _is_live_mode(mode) else "filled_paper"
-        elif total_filled > 0:
+        elif total_filled_fp > 0:
             status = "partial_fill"
         else:
             status = "rejected"
@@ -24014,12 +25248,12 @@ async def _execute_scaled_order(
             reason=f"scaled_execution:{plan.strategy.value}",
             latency_ms=round(latency, 2),
             fill={
-                "filled_contracts": total_filled,
-                "rejected_contracts": total_rejected,
-                "total_contracts": intent.count,
+                "filled_contracts": float(total_filled_fp),
+                "rejected_contracts": float(total_rejected_fp),
+                "total_contracts": target_count,
                 "strategy": plan.strategy.value,
                 "child_orders": len(plan.child_orders),
-            } if total_filled > 0 else None,
+            } if total_filled_fp > 0 else None,
         )
         
     except Exception as e:

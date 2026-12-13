@@ -21,11 +21,26 @@ pytestmark = pytest.mark.usefixtures("_reset_allocator")
 
 
 @pytest.fixture(autouse=True)
-def _reset_allocator():
+def _reset_allocator(monkeypatch):
+    """Exercise the historical 11-contract capability in isolation.
+
+    Production currently pins a lower operator cap (6) and enables Kelly
+    sizing.  Those independent controls are covered elsewhere; this module's
+    purpose is to prove that the allocator/sizing machinery can express an
+    11-contract policy when configured to do so.
+    """
+    from merid.config.live_config import reset_resolved_live_config
     from merid.risk.global_slot_allocator import reset_global_slot_allocator
+
+    monkeypatch.setenv("MERID_MAX_CONTRACTS_PER_ORDER", "11")
+    monkeypatch.setenv("MERID_KELLY_SIZING_ENABLED", "0")
+    monkeypatch.setenv("MERID_STRIP_CONC_MAX_SAME_SIDE_USD", "0")
+    monkeypatch.setenv("MERID_DISABLE_LOSS_CAP", "1")
+    reset_resolved_live_config()
     reset_global_slot_allocator()
     yield
     reset_global_slot_allocator()
+    reset_resolved_live_config()
 
 
 def _alloc(count, asset="BTC", ticker=None, price=50, exit_order=False):

@@ -302,21 +302,27 @@ class MarketOrderFallbackEngine:
                     outcome = "no" if "no" in side_l else "yes"
                     if orig_action.lower() == "sell":
                         bid = _get_executable_exit_cents(state, outcome)
-                        return int(bid) if bid else 0
+                        return float(bid) if bid else 0
                     # Buy: lift the ask on the traded outcome.  NO ask =
-                    # 100 - YES bid.
+                    # exact complement of YES bid.
                     if outcome == "yes":
                         ask = getattr(state, "best_ask_cents", None)
-                        return int(ask) if ask else 0
+                        return float(ask) if ask else 0
                     yes_bid = getattr(state, "best_bid_cents", None)
-                    return int(100 - int(yes_bid)) if yes_bid else 0
+                    if yes_bid:
+                        from merid.event_venues.kalshi.binary_price_space import yes_to_no_price as _y2n_mof
+                        return float(_y2n_mof(yes_bid))
+                    return 0
                 except Exception:
                     return 0
 
             fallback_price = _executable_price_cents()
-            if not (1 <= fallback_price <= 99):
-                fallback_price = int(getattr(orig, "price_cents", 0) or 0)
-            if not (1 <= fallback_price <= 99):
+            if not (0 < fallback_price < 100):
+                try:
+                    fallback_price = float(getattr(orig, "price_cents", 0) or 0)
+                except (TypeError, ValueError):
+                    fallback_price = 0
+            if not (0 < fallback_price < 100):
                 logger.warning(
                     "[MARKET-ORDER-FALLBACK] No executable price for %s; aborting fallback",
                     orig.ticker,

@@ -720,6 +720,124 @@ class TestCounterpartyFormAccounting:
         assert pos["total_contracts"] == Decimal("1")
         assert pos["avg_price_cents"] == 36  # held-side leg, not the YES leg
 
+    def test_open_position_fees_preserve_fractional_cents_for_settlement(self, ledger: KalshiFillsLedger) -> None:
+        """Settlement cash accounting must not round a sub-cent taker fee to zero."""
+        entry = self._fill(
+            fill_id="fill-exact-fee-entry",
+            order_id="ord-exact-fee-entry",
+            fee_cost=Decimal("0.004725"),  # $0.004725 = 0.4725c
+        )
+        ledger.on_fill(entry)
+
+        pos = ledger._open_positions.get("KXBTC15M-TEST")
+        assert pos is not None
+        assert pos["fees_cents"] == Decimal("0.4725")
+        assert ledger._compute_settlement_pnl(pos, "no") == pytest.approx(Decimal("0.635275"))
+
+    def test_partial_exit_releases_proportional_entry_fee_basis(self, ledger: KalshiFillsLedger) -> None:
+        """Partial exits must allocate entry fees and retain only residual fee basis.
+
+        Cash proceeds are fee-inclusive.  If the residual settlement also
+        subtracts the exit fee accumulated in ``fees_cents``, that exit fee is
+        charged twice; if the partial exit does not release its share of the
+        entry fee, entry cost is mis-timed and residual settlement is wrong.
+        """
+        t0 = datetime.now(timezone.utc)
+        entry = self._fill(
+            fill_id="fill-fee-basis-entry",
+            order_id="ord-fee-basis-entry",
+            count_fp=Decimal("2"),
+            quantity_cc=200,
+            fee_cost=Decimal("0.02"),  # 2c total entry fee
+            proceeds_dollars=Decimal("-0.74"),  # 2*36c cost + 2c fee
+            canonical_yes_delta_cc=-200,
+            created_time=t0,
+        )
+        exit_fill = self._fill(
+            fill_id="fill-fee-basis-exit",
+            order_id="ord-fee-basis-exit",
+            side="yes",
+            action="buy",
+            yes_price_dollars=Decimal("0.29"),
+            no_price_dollars=Decimal("0.71"),
+            fee_cost=Decimal("0.0145"),  # 1.45c exit fee, already netted in proceeds
+            proceeds_dollars=Decimal("0.6955"),
+            canonical_position_side="yes",
+            canonical_position_action="buy",
+            canonical_leg_price_cents=29,
+            canonical_yes_delta_cc=100,
+            is_exit=True,
+            entry_or_exit="exit",
+            created_time=t0 + timedelta(seconds=1),
+        )
+
+        ledger.on_fill(entry)
+        ledger.on_fill(exit_fill)
+
+        pos = ledger._open_positions.get("KXBTC15M-TEST")
+        assert pos is not None and pos["total_contracts"] == Decimal("1")
+        # Half of the 2c entry fee is released with the exited contract; the
+        # 1.45c exit fee is already inside cash proceeds and must not remain
+        # in the residual settlement-cost basis.
+        assert pos["fees_cents"] == Decimal("1")
+        assert ledger._session_realized_pnl == pytest.approx(Decimal("0.3255"))
+        assert ledger._compute_settlement_pnl(pos, "no") == pytest.approx(Decimal("0.63"))
+        total_cash_truth = ledger._session_realized_pnl + ledger._compute_settlement_pnl(pos, "no")
+        assert total_cash_truth == pytest.approx(Decimal("0.9555"))
+
+    def test_partial_exit_releases_proportional_exact_cost_basis(self, ledger: KalshiFillsLedger) -> None:
+        """Residual basis must remain exact across fractional-weighted entries.
+
+        Two 1ct NO entries at 36c and 37c carry 73 contract-cents of gross
+        basis.  Closing one contract releases half of that exact cost; using
+        the integer-rounded 36c average both mis-prices the partial exit and
+        leaves the residual with a spurious 37c basis.
+        """
+        t0 = datetime.now(timezone.utc)
+        entry1 = self._fill(
+            fill_id="fill-cost-entry-1",
+            order_id="ord-cost-entry-1",
+            fee_cost=Decimal("0"),
+            proceeds_dollars=Decimal("-0.36"),
+            created_time=t0,
+        )
+        entry2 = self._fill(
+            fill_id="fill-cost-entry-2",
+            order_id="ord-cost-entry-2",
+            yes_price_dollars=Decimal("0.63"),
+            no_price_dollars=Decimal("0.37"),
+            fee_cost=Decimal("0"),
+            proceeds_dollars=Decimal("-0.37"),
+            canonical_leg_price_cents=63,
+            created_time=t0 + timedelta(seconds=1),
+        )
+        exit_fill = self._fill(
+            fill_id="fill-cost-exit",
+            order_id="ord-cost-exit",
+            side="yes",
+            action="buy",
+            yes_price_dollars=Decimal("0.29"),
+            no_price_dollars=Decimal("0.71"),
+            fee_cost=Decimal("0"),
+            proceeds_dollars=Decimal("0.71"),
+            canonical_position_side="yes",
+            canonical_position_action="buy",
+            canonical_leg_price_cents=29,
+            canonical_yes_delta_cc=100,
+            is_exit=True,
+            entry_or_exit="exit",
+            created_time=t0 + timedelta(seconds=2),
+        )
+
+        ledger.on_fill(entry1)
+        ledger.on_fill(entry2)
+        ledger.on_fill(exit_fill)
+
+        pos = ledger._open_positions.get("KXBTC15M-TEST")
+        assert pos is not None
+        assert pos["total_contracts"] == Decimal("1")
+        assert pos["total_cost_cents"] == Decimal("36.5")
+
     def test_complement_exit_closes_and_realizes_pnl(self, ledger: KalshiFillsLedger) -> None:
         t0 = datetime.now(timezone.utc)
         entry = self._fill(
@@ -840,7 +958,9 @@ class TestCounterpartyFormAccounting:
         # After the partial: one contract remains, partial PnL credited once.
         pos = ledger._open_positions.get("KXBTC15M-TEST")
         assert pos is not None and pos["total_contracts"] == Decimal("1")
-        partial_expected = Decimal("0.6955") - Decimal("0.36")
+        # The exited half carries half of the 2c entry fee as well as half of
+        # the 72c gross basis: 0.6955 - 0.36 - 0.01 = 0.3255.
+        partial_expected = Decimal("0.6955") - Decimal("0.36") - Decimal("0.01")
         assert abs(ledger._session_realized_pnl - partial_expected) < Decimal("0.001")
 
         ledger.on_fill(_exit("fill-exit-4b", "ord-exit-4b", t0 + timedelta(seconds=20)))
@@ -1270,3 +1390,206 @@ class TestEntryAttemptFillMirror:
             fill_id="fill-orphan", client_order_id="merid_unknown",
         ))
         assert store.get_by_client_order_id("merid_m4").status == "ACKNOWLEDGED"
+
+
+@pytest.mark.asyncio
+async def test_fill_bus_preserves_fractional_fee_and_exact_proceeds(monkeypatch):
+    """Live fill fan-out must not truncate sub-cent Kalshi fees.
+
+    A 1ct taker fill at deep-tail prices commonly costs fractions of a cent.
+    The ledger already preserves exact ``fee_cost``/``proceeds_dollars``; the
+    fill-bus position-cache notification must carry that same truth instead of
+    ``int(fee * 100)`` truncation or a fee-less fallback proceeds derivation.
+    """
+    from decimal import Decimal
+    from merid.event_venues.kalshi.fill_bus import (
+        _recent_order_filled_ids,
+        publish_order_filled_for_ledger_fill,
+    )
+    from merid.event_venues.kalshi.fills_ledger import KalshiFill
+
+    _recent_order_filled_ids.clear()
+    fill = KalshiFill(
+        fill_id="fill-exact-fee-1",
+        order_id="order-exact-fee-1",
+        market_ticker="KXBTC15M-TEST",
+        side="yes",
+        action="buy",
+        canonical_position_side="yes",
+        canonical_position_action="buy",
+        canonicalization_state="TRUSTED_LIVE_V1",
+        count_fp=Decimal("0.75"),
+        quantity_cc=75,
+        yes_price_dollars=Decimal("0.90"),
+        no_price_dollars=Decimal("0.10"),
+        fee_cost=Decimal("0.004725"),  # 0.4725 cents
+        proceeds_dollars=Decimal("-0.679725"),
+        client_order_id="coid-exact-fee-1",
+    )
+
+    published = []
+
+    class _EventStreamStub:
+        async def publish(self, topic, payload):
+            published.append((topic, payload))
+
+    monkeypatch.setattr("core.event_bus.event_stream", _EventStreamStub())
+
+    cache_calls = []
+
+    class _CacheStub:
+        async def on_fill(self, **kwargs):
+            cache_calls.append(kwargs)
+
+    monkeypatch.setattr(
+        "merid.event_venues.kalshi.position_cache.get_position_cache",
+        lambda: _CacheStub(),
+    )
+
+    await publish_order_filled_for_ledger_fill(fill)
+
+    assert cache_calls, "fill bus did not notify position cache"
+    assert float(cache_calls[0]["fee_cents"]) == pytest.approx(0.4725)
+    assert cache_calls[0]["proceeds_dollars"] == Decimal("-0.679725")
+    assert cache_calls[0]["yes_price_cents"] == pytest.approx(90.0)
+    assert cache_calls[0]["no_price_cents"] == pytest.approx(10.0)
+    assert published[0][1]["fee_cents_exact"] == pytest.approx(0.4725)
+
+
+def test_modeled_fill_fee_preserves_fractional_centicents():
+    """0.75ct taker at 90c models 0.4725c, not integer-truncated zero."""
+    from decimal import Decimal
+    from merid.event_venues.kalshi.fills_ledger import _compute_modeled_fee_cents
+
+    assert _compute_modeled_fee_cents("taker", Decimal("0.75"), 90) == pytest.approx(0.4725)
+
+
+def test_modeled_maker_fee_is_zero_on_active_quadratic_series():
+    from decimal import Decimal
+    from merid.event_venues.kalshi.fills_ledger import _compute_modeled_fee_cents
+
+    assert _compute_modeled_fee_cents("maker", Decimal("1.00"), 90) == 0
+
+
+def test_modeled_fee_uses_documented_six_decimal_model_ceiling():
+    """Venue/model fill fees are ceiled to $0.000001 before cash reconciliation."""
+    from decimal import Decimal
+    from merid.event_venues.kalshi.fills_ledger import _compute_modeled_fee_cents
+
+    # raw = 0.00120099 dollars; documented 6dp model ceil = 0.001201 dollars.
+    assert _compute_modeled_fee_cents("taker", Decimal("0.07"), 57) == pytest.approx(0.1201)
+
+
+class TestFractionalTailPriceAccounting:
+    """Deci-cent tapered-tail fills must survive position and PnL accounting."""
+
+    def test_fractional_no_tail_entry_and_partial_close_keep_exact_basis(self, ledger: KalshiFillsLedger) -> None:
+        from merid.event_venues.kalshi.fills_ledger import KalshiFill
+
+        t0 = datetime.now(timezone.utc)
+        entry = KalshiFill(
+            fill_id="fill-tail-entry",
+            order_id="ord-tail-entry",
+            market_ticker="KXBTC15M-TAIL",
+            side="yes",
+            action="sell",
+            count_fp=Decimal("1.5"),
+            quantity_cc=150,
+            yes_price_dollars=Decimal("0.9530"),
+            no_price_dollars=Decimal("0.0470"),
+            fee_cost=Decimal("0"),
+            proceeds_dollars=Decimal("-0.0705"),  # 1.5 NO contracts at 4.7c
+            canonical_position_side="yes",
+            canonical_position_action="sell",
+            canonical_leg_price_cents=95.3,
+            canonical_yes_delta_cc=-150,
+            canonicalization_state="TRUSTED_LIVE_V1",
+            canonicalization_version=3,
+            unmatched=False,
+            ingestion_source="http_poller",
+            created_time=t0,
+        )
+        exit_fill = KalshiFill(
+            fill_id="fill-tail-exit",
+            order_id="ord-tail-exit",
+            market_ticker="KXBTC15M-TAIL",
+            side="yes",
+            action="buy",
+            count_fp=Decimal("0.75"),
+            quantity_cc=75,
+            yes_price_dollars=Decimal("0.9220"),
+            no_price_dollars=Decimal("0.0780"),
+            fee_cost=Decimal("0"),
+            proceeds_dollars=Decimal("0.0585"),  # 0.75 NO contracts closed at 7.8c
+            canonical_position_side="yes",
+            canonical_position_action="buy",
+            canonical_leg_price_cents=92.2,
+            canonical_yes_delta_cc=75,
+            canonicalization_state="TRUSTED_LIVE_V1",
+            canonicalization_version=3,
+            unmatched=False,
+            ingestion_source="http_poller",
+            is_exit=True,
+            entry_or_exit="exit",
+            created_time=t0 + timedelta(seconds=1),
+        )
+
+        ledger.on_fill(entry)
+        ledger.on_fill(exit_fill)
+
+        pos = ledger._open_positions.get("KXBTC15M-TAIL")
+        assert pos is not None
+        assert pos["side"] == "no"
+        assert pos["total_contracts"] == Decimal("0.75")
+        assert pos["avg_price_cents"] == pytest.approx(4.7)
+        assert pos["total_cost_cents"] == Decimal("3.525")
+        assert ledger._session_realized_pnl == pytest.approx(Decimal("0.02325"))
+
+
+@pytest.mark.asyncio
+async def test_sqlite_round_trip_preserves_fractional_execution_and_canonical_prices(ledger: KalshiFillsLedger) -> None:
+    from merid.event_venues.kalshi.fills_ledger import KalshiFill
+
+    await ledger._init_db()
+    fill = KalshiFill(
+        fill_id="7f8b3d2e-frac-roundtrip",
+        order_id="ord-frac-roundtrip",
+        market_ticker="KXBTC15M-TAIL",
+        side="yes",
+        action="buy",
+        count_fp=Decimal("1.5"),
+        quantity_cc=150,
+        yes_price_dollars=Decimal("0.9530"),
+        no_price_dollars=Decimal("0.0470"),
+        fee_cost=Decimal("0"),
+        proceeds_dollars=Decimal("-1.4295"),
+        execution_outcome_side="yes",
+        execution_action="buy",
+        execution_price_cents=95.3,
+        canonical_position_side="yes",
+        canonical_position_action="buy",
+        canonical_leg_price_cents=95.3,
+        canonical_yes_delta_cc=150,
+        canonicalization_state="TRUSTED_LIVE_V1",
+        unmatched=False,
+        ingestion_source="order_router",
+        created_time=datetime.now(timezone.utc),
+    )
+
+    await ledger._flush_to_sqlite([fill])
+
+    with sqlite3.connect(ledger._db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT execution_price_cents, canonical_leg_price_cents,
+                   yes_price_dollars, no_price_dollars
+            FROM kalshi_fills WHERE fill_id = ?
+            """,
+            (fill.fill_id,),
+        ).fetchone()
+
+    assert row is not None
+    assert row[0] == pytest.approx(95.3)
+    assert row[1] == pytest.approx(95.3)
+    assert row[2] == pytest.approx(0.953)
+    assert row[3] == pytest.approx(0.047)

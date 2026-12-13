@@ -172,7 +172,7 @@ class TradeAttributionTable:
                         order_status TEXT,
                         fill_quantity_cc INTEGER,
                         avg_fill_price_cents INTEGER,
-                        fee_cost_cents INTEGER,
+                        fee_cost_cents REAL,
                         realized_pnl_cents INTEGER,
                         settlement_outcome TEXT,
                         settlement_price_cents INTEGER,
@@ -364,7 +364,7 @@ class TradeAttributionTable:
         try:
             fill_quantity_cc = int(getattr(fill, "quantity_cc", 0) or 0)
             fee_cost = getattr(fill, "fee_cost", Decimal("0")) or Decimal("0")
-            fee_cents = int(fee_cost * 100) if fee_cost else 0
+            fee_cents = float(Decimal(fee_cost) * Decimal("100")) if fee_cost else 0.0
 
             row: Dict[str, Any] = {
                 "run_id": getattr(fill, "run_id", None),

@@ -218,7 +218,7 @@ def compute_per_side_edges(
     Returns:
         Tuple of (yes_edge_metrics, no_edge_metrics)
     """
-    from merid.event_venues.kalshi.fees import calculate_kalshi_fee_cents
+    from merid.event_venues.kalshi.fees import compute_taker_fee_per_contract_cents
     
     # CRITICAL FIX 2026-07-28: order_price_cents is side-specific (the price for the order being placed).
     # Use it for the correct side based on order_side, and use market bid for the other side.
@@ -261,7 +261,7 @@ def compute_per_side_edges(
     else:
         # Taker orders (market orders): cross spread, pay fee
         yes_spread_cost = spread_metrics.yes_spread_cents  # Full spread for taker execution
-        yes_taker_fee = calculate_kalshi_fee_cents(contracts, yes_order_price) / max(contracts, 1)
+        yes_taker_fee = float(compute_taker_fee_per_contract_cents(yes_order_price, contracts))
         yes_executable_edge = yes_raw_edge - yes_spread_cost - yes_taker_fee
         logger.info("[EDGE-CALC] YES side using TAKER economics: raw_edge=%.2fc, spread_cost=%.2fc, taker_fee=%.2fc, executable_edge=%.2fc", yes_raw_edge, yes_spread_cost, yes_taker_fee, yes_executable_edge)
     
@@ -306,7 +306,7 @@ def compute_per_side_edges(
     else:
         # Taker orders (market orders): cross spread, pay fee
         no_spread_cost = spread_metrics.no_spread_cents  # Full spread for taker execution
-        no_taker_fee = calculate_kalshi_fee_cents(contracts, no_order_price) / max(contracts, 1)
+        no_taker_fee = float(compute_taker_fee_per_contract_cents(no_order_price, contracts))
         no_executable_edge = no_raw_edge - no_spread_cost - no_taker_fee
         logger.info("[EDGE-CALC] NO side using TAKER economics: raw_edge=%.2fc, spread_cost=%.2fc, taker_fee=%.2fc, executable_edge=%.2fc", no_raw_edge, no_spread_cost, no_taker_fee, no_executable_edge)
     

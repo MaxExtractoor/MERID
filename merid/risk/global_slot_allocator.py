@@ -20,7 +20,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, ROUND_FLOOR
 from typing import Any, Dict, List, Optional, Tuple
 from enum import Enum
 import numpy as np
@@ -45,7 +45,50 @@ def _get_resolved_or_default() -> Optional[Any]:
 
 # Maximum contracts per order under the fixed $11 exposure cap.
 # 2026-11-14: Raised to 11 for the 11-contract entry target; total ≤ $11.
+# This module-level value is only the unresolved profile fallback.  Runtime
+# clamps must call get_max_contracts_per_order() so resolved live config and
+# env-lowered safety caps cannot be bypassed through a stale import alias.
 MAX_CONTRACTS_PER_ORDER = 11
+
+
+def get_fixed_exposure_cap_usd() -> float:
+    """Return the authoritative resolved fixed exposure cap in USD.
+
+    The profile ceiling is $11.  Env safety overrides may lower it before the
+    startup resolver completes, but must never raise it merely because live
+    config resolution has not run yet.  If both historical aliases are present,
+    use the lower value fail-closed.
+    """
+    profile_cap = 11.00
+    resolved = _get_resolved_or_default()
+    if resolved is not None and getattr(resolved, "fixed_exposure_cap_usd", None) is not None:
+        return float(resolved.fixed_exposure_cap_usd)
+
+    env_caps = []
+    for key in ("MERID_FIXED_EXPOSURE_CAP_USD", "MERID_MAX_EXPOSURE_USD"):
+        try:
+            raw = os.getenv(key)
+            if raw not in (None, ""):
+                env_caps.append(float(raw))
+        except (TypeError, ValueError):
+            continue
+    cap = min(env_caps) if env_caps else profile_cap
+    return max(0.0, min(float(cap), profile_cap))
+
+
+def get_max_contracts_per_order() -> int:
+    """Return the authoritative resolved per-order contract cap."""
+    resolved = _get_resolved_or_default()
+    if resolved is not None and getattr(resolved, "max_contracts_per_order", None) is not None:
+        return int(resolved.max_contracts_per_order)
+    try:
+        # The profile ceiling is fail-closed when live config has not resolved:
+        # env may lower the safety cap early, but must never raise it merely
+        # because startup ordering left the resolver unavailable.
+        env_cap = int(os.getenv("MERID_MAX_CONTRACTS_PER_ORDER", str(MAX_CONTRACTS_PER_ORDER)))
+        return min(env_cap, int(MAX_CONTRACTS_PER_ORDER))
+    except (TypeError, ValueError):
+        return int(MAX_CONTRACTS_PER_ORDER)
 
 
 class SlotStatus(Enum):
@@ -55,6 +98,48 @@ class SlotStatus(Enum):
     PENDING_EXIT = "pending_exit"
 
 
+_EXPOSURE_USD_QUANTUM = Decimal("0.000001")
+
+
+def _exact_exposure_usd(value: Any) -> float:
+    """Round exposure to the executable cash quantum ($0.000001).
+
+    Kalshi quantities are centi-contracts and fixed-point dollar prices may
+    carry up to 4 decimal places on sub-cent markets.  One centi-contract at a
+    $0.0001 price increment is therefore $0.000001 of cash exposure.  The older
+    $0.0001 quantum implicitly assumed integer-cent execution prices and
+    requantized real mixed/sub-cent fills by up to half a centi-cent per slot.
+    """
+    return float(
+        Decimal(str(value)).quantize(_EXPOSURE_USD_QUANTUM)
+    )
+
+
+
+
+def _exact_price_cents(value: Any) -> Optional[float]:
+    """Normalize a decimal-cent price without integer-cents truncation."""
+    try:
+        price = Decimal(str(value))
+    except Exception:
+        return None
+    if not price.is_finite():
+        return None
+    return float(price.quantize(Decimal("0.0001")))
+
+
+def _is_centi_contract_grid(value: Any) -> bool:
+    """Return True only for positive quantities on Kalshi's 0.01ct grid."""
+    try:
+        count = Decimal(str(value))
+    except Exception:
+        return False
+    if not count.is_finite() or count <= 0:
+        return False
+    centi = count * Decimal("100")
+    return centi == centi.to_integral_value()
+
+
 @dataclass
 class PositionSlot:
     """A single position slot in the global allocator."""
@@ -62,19 +147,30 @@ class PositionSlot:
     agent_id: str
     asset: str
     ticker: str
-    entry_price_cents: int
+    entry_price_cents: float
     entry_time: float
     status: SlotStatus = SlotStatus.OCCUPIED
     count: float = 1.0  # number of contracts represented by this slot
+    # Terminal fill economics may be volume-weighted across mixed execution
+    # prices.  The integer limit-price fields cannot represent that exact cash
+    # basis; while the slot is still a pre-fill/working reservation this stays
+    # None and exposure remains the worst-case count*limit reservation.
+    cost_basis_usd: Optional[float] = None
 
     @property
     def exposure_usd(self) -> float:
         """Kalshi position value in USD (cash notional, not par).
 
-        The global exposure cap tracks cash at risk for a position, which is
-        the entry price paid per contract times the number of contracts held.
+        The global exposure cap tracks cash at risk for a position.  Before
+        terminal fill evidence exists that is the worst-case reservation
+        (count × limit price); after terminal execution it is the exact
+        executed/residual cost basis when available.
         """
-        return float(self.count) * float(self.entry_price_cents) / 100.0
+        if self.cost_basis_usd is not None:
+            return _exact_exposure_usd(self.cost_basis_usd)
+        return _exact_exposure_usd(
+            Decimal(str(self.count)) * Decimal(str(self.entry_price_cents)) / Decimal("100")
+        )
 
 
 # Backwards-compatible alias used by legacy test suites.
@@ -229,7 +325,7 @@ class AllocationRequest:
     agent_id: str
     asset: str
     ticker: str
-    entry_price_cents: int
+    entry_price_cents: float
     edge_pct: float
     spread_cents: int
     confidence: float = 0.5  # Model confidence (0.0-1.0) for priority/tiebreaker
@@ -241,7 +337,7 @@ class AllocationRequest:
     def __post_init__(self):
         """Validate request parameters."""
         resolved = _get_resolved_or_default()
-        max_contracts = resolved.max_contracts_per_order if resolved else MAX_CONTRACTS_PER_ORDER
+        max_contracts = get_max_contracts_per_order()
         min_entry_cents = resolved.min_entry_cents if resolved else GlobalSlotAllocator.MIN_ENTRY_CENTS
         max_entry_cents = resolved.max_entry_cents if resolved else GlobalSlotAllocator.MAX_ENTRY_CENTS
         _lane_band = _lane_entry_band_cents(self.decision_lane)
@@ -255,6 +351,10 @@ class AllocationRequest:
         _quantum = Decimal("0.01")
         if _count_dec < _quantum:
             raise ValueError(f"count>=0.01 required, got count={self.count}")
+        if not _is_centi_contract_grid(self.count):
+            raise ValueError(
+                f"count must be on the 0.01-contract executable grid, got count={self.count}"
+            )
         # Only validate entry price and per-order count cap for entry orders.
         # Exit orders can be at any price and may exceed 2 contracts to close a position.
         if not self.is_exit_order:
@@ -315,10 +415,10 @@ class GlobalSlotAllocator:
             self.max_contracts_per_order = int(resolved.max_contracts_per_order)
             self.max_positions_per_asset = int(resolved.max_positions_per_asset)
         else:
-            self.max_exposure_usd = self.MAX_EXPOSURE_USD
+            self.max_exposure_usd = get_fixed_exposure_cap_usd()
             self.min_entry_cents = self.MIN_ENTRY_CENTS
             self.max_entry_cents = self.MAX_ENTRY_CENTS
-            self.max_contracts_per_order = self.MAX_CONTRACTS_PER_ORDER
+            self.max_contracts_per_order = get_max_contracts_per_order()
             self.max_positions_per_asset = self.MAX_POSITIONS_PER_ASSET
 
         logger.info(
@@ -331,14 +431,14 @@ class GlobalSlotAllocator:
     def get_available_exposure(self) -> float:
         """Get available exposure in USD."""
         with self._lock:
-            total_exposure = round(sum(slot.exposure_usd for slot in self._slots.values()), 2)
-            available = round(self.max_exposure_usd - total_exposure, 2)
+            total_exposure = _exact_exposure_usd(sum(slot.exposure_usd for slot in self._slots.values()))
+            available = _exact_exposure_usd(self.max_exposure_usd - total_exposure)
             return max(0.0, available)
     
     def get_total_exposure(self) -> float:
         """Get total current exposure in USD."""
         with self._lock:
-            return round(sum(slot.exposure_usd for slot in self._slots.values()), 2)
+            return _exact_exposure_usd(sum(slot.exposure_usd for slot in self._slots.values()))
     
     def get_slot_count(self) -> int:
         """Get number of active position slots."""
@@ -428,14 +528,23 @@ class GlobalSlotAllocator:
                         continue
 
                     if pos is None or getattr(pos, "contracts", 0) <= 0:
-                        pos_contracts = getattr(pos, "contracts", None)
-                        logger.info(
-                            "[SLOT-ALLOCATOR] Removed orphaned/closed slot: slot_id=%s ticker=%s agent=%s contracts=%s",
-                            slot_id, slot.ticker, slot.agent_id, pos_contracts
+                        # A missing position is NOT proof that the slot is
+                        # orphaned.  Slots are deliberately allocated before
+                        # submission to close allocation races, and a resting
+                        # order may have no fills for minutes while still
+                        # representing executable exposure.  Terminal zero-fill
+                        # orders are released explicitly by the router/resting
+                        # monitor; position-close paths release by ticker.
+                        # Treating absence from the position cache as terminal
+                        # evidence silently erased every pre-fill/working
+                        # reservation on the next sizing pass and reopened the
+                        # fixed-exposure cap.  Retain the reservation unless
+                        # the market expiry rule above terminalizes it.
+                        logger.debug(
+                            "[SLOT-ALLOCATOR] Retaining pre-fill/working slot without position evidence: "
+                            "slot_id=%s ticker=%s agent=%s",
+                            slot_id, slot.ticker, slot.agent_id,
                         )
-                        del self._slots[slot_id]
-                        self._total_releases += 1
-                        changed += 1
                         continue
 
                     tickers_with_slot.add(pos.market_id)
@@ -446,26 +555,61 @@ class GlobalSlotAllocator:
                     # cap usage) and over-counts fractional ones (0.5 -> 1).
                     pos_count = max(round(float(pos.contracts), 2), 0.01)
                     if pos.avg_price_cents is not None and pos.avg_price_cents > 0:
-                        fill_price_cents = int(pos.avg_price_cents)
+                        fill_price_cents = float(pos.avg_price_cents)
                     elif pos.notional_usd and pos_count > 0:
-                        fill_price_cents = int(
-                            round(float(pos.notional_usd) * 100.0 / pos_count)
-                        )
+                        fill_price_cents = float(pos.notional_usd) * 100.0 / pos_count
                     else:
                         fill_price_cents = slot.entry_price_cents
 
-                    if (slot.entry_price_cents != fill_price_cents or
-                            slot.count != pos_count):
+                    # Position-cache quantity is filled quantity only.  It cannot
+                    # prove that the unfilled residual of a working order is dead,
+                    # so a partial position must not shrink the original reservation
+                    # and reopen cap capacity that the residual may still consume.
+                    # Terminal partials are shrunk explicitly by the router/resting
+                    # monitor through update_slot_fill_price().  Once position size
+                    # covers the full reserved count, however, the residual is
+                    # necessarily dead/filled and the slot can move to actual fill
+                    # economics.  Until then retain the reserved count/price; only
+                    # upward evidence (larger position or worse observed cost) may
+                    # increase the reservation.
+                    terminal_cost_basis = slot.cost_basis_usd is not None
+                    prorated_cost_basis = slot.cost_basis_usd
+                    if pos_count + 1e-9 >= slot.count:
+                        synced_count = pos_count
+                        synced_price_cents = fill_price_cents
+                    elif terminal_cost_basis:
+                        # Once terminal fill economics are known, the residual of
+                        # the original order is already dead.  A smaller position
+                        # here is therefore a real partial close, not an ambiguous
+                        # still-working residual: release cost basis pro-rata.
+                        synced_count = pos_count
+                        synced_price_cents = fill_price_cents
+                        if slot.count > 0 and slot.cost_basis_usd is not None:
+                            prorated_cost_basis = float(_exact_exposure_usd(
+                                Decimal(str(slot.cost_basis_usd))
+                                * Decimal(str(pos_count))
+                                / Decimal(str(slot.count))
+                            ))
+                    else:
+                        synced_count = slot.count
+                        synced_price_cents = max(slot.entry_price_cents, fill_price_cents)
+
+                    if (slot.entry_price_cents != synced_price_cents or
+                            slot.count != synced_count or
+                            slot.cost_basis_usd != prorated_cost_basis):
                         old_price = slot.entry_price_cents
                         old_count = slot.count
-                        slot.entry_price_cents = fill_price_cents
-                        slot.count = pos_count
+                        old_cost_basis = slot.cost_basis_usd
+                        slot.entry_price_cents = synced_price_cents
+                        slot.count = synced_count
+                        slot.cost_basis_usd = prorated_cost_basis
                         logger.info(
                             "[SLOT-ALLOCATOR] Updated slot from position cache: "
                             "slot_id=%s ticker=%s old_price=%dc old_count=%s "
-                            "new_price=%dc new_count=%s",
+                            "old_cost_basis=%s new_price=%dc new_count=%s new_cost_basis=%s",
                             slot_id, slot.ticker, old_price, old_count,
-                            fill_price_cents, pos_count
+                            old_cost_basis, synced_price_cents, synced_count,
+                            prorated_cost_basis,
                         )
                         changed += 1
 
@@ -490,11 +634,9 @@ class GlobalSlotAllocator:
 
                     pos_count = max(round(float(pos.contracts), 2), 0.01)
                     if pos.avg_price_cents is not None and pos.avg_price_cents > 0:
-                        fill_price_cents = int(pos.avg_price_cents)
+                        fill_price_cents = float(pos.avg_price_cents)
                     elif pos.notional_usd and pos_count > 0:
-                        fill_price_cents = int(
-                            round(float(pos.notional_usd) * 100.0 / pos_count)
-                        )
+                        fill_price_cents = float(pos.notional_usd) * 100.0 / pos_count
                     else:
                         fill_price_cents = 50
 
@@ -502,6 +644,20 @@ class GlobalSlotAllocator:
                     new_slot_id = (
                         f"{pos.agent_id or asset}_{asset}_{int(time.time() * 1000)}"
                     )
+                    # A cache-reconstructed position is terminal executed
+                    # inventory, not a pre-fill reservation.  Preserve its exact
+                    # residual entry cost when available; the integer average
+                    # price is display/fallback evidence and cannot represent
+                    # sub-cent or mixed-price executions.
+                    exact_cost_basis = None
+                    try:
+                        _pos_cost = Decimal(str(
+                            getattr(pos, "entry_price_cost_usd", 0) or 0
+                        ))
+                        if _pos_cost.is_finite() and _pos_cost > 0:
+                            exact_cost_basis = float(_exact_exposure_usd(_pos_cost))
+                    except Exception:
+                        exact_cost_basis = None
                     new_slot = PositionSlot(
                         slot_id=new_slot_id,
                         agent_id=pos.agent_id or f"{asset}_15M",
@@ -511,6 +667,7 @@ class GlobalSlotAllocator:
                         entry_time=time.time(),
                         status=SlotStatus.OCCUPIED,
                         count=pos_count,
+                        cost_basis_usd=exact_cost_basis,
                     )
                     self._slots[new_slot_id] = new_slot
                     self._total_allocations += 1
@@ -539,6 +696,194 @@ class GlobalSlotAllocator:
                 e
             )
             return 0
+
+    def sync_with_open_orders(self, open_orders: List[Dict[str, Any]]) -> int:
+        """Reconstruct/raise slot reservations from venue-open entry orders.
+
+        Slots are process-local, but fixed-cap exposure is venue-real.  After a
+        restart there can be a resting buy order with no fill yet: no position
+        exists for ``sync_with_position_cache`` to reconstruct, so without this
+        pass the fixed cap silently forgets the working order and can admit a
+        second entry.  This method is deliberately conservative:
+
+        * only non-terminal BUY orders create exposure (SELL orders reduce it);
+        * the original order quantity is reserved, not just the remaining
+          quantity, because filled quantity plus the still-working residual is
+          bounded by the original order and both are economic exposure;
+        * existing slots are never shrunk here — terminal/fill evidence owns
+          shrinkage.  Restart reconciliation can only raise a forgotten or
+          under-reserved slot.
+
+        Returns the number of slots created or updated.
+        """
+        if not open_orders:
+            return 0
+        try:
+            from merid.event_venues.kalshi.market_filter import (
+                extract_asset_from_ticker,
+                parse_expiry_from_ticker,
+            )
+        except Exception:
+            extract_asset_from_ticker = None
+            parse_expiry_from_ticker = None
+
+        terminal_statuses = {
+            "filled", "executed", "cancelled", "canceled", "rejected",
+            "expired", "complete", "closed",
+        }
+        now = time.time()
+        changed = 0
+
+        def _order_terminal(order: Dict[str, Any]) -> bool:
+            status = str(order.get("status") or "").strip().lower()
+            if status in terminal_statuses:
+                return True
+            try:
+                remaining_cc = order.get("remaining_quantity_cc")
+                if remaining_cc is not None and float(remaining_cc) <= 0.0:
+                    return True
+                remaining_contracts = order.get("remaining_contracts")
+                if remaining_contracts is not None and float(remaining_contracts) <= 0.0:
+                    return True
+            except (TypeError, ValueError):
+                pass
+            return False
+
+        def _order_count(order: Dict[str, Any]) -> float:
+            try:
+                qty_cc = order.get("quantity_cc")
+                if qty_cc is not None and float(qty_cc) > 0:
+                    return max(round(float(qty_cc) / 100.0, 2), 0.01)
+            except (TypeError, ValueError):
+                pass
+            for key in ("initial_contracts", "contracts", "count", "size"):
+                try:
+                    raw = order.get(key)
+                    if raw is not None and float(raw) > 0:
+                        return max(round(float(raw), 2), 0.01)
+                except (TypeError, ValueError):
+                    continue
+            return 0.0
+
+        def _order_price_cents(order: Dict[str, Any]) -> int:
+            try:
+                raw_cents = order.get("price_cents")
+                if raw_cents is not None and float(raw_cents) > 0:
+                    return int(round(float(raw_cents)))
+            except (TypeError, ValueError):
+                pass
+            try:
+                raw_price = order.get("price")
+                if raw_price is not None and float(raw_price) > 0:
+                    price = float(raw_price)
+                    return _exact_price_cents(price * 100.0 if price <= 1.0 else price) or 0.0
+            except (TypeError, ValueError):
+                pass
+            return 0
+
+        with self._lock:
+            slots_by_ticker = {
+                (slot.ticker or "").strip().upper(): slot
+                for slot in self._slots.values()
+                if slot.ticker
+            }
+            for order in open_orders:
+                if not isinstance(order, dict):
+                    continue
+                ticker = str(
+                    order.get("market_id") or order.get("ticker") or ""
+                ).strip()
+                if not ticker or _order_terminal(order):
+                    continue
+                action = str(order.get("action") or "").strip().lower()
+                if action and action != "buy":
+                    continue
+                if parse_expiry_from_ticker is not None:
+                    try:
+                        expiry_ts = parse_expiry_from_ticker(ticker)
+                        if expiry_ts > 0 and now > expiry_ts:
+                            continue
+                    except Exception:
+                        pass
+
+                count = _order_count(order)
+                price_cents = _order_price_cents(order)
+                if count < 0.01 or not (0.0 < price_cents < 100.0):
+                    logger.warning(
+                        "[SLOT-ALLOCATOR] Unable to reconstruct open-order reservation: "
+                        "ticker=%s order_id=%s count=%s price_cents=%s",
+                        ticker, order.get("order_id"), count, price_cents,
+                    )
+                    continue
+
+                existing = slots_by_ticker.get(ticker.upper())
+                if existing is not None:
+                    # A non-terminal open order contradicts terminal fill
+                    # economics: the unfilled residual may still consume cash.
+                    # Discard exact terminal cost evidence and return to the
+                    # conservative worst-case reservation before raising it.
+                    if existing.cost_basis_usd is not None:
+                        existing.cost_basis_usd = None
+                        changed += 1
+                        logger.info(
+                            "[SLOT-ALLOCATOR] Open-order snapshot restored worst-case reservation: "
+                            "slot_id=%s ticker=%s",
+                            existing.slot_id, ticker,
+                        )
+                    new_count = max(float(existing.count), count)
+                    new_price = max(float(existing.entry_price_cents), float(price_cents))
+                    if new_count != float(existing.count) or new_price != float(existing.entry_price_cents):
+                        old_count = existing.count
+                        old_price = existing.entry_price_cents
+                        existing.count = new_count
+                        existing.entry_price_cents = new_price
+                        changed += 1
+                        logger.info(
+                            "[SLOT-ALLOCATOR] Raised slot from open-order snapshot: "
+                            "slot_id=%s ticker=%s old_price=%dc old_count=%s "
+                            "new_price=%dc new_count=%s",
+                            existing.slot_id, ticker, old_price, old_count,
+                            new_price, new_count,
+                        )
+                    continue
+
+                asset = (
+                    extract_asset_from_ticker(ticker)
+                    if extract_asset_from_ticker is not None else None
+                ) or "UNKNOWN"
+                order_id = str(order.get("order_id") or "unknown")
+                slot_id = f"restored_open_order_{asset}_{order_id[:24]}"
+                # Guard against a duplicate order-id collision in the unlikely
+                # event two snapshots are stitched together in one process.
+                if slot_id in self._slots:
+                    slot_id = f"{slot_id}_{int(now * 1000)}"
+                slot = PositionSlot(
+                    slot_id=slot_id,
+                    agent_id=f"{asset}_15M",
+                    asset=asset,
+                    ticker=ticker,
+                    entry_price_cents=price_cents,
+                    entry_time=now,
+                    status=SlotStatus.OCCUPIED,
+                    count=count,
+                )
+                self._slots[slot_id] = slot
+                slots_by_ticker[ticker.upper()] = slot
+                changed += 1
+                logger.warning(
+                    "[SLOT-ALLOCATOR] Restored missing open-order reservation: "
+                    "slot_id=%s ticker=%s asset=%s price=%dc count=%s order_id=%s",
+                    slot_id, ticker, asset, price_cents, count, order_id,
+                )
+
+            if changed:
+                logger.info(
+                    "[SLOT-ALLOCATOR] sync_with_open_orders: %d slot changes, "
+                    "total_exposure=$%.4f available=$%.4f slot_count=%d",
+                    changed, self.get_total_exposure(), self.get_available_exposure(),
+                    len(self._slots),
+                )
+        return changed
 
     def clear_stale_slots(self, max_age_seconds: float = 1800.0) -> int:
         """
@@ -588,7 +933,7 @@ class GlobalSlotAllocator:
     
     def can_allocate(
         self,
-        entry_price_cents: int,
+        entry_price_cents: float,
         asset: Optional[str] = None,
         count: float = 1.0,
         decision_lane: Optional[str] = None
@@ -617,6 +962,9 @@ class GlobalSlotAllocator:
         if entry_price_cents > _max_entry:
             return False, f"Entry price {entry_price_cents}c above maximum {_max_entry}c"
 
+        if not _is_centi_contract_grid(count):
+            return False, f"Contract count {count} is not on the 0.01-contract grid"
+
         if count > self.max_contracts_per_order:
             return False, (
                 f"Contract count {count} exceeds max {self.max_contracts_per_order} "
@@ -638,8 +986,10 @@ class GlobalSlotAllocator:
         # CRITICAL FIX (2026-08-24): Round to 2 decimals to avoid floating-point
         # epsilon causing false "Insufficient exposure" rejections when
         # required and available are equal to the cent.
-        required_exposure = round(float(count) * float(entry_price_cents) / 100.0, 2)
-        available = round(self.get_available_exposure(), 2)
+        required_exposure = _exact_exposure_usd(
+            Decimal(str(count)) * Decimal(str(entry_price_cents)) / Decimal("100")
+        )
+        available = _exact_exposure_usd(self.get_available_exposure())
 
         if required_exposure > available:
             return False, (
@@ -653,7 +1003,7 @@ class GlobalSlotAllocator:
         # Re-enable if needed with proper configuration and testing.
 
         # Check if enough room for one centi-contract after this trade
-        if round(available - required_exposure, 2) < 0.01:
+        if _exact_exposure_usd(available - required_exposure) < 0.01:
             # This is OK - we just won't be able to add another position after this one
             logger.debug(
                 "[SLOT-ALLOCATOR] Allocation would leave <$0.01 available: "
@@ -663,15 +1013,31 @@ class GlobalSlotAllocator:
         return True, ""
     
     def request_allocation(
-        self, 
+        self,
+        request: AllocationRequest
+    ) -> Tuple[bool, str, Optional[str]]:
+        """Atomically validate and reserve a slot allocation.
+
+        The exposure-cap check and insertion must be one critical section.
+        Taking the lock only inside each individual operation leaves a
+        check-then-act race in which two concurrent entries can both observe
+        the same pre-allocation available exposure and collectively exceed the
+        fixed cap.  The allocator uses an RLock, so the inner helper may safely
+        call the public predicate and acquire the nested insertion lock.
+        """
+        with self._lock:
+            return self._request_allocation_inner(request)
+
+    def _request_allocation_inner(
+        self,
         request: AllocationRequest
     ) -> Tuple[bool, str, Optional[str]]:
         """
         Request a slot allocation.
-        
+
         Args:
             request: AllocationRequest with trade details
-            
+
         Returns:
             Tuple of (allocated, reason, slot_id)
         """
@@ -810,8 +1176,9 @@ class GlobalSlotAllocator:
     def update_slot_fill_price(
         self,
         slot_id: str,
-        fill_price_cents: int,
+        fill_price_cents: float,
         filled_count: float = 1.0,
+        exact_cost_usd: Optional[float] = None,
     ) -> bool:
         """
         Update an allocated slot to the actual fill price and filled count.
@@ -828,8 +1195,29 @@ class GlobalSlotAllocator:
             filled_count: Number of contracts actually filled (default 1).
 
         Returns:
-            True if the slot was updated, False if not found.
+            True if the slot was updated, False if not found or evidence invalid.
         """
+        try:
+            fill_price_cents = float(fill_price_cents)
+            filled_count = float(filled_count)
+        except (TypeError, ValueError):
+            return False
+        if (
+            not (0.0 < fill_price_cents < 100.0)
+            or not (0.0 < filled_count)
+            or not _is_centi_contract_grid(filled_count)
+        ):
+            return False
+
+        exact_cost_decimal: Optional[Decimal] = None
+        if exact_cost_usd is not None:
+            try:
+                exact_cost_decimal = Decimal(str(exact_cost_usd))
+            except Exception:
+                return False
+            if not exact_cost_decimal.is_finite() or exact_cost_decimal < 0:
+                return False
+
         with self._lock:
             slot = self._slots.get(slot_id)
             if slot is None:
@@ -840,27 +1228,141 @@ class GlobalSlotAllocator:
                 return False
 
             old_price = slot.entry_price_cents
-            old_count = slot.count
-            slot.entry_price_cents = int(fill_price_cents)
+            old_count = float(slot.count)
+            if exact_cost_decimal is not None:
+                new_cost_basis = exact_cost_decimal
+            elif (
+                slot.cost_basis_usd is not None
+                and old_count > 0
+                and filled_count < old_count
+            ):
+                # A partial close of a terminal position releases cost basis
+                # pro-rata.  This preserves exact mixed-price execution
+                # economics instead of re-quantizing the residual to integer
+                # cents per contract.
+                new_cost_basis = Decimal(str(slot.cost_basis_usd)) * (
+                    Decimal(str(filled_count)) / Decimal(str(old_count))
+                )
+            else:
+                new_cost_basis = (
+                    Decimal(str(filled_count)) * Decimal(str(fill_price_cents))
+                    / Decimal("100")
+                )
+            slot.entry_price_cents = fill_price_cents
             slot.count = float(filled_count)
+            slot.cost_basis_usd = float(_exact_exposure_usd(new_cost_basis))
 
             total_exposure = self.get_total_exposure()
             available = self.get_available_exposure()
             logger.info(
-                "[SLOT-ALLOCATOR] Updated slot to fill price: slot_id=%s "
+                "[SLOT-ALLOCATOR] Updated slot to fill economics: slot_id=%s "
                 "ticker=%s old_price=%dc old_count=%s new_price=%dc new_count=%s "
-                "total_exposure=$%.2f available=$%.2f slot_count=%d",
+                "cost_basis=$%.4f total_exposure=$%.4f available=$%.4f slot_count=%d",
                 slot_id, slot.ticker, old_price, old_count,
-                slot.entry_price_cents, slot.count,
+                slot.entry_price_cents, slot.count, slot.cost_basis_usd,
                 total_exposure, available, len(self._slots)
             )
             return True
 
+    def update_slot_reservation(
+        self,
+        slot_id: str,
+        entry_price_cents: float,
+        count: float,
+    ) -> Tuple[bool, str]:
+        """Atomically revalidate and update a pre-fill wire reservation.
+
+        Slots are reserved before submission at the then-current limit price.
+        Last-moment wire mutations (passivity repricing, pinned-fav taker
+        enforcement, maker→taker conversion) can change the maximum cash the
+        order may consume before the first fill.  Simply mutating the slot
+        after the fact would let the fixed cap be breached; this method
+        re-checks total exposure excluding the existing reservation, installs
+        the new reservation only if it fits, and leaves the old reservation
+        untouched on rejection.
+        """
+        try:
+            price_cents = float(entry_price_cents)
+            count_fp = Decimal(str(count))
+        except Exception:
+            return False, "invalid reservation economics"
+        if (
+            not (0.0 < price_cents < 100.0)
+            or count_fp < Decimal("0.01")
+            or not _is_centi_contract_grid(count_fp)
+        ):
+            return False, "invalid reservation economics"
+        if float(count_fp) > float(self.max_contracts_per_order):
+            return False, (
+                f"contract count {float(count_fp)} exceeds max "
+                f"{self.max_contracts_per_order} per order after wire mutation"
+            )
+
+        with self._lock:
+            slot = self._slots.get(slot_id)
+            if slot is None:
+                return False, "slot not found"
+
+            new_exposure = _exact_exposure_usd(
+                count_fp * Decimal(str(price_cents)) / Decimal("100")
+            )
+            other_exposure = _exact_exposure_usd(sum(
+                other.exposure_usd
+                for other_id, other in self._slots.items()
+                if other_id != slot_id
+            ))
+            prospective_total = _exact_exposure_usd(other_exposure + new_exposure)
+            if prospective_total > float(self.max_exposure_usd) + 1e-9:
+                return False, (
+                    f"fixed exposure cap exceeded after wire mutation: "
+                    f"prospective=${prospective_total:.4f} cap=${float(self.max_exposure_usd):.4f}"
+                )
+
+            old_price = slot.entry_price_cents
+            old_count = slot.count
+            slot.entry_price_cents = price_cents
+            slot.count = float(count_fp)
+            slot.cost_basis_usd = None
+            logger.info(
+                "[SLOT-ALLOCATOR] Updated pre-fill wire reservation: slot_id=%s "
+                "ticker=%s old_price=%dc old_count=%s new_price=%dc new_count=%s "
+                "total_exposure=$%.4f",
+                slot_id, slot.ticker, old_price, old_count,
+                price_cents, float(count_fp), prospective_total,
+            )
+            return True, ""
+
+    def update_slot_reservation_by_ticker(
+        self,
+        ticker: str,
+        entry_price_cents: float,
+        count: float,
+    ) -> Tuple[bool, str]:
+        """Atomically update the first matching pre-fill reservation by ticker.
+
+        Resting-order amend paths often recover the order from the venue and
+        may not carry the process-local slot id.  The ticker fallback mirrors
+        ``update_slot_by_ticker`` and is safe because the venue/position model
+        permits at most one live entry reservation per market ticker.
+        """
+        if not ticker:
+            return False, "empty ticker"
+        normalized = ticker.strip().upper()
+        with self._lock:
+            for slot_id, slot in list(self._slots.items()):
+                slot_ticker = (slot.ticker or "").strip().upper()
+                if slot_ticker == normalized or slot_ticker.startswith(normalized + "-"):
+                    return self.update_slot_reservation(
+                        slot_id, entry_price_cents, count,
+                    )
+        return False, "slot not found"
+
     def update_slot_by_ticker(
         self,
         ticker: str,
-        fill_price_cents: int,
+        fill_price_cents: float,
         filled_count: float = 1.0,
+        exact_cost_usd: Optional[float] = None,
     ) -> bool:
         """
         Update the first matching slot by ticker to the actual fill price.
@@ -887,7 +1389,10 @@ class GlobalSlotAllocator:
             for slot_id, slot in list(self._slots.items()):
                 slot_ticker = (slot.ticker or "").strip().upper()
                 if slot_ticker == normalized or slot_ticker.startswith(normalized + "-"):
-                    return self.update_slot_fill_price(slot_id, fill_price_cents, filled_count)
+                    return self.update_slot_fill_price(
+                        slot_id, fill_price_cents, filled_count,
+                        exact_cost_usd=exact_cost_usd,
+                    )
 
         logger.debug(
             "[SLOT-ALLOCATOR] update_slot_by_ticker: no slot for ticker=%s", ticker

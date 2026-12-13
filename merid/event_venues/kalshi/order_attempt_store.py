@@ -105,7 +105,7 @@ class ExitOrderAttemptRecord:
     exchange_order_id: Optional[str]
     requested_quantity: int
     confirmed_quantity: Optional[int]
-    requested_limit_cents: Optional[int]
+    requested_limit_cents: Optional[float]
     policy_version: int
     basis_version: int
     created_at: float
@@ -693,7 +693,7 @@ class OrderAttemptStore:
                     exchange_order_id TEXT,
                     requested_quantity INTEGER NOT NULL,
                     confirmed_quantity INTEGER,
-                    requested_limit_cents INTEGER,
+                    requested_limit_cents REAL,
                     policy_version INTEGER NOT NULL DEFAULT 0,
                     basis_version INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL,
@@ -749,7 +749,7 @@ class OrderAttemptStore:
         reason: str,
         client_order_id: str,
         requested_quantity: int,
-        requested_limit_cents: Optional[int] = None,
+        requested_limit_cents: Optional[float] = None,
         exchange_order_id: Optional[str] = None,
         confirmed_quantity: Optional[int] = None,
         payload: Optional[Dict[str, Any]] = None,
@@ -1156,7 +1156,7 @@ class OrderAttemptStore:
         fill_id: str,
         quantity_cc: int,
         exchange_order_id: Optional[str] = None,
-        price_cents: Optional[int] = None,
+        price_cents: Optional[float] = None,
         actor: str = "fills_ledger",
         evidence: Optional[Dict[str, Any]] = None,
     ) -> Optional[ExitOrderAttemptRecord]:

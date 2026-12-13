@@ -471,7 +471,7 @@ class PositionExitStateStore:
         market_id: str,
         generation_id: str,
         held_outcome: Optional[str],
-        floor_cents: int,
+        floor_cents: float,
     ) -> bool:
         """Monotone ratchet of the persisted locked floor for one generation.
 
@@ -498,9 +498,9 @@ class PositionExitStateStore:
             elif rec.get("archived"):
                 return False
             prev = rec.get("ratchet_floor_price_cents")
-            if prev is not None and int(floor_cents) <= int(prev):
+            if prev is not None and float(floor_cents) <= float(prev):
                 return False
-            rec["ratchet_floor_price_cents"] = int(floor_cents)
+            rec["ratchet_floor_price_cents"] = float(floor_cents)
             rec["state_version"] = int(rec.get("state_version", 0)) + 1
             rec["updated_at"] = time.time()
             self._records[key] = rec
@@ -539,7 +539,7 @@ class PositionExitStateStore:
                 }
             elif rec.get("archived"):
                 return False
-            rec["trail_giveback_cents"] = int(giveback_cents)
+            rec["trail_giveback_cents"] = float(giveback_cents)
             rec["state_version"] = int(rec.get("state_version", 0)) + 1
             rec["updated_at"] = time.time()
             self._records[key] = rec
@@ -552,7 +552,7 @@ class PositionExitStateStore:
         market_id: str,
         generation_id: str,
         held_outcome: Optional[str],
-        watermark_cents: int,
+        watermark_cents: float,
     ) -> bool:
         """Monotone update of the generation's observed high-watermark.
 
@@ -579,9 +579,9 @@ class PositionExitStateStore:
             elif rec.get("archived"):
                 return False
             prev = rec.get("high_watermark_cents")
-            if prev is not None and int(watermark_cents) <= int(prev):
+            if prev is not None and float(watermark_cents) <= float(prev):
                 return False
-            rec["high_watermark_cents"] = int(watermark_cents)
+            rec["high_watermark_cents"] = float(watermark_cents)
             rec["state_version"] = int(rec.get("state_version", 0)) + 1
             rec["updated_at"] = time.time()
             self._records[key] = rec

@@ -156,15 +156,12 @@ def kelly_fraction_for_binary(
 # to maintain backward compatibility during migration.
 
 def _kalshi_fee_rate(contracts: int) -> float:
-    """Return the tiered fee rate for a given contract count.
-    
-    DELEGATED: Uses unified fees module internally.
+    """Return the canonical flat event-contract taker fee rate.
+
+    Kalshi event contracts have no volume-tier discount; this compatibility
+    helper is retained only for legacy imports.
     """
-    from merid.event_venues.kalshi.fees import TIER_RATES, Decimal
-    for (low, high), rate in TIER_RATES.items():
-        if low <= contracts < high:
-            return float(rate)
-    return 0.03
+    return 0.07
 
 
 def kalshi_fee_cents(price_cents: int, contracts: int) -> int:

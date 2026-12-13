@@ -433,7 +433,7 @@ PM_MIN_EXITS_FOR_OPTIMIZATION: Final[int] = 30
 
 # Fee rates for Kalshi contracts
 TAKER_FEE_RATE: Final[float] = 0.07
-MAKER_FEE_RATE: Final[float] = 0.0175
+MAKER_FEE_RATE: Final[float] = 0.0
 
 # Price bounds for fee calculation
 FEE_MIN_PRICE_DOLLARS: Final[float] = 0.01
@@ -441,7 +441,7 @@ FEE_MAX_PRICE_DOLLARS: Final[float] = 0.99
 
 # Maximum fees per contract at P = 0.5
 MAX_TAKER_FEE_PER_CONTRACT_CENTS: Final[float] = 1.75
-MAX_MAKER_FEE_PER_CONTRACT_CENTS: Final[float] = 0.4375
+MAX_MAKER_FEE_PER_CONTRACT_CENTS: Final[float] = 0.0
 
 # Fee tier boundaries (contract counts)
 FEE_TIER_SMALL_MIN: Final[int] = 0
