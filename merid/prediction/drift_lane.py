@@ -148,7 +148,9 @@ def drift_tte_max_s() -> float:
 
 
 def drift_min_ev_cents() -> float:
-    return _env_float("MERID_DRIFT_MIN_NET_EV_CENTS", -2.0)
+    # 2026-12-13: clamp default to 0.0 — negative-EV admissions (-2c) in
+    # binary options suffer severe adverse selection and guaranteed negative expectation.
+    return _env_float("MERID_DRIFT_MIN_NET_EV_CENTS", 0.0)
 
 
 def drift_assets() -> frozenset:

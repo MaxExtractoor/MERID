@@ -2373,6 +2373,32 @@ class RestingOrderMonitor:
                         record.kalshi_order_id, record.ticker,
                         _old_px, _new_px, _amend_exc,
                     )
+                    _err_str = str(_amend_exc).lower()
+                    if "404" in _err_str or "not found" in _err_str or "invalid_order" in _err_str:
+                        try:
+                            _verify = await client.get_order(
+                                record.kalshi_order_id, record.ticker
+                            )
+                            _ostatus = (getattr(_verify, "status", None) or "").lower()
+                        except Exception:
+                            _ostatus = ""
+                        if _ostatus in ("canceled", "expired", "filled", "executed"):
+                            _emit_resting_lifecycle(
+                                "RESTING_ORDER_CHASE_FAILED_TERMINAL",
+                                record, trigger=result.reason, verified_status=_ostatus,
+                            )
+                            await self._refresh_terminal_fill_evidence(record)
+                            self.unregister_order(record.kalshi_order_id)
+                            if (
+                                _ostatus in ("canceled", "expired")
+                                and record.kalshi_order_id not in self._exit_states
+                            ):
+                                self._release_entry_dedupe_for_terminal(record, _ostatus)
+                            logger.info(
+                                "[RESTING-ORDER-CHASE] amend 404 verified terminal: kalshi_order_id=%s "
+                                "ticker=%s status=%s - unregistered from chase",
+                                record.kalshi_order_id, record.ticker, _ostatus,
+                            )
                 if _amend_ok:
                     if (
                         _is_entry_buy

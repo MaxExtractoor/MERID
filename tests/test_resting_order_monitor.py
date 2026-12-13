@@ -971,6 +971,42 @@ class TestRestingOrderRepriceSlotReservation:
         assert record.price_cents == 50
         assert abs(allocator._slots[slot_id].exposure_usd - 0.50) < 1e-9
 
+    async def test_amend_404_terminal_unregisters_from_monitor(self, monkeypatch):
+        """2026-12-13 regression: an amend 404/invalid_order for an executed order
+        must unregister the dead order rather than keeping it registered to retry."""
+        monitor, record, allocator, slot_id = self._setup_monitor_and_slot(
+            monkeypatch, old_price=50, cap_usd=1.00
+        )
+
+        async def _adjust(rec):
+            return RecheckResult(
+                intent_id=rec.intent_id,
+                ticker=rec.ticker,
+                action="adjust",
+                reason="test_reprice",
+                new_price_cents=70,
+            )
+
+        monitor._recheck_order = _adjust
+
+        class _TerminalOrder:
+            status = "executed"
+
+        class _Client:
+            async def amend_order_and_validate(self, **kwargs):
+                raise RuntimeError("[invalid_order] 400: Amend failed: Client error: 404")
+
+            async def get_order(self, order_id, ticker):
+                return _TerminalOrder()
+
+        monkeypatch.setattr(
+            "merid.event_venues.kalshi.client.get_kalshi_client", lambda: _Client()
+        )
+
+        assert record.kalshi_order_id in monitor._resting_orders
+        await monitor._recheck_all_orders()
+        assert record.kalshi_order_id not in monitor._resting_orders
+
 
 def test_passive_chase_uses_single_tapered_tail_tick_not_whole_cent_floor():
     from merid.event_venues.kalshi.resting_order_monitor import _passive_chase_price_cents

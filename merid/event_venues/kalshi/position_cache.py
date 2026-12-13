@@ -3256,6 +3256,23 @@ class KalshiPositionCache:
                             [_cover_rec] if _cover_rec is not None else [],
                             _pos_yes,
                         )
+                        # 2026-12-13: sync the restored entry provenance and risk
+                        # contract to PositionMonitor so it upgrades the unprovenanced
+                        # synthesized contract attached by REST sync.
+                        try:
+                            self._upsert_monitor_position(
+                                pre_position,
+                                client_order_id=pre_position.client_order_id or client_order_id,
+                                fill_id=fill_id,
+                                fill_source=getattr(_cover_rec, "source", None) or "http_poller",
+                                is_exit=False,
+                                price_cents=pre_position.avg_price_cents or (pre_position.entry_fill_price_cents or 0),
+                            )
+                        except Exception as _pmon_err:
+                            logger.debug(
+                                "[POSITION-CACHE-PMON-RESTORE-FAILED] %s: %s",
+                                market_id, _pmon_err,
+                            )
                     return
 
             # Task 2: Look up fill_source from fills_ledger if fill_id provided
