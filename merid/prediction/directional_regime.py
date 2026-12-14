@@ -284,8 +284,11 @@ def _update_regime_state(
             st["down_ticks"] = int(st.get("down_ticks") or 0) + 1
             st["up_ticks"] = 0
         else:
-            st["up_ticks"] = 0
-            st["down_ticks"] = 0
+            # 2026-12-14: A neutral (zero-change) tick does NOT break an active
+            # directional trend.  Zeroing down_ticks here caused chattering between
+            # CONFIRMED and WEAKENING on every pause, repeatedly resetting the
+            # 60s persistence timer and deadlocking the trend side.
+            pass
         prev_label = str(st.get("label") or "NEUTRAL")
         score = float(st["score"])
         confirm = _regime_confirm_score()
@@ -309,10 +312,16 @@ def _update_regime_state(
             elif label == "NEUTRAL" and label_age < _regime_min_dwell_s():
                 label = weakening
         if label != prev_label:
-            # Record the transition so trend-side entries can require the
-            # label to persist — a just-confirmed regime inside a whipsaw is
-            # statistically the top/bottom, not the trend (2026-10-16).
-            st["label_since_ts"] = ts
+            # 2026-12-14: Do not reset the dwell timer on transitions between
+            # CONFIRMED and WEAKENING in the same direction.  Doing so restarted
+            # the 60s trend_regime_fresh freeze on every micro-wobble inside an
+            # ongoing selloff or rally.
+            _same_dir = (
+                (prev_label in ("SELL_OFF_CONFIRMED", "SELL_OFF_WEAKENING") and label in ("SELL_OFF_CONFIRMED", "SELL_OFF_WEAKENING"))
+                or (prev_label in ("RALLY_CONFIRMED", "RALLY_WEAKENING") and label in ("RALLY_CONFIRMED", "RALLY_WEAKENING"))
+            )
+            if not _same_dir or not float(st.get("label_since_ts") or 0.0):
+                st["label_since_ts"] = ts
         st["label"] = label
         st["last_ts"] = ts
         _save_regime_state(st)
@@ -499,6 +508,7 @@ def trendside_entry_block(
     zscore: Optional[float],
     price_cents: Optional[float] = None,
     rti_fast: Optional[float] = None,
+    is_maker: bool = False,
 ) -> Optional[str]:
     """Trend-side entry guard — only arms on the *confirmed* trend side.
 
@@ -507,7 +517,9 @@ def trendside_entry_block(
 
     * ``trend_regime_fresh`` — the label changed within
       ``MERID_REGIME_TREND_MIN_AGE_S`` (a just-flipped regime in a whipsaw
-      tape is the reversal top/bottom, not the trend).
+      tape is the reversal top/bottom, not the trend).  Resting maker bids
+      (post-only/bid basis) provide passive liquidity at favorable prices
+      and do not suffer the market-order chase cost, so they are exempt.
     * ``trend_extreme_extension`` — ``|z| >= MERID_REGIME_EXTREME_Z`` while
       paying >= ``MERID_REGIME_EXTREME_PRICE_C`` for the trend side (paying
       78c for a 5.9-sigma move is buying the completed move, not the trend).
@@ -528,10 +540,10 @@ def trendside_entry_block(
     if trend_side is None or side != trend_side:
         return None
 
-    # Arm 1 — regime persistence: a just-confirmed label is unproven.
+    # Arm 1 — regime persistence: a just-confirmed label is unproven for taker crosses.
     age = getattr(regime, "label_age_s", None)
     min_age = _trend_min_label_age_s()
-    if age is not None and min_age > 0.0 and age < min_age:
+    if not is_maker and age is not None and min_age > 0.0 and age < min_age:
         return (
             f"trend_regime_fresh:{regime.label}:age={age:.0f}s"
             f"<min={min_age:.0f}s"

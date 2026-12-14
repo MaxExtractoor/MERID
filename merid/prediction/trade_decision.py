@@ -1566,14 +1566,8 @@ def _evidence_escape_veto_reason(
     ):
         return "evidence_escape_late_window"
     _px = float(price_cents or 0.0)
-    # 2026-12-06 (quarantine mid-band coinflips): evidence_escape admits
-    # unproven/sparse cells as canary probes. In the mid-band (<75c), resting
-    # maker canaries suffer severe mechanical adverse selection (fills only
-    # on momentum crashes), producing 100% loss fills (-$1.70 across DOGE/XRP
-    # in Dec 5-6). Floor escape admissions at MERID_ESCAPE_MIN_PRICE_CENTS (default 75c).
-    min_escape_px = float(os.environ.get("MERID_ESCAPE_MIN_PRICE_CENTS", "75.0"))
-    if _px < min_escape_px:
-        return "evidence_escape_price_below_floor"
+    # 2026-12-14: Evaluate knife-edge buffer and mid-band extra margin before
+    # the price floor check so the 40-60c gamma checks actually evaluate.
     if MERID_ESCAPE_KNIFE_LO_C <= _px <= MERID_ESCAPE_KNIFE_HI_C:
         # Mid-band extra margin: knife-edge prices carry the most model risk.
         if net_ev_cents < required_edge_cents + MERID_ESCAPE_MID_EXTRA_C:
@@ -1595,6 +1589,11 @@ def _evidence_escape_veto_reason(
                     return "evidence_escape_knife_edge"
         except (TypeError, ValueError):
             pass
+    # 2026-12-06 (quarantine mid-band coinflips): Floor unproven escape admissions
+    # below MERID_ESCAPE_MIN_PRICE_CENTS (default 60c).
+    min_escape_px = float(os.environ.get("MERID_ESCAPE_MIN_PRICE_CENTS", "60.0"))
+    if _px < min_escape_px:
+        return "evidence_escape_price_below_floor"
     # One-sided book pressure opposite the held side.  ``held_price_cents``
     # carries the measured >=50c exemption into the escape path — the main
     # gate already passes it, and the 2026-10-14 counterfactual showed the
@@ -2312,6 +2311,12 @@ def _min_p_for_side(breakdown: EdgeBreakdown, floor: float) -> float:
 
 def _get_resolved_min_held_price_cents(default: float) -> float:
     """Use the resolved live config held-price floor if it is stricter."""
+    env_floor = os.environ.get("MERID_MIN_HELD_PRICE_CENTS")
+    if env_floor is not None:
+        try:
+            return max(0.0, float(env_floor))
+        except ValueError:
+            pass
     resolved = _get_resolved_live_config()
     if resolved is None:
         return default
@@ -3626,6 +3631,15 @@ def _expected_exit_cost(
     that can realistically print the hard-profit-lock bid in-window.
     """
     if settlement_lane or MERID_DISABLE_EXIT_POLICY:
+        return 0.0, "hold_to_settlement", 0.0
+    # 2026-12-14: When loss stops and loss exits are disabled by policy
+    # (MERID_DISABLE_LOSS_STOPS=1, MERID_LOSS_EXITS_ENABLED=0), positions ride
+    # to settlement where Kalshi charges no liquidation spread or exit fee.
+    # Charging an exit taker reserve understates hold-to-settlement EV.
+    if (
+        os.environ.get("MERID_DISABLE_LOSS_STOPS", "0").strip().lower() in ("1", "true", "yes")
+        and os.environ.get("MERID_LOSS_EXITS_ENABLED", "1").strip().lower() in ("0", "false", "no")
+    ):
         return 0.0, "hold_to_settlement", 0.0
     if not MERID_EXPECTED_EXIT_COST:
         return float(fee_frac), "legacy_full_taker_reserve", 1.0
@@ -7267,11 +7281,12 @@ def _compute_trade_decision_impl(
                     break
     except Exception:
         _rti_fast = None
+    _is_maker_entry = entry_price_basis == "bid"
     _yes_trendside_block = _dr.trendside_entry_block(
-        _dir_reg, "yes", z, yes_price_cents, _rti_fast
+        _dir_reg, "yes", z, yes_price_cents, _rti_fast, is_maker=_is_maker_entry
     )
     _no_trendside_block = _dr.trendside_entry_block(
-        _dir_reg, "no", z, no_price_cents, _rti_fast
+        _dir_reg, "no", z, no_price_cents, _rti_fast, is_maker=_is_maker_entry
     )
     if _yes_trendside_block is not None:
         indicators["yes_trendside_block"] = _yes_trendside_block
@@ -9750,6 +9765,14 @@ def _compute_trade_decision_impl(
                     edge_breakdown.net_edge,
                     _shadow_required_edge,
                 )
+                indicators["held_price_floor_rejected_candidate"] = {
+                    "side": selected_outcome,
+                    "held_price_cents": _held_price_cents,
+                    "gross_edge": float(edge_breakdown.gross_edge),
+                    "net_edge": float(edge_breakdown.net_edge),
+                    "model_p_selected": float(_floor_p),
+                    "floor_cents": min_held_price_cents,
+                }
                 selected_outcome = None
                 selected_action = None
                 approved_size_cc = Decimal("0")

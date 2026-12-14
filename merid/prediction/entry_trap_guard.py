@@ -269,23 +269,38 @@ def entry_book_veto(
     samples = _window_samples(history, now, book_lookback_s())
     asks = [a for a in (side_ask(s, side) for s in samples) if a is not None]
     if len(asks) >= 3:
-        drop = max(asks) - asks[-1]
-        if drop >= book_drop_veto_c():
+        newest = asks[-1]
+        peak = max(asks)
+        low = min(asks)
+        drop = peak - newest
+        # 2026-12-14: A drop that has already stabilized or bounced is not an
+        # active collapse — it is a repriced base.  Only veto when the newest
+        # ask is still near the window low (the collapse is live).
+        is_live_drop = newest <= low + 1.0
+        if drop >= book_drop_veto_c() and is_live_drop:
             return f"own_side_ask_falling:{drop:.0f}c"
         # Sticky-calibration veto: book fell materially but the p claim is
         # static — the apparent edge is staleness, not signal.  Exempt lanes
         # (settlement_convergence) legitimately hold a static banked-sample p.
+        # 2026-12-14: Correct asymmetric logic — when the ask drops but the
+        # model probability *confirms* the move (ps[-1] < ps[0] - dp), the
+        # model is responsive, not stale.  When the model's probability is
+        # static or *rises* into the falling book, it is genuinely stale.
+        # Blindly vetoing static claims destroys valid mean-reversion/mispricing
+        # entries where a liquidity-driven drop does not change fair value.
         _exempt = str(lane or "") in exempt_lanes()
         if drop >= sticky_p_drop_c_for_lane(lane) and not _exempt:
             ps = [
                 p for p in (side_p(s, side) for s in samples)
                 if p is not None
             ]
-            if len(ps) >= 3 and abs(ps[-1] - ps[0]) <= sticky_p_max_dp():
-                return (
-                    f"stale_model_divergence:ask_drop={drop:.0f}c "
-                    f"dp={abs(ps[-1] - ps[0]):.3f}"
-                )
+            if len(ps) >= 3:
+                p_diff = ps[-1] - ps[0]
+                if is_live_drop and abs(p_diff) <= sticky_p_max_dp() and p_diff >= 0:
+                    return (
+                        f"stale_model_divergence:ask_drop={drop:.0f}c "
+                        f"dp={p_diff:.3f}"
+                    )
     # 2026-12-01: gradual-drift momentum veto.  A favorite bleeding ~2-3c/min
     # into a reversal never trips the >=5c/45s sharp-collapse branch above —
     # the KXXRP15M-...0045 BUY_NO@79 maker fill is the canonical miss.  Uses
@@ -440,6 +455,27 @@ def record_window_emission(
             ]:
                 _WINDOW_EMISSIONS.pop(_wk, None)
         (_WINDOW_EMISSIONS.setdefault(key, {}))[series] = (side, ts)
+
+
+def release_window_emission(
+    ticker: str, side: str, ts: Optional[float] = None
+) -> None:
+    """Release an emitted entry when it fails to fill or is rejected/cancelled.
+    
+    2026-12-14: In the old flow, recording at emission but never releasing meant
+    downstream router rejections or unfilled cancels permanently locked out
+    sibling assets for the entire 15m window, even though zero contracts were held.
+    """
+    key = _ticker_window_key(ticker)
+    series = _ticker_series(ticker)
+    if not key or not series or side not in ("yes", "no"):
+        return
+    with _REG_LOCK:
+        recs = _WINDOW_EMISSIONS.get(key)
+        if recs and series in recs and recs[series][0] == side:
+            recs.pop(series, None)
+            if not recs:
+                _WINDOW_EMISSIONS.pop(key, None)
 
 
 def same_side_sibling_count(

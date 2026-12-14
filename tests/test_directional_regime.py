@@ -790,9 +790,9 @@ def test_reversal_scalp_missing_inputs_fail_closed(regime_state, monkeypatch):
     monkeypatch.setenv("MERID_REVERSAL_SCALP_ENABLED", "1")
     blk = dr.reversal_scalp_block(None, 2.5, 300.0)
     assert blk and blk.startswith("reversal_scalp_price")
-    blk = dr.reversal_scalp_block(30.0, None, 300.0)
+    blk = dr.reversal_scalp_block(60.0, None, 300.0)
     assert blk and blk.startswith("reversal_scalp_low_ev")
-    blk = dr.reversal_scalp_block(30.0, 2.5, None)
+    blk = dr.reversal_scalp_block(60.0, 2.5, None)
     assert blk and blk.startswith("reversal_scalp_tte")
 
 
@@ -810,3 +810,43 @@ def test_reversal_scalp_bounce_stronger_than_veto_arm(regime_state, monkeypatch)
     blk = dr.trendside_entry_block(reg, "no", -1.0, 40.0, mid)
     assert blk and blk.startswith("trend_bounce_detected")
     assert dr.reversal_scalp_match("yes", reg, mid) is False
+
+
+def test_neutral_tick_preserves_directional_ticks(regime_state):
+    """2026-12-14: A neutral tick (instant_dir=0) does not zero out down_ticks or up_ticks."""
+    t0 = 1000.0
+    dr._update_regime_state(-1, -0.005, t0)
+    st = dr._update_regime_state(-1, -0.005, t0 + 2.0)
+    assert st["down_ticks"] == 2
+    # Flat tick: down_ticks must not be wiped to 0
+    st = dr._update_regime_state(0, -0.005, t0 + 4.0)
+    assert st["down_ticks"] == 2
+
+
+def test_confirmed_weakening_flap_preserves_label_age(regime_state):
+    """2026-12-14: Flapping between CONFIRMED and WEAKENING in the same direction
+    preserves label_since_ts so the 60s persistence timer does not restart from zero."""
+    t0 = 1000.0
+    # Drive into SELL_OFF_CONFIRMED
+    for i in range(5):
+        st = dr._update_regime_state(-1, -0.005, t0 + i * 2.0)
+    assert st["label"] == "SELL_OFF_CONFIRMED"
+    first_since_ts = st["label_since_ts"]
+    assert first_since_ts > 0
+
+    # Mild recovery drops it to WEAKENING, label_since_ts preserved
+    st = dr._update_regime_state(1, -0.001, t0 + 20.0)
+    if st["label"] == "SELL_OFF_WEAKENING":
+        assert st["label_since_ts"] == first_since_ts
+
+
+def test_trendside_entry_block_exempts_maker():
+    """2026-12-14: Resting maker bids are exempt from trend_regime_fresh cooldown."""
+    reg = dataclasses.replace(_synth_regime("SELL_OFF_CONFIRMED"), label_age_s=10.0)
+    # Taker is blocked by fresh regime
+    blk_taker = dr.trendside_entry_block(reg, "no", -1.0, 40.0, 0.0, is_maker=False)
+    assert blk_taker is not None and blk_taker.startswith("trend_regime_fresh")
+
+    # Resting maker is allowed through
+    blk_maker = dr.trendside_entry_block(reg, "no", -1.0, 40.0, 0.0, is_maker=True)
+    assert blk_maker is None

@@ -305,14 +305,14 @@ class TestFlatTrapVeto:
             )
             == "flat_book_taker_cross"
         )
-        # A gently repricing pin (>=3c drop, static p) hits sticky-p.
+        # A gently repricing core lane (>=3c drop, static p) hits sticky-p.
         drifting = [
             _s(now - 35, 96, 98, 1, 3, 0.96, 0.04),
             _s(now - 20, 95, 96, 3, 5, 0.96, 0.04),
             _s(now - 5, 93, 95, 4, 6, 0.96, 0.04),
         ]
         reason = etg.entry_book_veto(
-            _hist(drifting)["T"], "yes", lane="pinned_fav",
+            _hist(drifting)["T"], "yes", lane="core",
             crosses_spread=True, now=now,
         )
         assert reason is not None
@@ -579,3 +579,32 @@ class TestPriceMomentumVeto:
         reason = etg.entry_book_veto(rows, "no", lane="cbp", now=now)
         assert reason is not None
         assert reason.startswith("price_momentum_adverse")
+
+    def test_own_side_ask_falling_skips_bounced_dip(self):
+        """2026-12-14: A drop that occurred earlier in the 45s window but has since
+        bounced or stabilized is a repriced base, not an active collapse."""
+        now = 1000.0
+        # Ask was 95c at t=0, fell to 88c at t=15s, then bounced to 92c at t=40s.
+        rows = [
+            _s(now - 40, 93, 95, 4, 6, 0.95, 0.05),
+            _s(now - 25, 86, 88, 11, 13, 0.88, 0.12),
+            _s(now - 5, 90, 92, 7, 9, 0.92, 0.08),
+        ]
+        reason = etg.entry_book_veto(_hist(rows)["T"], "yes", lane="core", now=now)
+        assert reason is None
+
+    def test_release_window_emission_releases_sibling_capacity(self):
+        """2026-12-14: Unfilled or rejected emissions must release their basket slot."""
+        etg._reset_registry_for_tests()
+        ticker_btc = "KXBTC15M-26OCT200515-15"
+        ticker_eth = "KXETH15M-26OCT200515-15"
+        ticker_sol = "KXSOL15M-26OCT200515-15"
+
+        etg.record_window_emission(ticker_btc, "yes")
+        etg.record_window_emission(ticker_eth, "yes")
+        # With cap=2, a third sibling is blocked.
+        assert etg.basket_same_side_veto(ticker_sol, "yes") is not None
+
+        # When ETH is rejected downstream, release its emission slot.
+        etg.release_window_emission(ticker_eth, "yes")
+        assert etg.basket_same_side_veto(ticker_sol, "yes") is None
