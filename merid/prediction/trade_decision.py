@@ -2838,10 +2838,24 @@ def apply_bounded_live_domain_gate(
     # substitution existed — the gate was both mis-floored and double-charging
     # for exactly the probe cohort.  The stamped probe floor is the honest
     # bound; detection via the floor stamp the admission override writes.
+    #
+    # 2026-12-14: lane-specific floors (pinned_fav, settlement_convergence)
+    # must take precedence over the generic probe floor.  The probe floor
+    # stamp is written during the evidence-admission pass before the lane
+    # ownership is decided; when a specific lane later claims the selection,
+    # the probe stamp lingers in the indicators.  Without this guard the
+    # probe floor (e.g. 0.5c) silently overwrites the lane floor (e.g. -12c
+    # for pf maker mode), making the tail LCB gate far stricter than the
+    # lane's own admission bound — a contradiction that blocks every
+    # lane-admitted entry.
     _probe_floor_c = (decision.indicators or {}).get(
         f"{sel}_ev_probe_floor_cents"
     )
-    _is_ev_probe = _probe_floor_c is not None
+    _is_ev_probe = (
+        _probe_floor_c is not None
+        and not _is_settlement_lane
+        and not _is_pinned_fav
+    )
     if _is_ev_probe:
         try:
             required_cents = float(_probe_floor_c)

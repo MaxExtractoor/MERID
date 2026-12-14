@@ -40,6 +40,14 @@ def _iso(tmp_path, monkeypatch):
     # The repo .env arms maker mode for live; this file pins the taker-mode
     # semantics explicitly so the suite is .env-independent.
     monkeypatch.setenv("MERID_PINNED_FAV_MAKER_MODE", "0")
+    # 2026-12-14: .env leaks the cheap-tail canary (20-34c band authority)
+    # and maker spread floor into tests.  The canary intercepts NO-side
+    # entries in the 20-34c band (ALLOWED_SIDES defaults to yes-only) and
+    # downgrades them regardless of normal-path economics.  The spread
+    # floor leaks 0.05 from production where the test expects the 1.0
+    # code default.  Pin both off/to-default so the suite is truly
+    # .env-independent.
+    monkeypatch.setattr(_td, "MERID_CHEAP_TAIL_CANARY_ENABLED", False)
     for key, value in {
         "MERID_PINNED_FAV_ENABLED": "0",
         "MERID_PINNED_FAV_PRICE_LO": "92",
@@ -837,6 +845,9 @@ def _maker_mode(monkeypatch):
     monkeypatch.setenv("MERID_PINNED_FAV_MAKER_MAX_TTE_S", "420")
     monkeypatch.setenv("MERID_PINNED_FAV_MAKER_MIN_EV_CENTS", "-12")
     monkeypatch.setenv("MERID_PINNED_FAV_MAKER_MIN_P", "0.85")
+    # 2026-12-14: .env leaks 0.05 for the spread floor; pin the code
+    # default the tests were written against.
+    monkeypatch.setenv("MERID_PINNED_FAV_MAKER_MIN_SPREAD_CENTS", "1.0")
     # Legacy single-floor semantics; the conditioned-floor tests pin their
     # own mid-window bound explicitly.
     monkeypatch.setenv("MERID_PINNED_FAV_MID_MIN_EV_CENTS", "-999")
