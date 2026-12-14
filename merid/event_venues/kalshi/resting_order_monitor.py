@@ -2226,7 +2226,7 @@ class RestingOrderMonitor:
                         _ostatus = (getattr(_verify, "status", None) or "").lower()
                     except Exception:
                         _ostatus = ""
-                    if _ostatus in ("canceled", "expired", "filled"):
+                    if _ostatus in TERMINAL_STATUSES:
                         _emit_resting_lifecycle(
                             "RESTING_ORDER_CANCEL_FAILED_TERMINAL",
                             record, trigger=result.reason, verified_status=_ostatus,

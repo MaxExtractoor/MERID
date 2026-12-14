@@ -349,7 +349,11 @@ class IdempotentOrderStore:
             was stored; False if a record already existed (returned as second
             element).
         """
-        async with self._ensure_async_lock():
+        # The critical section is synchronous and tiny; use the same
+        # threading lock as the sync path.  An asyncio.Lock would bind to the
+        # first contended loop and can deadlock/raise when entries and exits
+        # route from different event loops.
+        with self._lock:
             existing = self._orders.get(record.client_order_id)
             if existing is not None:
                 if (

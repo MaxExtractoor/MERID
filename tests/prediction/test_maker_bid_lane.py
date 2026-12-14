@@ -8,6 +8,7 @@ charges an explicit adverse-selection reserve inside net edge.
 """
 from __future__ import annotations
 
+import inspect
 import os
 import tempfile
 from decimal import Decimal
@@ -152,6 +153,64 @@ def test_bid_basis_reserve_is_charged(monkeypatch):
     assert float(meas.net_edge) == pytest.approx(
         float(base.net_edge) - 0.025, abs=1e-6  # base charged 0.5c
     )
+
+
+def test_candidate_economics_carry_authoritative_maker_costs(monkeypatch):
+    """Incident regression: candidate ``ev_net_cents`` must be the exact
+    decision net edge, so the maker adverse-selection reserve cannot vanish
+    between admission and the router/fill-adjusted gates."""
+    monkeypatch.setattr(
+        "merid.prediction.current_build_provisional.adverse_selection_reserve_cents",
+        lambda *a, **k: 3.0,
+    )
+    decision = _make_decision(
+        decision_id="test-mb-authoritative-econ",
+        fee_per_contract_cents=0.5,
+        entry_price_basis="bid",
+        adverse_selection_reserve=0.02,
+    )
+
+    import merid.prediction.agent_grid_15m as agent_grid
+
+    all_in_c, ev_net_c = agent_grid._authoritative_candidate_economics_cents(
+        float(decision.p_selected), decision.net_edge
+    )
+    assert ev_net_c == pytest.approx(float(decision.net_edge) * 100.0)
+    assert agent_grid._signal_net_edge_fraction(
+        float(decision.p_selected),
+        46.0,
+        ev_net_cents=ev_net_c,
+        all_in_cost_cents=all_in_c,
+    ) == pytest.approx(float(decision.net_edge))
+    # Fallback contract: all-in cost includes entry price, so it is subtracted
+    # from p_selected directly rather than being charged again inside gross edge.
+    assert agent_grid._signal_net_edge_fraction(
+        0.60,
+        46.0,
+        ev_net_cents=None,
+        all_in_cost_cents=50.0,
+    ) == pytest.approx(0.10)
+    bd = decision.edge_breakdown
+    component_cost_c = 100.0 * (
+        float(bd.executable_entry_price)
+        + float(bd.entry_fee)
+        + float(bd.exit_cost_reserve)
+        + float(bd.model_risk_reserve)
+        + float(bd.adverse_selection_reserve)
+        + float(bd.policy_giveback_reserve)
+        + float(bd.implementation_shortfall_reserve)
+        + float(bd.edge_bias_correction)
+        + float(bd.tte_deadzone_reserve)
+    )
+    assert all_in_c == pytest.approx(component_cost_c)
+    partial_cost_without_asr_c = component_cost_c - (
+        float(bd.adverse_selection_reserve) * 100.0
+    )
+    assert all_in_c > partial_cost_without_asr_c
+
+    source = inspect.getsource(agent_grid)
+    assert '"all_in_cost_cents": candidate_all_in_cost_cents' in source
+    assert '"ev_net_cents": candidate_ev_net_cents' in source
 
 
 def test_bid_basis_dead_side_is_not_priced():

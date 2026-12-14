@@ -91,6 +91,37 @@ def _dollar_price_to_decimal_cents(value: Any) -> Optional[float]:
     return float(cents) if cents is not None else None
 
 
+def _authoritative_candidate_economics_cents(
+    p_selected: Any,
+    net_edge: Any,
+) -> Tuple[float, float]:
+    """Return ``(all_in_cost_cents, ev_net_cents)`` from the selected
+    ``EdgeBreakdown`` identity instead of rebuilding a partial cost stack."""
+    ev_net_cents = float(net_edge) * 100.0
+    all_in_cost_cents = float(p_selected) * 100.0 - ev_net_cents
+    return all_in_cost_cents, ev_net_cents
+
+
+def _signal_net_edge_fraction(
+    model_prob: Any,
+    price_cents: Any,
+    ev_net_cents: Any = None,
+    all_in_cost_cents: Any = None,
+) -> float:
+    """Resolve candidate net edge in probability-fraction units.
+
+    ``all_in_cost_cents`` includes the executable entry price by contract, so
+    the fallback is ``p_selected - all_in_cost``; subtracting it from gross
+    edge would charge the entry price twice.
+    """
+    if ev_net_cents is not None:
+        return float(ev_net_cents) / 100.0
+    prob = float(model_prob)
+    if all_in_cost_cents is not None:
+        return prob - (float(all_in_cost_cents) / 100.0)
+    return prob - (float(price_cents) / 100.0)
+
+
 def _default_entry_contracts() -> float:
     """Configured per-entry contract target used to seed candidate["count"].
 
@@ -12420,6 +12451,27 @@ class LeanAgent15m:
         bd = decision.edge_breakdown
         _ind = decision.indicators or {}
         net_edge_pct = edge_pct * 100.0
+        if decision.net_edge is not None:
+            candidate_all_in_cost_cents, candidate_ev_net_cents = (
+                _authoritative_candidate_economics_cents(
+                    model_prob,
+                    decision.net_edge,
+                )
+            )
+        else:
+            candidate_all_in_cost_cents = (
+                float(bd.executable_entry_price) * 100.0
+                + float(bd.entry_fee) * 100.0
+                + float(bd.exit_cost_reserve) * 100.0
+                + float(bd.model_risk_reserve) * 100.0
+            ) if bd else float(price_cents) + fee_cents
+            candidate_ev_net_cents = (
+                (model_prob * 100.0)
+                - (float(bd.executable_entry_price) * 100.0
+                   + float(bd.entry_fee) * 100.0
+                   + float(bd.exit_cost_reserve) * 100.0
+                   + float(bd.model_risk_reserve) * 100.0)
+            ) if bd else (model_prob * 100.0) - float(price_cents) - fee_cents
         logger.info(
             "[TRADE-DECISION] asset=%s side=%s action=%s price=%dc "
             "p_yes=%.3f p_no=%.3f p_selected=%.3f "
@@ -12689,19 +12741,8 @@ class LeanAgent15m:
             "time_of_day_multiplier": 1.0,
             "take_profit_r_multiple": 0.8,
             "stop_loss_r_multiple": 0.4,
-            "all_in_cost_cents": (
-                float(bd.executable_entry_price) * 100.0
-                + float(bd.entry_fee) * 100.0
-                + float(bd.exit_cost_reserve) * 100.0
-                + float(bd.model_risk_reserve) * 100.0
-            ) if bd else float(price_cents) + fee_cents,
-            "ev_net_cents": (
-                (model_prob * 100.0)
-                - (float(bd.executable_entry_price) * 100.0
-                   + float(bd.entry_fee) * 100.0
-                   + float(bd.exit_cost_reserve) * 100.0
-                   + float(bd.model_risk_reserve) * 100.0)
-            ) if bd else (model_prob * 100.0) - float(price_cents) - fee_cents,
+            "all_in_cost_cents": candidate_all_in_cost_cents,
+            "ev_net_cents": candidate_ev_net_cents,
             "fee_cents": fee_cents,
             "slippage_cents": 0.0,
             # 2026-09-29: full reserve decomposition for the allocator's
@@ -12713,6 +12754,10 @@ class LeanAgent15m:
                 "exit_reserve_cents": float(bd.exit_cost_reserve) * 100.0 if bd else fee_cents,
                 "model_uncertainty_reserve_cents": float(bd.model_risk_reserve) * 100.0 if bd else 0.0,
                 "adverse_selection_reserve_cents": float(getattr(decision, "adverse_selection_reserve", 0.0) or 0.0) * 100.0,
+                "policy_giveback_reserve_cents": float(getattr(bd, "policy_giveback_reserve", 0.0) or 0.0) * 100.0 if bd else 0.0,
+                "implementation_shortfall_reserve_cents": float(getattr(bd, "implementation_shortfall_reserve", 0.0) or 0.0) * 100.0 if bd else 0.0,
+                "edge_bias_correction_cents": float(getattr(bd, "edge_bias_correction", 0.0) or 0.0) * 100.0 if bd else 0.0,
+                "tte_deadzone_reserve_cents": float(getattr(bd, "tte_deadzone_reserve", 0.0) or 0.0) * 100.0 if bd else 0.0,
                 "evidence_uncertainty_reserve_cents": float(
                     ((decision.indicators or {}).get(f"evidence_{side}") or {}).get("sparse_uplift_cents") or 0.0
                 ),
@@ -22044,13 +22089,12 @@ class LeanAgent15m:
             _signal_price = signal.get("price_cents", 0) / 100.0
             _signal_prob = signal.get("model_prob", 0.5)
             _signal_gross = _signal_prob - _signal_price
-            _signal_ev_net = signal.get("ev_net_cents")
-            if _signal_ev_net is not None:
-                _signal_net = float(_signal_ev_net) / 100.0
-            elif signal.get("all_in_cost_cents") is not None:
-                _signal_net = _signal_gross - (float(signal.get("all_in_cost_cents")) / 100.0)
-            else:
-                _signal_net = _signal_gross
+            _signal_net = _signal_net_edge_fraction(
+                _signal_prob,
+                signal.get("price_cents", 0),
+                ev_net_cents=signal.get("ev_net_cents"),
+                all_in_cost_cents=signal.get("all_in_cost_cents"),
+            )
 
             candidate = {
 

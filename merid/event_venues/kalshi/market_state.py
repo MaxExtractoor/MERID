@@ -5673,12 +5673,12 @@ class KalshiMarketStateStore:
         if not callbacks:
             return
 
-        logger.info("[APPLY-REST-MARKET] _notify_subscribers ENTER ticker=%s thread=%s callbacks=%d", ticker, threading.current_thread().name, len(callbacks))
+        logger.debug("[APPLY-REST-MARKET] _notify_subscribers ENTER ticker=%s thread=%s callbacks=%d", ticker, threading.current_thread().name, len(callbacks))
 
         # Execute callbacks in background thread to prevent blocking
         # This prevents deadlocks where callbacks try to acquire locks held by the caller
         if callbacks:
-            logger.info("[APPLY-REST-MARKET] _notify_subscribers Starting callback thread for ticker=%s", ticker)
+            logger.debug("[APPLY-REST-MARKET] _notify_subscribers Starting callback thread for ticker=%s", ticker)
 
             def _run_callbacks():
                 for callback in callbacks:
@@ -5694,11 +5694,11 @@ class KalshiMarketStateStore:
                 daemon=True
             )
             callback_thread.start()
-            logger.info("[APPLY-REST-MARKET] _notify_subscribers Callback thread started for ticker=%s", ticker)
+            logger.debug("[APPLY-REST-MARKET] _notify_subscribers Callback thread started for ticker=%s", ticker)
         else:
-            logger.info("[APPLY-REST-MARKET] _notify_subscribers No callbacks for ticker=%s", ticker)
+            logger.debug("[APPLY-REST-MARKET] _notify_subscribers No callbacks for ticker=%s", ticker)
 
-        logger.info("[APPLY-REST-MARKET] _notify_subscribers EXIT ticker=%s", ticker)
+        logger.debug("[APPLY-REST-MARKET] _notify_subscribers EXIT ticker=%s", ticker)
 
     def _determine_staleness_regime(self, ticker: str) -> StalenessRegime:
         """Determine staleness regime based on time-to-expiry and market conditions.

@@ -24,6 +24,18 @@ from merid.prediction.trading_mode import TradingMode
 from merid.event_venues.kalshi.position_cache import CachedPosition, get_position_cache
 
 
+def test_inflight_dedup_lock_is_cross_loop_safe():
+    """The same router is used by the main loop and the dedicated monitor loop."""
+    import asyncio
+    import inspect
+    import merid.event_venues.kalshi.order_router as order_router
+
+    assert not isinstance(order_router._IN_FLIGHT_LOCK, asyncio.Lock)
+    source = inspect.getsource(order_router.route_order_async)
+    assert "async with order_router._IN_FLIGHT_LOCK" not in source
+    assert "async with _IN_FLIGHT_LOCK" not in source
+
+
 def _state(**overrides):
     defaults = dict(
         book_initialized=True,
@@ -194,6 +206,8 @@ class TestIocWorstCaseExposureCap:
         from merid.risk.global_slot_allocator import get_global_slot_allocator
         allocator = get_global_slot_allocator()
         allocator._slots.clear()
+        old_max_exposure = allocator.max_exposure_usd
+        allocator.max_exposure_usd = 1.0
         # Fake an existing slot with $0.60 exposure so the $1.00 cap is nearly full.
         allocator._slots["slot-1"] = MagicMock(exposure_usd=0.60, asset="BTC", agent_id="BTC_15M")
         try:
@@ -206,6 +220,7 @@ class TestIocWorstCaseExposureCap:
             assert result.status == "rejected"
             assert "executable_worst_case" in result.reason or "slot_allocator_executable" in result.reason
         finally:
+            allocator.max_exposure_usd = old_max_exposure
             allocator._slots.clear()
 
     def test_maker_gtc_within_cap_is_allowed(self):
@@ -267,6 +282,19 @@ class TestNoSidePriceAdjustment:
         )
         price = _adjust_order_price_for_fill_rate(intent, _state())
         assert price < 55  # NO ask
+
+    def test_buy_no_maker_min_spread_does_not_reprice_below_best_bid(self):
+        intent = _intent(
+            side="BUY_NO", action="buy", price_cents=64, count=1,
+            execution_mode="maker", aggressiveness=0.0, post_only=True,
+        )
+        state = _state(
+            mid_cents=35.5,
+            best_bid_cents=35,
+            best_ask_cents=36,
+        )
+        price = _adjust_order_price_for_fill_rate(intent, state)
+        assert price == 64
 
     def test_crossed_yes_book_rejected_before_transformation(self):
         state = _state(best_bid_cents=60, best_ask_cents=50)  # crossed YES book

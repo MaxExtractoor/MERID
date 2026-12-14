@@ -48,6 +48,7 @@ def _iso(tmp_path, monkeypatch):
     monkeypatch.delenv("MERID_DRIFT_ASSETS", raising=False)
     monkeypatch.delenv("MERID_DRIFT_MIN_NET_EV_CENTS", raising=False)
     monkeypatch.delenv("MERID_DRIFT_LOCK_GAIN_CENTS", raising=False)
+    monkeypatch.delenv("MERID_MIDBAND_RESCUE_EDGE_FLOOR_MODE", raising=False)
     for name in tuple(os.environ):
         if name.startswith(("MERID_DRIFT_", "MERID_CHEAP_NO_")) and not name.endswith("STATE_PATH"):
             monkeypatch.delenv(name, raising=False)
@@ -124,6 +125,7 @@ def test_drift_block_disabled():
 
 def test_drift_block_each_failure_named(monkeypatch):
     monkeypatch.setenv("MERID_DRIFT_LANE_ENABLED", "1")
+    monkeypatch.setenv("MERID_DRIFT_MIN_NET_EV_CENTS", "-2.0")
     kw = dict(asset="ETH", entry_price_basis="bid")
     assert dl.drift_block(39.0, 0.0, 600.0, **kw) == "drift_band"
     assert dl.drift_block(80.0, 0.0, 600.0, **kw) == "drift_band"
@@ -149,6 +151,7 @@ def test_drift_block_side_gate_defaults_no_only(monkeypatch):
     admissions rescued by the widened EV floor.  The side gate must default
     to NO-only and name its block reason."""
     monkeypatch.setenv("MERID_DRIFT_LANE_ENABLED", "1")
+    monkeypatch.setenv("MERID_DRIFT_MIN_NET_EV_CENTS", "-2.0")
     kw = dict(asset="ETH", entry_price_basis="bid")
     assert dl.drift_block(50.0, -1.0, 600.0, side="no", **kw) is None
     assert dl.drift_block(50.0, -1.0, 600.0, side="yes", **kw) == "drift_side"
@@ -275,17 +278,12 @@ def _winning_cells(asset="DOGE"):
     }
 
 
-def test_drift_rescue_stamps_lane_and_floor(tmp_path, monkeypatch):
-    """Armed lane + bid-basis mid-band candidate whose claim sits below
-    the generic bound but above the lane floor: rescued, stamped
-    drift_fav, and the allocator-facing bound is the lane floor.
-
-    DOGE at TTE 700s is used deliberately: the cell registries own no
-    doge_no_40_50 / doge_yes_50_60 region above t120_600, so the drift
-    rescue is the only admission path here — an ETH/SOL or mid-TTE
-    fixture would be claimed by a registered cell first."""
+def test_drift_rescue_stamps_lane_and_floor_legacy_mode(tmp_path, monkeypatch):
+    """Explicit legacy measurement mode preserves the historical lane-floor
+    substitution contract; production default is the additive canonical floor."""
     monkeypatch.setenv("MERID_DRIFT_LANE_ENABLED", "1")
     monkeypatch.setenv("MERID_DRIFT_MIN_NET_EV_CENTS", "-12.0")
+    monkeypatch.setenv("MERID_MIDBAND_RESCUE_EDGE_FLOOR_MODE", "legacy_replace")
     monkeypatch.setenv(
         "MERID_LIVE_EVIDENCE_PATH",
         _write_live_evidence(tmp_path, _winning_cells("DOGE")),
@@ -319,6 +317,89 @@ def test_drift_rescue_stamps_lane_and_floor(tmp_path, monkeypatch):
         float(getattr(d, f"{side}_edge_breakdown").net_edge) * 100.0,
         abs=1e-6,
     )
+
+
+def test_midband_required_edge_additive_arithmetic(monkeypatch):
+    monkeypatch.delenv("MERID_MIDBAND_RESCUE_EDGE_FLOOR_MODE", raising=False)
+    assert _td._midband_rescue_required_edge_c(2.0, -12.0) == pytest.approx(-10.0)
+    assert _td._midband_rescue_required_edge_c(2.0, 0.0) == pytest.approx(2.0)
+    assert _td._midband_rescue_required_edge_c(2.0, 1.0) == pytest.approx(2.0)
+    assert _td._midband_rescue_required_edge_c(2.0, 3.0) == pytest.approx(3.0)
+    monkeypatch.setenv("MERID_MIDBAND_RESCUE_EDGE_FLOOR_MODE", "legacy_replace")
+    assert _td._midband_rescue_required_edge_c(2.0, -12.0) == pytest.approx(-12.0)
+
+
+def test_midband_negative_lane_floor_composes_with_canonical_floor(tmp_path, monkeypatch):
+    """A negative lane floor is bounded headroom against the canonical floor:
+    +2c canonical plus -12c lane allowance resolves to -10c, not the raw -12c
+    replacement that re-vetoed/re-admitted inconsistent economics historically."""
+    monkeypatch.setenv("MERID_DRIFT_LANE_ENABLED", "1")
+    monkeypatch.setenv("MERID_DRIFT_MIN_NET_EV_CENTS", "-12.0")
+    monkeypatch.setenv(
+        "MERID_LIVE_EVIDENCE_PATH",
+        _write_live_evidence(tmp_path, _winning_cells("DOGE")),
+    )
+    monkeypatch.setattr(
+        "merid.prediction.current_build_provisional.adverse_selection_reserve_cents",
+        lambda *args, **kwargs: 2.0,
+    )
+    d = _decision(asset="DOGE", seconds_to_expiry=700.0, spot_price=99.85,
+                  model_uncertainty=0.10, no_bid_cents=50.0)
+    net_c = float(d.no_edge_breakdown.net_edge) * 100.0
+    assert -12.0 < net_c < 0.0, str(d.no_edge_breakdown)
+    assert d.selected_outcome == "no"
+    assert d.indicators.get("decision_lane") == "drift_fav"
+    assert d.indicators.get("no_effective_required_edge_cents") == pytest.approx(-10.0)
+    assert d.indicators.get("no_effective_required_source") == "canonical_plus_lane_floor:drift_fav"
+    assert float(d.min_required_edge) == pytest.approx(-0.10)
+
+
+def test_midband_rescue_cannot_bypass_canonical_floor(tmp_path, monkeypatch):
+    """Incident regression: a marginal positive net-EV maker claim below the
+    canonical 2c bound must not be admitted merely because the drift lane's
+    own floor is zero."""
+    monkeypatch.setenv("MERID_DRIFT_LANE_ENABLED", "1")
+    monkeypatch.setenv("MERID_DRIFT_MIN_NET_EV_CENTS", "0.0")
+    monkeypatch.setenv(
+        "MERID_LIVE_EVIDENCE_PATH",
+        _write_live_evidence(tmp_path, _winning_cells("DOGE")),
+    )
+    monkeypatch.setattr(
+        "merid.prediction.current_build_provisional.adverse_selection_reserve_cents",
+        lambda *args, **kwargs: 1.0,
+    )
+    d = _decision(asset="DOGE", seconds_to_expiry=700.0, spot_price=99.85,
+                  model_uncertainty=0.04, no_bid_cents=50.0)
+    net_c = float(d.no_edge_breakdown.net_edge) * 100.0
+    assert 0.0 < net_c < 2.0, str(d.no_edge_breakdown)
+    assert d.selected_outcome is None
+    assert d.indicators.get("no_block") == "edge_below_threshold_no"
+    assert d.indicators.get("no_drift_required_edge_cents") == pytest.approx(2.0)
+    assert d.indicators.get("no_drift_econ_ok") is False
+
+
+def test_midband_lane_admits_only_above_additive_floor(tmp_path, monkeypatch):
+    """The lane remains active as a bounded-policy overlay when the executable
+    claim clears the canonical floor it may no longer replace."""
+    monkeypatch.setenv("MERID_DRIFT_LANE_ENABLED", "1")
+    monkeypatch.setenv("MERID_DRIFT_MIN_NET_EV_CENTS", "0.0")
+    monkeypatch.setenv(
+        "MERID_LIVE_EVIDENCE_PATH",
+        _write_live_evidence(tmp_path, _winning_cells("DOGE")),
+    )
+    monkeypatch.setattr(
+        "merid.prediction.current_build_provisional.adverse_selection_reserve_cents",
+        lambda *args, **kwargs: 2.0,
+    )
+    d = _decision(asset="DOGE", seconds_to_expiry=700.0, spot_price=99.85,
+                  model_uncertainty=0.02, no_bid_cents=50.0)
+    net_c = float(d.no_edge_breakdown.net_edge) * 100.0
+    assert net_c >= 2.0
+    assert d.selected_outcome == "no"
+    assert d.indicators.get("decision_lane") == "drift_fav"
+    assert d.indicators.get("no_effective_required_edge_cents") == pytest.approx(2.0)
+    assert d.indicators.get("no_effective_required_source") == "canonical_plus_lane_floor:drift_fav"
+    assert float(d.min_required_edge) == pytest.approx(0.02)
 
 
 def test_drift_rescue_rejects_ask_basis(tmp_path, monkeypatch):

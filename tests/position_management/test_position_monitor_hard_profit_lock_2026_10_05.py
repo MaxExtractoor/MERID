@@ -543,6 +543,7 @@ def test_model_fair_value_ignores_market_implied():
     class _State2:
         model_fair_prob = 0.96
         model_fair_prob_ts = time.time()
+        annualized_vol_source = "realized"
         external_fair_value = None
         implied_prob = 0.40
 

@@ -185,6 +185,53 @@ class TestOrderRouterDedupIntegration:
         conflict_count = sum(1 for inserted, _ in results if not inserted)
         assert conflict_count == 2, f"Expected 2 conflicts, got {conflict_count}"
 
+    def test_async_dedup_insert_is_cross_loop_safe(self):
+        """The dedup critical section must not use an asyncio.Lock: entries
+        and exits can route from distinct event loops in the multi-loop 15m
+        runtime."""
+        import inspect
+        import threading
+        from merid.event_venues.kalshi.order_gate import IdempotentOrderStore, OrderRecord
+
+        store = IdempotentOrderStore()
+        record = OrderRecord(
+            client_order_id="test-coid-cross-loop",
+            agent_id="test_agent",
+            strategy_group="test_strategy",
+            contract_id="KXBTC-T3550",
+            side="yes",
+            action="buy",
+            target_count=10,
+            price_cents=55,
+        )
+
+        errors = []
+        results = []
+
+        def run_on_own_loop():
+            loop = asyncio.new_event_loop()
+            try:
+                asyncio.set_event_loop(loop)
+                results.append(loop.run_until_complete(store.async_insert_if_absent(record)))
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                loop.close()
+                asyncio.set_event_loop(None)
+
+        threads = [threading.Thread(target=run_on_own_loop) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=3.0)
+
+        assert not errors
+        assert len(results) == 2
+        assert sum(1 for inserted, _ in results if inserted) == 1
+        assert "async with self._ensure_async_lock" not in inspect.getsource(
+            IdempotentOrderStore.async_insert_if_absent
+        )
+
     @pytest.mark.asyncio
     async def test_retry_idempotency_409_handling(self):
         """PHASE1-DUP-7: Verify retry idempotency with 409/duplicate error handling."""

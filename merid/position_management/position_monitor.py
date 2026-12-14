@@ -1350,6 +1350,29 @@ def _position_decision_lane(position) -> Optional[str]:
     return None
 
 
+def _lifecycle_profit_trail_contract(position) -> Optional[Dict[str, Optional[float]]]:
+    try:
+        policy = getattr(position, "exit_policy", None) or {}
+        plan = policy.get("lifecycle_plan") or {}
+        if plan.get("profit_trail_enabled") is not True:
+            return None
+        def _num(key: str) -> Optional[float]:
+            value = plan.get(key)
+            if value is None:
+                return None
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return None
+        return {
+            "activation_price_cents": _num("trail_activation_price_cents"),
+            "floor_price_cents": _num("trail_floor_price_cents"),
+            "distance_cents": _num("trail_distance_cents"),
+        }
+    except Exception:
+        return None
+
+
 def _lock_threshold_for(position) -> int:
     """Per-position profit-lock threshold (2026-10-21 drift-lane epoch).
 
@@ -1457,6 +1480,13 @@ def _hard_lock_fast_path_enabled() -> bool:
     return os.getenv("MERID_HARD_LOCK_FAST_PATH", "1").strip().lower() in (
         "1", "true", "yes", "on"
     )
+
+
+def _position_monitor_dedicated_loop_enabled() -> bool:
+    raw = os.getenv("MERID_POSITION_MONITOR_DEDICATED_LOOP")
+    if raw is not None:
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    return os.getenv("MERID_ENV", "").strip().lower() in ("prod", "production", "live")
 
 
 def _hard_lock_rest_recovery_enabled() -> bool:
@@ -1825,6 +1855,11 @@ class PositionMonitor:
         # 2026-08-09: state machine (SUBMITTED / SUBMISSION_UNKNOWN / RECONCILED)
         self._exit_intent_in_flight: Dict[str, Dict[str, Any]] = {}  # position_id -> {"state": str, "timestamp": float, "client_order_id": Optional[str]}
         self._exit_intent_timeout_seconds = EXIT_INTENT_TIMEOUT_SECONDS  # 15 seconds timeout for exit intent to complete
+        self._exit_obligation_sweep_task: Optional[asyncio.Task] = None
+        self._exit_obligation_sweep_thread: Optional[threading.Thread] = None
+        self._hard_lock_recovery_inflight = set()
+        self._loop_thread: Optional[threading.Thread] = None
+        self._loop_thread_error: Optional[BaseException] = None
 
         # 2026-09-01: Durable exit-intent registry.  The in-flight state survives
         # process restarts so exits are not duplicated after a crash/restart.
@@ -1887,6 +1922,21 @@ class PositionMonitor:
         """
         self._exit_intent_callback = callback
         logger.info("[POSITION-MONITOR] Registered exit intent callback")
+
+    def _subscribe_hard_lock_fast_path(self, position: Position) -> None:
+        try:
+            ticker = position.market_id
+            if (
+                not (_hard_profit_lock_enabled() and _hard_lock_fast_path_enabled())
+                or ticker in self._hl_subscribed
+            ):
+                return
+            from merid.event_venues.kalshi.market_state import get_kalshi_market_state_store
+            store = get_kalshi_market_state_store()
+            store.subscribe_to_updates(ticker, self._on_hard_lock_market_update)
+            self._hl_subscribed.add(ticker)
+        except Exception as exc:
+            logger.debug("[HARD-LOCK-FASTPATH] subscribe failed for %s: %s", position.market_id, exc)
 
     @staticmethod
     def _is_full_ticker(market_id: str) -> bool:
@@ -1962,14 +2012,7 @@ class PositionMonitor:
         # 2026-10-05: subscribe the hard-lock fast path immediately — waiting for
         # the next poll-cycle subscription reconcile leaves a fresh position
         # uncovered for up to one poll interval.
-        try:
-            if _hard_profit_lock_enabled() and _hard_lock_fast_path_enabled():
-                from merid.event_venues.kalshi.market_state import get_kalshi_market_state_store
-                _store = get_kalshi_market_state_store()
-                _store.subscribe_to_updates(position.market_id, self._on_hard_lock_market_update)
-                self._hl_subscribed.add(position.market_id)
-        except Exception as _sub_exc:
-            logger.debug("[HARD-LOCK-FASTPATH] eager subscribe failed for %s: %s", position.market_id, _sub_exc)
+        self._subscribe_hard_lock_fast_path(position)
 
         logger.info(
             "[POSITION-MONITOR] Added position: %s market=%s side=%s size=%s entry=%dc TP=%s SL=%s vol_regime=%s confidence=%s",
@@ -2123,8 +2166,13 @@ class PositionMonitor:
             "entry_executable_ask_cents", "entry_book_capture_quality", "entry_book_timestamp",
             "entry_book_sequence", "entry_book_source", "entry_signal_id", "entry_model",
             "entry_model_version", "entry_model_probability", "entry_market_probability",
-            "entry_edge", "entry_book_snapshot_id", "entry_edge_pct", "fill_source",
-            "provenance_state", "take_profit_price_cents", "stop_loss_enabled",
+            "entry_edge", "entry_book_snapshot_id", "entry_edge_pct", "entry_edge_pct_claim_source",
+            "entry_gross_edge_c", "entry_authorized_net_edge_c", "entry_authorized_net_edge_source",
+            "entry_admission_type", "entry_admission_lane", "entry_effective_threshold_c",
+            "risk_decision_id", "risk_selected_route", "risk_policy_id", "risk_policy_version",
+            "net_claim_state", "net_claim_state_source", "no_edge_salvage_eligible",
+            "no_edge_salvage_eligibility_reason", "decision_lane", "entry_execution_mode",
+            "fill_source", "provenance_state", "take_profit_price_cents", "stop_loss_enabled",
             "stop_loss_price_cents", "trailing_type", "trailing_param", "scale_out_price_cents",
             "all_in_entry_basis_cents", "basis_state", "basis_version", "basis_sources",
             # 2026-11-12: the exit contract is provenance — a trusted record's
@@ -2168,6 +2216,7 @@ class PositionMonitor:
                         "[EXIT-STATE-STORE] restore skipped for %s: %s",
                         position.market_id, _xs_exc,
                     )
+                self._subscribe_hard_lock_fast_path(position)
                 logger.info(
                     "[POSITION-MONITOR] Added position: %s market=%s side=%s size=%s entry=%dc TP=%s SL=%s caller=%s",
                     position.position_id[:8], position.market_id, position.side,
@@ -2285,6 +2334,7 @@ class PositionMonitor:
             self._open_positions[position.position_id] = base
             self._market_to_position[position.market_id] = position.position_id
 
+        self._subscribe_hard_lock_fast_path(base)
         logger.info(
             "[POSITION-MONITOR] Upserted position: %s market=%s side=%s size=%s entry=%dc TP=%s SL=%s "
             "old_rank=%d new_rank=%d base=%s caller=%s",
@@ -3720,6 +3770,47 @@ class PositionMonitor:
             return float(os.environ.get("MERID_EXIT_UNRESOLVED_RECONCILE_S", "45"))
         except (TypeError, ValueError):
             return 180.0
+
+    def _schedule_exit_obligation_sweep(self) -> None:
+        try:
+            existing = self._exit_obligation_sweep_task
+            if existing is not None and not existing.done():
+                return
+            existing_thread = self._exit_obligation_sweep_thread
+            if existing_thread is not None and existing_thread.is_alive():
+                return
+            loop = asyncio.get_running_loop()
+            done = threading.Event()
+            outcome: Dict[str, Any] = {}
+
+            def _scan() -> None:
+                try:
+                    outcome["count"] = self._sweep_stale_exit_obligations()
+                except Exception as exc:
+                    outcome["error"] = exc
+                finally:
+                    done.set()
+
+            async def _run_sweep() -> None:
+                try:
+                    while not done.is_set():
+                        await asyncio.sleep(0.1)
+                    error = outcome.get("error")
+                    if error is not None:
+                        logger.warning("[EXIT-OBLIGATION-SWEEP] failed: %s", error)
+                except asyncio.CancelledError:
+                    raise
+
+            scan_thread = threading.Thread(
+                target=_scan,
+                name="position-monitor-exit-sweep",
+                daemon=True,
+            )
+            self._exit_obligation_sweep_thread = scan_thread
+            scan_thread.start()
+            self._exit_obligation_sweep_task = loop.create_task(_run_sweep())
+        except Exception as exc:
+            logger.warning("[EXIT-OBLIGATION-SWEEP] schedule failed: %s", exc)
 
     def _sweep_stale_exit_obligations(self) -> int:
         """Schedule reconciliation for stalled, nonterminal exit obligations.
@@ -6787,6 +6878,7 @@ class PositionMonitor:
         # CRITICAL FIX: 2026-07-12 - Implement activation delay to prevent noise-triggered trailing
         # Record when profit threshold is reached, then wait for activation_delay_sec before activating
         _exit_policy = getattr(position, "exit_policy", None) or {}
+        _lifecycle_trail = _lifecycle_profit_trail_contract(position)
         if not position.trailing_activated and position.trailing_type != TrailingType.NONE:
             # Check if position has minimum profit to activate trailing
             min_profit_cents = 12  # Default from profile (align with 2026 research)
@@ -6831,6 +6923,16 @@ class PositionMonitor:
             min_profit_cents = _scalp_arm_override_cents(
                 position, min_profit_cents
             )
+            if (
+                _lifecycle_trail is not None
+                and _lifecycle_trail.get("activation_price_cents") is not None
+                and position.avg_entry_price_cents is not None
+            ):
+                min_profit_cents = max(
+                    0.0,
+                    float(_lifecycle_trail["activation_price_cents"])
+                    - float(position.avg_entry_price_cents),
+                )
 
             # 2026-10-09: activation on a *validated executable* profit
             # threshold, not an unconditional elapsed delay.  The previous
@@ -6959,8 +7061,22 @@ class PositionMonitor:
                     )
 
         # Check trailing stop (only if activated)
-        if position.trailing_activated and position.should_trigger_trail(current_price_cents):
-            trail_level = position.get_trail_level()
+        trail_triggered = False
+        trail_level = None
+        if position.trailing_activated:
+            if (
+                _lifecycle_trail is not None
+                and _lifecycle_trail.get("distance_cents") is not None
+                and float(_lifecycle_trail["distance_cents"]) > 0
+            ):
+                trail_level = float(position.max_favorable_price_cents) - float(_lifecycle_trail["distance_cents"])
+                if _lifecycle_trail.get("floor_price_cents") is not None:
+                    trail_level = max(trail_level, float(_lifecycle_trail["floor_price_cents"]))
+                trail_triggered = current_price_cents <= trail_level
+            else:
+                trail_triggered = position.should_trigger_trail(current_price_cents)
+                trail_level = position.get_trail_level()
+        if position.trailing_activated and trail_triggered:
             # position.trailing_state will be set to TrailingState.EXIT if this candidate wins.
             logger.info(
                 "[POSITION-MONITOR] TRAIL triggered: position=%s price=%dc trail=%dc max_fav=%dc R=%.2f",
@@ -6970,7 +7086,18 @@ class PositionMonitor:
                 position.max_favorable_price_cents,
                 position.r_multiple,
             )
-            _add_candidate(ExitReason.TRAIL, current_price_cents, None, metadata={"trail_level": trail_level})
+            _add_candidate(
+                ExitReason.TRAIL,
+                current_price_cents,
+                None,
+                metadata={
+                    "trail_level": trail_level,
+                    "lifecycle_profit_trail": _lifecycle_trail is not None,
+                    "lifecycle_floor_price_cents": (
+                        _lifecycle_trail.get("floor_price_cents") if _lifecycle_trail else None
+                    ),
+                },
+            )
             # Continue evaluating candidates; the central resolver will choose the final exit.
         # Force full exit regardless of other conditions to ensure position doesn't expire
         # Get time to expiry from market state
@@ -9364,6 +9491,8 @@ class PositionMonitor:
                             "for REST recovery",
                             position.position_id[:8], ticker, _raw_bid, threshold,
                         )
+                if getattr(position, "hard_lock_pending", None) is not None:
+                    self._schedule_hard_lock_quote_recovery(position)
                 return
             bid = snapshot.own_side_bid_cents
             if bid is None or bid < threshold:
@@ -9384,6 +9513,13 @@ class PositionMonitor:
                     snapshot_id=getattr(snapshot, "snapshot_id", None),
                     book_sequence=getattr(snapshot, "book_sequence", None),
                 )
+                logger.warning(
+                    "[HARD-LOCK-OBSERVED-UNTRUSTED] position=%s market=%s "
+                    "bid=%dc threshold=%dc failed trust re-check - latched "
+                    "for REST recovery",
+                    position.position_id[:8], ticker, bid, threshold,
+                )
+                self._schedule_hard_lock_quote_recovery(position)
                 return
             # Latch + schedule on the monitor loop — the emit path owns
             # in-flight dedupe, the exit guard, and venue submission.
@@ -9409,6 +9545,62 @@ class PositionMonitor:
             logger.error(
                 "[HARD-LOCK-FASTPATH] callback failed for %s: %s", ticker, exc
             )
+
+    def _schedule_hard_lock_quote_recovery(self, position: Position) -> bool:
+        """Schedule bounded REST verification for a latched hard lock.
+
+        The market-update callback runs on a market-state thread and the poll
+        loop is only a supervisor — a lock obligation must not become inert if
+        polling is stalled or restarting.  Recovery is serialized per position;
+        ``_hard_lock_quote_recovery`` applies the normal interval/attempt
+        bounds once the coroutine runs.
+        """
+        try:
+            loop = self._loop
+            if loop is None or not loop.is_running():
+                return False
+            pid = position.position_id
+            pending = getattr(position, "hard_lock_pending", None)
+            if pending is None or pending.get("intent_submitted"):
+                return False
+            with self._lock:
+                if pid in self._hard_lock_recovery_inflight:
+                    return False
+                self._hard_lock_recovery_inflight.add(pid)
+
+            async def _recover() -> None:
+                try:
+                    recovered = await self._hard_lock_quote_recovery(position)
+                    if recovered is not None:
+                        await self._check_position(position, recovered, 0)
+                        try:
+                            from merid.position_management.position_exit_state import get_exit_state_store
+                            get_exit_state_store().save(position)
+                        except Exception:
+                            pass
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "[HARD-LOCK-RECOVERY] recovery task failed for %s: %s",
+                        position.market_id,
+                        exc,
+                    )
+                finally:
+                    with self._lock:
+                        self._hard_lock_recovery_inflight.discard(pid)
+
+            asyncio.run_coroutine_threadsafe(_recover(), loop)
+            return True
+        except Exception as exc:
+            with self._lock:
+                self._hard_lock_recovery_inflight.discard(position.position_id)
+            logger.debug(
+                "[HARD-LOCK-RECOVERY] schedule failed for %s: %s",
+                position.market_id,
+                exc,
+            )
+            return False
 
     async def _hard_lock_quote_recovery(self, position: Position) -> Optional[ExitPriceSnapshot]:
         """Bounded exact-ticker REST orderbook refresh for a latched hard lock
@@ -9557,17 +9749,12 @@ class PositionMonitor:
                 _now_m = __import__('time').monotonic()
                 if _now_m - getattr(self, "_last_obligation_sweep", 0.0) >= 30.0:
                     self._last_obligation_sweep = _now_m
-                    try:
-                        # 2026-11-04: py-spy caught this synchronous SQLite
-                        # scan parked inside the uvicorn loop for >12s under
-                        # DB contention — starving HTTP and every sibling
-                        # thread.  The sweep is a 30s-throttled sync helper;
-                        # run it on the default executor.
-                        await asyncio.get_running_loop().run_in_executor(
-                            None, self._sweep_stale_exit_obligations
-                        )
-                    except Exception as _sw_err:
-                        logger.warning("[EXIT-OBLIGATION-SWEEP] failed: %s", _sw_err)
+                    # 2026-11-04: py-spy caught this synchronous SQLite
+                    # scan parked inside the uvicorn loop for >12s under
+                    # DB contention — starving HTTP and every sibling
+                    # thread.  The sweep is a 30s-throttled sync helper;
+                    # run it on a dedicated raw worker thread.
+                    self._schedule_exit_obligation_sweep()
 
                 if not self._open_positions:
                     await asyncio.sleep(self._poll_interval)
@@ -9858,6 +10045,8 @@ class PositionMonitor:
                 exc = None
                 try:
                     exc = task.exception()
+                except asyncio.CancelledError:
+                    exc = "cancelled"
                 except Exception:
                     pass
                 logger.critical(
@@ -9880,6 +10069,10 @@ class PositionMonitor:
                         asyncio.shield(task),
                         timeout=float(getattr(self, "_watchdog_cancel_grace", 10.0) or 10.0),
                     )
+                except asyncio.CancelledError:
+                    current = asyncio.current_task()
+                    if current is not None and current.cancelling():
+                        raise
                 except Exception:
                     pass
                 if task.done():
@@ -9907,6 +10100,87 @@ class PositionMonitor:
                     # Stop watching a task we cannot control; re-check only
                     # if it eventually finishes.
                     self._task = task
+
+    def _run_dedicated_loop(self, startup_complete: threading.Event) -> None:
+        loop = asyncio.new_event_loop()
+        self._loop = loop
+        try:
+            asyncio.set_event_loop(loop)
+            self._task = loop.create_task(self._poll_loop())
+            self._watchdog_task = loop.create_task(self._watchdog_loop())
+
+            async def _supervise() -> None:
+                await asyncio.gather(
+                    self._task,
+                    self._watchdog_task,
+                    return_exceptions=True,
+                )
+                loop.stop()
+
+            loop.create_task(_supervise())
+            startup_complete.set()
+            loop.run_forever()
+        except BaseException as exc:
+            self._loop_thread_error = exc
+            startup_complete.set()
+            logger.critical(
+                "[POSITION-MONITOR] dedicated loop failed: %s",
+                exc,
+                exc_info=True,
+            )
+        finally:
+            try:
+                pending = [task for task in asyncio.all_tasks(loop) if not task.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    loop.run_until_complete(
+                        asyncio.gather(*pending, return_exceptions=True)
+                    )
+            except Exception as cleanup_exc:
+                logger.debug(
+                    "[POSITION-MONITOR] dedicated loop task cleanup failed: %s",
+                    cleanup_exc,
+                )
+            try:
+                asyncio.set_event_loop(None)
+                loop.close()
+            except Exception as close_exc:
+                logger.debug(
+                    "[POSITION-MONITOR] dedicated loop close failed: %s",
+                    close_exc,
+                )
+
+    def _request_monitor_task_cancellation(self) -> None:
+        current = None
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            pass
+        for task in (
+            self._watchdog_task,
+            self._task,
+            self._exit_obligation_sweep_task,
+        ):
+            if task is not None and task is not current and not task.done():
+                task.cancel()
+
+    async def _cancel_monitor_tasks_on_loop(self) -> None:
+        current = asyncio.current_task()
+        tasks = []
+        for task in (
+            self._watchdog_task,
+            self._task,
+            self._exit_obligation_sweep_task,
+        ):
+            if task is not None and task is not current and not task.done():
+                task.cancel()
+                tasks.append(task)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._watchdog_task = None
+        self._task = None
+        self._exit_obligation_sweep_task = None
 
     async def start(self) -> None:
         """
@@ -10073,11 +10347,15 @@ class PositionMonitor:
                             else Decimal(str(cached_pos.contracts))
                         ),
                         avg_entry_price_cents=cached_pos.avg_price_cents,  # No fallback - already validated above
+                        series_ticker=market_id.split("-")[0] if "-" in market_id else market_id,
                         take_profit_price_cents=tp_price,
+                        take_profit_r_multiple=cached_pos.take_profit_r_multiple,
                         stop_loss_enabled=(stop_loss_enabled and sl_price is not None),
                         stop_loss_price_cents=sl_price,
                         risk_params_state=("original_persisted" if is_original and sl_price is not None else cached_risk_state),
                         risk_params_schema_version=cached_schema_version,
+                        exit_policy_id=cached_pos.exit_policy_id,
+                        exit_policy=cached_pos.exit_policy,
                         opened_at=datetime.now(timezone.utc),  # Use current time for existing positions
                         thesis_side=side_str.lower(),
                         outcome_side=side_str.lower(),
@@ -10091,11 +10369,27 @@ class PositionMonitor:
                         entry_model_probability=cached_pos.entry_model_probability,
                         entry_market_probability=cached_pos.entry_market_probability,
                         entry_edge=cached_pos.entry_edge,
+                        entry_edge_pct=cached_pos.entry_edge_pct,
+                        entry_edge_pct_claim_source=cached_pos.entry_edge_pct_claim_source,
+                        entry_gross_edge_c=cached_pos.entry_gross_edge_c,
+                        entry_authorized_net_edge_c=cached_pos.entry_authorized_net_edge_c,
+                        entry_authorized_net_edge_source=cached_pos.entry_authorized_net_edge_source,
+                        entry_admission_type=cached_pos.entry_admission_type,
+                        entry_admission_lane=cached_pos.entry_admission_lane,
+                        entry_effective_threshold_c=cached_pos.entry_effective_threshold_c,
+                        risk_decision_id=cached_pos.risk_decision_id,
+                        risk_selected_route=cached_pos.risk_selected_route,
+                        risk_policy_id=cached_pos.risk_policy_id,
+                        risk_policy_version=cached_pos.risk_policy_version,
+                        net_claim_state=cached_pos.net_claim_state,
+                        net_claim_state_source=cached_pos.net_claim_state_source,
+                        no_edge_salvage_eligible=cached_pos.no_edge_salvage_eligible,
+                        no_edge_salvage_eligibility_reason=cached_pos.no_edge_salvage_eligibility_reason,
                         entry_book_snapshot_id=cached_pos.entry_book_snapshot_id,
                         entry_fill_id=cached_pos.entry_fill_id or cached_pos.client_order_id or cached_pos.entry_order_id or cached_pos.entry_intent_id,
                         entry_order_id=cached_pos.entry_order_id or cached_pos.client_order_id,
                         entry_execution_mode=cached_pos.entry_execution_mode,
-                        decision_lane=cached_pos.decision_lane,
+                        decision_lane=cached_pos.decision_lane or cached_pos.entry_admission_lane,
                         client_order_id=cached_pos.client_order_id,
                         entry_intent_id=cached_pos.entry_intent_id or cached_pos.client_order_id,
                         entry_executable_bid_cents=cached_pos.entry_executable_bid_cents,
@@ -10110,6 +10404,7 @@ class PositionMonitor:
                         # edge-decay vs current-edge-reversal can be distinguished.
                         entry_provenance_snapshot_id=cached_pos.entry_provenance_snapshot_id,
                         provenance_state=cached_pos.provenance_state,
+                        position_version=cached_pos.position_version or 1,
                         position_key=cached_pos.position_key,
                         known_aliases=cached_pos.known_aliases,
                     )
@@ -10155,12 +10450,39 @@ class PositionMonitor:
 
         self._running = True
         self._last_poll_mono = __import__('time').monotonic()
-        self._task = asyncio.create_task(self._poll_loop())
-        self._watchdog_task = asyncio.create_task(self._watchdog_loop())
+        dedicated_loop = _position_monitor_dedicated_loop_enabled()
+        if dedicated_loop:
+            startup_complete = threading.Event()
+            self._loop_thread_error = None
+            self._loop_thread = threading.Thread(
+                target=self._run_dedicated_loop,
+                args=(startup_complete,),
+                name="position-monitor-loop",
+                daemon=True,
+            )
+            self._loop_thread.start()
+            startup_ok = await asyncio.to_thread(startup_complete.wait, 5.0)
+            if not startup_ok or self._loop_thread_error is not None:
+                self._running = False
+                loop = self._loop
+                if loop is not None:
+                    try:
+                        loop.call_soon_threadsafe(loop.stop)
+                    except Exception:
+                        pass
+                await asyncio.to_thread(self._loop_thread.join, 2.0)
+                self._loop_thread = None
+                raise RuntimeError(
+                    f"position monitor dedicated loop failed to start: {self._loop_thread_error or 'timeout'}"
+                )
+        else:
+            self._task = asyncio.create_task(self._poll_loop())
+            self._watchdog_task = asyncio.create_task(self._watchdog_loop())
         logger.info(
-            "[POSITION-MONITOR] Started (poll_interval=%ds, tracking %d positions)",
+            "[POSITION-MONITOR] Started (poll_interval=%ds, tracking %d positions, dedicated_loop=%s)",
             self._poll_interval,
-            len(self._open_positions)
+            len(self._open_positions),
+            dedicated_loop,
         )
 
     async def stop(self) -> None:
@@ -10172,21 +10494,54 @@ class PositionMonitor:
 
         self._running = False
 
-        if self._watchdog_task:
-            self._watchdog_task.cancel()
+        dedicated_thread = self._loop_thread
+        if dedicated_thread is not None:
+            loop = self._loop
+            same_loop = False
             try:
-                await self._watchdog_task
-            except asyncio.CancelledError:
-                pass
-            self._watchdog_task = None
+                same_loop = asyncio.get_running_loop() is loop
+            except RuntimeError:
+                same_loop = False
 
-        if self._task:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
+            if loop is not None and loop.is_running():
+                if same_loop:
+                    await self._cancel_monitor_tasks_on_loop()
+                else:
+                    try:
+                        loop.call_soon_threadsafe(self._request_monitor_task_cancellation)
+                        logger.info("[POSITION-MONITOR] dedicated loop task cancellation requested")
+                    except Exception as cancel_exc:
+                        logger.warning(
+                            "[POSITION-MONITOR] dedicated loop cancellation failed: %s",
+                            cancel_exc,
+                        )
+
+            if not same_loop:
+                logger.info("[POSITION-MONITOR] waiting for dedicated loop thread shutdown")
+                await asyncio.to_thread(dedicated_thread.join, 8.0)
+                logger.info(
+                    "[POSITION-MONITOR] dedicated loop thread join returned alive=%s",
+                    dedicated_thread.is_alive(),
+                )
+                if dedicated_thread.is_alive():
+                    self._loop_thread_error = RuntimeError(
+                        "position monitor dedicated loop did not stop within 8s"
+                    )
+                    logger.error(
+                        "[POSITION-MONITOR] dedicated loop thread did not stop within 8s"
+                    )
+                else:
+                    self._loop_thread = None
+                    self._watchdog_task = None
+                    self._task = None
+                    self._exit_obligation_sweep_task = None
+            else:
+                logger.warning(
+                    "[POSITION-MONITOR] stop() called from the dedicated monitor loop; "
+                    "thread shutdown will complete asynchronously"
+                )
+        else:
+            await self._cancel_monitor_tasks_on_loop()
 
         logger.info("[POSITION-MONITOR] Stopped")
 
@@ -10201,6 +10556,13 @@ class PositionMonitor:
             "running": self._running,
             "open_positions": len(self._open_positions),
             "poll_interval": self._poll_interval,
+            "dedicated_loop": self._loop_thread is not None,
+            "loop_thread_alive": bool(
+                self._loop_thread is not None and self._loop_thread.is_alive()
+            ),
+            "loop_thread_error": (
+                repr(self._loop_thread_error) if self._loop_thread_error else None
+            ),
         }
 
 

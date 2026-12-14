@@ -5,6 +5,7 @@
 # production `.env` values (pydantic BaseSettings gives env precedence over .env).
 import os as _os
 _os.environ["MERID_ENV"] = "testing"
+_os.environ["MERID_LOG_DIR"] = __import__("tempfile").mkdtemp(prefix="merid_pytest_logs_")
 _os.environ["MERID_PM_PROFILE"] = "baseline"
 _os.environ["MERID_EXIT_FIREWALL_OBSERVE_ONLY"] = "true"
 _os.environ["MERID_REQUIRE_EXIT_PARENTAGE"] = "0"
@@ -91,6 +92,13 @@ _os.environ["MERID_SETTLEMENT_DISTRIBUTION_V2"] = "0"
 _os.environ["MERID_SETTLEMENT_LANE_ENABLED"] = "0"
 _os.environ["MERID_SETTLEMENT_ANCHOR_RELEASE"] = "0"
 _os.environ["MERID_SETTLEMENT_MAX_MISSING_SAMPLES"] = "0"
+_os.environ["MERID_DISABLE_PRE_SETTLEMENT_CLOSEOUT"] = "0"
+_os.environ["MERID_FAV_LOCK_GAIN_CENTS"] = "5"
+_os.environ["MERID_DRIFT_LANE_ENABLED"] = "0"
+_os.environ["MERID_CHEAP_NO_LANE_ENABLED"] = "0"
+_os.environ["MERID_DISABLE_LOSS_STOPS"] = "0"
+_os.environ["MERID_NO_EDGE_LOSS_SALVAGE_ENABLED"] = "1"
+_os.environ["MERID_NO_EDGE_LOSS_SALVAGE_IGNORE_DISABLE"] = "0"
 # 2026-10-01 (post_drawdown epoch): the side-aware conviction gate
 # (|p-0.5| >= delta) blocks coin-flip entries by default.  Pin it off here
 # so legacy decision tests that exercise other gates with near-50% p values
@@ -318,8 +326,10 @@ class _PinnedEnviron(type(_os.environ)):  # type: ignore[misc]
 
 
 _PINNED_KEYS = [
-    "MERID_ENV", "MERID_PM_PROFILE", "MERID_EXIT_FIREWALL_OBSERVE_ONLY",
+    "MERID_ENV", "MERID_LOG_DIR", "MERID_PM_PROFILE", "MERID_EXIT_FIREWALL_OBSERVE_ONLY",
     "MERID_REQUIRE_EXIT_PARENTAGE", "ALLOW_DIRECT_EXECUTION",
+    "MERID_DISABLE_LOSS_STOPS", "MERID_NO_EDGE_LOSS_SALVAGE_ENABLED",
+    "MERID_NO_EDGE_LOSS_SALVAGE_IGNORE_DISABLE",
     "MERID_ALLOW_CT_SCRIPT_BYPASS", "ALLOW_DEPRECATED_RISK_GUARDS",
     "DEBUG_ALLOW_MANUAL_ORDERS", "MERID_CFB_RTI_SHADOW_TELEMETRY",
     "MERID_PM_TRADING_MODE", "MERID_ALLOW_LIVE_TRADES", "MERID_TRADE_MODE",

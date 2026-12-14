@@ -121,11 +121,25 @@ def test_eth_episode_replay_passes_under_consistent_contract():
     assert old_max == 31
 
 
-def test_bounded_lane_missing_bound_fails_closed():
+def test_composed_lane_floor_bound_survives_unclamped():
+    """The additive mid-band contract uses the same revalidation surface as
+    legacy lane-floor substitution; the source prefix must not weaken it."""
+    rin = _mk_rin(
+        edge_bound_source="canonical_plus_lane_floor:drift_fav",
+        min_required_edge=Decimal("0.02"),
+    )
+    assert rin.required_edge_per_contract_cents == Decimal("2")
+
+
+@pytest.mark.parametrize("source", [
+    "lane_floor:cheap_no_settle",
+    "canonical_plus_lane_floor:drift_fav",
+])
+def test_bounded_lane_missing_bound_fails_closed(source):
     """A lane-floor-stamped intent that lost its bound is a contract
     error — fail closed, never silently substitute the generic default."""
     rin = input_from_intent(_intent(
-        edge_bound_source="lane_floor:cheap_no_settle",
+        edge_bound_source=source,
         min_required_edge=None,
     ))
     assert rin is None

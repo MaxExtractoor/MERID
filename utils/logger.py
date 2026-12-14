@@ -8,6 +8,7 @@ import logging
 import os
 import shutil
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -134,13 +135,31 @@ def set_task_context(
     if correlation_id is not None:
         correlation_id_var.set(correlation_id)  # also propagates to HTTP-style CID field
 
+def _default_log_scope_isolated() -> bool:
+    env_name = str(os.environ.get("MERID_ENV", "") or "").strip().lower()
+    if env_name in {"test", "testing", "replay", "backtest", "research"}:
+        return True
+    argv0 = Path(str(sys.argv[0] or "")).name.lower()
+    return "pytest" in argv0 or "replay" in argv0
+
+
 _log_dir_override = os.environ.get("MERID_LOG_DIR")
-LOG_DIR = Path(_log_dir_override) if _log_dir_override else PROJECT_ROOT / "logs"
+_isolated_log_scope = _default_log_scope_isolated()
+if _log_dir_override:
+    LOG_DIR = Path(_log_dir_override)
+elif _isolated_log_scope:
+    LOG_DIR = Path(tempfile.mkdtemp(prefix="merid_isolated_logs_"))
+else:
+    LOG_DIR = PROJECT_ROOT / "logs"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 LOG_FILE = LOG_DIR / "full.log"
-# Keep both handlers inside the override so isolated processes never append to
-# the running server's logs. Preserve the existing production paths by default.
-PRODUCTION_LOG_FILE = LOG_DIR / "server_output.log" if _log_dir_override else PROJECT_ROOT / "server_output.log"
+# Keep both handlers inside isolated scopes so non-production processes never
+# append to the running server's logs. Preserve production paths by default.
+PRODUCTION_LOG_FILE = (
+    LOG_DIR / "server_output.log"
+    if _log_dir_override or _isolated_log_scope
+    else PROJECT_ROOT / "server_output.log"
+)
 
 _LOGGER_CACHE: Dict[str, logging.Logger] = {}
 

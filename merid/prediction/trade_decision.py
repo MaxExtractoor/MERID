@@ -1105,6 +1105,28 @@ BOUNDED_POST_ONLY_LANES = frozenset({
 # must NOT be coerced to post-only.
 LANE_STAMPED_ECONOMICS_LANES = frozenset(set(BOUNDED_POST_ONLY_LANES) | {"settlement_convergence", "momentum_band"})
 
+
+def _midband_rescue_required_edge_c(
+    route_required_edge_c: float,
+    lane_floor_c: float,
+) -> float:
+    """Required edge for the mid-band maker rescue lanes.
+
+    The lane floor is additive headroom on top of the canonical route floor,
+    never a replacement for it.  ``legacy_replace`` restores the pre-incident
+    semantics for measurement only.
+    """
+    mode = os.environ.get(
+        "MERID_MIDBAND_RESCUE_EDGE_FLOOR_MODE", "additive"
+    ).strip().lower()
+    if mode in ("legacy_replace", "replace", "lane_floor"):
+        return float(lane_floor_c)
+    lane_floor = float(lane_floor_c)
+    return max(
+        lane_floor,
+        float(route_required_edge_c) + min(0.0, lane_floor),
+    )
+
 # 2026-11-18 (anti-directional hold guard): lanes that may legitimately
 # emit a selected side whose calibrated p is below 0.5 — i.e. a hold on
 # the side the model itself calls less likely than not.  Replay of the
@@ -7144,14 +7166,43 @@ def _compute_trade_decision_impl(
     indicators["yes_drift_block_reason"] = _yes_drift_block
     indicators["no_drift_block_reason"] = _no_drift_block
     indicators["no_cheap_no_block_reason"] = _no_cheap_block
+    _yes_drift_required_c = _midband_rescue_required_edge_c(
+        float(yes_min_edge) * 100.0, _dl.drift_min_ev_cents()
+    )
+    _no_drift_required_c = _midband_rescue_required_edge_c(
+        float(no_min_edge) * 100.0, _dl.drift_min_ev_cents()
+    )
+    _no_cheap_required_c = _midband_rescue_required_edge_c(
+        float(no_min_edge) * 100.0, _dl.cheap_no_min_ev_cents()
+    )
+    _yes_drift_econ_ok = (
+        float(yes_breakdown.net_edge) * 100.0 >= _yes_drift_required_c
+    )
+    _no_drift_econ_ok = (
+        float(no_breakdown.net_edge) * 100.0 >= _no_drift_required_c
+    )
+    _no_cheap_econ_ok = (
+        float(no_breakdown.net_edge) * 100.0 >= _no_cheap_required_c
+    )
+    indicators.update({
+        "yes_drift_required_edge_cents": _yes_drift_required_c,
+        "no_drift_required_edge_cents": _no_drift_required_c,
+        "no_cheap_required_edge_cents": _no_cheap_required_c,
+        "yes_drift_econ_ok": bool(_yes_drift_econ_ok),
+        "no_drift_econ_ok": bool(_no_drift_econ_ok),
+        "no_cheap_econ_ok": bool(_no_cheap_econ_ok),
+    })
     _yes_drift_qualifies = (
         _yes_drift_price and _yes_drift_block is None and _dl.drift_enabled()
+        and _yes_drift_econ_ok
     )
     _no_drift_qualifies = (
         _no_drift_price and _no_drift_block is None and _dl.drift_enabled()
+        and _no_drift_econ_ok
     )
     _no_cheap_qualifies = (
         _no_cheap_price and _no_cheap_block is None and _dl.cheap_no_enabled()
+        and _no_cheap_econ_ok
     )
 
     # 2026-11-13 (late-taker lane): taker/ask-priced rescue for the one
@@ -7979,6 +8030,10 @@ def _compute_trade_decision_impl(
         _pf_admitted_s = (
             _yes_pf_qualifies if _pfx == "yes" else _no_pf_qualifies
         )
+        _midband_lane_admitted_s = bool(
+            (_yes_drift_qualifies if _pfx == "yes" else _no_drift_qualifies)
+            or (_pfx == "no" and _no_cheap_qualifies)
+        )
         # 2026-10-21 (drift-lane epoch): a drift_fav / cheap_no_settle
         # admission was enforced on the lane's own pair — net_ev >= lane
         # floor — so the downstream stamps must carry that pair too, the
@@ -8030,7 +8085,12 @@ def _compute_trade_decision_impl(
         # the allocator EDGE stage rejected gate_ev=-1.9c against the
         # un-substituted +4.0c route bound).
         if _lane_admitted_s:
-            _req_c = _lane_floor_s
+            _base_route_req_c = (_bnd if _rescued else _min_e) * 100.0
+            _req_c = (
+                _midband_rescue_required_edge_c(_base_route_req_c, _lane_floor_s)
+                if _midband_lane_admitted_s
+                else _lane_floor_s
+            )
             _gev_c = float(_bd.net_edge) * 100.0
         else:
             _req_c = (_bnd if _rescued else _min_e) * 100.0
@@ -8092,7 +8152,11 @@ def _compute_trade_decision_impl(
                 )
             )
         indicators[f"{_pfx}_effective_required_source"] = (
-            f"lane_floor:{_lane_name_s}"
+            (
+                f"canonical_plus_lane_floor:{_lane_name_s}"
+                if _midband_lane_admitted_s
+                else f"lane_floor:{_lane_name_s}"
+            )
             if _lane_admitted_s
             else ("rescued_route_bound" if _rescued else "route_bound")
         )
@@ -8515,34 +8579,45 @@ def _compute_trade_decision_impl(
                 (drift_price_applies_s and drift_block_s is None)
                 or (cheap_price_applies_s and cheap_block_s is None)
             )
-            if min_edge_s >= 0.0 and _edge_s <= 0:
-                if _lane_window_s:
-                    if not _lane_rescued_s:
-                        return drift_block_s or cheap_block_s
-                else:
-                    return f"no_positive_executable_edge_{side}"
-            if _edge_s < min_edge_s:
-                if _lane_window_s:
-                    if not _lane_rescued_s:
-                        return drift_block_s or cheap_block_s
-                else:
-                    return (
-                        f"edge_below_lane_floor_{side}"
-                        if min_edge_s < 0.0
-                        else f"edge_below_threshold_{side}"
-                    )
+            if _lane_window_s and not _lane_rescued_s:
+                return drift_block_s or cheap_block_s
+            _rescue_lane_floor_c = 0.0
+            if _lane_rescued_s:
+                _floor_candidates = []
+                if drift_price_applies_s and drift_block_s is None:
+                    try:
+                        _floor_candidates.append(float(_dl.drift_min_ev_cents()))
+                    except Exception:
+                        pass
+                if cheap_price_applies_s and cheap_block_s is None:
+                    try:
+                        _floor_candidates.append(float(_dl.cheap_no_min_ev_cents()))
+                    except Exception:
+                        pass
+                if _floor_candidates:
+                    _rescue_lane_floor_c = max(_floor_candidates)
+            _effective_min_edge_s = min_edge_s
+            if _lane_rescued_s:
+                _effective_min_edge_s = _midband_rescue_required_edge_c(
+                    float(min_edge_s) * 100.0,
+                    _rescue_lane_floor_c,
+                ) / 100.0
+            if _effective_min_edge_s >= 0.0 and _edge_s <= 0:
+                return f"no_positive_executable_edge_{side}"
+            if _edge_s < _effective_min_edge_s:
+                return (
+                    f"edge_below_lane_floor_{side}"
+                    if _effective_min_edge_s < 0.0
+                    else f"edge_below_threshold_{side}"
+                )
             if (
-                min_edge_s >= 0.0
+                _effective_min_edge_s >= 0.0
                 and bd.p_selected <= min_p_s
                 and not cb_epc_exempt_s
                 and not cb_release_s
                 and not settle_favored_s
             ):
-                if _lane_window_s:
-                    if not _lane_rescued_s:
-                        return drift_block_s or cheap_block_s
-                else:
-                    return f"cost_basis_{side}"
+                return f"cost_basis_{side}"
         # 91-94c YES window: the lane owns the terminal reason — the strict
         # gate's specific failure when armed, or `trend_yes_hi_disabled` when
         # the price sits in the reserved window with the lane off.  Skipped
@@ -9989,7 +10064,7 @@ def _compute_trade_decision_impl(
             indicators["entry_lane"] = "trend_yes_hi"
         _sel_thr = _yes_edge_thr if selected_outcome == "yes" else _no_edge_thr
         _admitting_source = indicators.get(f"{selected_outcome}_effective_required_source", "")
-        _admitting_lane = _admitting_source.removeprefix("lane_floor:")
+        _admitting_lane = _admitting_source.removeprefix("lane_floor:").removeprefix("canonical_plus_lane_floor:")
         if (
             _admitting_lane in ("drift_fav", "cheap_no_settle")
             and not indicators.get("decision_lane")
@@ -10323,8 +10398,8 @@ def _compute_trade_decision_impl(
     # 92-98c pinned_fav order died as submit_reapproval_required
     # (XRP YES@92 limit>max_price=85, 2026-10-20).  Mirrors the
     # marginal_band slack stamp above and the quota lane's explicit
-    # min_required_edge override in agent_grid_15m.  min() never stamps
-    # a bound stricter than the one the selected lane actually cleared.
+    # min_required_edge override in agent_grid_15m.  The stamped value is
+    # the exact bound the selected lane actually cleared.
     _mre_lane = indicators.get("decision_lane") if selected_outcome else None
     # 2026-11-01 (cheap_no_settle 33>31): propagate the bound generically
     # from the admission telemetry instead of per-lane exceptions — the
@@ -10341,9 +10416,8 @@ def _compute_trade_decision_impl(
             indicators[f"{_sel_pfx_mre}_effective_required_edge_cents"])
     except (KeyError, TypeError, ValueError):
         _eff_bound_mre = None
-    if _eff_bound_mre is not None and _eff_src_mre.startswith("lane_floor:"):
-        selected_threshold = min(
-            float(selected_threshold), _eff_bound_mre / 100.0)
+    if _eff_bound_mre is not None and _eff_src_mre.startswith(("lane_floor:", "canonical_plus_lane_floor:")):
+        selected_threshold = float(_eff_bound_mre) / 100.0
     elif _mre_lane == "settlement_convergence":
         try:
             # selected_threshold is dollar-denominated edge fraction — the

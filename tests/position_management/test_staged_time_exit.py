@@ -6,6 +6,8 @@ CRITICAL FIX: 2026-07-07 - Staged exits moved from position_cache to PositionMon
 This ensures proper callback routing with agent_id, swing mode logic, and error handling.
 """
 
+import os
+from decimal import Decimal
 import pytest
 import asyncio
 from datetime import datetime, timedelta
@@ -88,11 +90,11 @@ class TestStagedTimeExit:
             # Check position at 5 minutes since entry
             asyncio.run(monitor._legacy_check_position(mock_position, 52))
         
-        # Stage 0 should trigger: 25% of 10 = 2.5 -> 2 contracts
+        # Stage 0 should trigger: 25% of 10 = 2.50 contracts
         callback.assert_called_once()
         call_args = callback.call_args
         assert call_args[0][1] == ExitReason.TIME_STOP
-        assert call_args[0][3] == 2  # contracts_to_close (partial exit)
+        assert Decimal(str(call_args[0][3])) == Decimal("2.50")  # contracts_to_close (fractional partial exit)
         # CRITICAL FIX (2026-08-04): position.size is NOT mutated here; it updates via fill callback
         assert mock_position.size == 10
         assert mock_position.staged_exit_stage_0_executed is True
@@ -140,11 +142,11 @@ class TestStagedTimeExit:
             # Check position at 10 minutes since entry
             asyncio.run(monitor._legacy_check_position(mock_position, 52))
         
-        # Stage 1 should trigger: 25% of 8 = 2 contracts
+        # Stage 1 should trigger: 25% of 8 = 2.00 contracts
         callback.assert_called_once()
         call_args = callback.call_args
         assert call_args[0][1] == ExitReason.TIME_STOP
-        assert call_args[0][3] == 2  # contracts_to_close (partial exit)
+        assert Decimal(str(call_args[0][3])) == Decimal("2.00")  # contracts_to_close (fractional partial exit)
         # CRITICAL FIX (2026-08-04): position.size is NOT mutated here; it updates via fill callback
         assert mock_position.size == 8
         assert mock_position.staged_exit_stage_1_executed is True
@@ -191,13 +193,14 @@ class TestStagedTimeExit:
             mock_profile.return_value = mock_adapter
             
             # Check position at 13 minutes since entry
-            asyncio.run(monitor._legacy_check_position(mock_position, 52))
-        
-        # Stage 2 should trigger: 50% of 6 = 3 contracts
+            with patch.dict(os.environ, {"MERID_SETTLEMENT_GUARD_EV_GATE": "0", "MERID_DISABLE_PRE_SETTLEMENT_CLOSEOUT": "1"}):
+                asyncio.run(monitor._legacy_check_position(mock_position, 52))
+
+        # Stage 2 should trigger: 50% of 6 = 3.00 contracts
         callback.assert_called_once()
         call_args = callback.call_args
         assert call_args[0][1] == ExitReason.TIME_STOP
-        assert call_args[0][3] == 3  # contracts_to_close (partial exit)
+        assert Decimal(str(call_args[0][3])) == Decimal("3.00")  # contracts_to_close (fractional partial exit)
         # CRITICAL FIX (2026-08-04): position.size is NOT mutated here; it updates via fill callback
         assert mock_position.size == 6
         assert mock_position.staged_exit_stage_2_executed is True
@@ -304,14 +307,14 @@ class TestStagedTimeExit:
             
             # Check position at 5 minutes since entry
             asyncio.run(monitor._legacy_check_position(mock_position, 52))
-        
+
         # Callback should be called with proper parameters
         callback.assert_called_once()
         call_args = callback.call_args
         assert call_args[0][0] is mock_position  # position
         assert call_args[0][1] == ExitReason.TIME_STOP  # exit_reason
         assert call_args[0][2] == 52  # exit_price_cents
-        assert call_args[0][3] == 2  # contracts_to_close (partial exit)
+        assert Decimal(str(call_args[0][3])) == Decimal("2.50")  # contracts_to_close (fractional partial exit)
     
     def test_position_monitor_authoritative_for_staged_exits(self):
         """Test that PositionMonitor is now authoritative for staged exits."""

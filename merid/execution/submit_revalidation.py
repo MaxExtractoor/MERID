@@ -575,7 +575,7 @@ def input_from_intent(
     req_edge = getattr(intent, "min_required_edge", None)
     if req_edge is None and str(
             getattr(intent, "edge_bound_source", None) or ""
-    ).startswith("lane_floor:"):
+    ).startswith(("lane_floor:", "canonical_plus_lane_floor:")):
         # Broken contract: a lane-admitted intent that lost its stamped
         # bound must fail closed — silently substituting the generic
         # default re-prices an admission the lane never cleared.

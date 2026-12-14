@@ -3241,7 +3241,7 @@ logger = get_logger("merid.event_venues.kalshi.order_router")
 # In-flight order idempotency.  The same client_order_id must not be routed
 # concurrently; a second coroutine sees a duplicate and returns immediately.
 _IN_FLIGHT_COIDS: set[str] = set()
-_IN_FLIGHT_LOCK = asyncio.Lock()
+_IN_FLIGHT_LOCK = threading.Lock()
 
 # 2026-11-21: dedicated executor for durable order-identity finalization.
 # finalize_order_identity does synchronous SQLite work that normally takes
@@ -12449,12 +12449,37 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
     # input price is treated as the model's fair value, not a resting target.
     if role == "maker":
         adjustment_factor = 0.25
+
+        def _highest_grid_price_below(value: float) -> Optional[float]:
+            at_or_below = _next_valid_tick_at_or_below(value)
+            if at_or_below is not None and at_or_below < value:
+                return at_or_below
+            base = at_or_below if at_or_below is not None else value
+            below = adjacent_grid_price_cents(base, direction="down", ticker=intent.ticker)
+            return float(below) if below is not None else None
+
+        def _lowest_grid_price_above(value: float) -> Optional[float]:
+            at_or_above = _next_valid_tick_at_or_above(value)
+            if at_or_above is not None and at_or_above > value:
+                return at_or_above
+            base = at_or_above if at_or_above is not None else value
+            above = adjacent_grid_price_cents(base, direction="up", ticker=intent.ticker)
+            return float(above) if above is not None else None
+
         if is_buy and original_price < mid_cents:
             adjusted_price = original_price + (mid_cents - original_price) * adjustment_factor
-            adjusted_price = min(adjusted_price, mid_cents - _grid_tick_at(mid_cents))
+            below_mid = _highest_grid_price_below(mid_cents)
+            if below_mid is not None:
+                adjusted_price = min(adjusted_price, below_mid)
+            else:
+                adjusted_price = min(adjusted_price, mid_cents - _grid_tick_at(mid_cents))
         elif not is_buy and original_price > mid_cents:
             adjusted_price = original_price - (original_price - mid_cents) * adjustment_factor
-            adjusted_price = max(adjusted_price, mid_cents + _grid_tick_at(mid_cents))
+            above_mid = _lowest_grid_price_above(mid_cents)
+            if above_mid is not None:
+                adjusted_price = max(adjusted_price, above_mid)
+            else:
+                adjusted_price = max(adjusted_price, mid_cents + _grid_tick_at(mid_cents))
 
         # CRITICAL FIX 2026-08-20: Buy-side maker prices must stay inside the edge
         # budget.  Resting above the budget would create a position at a loss if hit.
@@ -24302,7 +24327,7 @@ async def route_order_async(intent: OrderIntent) -> OrderResult:
         intent, "idempotency_key", None
     )
     if coid:
-        async with _IN_FLIGHT_LOCK:
+        with _IN_FLIGHT_LOCK:
             if coid in _IN_FLIGHT_COIDS:
                 logger.warning(
                     "[ORDER-CONCURRENT-DEDUP] client_order_id=%s is already in flight; "
@@ -24359,7 +24384,7 @@ async def route_order_async(intent: OrderIntent) -> OrderResult:
                     getattr(intent, "source", None),
                 )
                 if coid:
-                    async with _IN_FLIGHT_LOCK:
+                    with _IN_FLIGHT_LOCK:
                         _IN_FLIGHT_COIDS.discard(coid)
                 return OrderResult(
                     status="rejected",
@@ -24465,7 +24490,7 @@ async def route_order_async(intent: OrderIntent) -> OrderResult:
                     getattr(_dec, "max_price_cents", None), _rev_ms,
                 )
                 if coid:
-                    async with _IN_FLIGHT_LOCK:
+                    with _IN_FLIGHT_LOCK:
                         _IN_FLIGHT_COIDS.discard(coid)
                 try:
                     from merid.prediction.paired_side_eval import update_stage
@@ -24552,7 +24577,7 @@ async def route_order_async(intent: OrderIntent) -> OrderResult:
                 intent.ticker, _rev_exc,
             )
             if coid:
-                async with _IN_FLIGHT_LOCK:
+                with _IN_FLIGHT_LOCK:
                     _IN_FLIGHT_COIDS.discard(coid)
             return OrderResult(
                 status="rejected",
@@ -24615,7 +24640,7 @@ async def route_order_async(intent: OrderIntent) -> OrderResult:
         raise
     finally:
         if coid:
-            async with _IN_FLIGHT_LOCK:
+            with _IN_FLIGHT_LOCK:
                 _IN_FLIGHT_COIDS.discard(coid)
     _post_route_canonical_idempotency_cleanup(intent, result)
 

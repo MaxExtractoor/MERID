@@ -1008,6 +1008,67 @@ class TestRestingOrderRepriceSlotReservation:
         assert record.kalshi_order_id not in monitor._resting_orders
 
 
+@pytest.mark.asyncio
+async def test_failed_cancel_with_verified_executed_status_unregisters(monkeypatch):
+    """Kalshi may report a raced fill as ``executed`` rather than ``filled``."""
+    from types import SimpleNamespace
+    import merid.event_venues.kalshi.client as client_module
+    import merid.event_venues.kalshi.fills_ledger as fills_ledger_module
+    import merid.event_venues.kalshi.resting_order_monitor as rom
+
+    class _Client:
+        async def cancel_order(self, order_id, ticker):
+            return False
+
+        async def get_order(self, order_id, ticker):
+            return SimpleNamespace(
+                order_id=order_id,
+                status="executed",
+                filled_size=1.0,
+                remaining_size=0.0,
+            )
+
+    class _EmptyFillsLedger:
+        def get_canonical_fills(self, **kwargs):
+            return SimpleNamespace(authoritative=[])
+
+    monkeypatch.setattr(client_module, "get_kalshi_client", lambda: _Client())
+    monkeypatch.setattr(fills_ledger_module, "get_fills_ledger", lambda: _EmptyFillsLedger())
+    monkeypatch.setattr(rom, "_emit_resting_lifecycle", lambda *args, **kwargs: None)
+
+    monitor = RestingOrderMonitor()
+    record = RestingOrderRecord(
+        kalshi_order_id="venue-executed-race",
+        intent_id="intent-executed-race",
+        client_order_id="gate-coid-executed-race",
+        wire_client_order_id="wire-coid-executed-race",
+        ticker="KXBTC15M-26DEC131730-30",
+        side="BUY_NO",
+        action="buy",
+        original_size=1.0,
+        remaining_size=1.0,
+        filled_size=0.0,
+        price_cents=63,
+    )
+    monitor._resting_orders[record.kalshi_order_id] = record
+
+    async def _cancel(rec):
+        return RecheckResult(
+            intent_id=rec.intent_id,
+            ticker=rec.ticker,
+            action="cancel",
+            reason="toxic_mid_cross:test",
+        )
+
+    monitor._recheck_order = _cancel
+
+    await monitor._recheck_all_orders()
+
+    assert record.kalshi_order_id not in monitor._resting_orders
+    assert record.terminal_fill_evidence_source == "venue"
+    assert record.filled_size == pytest.approx(1.0)
+
+
 def test_passive_chase_uses_single_tapered_tail_tick_not_whole_cent_floor():
     from merid.event_venues.kalshi.resting_order_monitor import _passive_chase_price_cents
 

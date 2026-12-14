@@ -632,6 +632,17 @@ def _derive_liquidity_role(raw: Dict[str, Any], intent: Optional[Any]) -> Option
             val = raw.get(key)
             if val is not None:
                 return "taker" if val else "maker"
+        # HTTP fill ingestion normalizes the venue payload one level up but
+        # preserves the authoritative row under ``raw_data``.  The incident
+        # post-only fill carried ``raw_data.is_taker=false`` while the wrapper
+        # had no top-level role; without this lookup the audit fell back to a
+        # synthetic taker assumption and corrupted maker fee/evidence telemetry.
+        nested = raw.get("raw_data")
+        if isinstance(nested, dict):
+            for key in ("is_taker", "taker"):
+                val = nested.get(key)
+                if val is not None:
+                    return "taker" if val else "maker"
     if intent is not None:
         role = getattr(intent, "liquidity_role", None) or getattr(intent, "fee_type", None) or getattr(intent, "expected_role", None)
         if role in ("maker", "taker"):
@@ -639,6 +650,12 @@ def _derive_liquidity_role(raw: Dict[str, Any], intent: Optional[Any]) -> Option
         val = getattr(intent, "is_taker", None)
         if val is not None:
             return "taker" if val else "maker"
+        if getattr(intent, "post_only", None) is True:
+            return "maker"
+        tif = str(getattr(intent, "time_in_force", "") or "").strip().lower()
+        mode = str(getattr(intent, "execution_mode", "") or "").strip().lower()
+        if tif in ("ioc", "immediate_or_cancel", "fok", "fill_or_kill") or mode in ("taker", "marketable", "market"):
+            return "taker"
     return None
 
 

@@ -584,6 +584,40 @@ class Position:
             _exit_policy["take_profit_enabled"] = False
             self.exit_policy = _exit_policy
 
+        _exit_policy_for_contract = self.exit_policy or {}
+        _lifecycle_plan = _exit_policy_for_contract.get("lifecycle_plan") or {}
+        _take_profit_enabled = _lifecycle_plan.get(
+            "take_profit_enabled",
+            _exit_policy_for_contract.get("take_profit_enabled", True),
+        )
+        _stop_loss_enabled = _lifecycle_plan.get(
+            "stop_loss_enabled",
+            _exit_policy_for_contract.get("stop_loss_enabled", True),
+        )
+        if _take_profit_enabled is False:
+            self.take_profit_price_cents = None
+            self.take_profit_r_multiple = None
+        if _stop_loss_enabled is False:
+            self.stop_loss_enabled = False
+            self.stop_loss_price_cents = None
+            self.hard_stop_price_cents = None
+            self.initial_risk_cents = 0
+        if "profit_trail_enabled" in _lifecycle_plan:
+            if _lifecycle_plan.get("profit_trail_enabled") is True:
+                self.trailing_type = TrailingType.FIXED_CENTS
+                _trail_distance = _lifecycle_plan.get("trail_distance_cents")
+                if _trail_distance is not None:
+                    try:
+                        self.trailing_param = float(_trail_distance)
+                    except (TypeError, ValueError):
+                        pass
+            elif _lifecycle_plan.get("profit_trail_enabled") is False:
+                self.trailing_type = TrailingType.NONE
+                self.trailing_param = 0.0
+        elif _exit_policy_for_contract.get("trailing_enabled") is False:
+            self.trailing_type = TrailingType.NONE
+            self.trailing_param = 0.0
+
         # CRITICAL FIX (2026-09-02): Validate any provided TP/SL against the
         # canonical entry basis before fallback re-derivation.  This prevents
         # stale or side-inverted targets (e.g., a 40c TP on a 55c NO entry)
@@ -692,7 +726,10 @@ class Position:
         # buffer, and it never exceeds the model's own edge. The final value is also
         # floored by the fee-aware net profit target so it cannot be a loss-making
         # take-profit. No unconditional 5c TP.
-        _exit_policy_take_profit_enabled = (self.exit_policy or {}).get("take_profit_enabled", True)
+        _exit_policy_take_profit_enabled = _lifecycle_plan.get(
+            "take_profit_enabled",
+            (self.exit_policy or {}).get("take_profit_enabled", True),
+        )
         _trusted_basis_for_tp = self.basis_state in (
             "FILL_ONLY",
             "OK",
@@ -779,7 +816,8 @@ class Position:
                 "FILL_LEDGER_REBUILD",
             )
             if (
-                self.take_profit_price_cents is None
+                _exit_policy_take_profit_enabled
+                and self.take_profit_price_cents is None
                 and (self.all_in_entry_basis_cents or self.entry_fill_price_cents)
                 and _trusted_basis_for_tp
                 and self.basis_state != "BASIS_DISPUTED"

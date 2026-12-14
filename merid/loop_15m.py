@@ -480,6 +480,23 @@ from merid.config.observe_only import is_observe_only
 from merid.config.live_config import get_resolved_live_config
 
 
+def _schedule_coroutine_on_loop(coro, target_loop: asyncio.AbstractEventLoop):
+    """Schedule ``coro`` on ``target_loop`` from either that loop or another
+    thread, closing it if scheduling fails so a rejected dispatch cannot leak
+    an unawaited coroutine."""
+    try:
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+        if current_loop is target_loop:
+            return target_loop.create_task(coro)
+        return asyncio.run_coroutine_threadsafe(coro, target_loop)
+    except Exception:
+        coro.close()
+        raise
+
+
 def _entry_quote_owner_trusted(qgate: Dict[str, Any]) -> bool:
     """Trust only the actual effective quote's independently fresh source."""
     owner = qgate.get("quote_owner", "NONE_UNTRUSTED")
@@ -1968,6 +1985,8 @@ class Kalshi15mLoop:
         if self._position_monitor:
             try:
                 # Register exit callback to trigger exit orders
+                position_monitor_callback_loop = asyncio.get_running_loop()
+
                 def exit_intent_callback(position, exit_reason, exit_price_cents, contracts_to_close=None):
                     # Callback when PositionMonitor detects exit condition.
                     # CRITICAL FIX: 2026-07-15 - Added robustness improvements:
@@ -2123,7 +2142,40 @@ class Kalshi15mLoop:
                                 )
                         
                         # Route exit order through order router
-                        asyncio.create_task(self._execute_exit_order(position, exit_reason, exit_price_cents, contracts_to_close))
+                        exit_order_coro = self._execute_exit_order(
+                            position, exit_reason, exit_price_cents, contracts_to_close
+                        )
+                        exit_execution = _schedule_coroutine_on_loop(
+                            exit_order_coro,
+                            position_monitor_callback_loop,
+                        )
+
+                        def _exit_execution_done(fut):
+                            try:
+                                if fut.cancelled():
+                                    logger.warning(
+                                        "[POSITION-MONITOR-CALLBACK] exit execution cancelled: position=%s reason=%s",
+                                        position.position_id[:8] if hasattr(position, 'position_id') else 'unknown',
+                                        exit_reason,
+                                    )
+                                    return
+                                fut.result()
+                            except asyncio.CancelledError:
+                                logger.warning(
+                                    "[POSITION-MONITOR-CALLBACK] exit execution cancelled: position=%s reason=%s",
+                                    position.position_id[:8] if hasattr(position, 'position_id') else 'unknown',
+                                    exit_reason,
+                                )
+                            except Exception as exec_err:
+                                logger.error(
+                                    "[POSITION-MONITOR-CALLBACK] exit execution failed: position=%s reason=%s error=%s",
+                                    position.position_id[:8] if hasattr(position, 'position_id') else 'unknown',
+                                    exit_reason,
+                                    exec_err,
+                                    exc_info=True,
+                                )
+
+                        exit_execution.add_done_callback(_exit_execution_done)
                     except Exception as cb_err:
                         logger.error(
                             "[POSITION-MONITOR-CALLBACK] Failed to execute exit: position=%s reason=%s error=%s",

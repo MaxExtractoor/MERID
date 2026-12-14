@@ -1,5 +1,7 @@
 """Tests for loop_15m.py exit order logic (fixed cent SL)."""
 
+import asyncio
+
 import pytest
 from unittest.mock import Mock, MagicMock, AsyncMock
 from datetime import datetime
@@ -822,6 +824,50 @@ class TestLoop15mExitReasonParameterFix:
         # Should be valid (reaches guardrails)
         assert is_valid is True
         assert error_message is None
+
+
+@pytest.mark.asyncio
+async def test_exit_dispatch_helper_uses_target_loop_from_same_loop():
+    from merid.loop_15m import _schedule_coroutine_on_loop
+
+    target_loop = asyncio.get_running_loop()
+
+    async def probe():
+        return asyncio.get_running_loop()
+
+    task = _schedule_coroutine_on_loop(probe(), target_loop)
+    assert await asyncio.wait_for(task, timeout=1.0) is target_loop
+
+
+@pytest.mark.asyncio
+async def test_exit_dispatch_helper_bridges_foreign_thread_to_target_loop():
+    from merid.loop_15m import _schedule_coroutine_on_loop
+
+    target_loop = asyncio.get_running_loop()
+
+    async def probe():
+        return asyncio.get_running_loop()
+
+    def invoke_from_foreign_thread():
+        return _schedule_coroutine_on_loop(probe(), target_loop)
+
+    future = await asyncio.to_thread(invoke_from_foreign_thread)
+    assert await asyncio.wait_for(asyncio.wrap_future(future), timeout=1.0) is target_loop
+
+
+def test_exit_dispatch_helper_closes_coroutine_when_target_loop_is_closed():
+    from merid.loop_15m import _schedule_coroutine_on_loop
+
+    closed_loop = asyncio.new_event_loop()
+    closed_loop.close()
+
+    async def probe():
+        return None
+
+    coro = probe()
+    with pytest.raises(RuntimeError):
+        _schedule_coroutine_on_loop(coro, closed_loop)
+    assert coro.cr_frame is None
 
 
 if __name__ == "__main__":

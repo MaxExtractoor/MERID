@@ -7452,6 +7452,7 @@ class KalshiPositionCache:
                                 ),
                                 avg_entry_price_cents=cached_pos.avg_price_cents,
                                 take_profit_price_cents=tp_price,
+                                take_profit_r_multiple=cached_pos.take_profit_r_multiple,
                                 # CRITICAL FIX (2026-10-02): Preserve the cached
                                 # stop_loss_enabled flag instead of deriving it
                                 # from sl_price.  REST syncs cannot see intent
@@ -7467,6 +7468,7 @@ class KalshiPositionCache:
                                 trailing_type=trailing_type,
                                 trailing_param=trailing_param,
                                 exit_policy_id=cached_pos.exit_policy_id or "rest_sync",
+                                exit_policy=cached_pos.exit_policy,
                                 # CRITICAL FIX (2026-08-22): Preserve the recovered fill source
                                 # (alpha/ws/http_poller) when provenance is present.  Only
                                 # force "rest_sync" when the cache record itself is a REST-only
@@ -7495,6 +7497,22 @@ class KalshiPositionCache:
                                 entry_model_probability=cached_pos.entry_model_probability,
                                 entry_market_probability=cached_pos.entry_market_probability,
                                 entry_edge=cached_pos.entry_edge,
+                                entry_edge_pct=cached_pos.entry_edge_pct,
+                                entry_edge_pct_claim_source=cached_pos.entry_edge_pct_claim_source,
+                                entry_gross_edge_c=cached_pos.entry_gross_edge_c,
+                                entry_authorized_net_edge_c=cached_pos.entry_authorized_net_edge_c,
+                                entry_authorized_net_edge_source=cached_pos.entry_authorized_net_edge_source,
+                                entry_admission_type=cached_pos.entry_admission_type,
+                                entry_admission_lane=cached_pos.entry_admission_lane,
+                                entry_effective_threshold_c=cached_pos.entry_effective_threshold_c,
+                                risk_decision_id=cached_pos.risk_decision_id,
+                                risk_selected_route=cached_pos.risk_selected_route,
+                                risk_policy_id=cached_pos.risk_policy_id,
+                                risk_policy_version=cached_pos.risk_policy_version,
+                                net_claim_state=cached_pos.net_claim_state,
+                                net_claim_state_source=cached_pos.net_claim_state_source,
+                                no_edge_salvage_eligible=cached_pos.no_edge_salvage_eligible,
+                                no_edge_salvage_eligibility_reason=cached_pos.no_edge_salvage_eligibility_reason,
                                 entry_book_snapshot_id=cached_pos.entry_book_snapshot_id,
                                 entry_execution_mode=cached_pos.entry_execution_mode,
                                 decision_lane=cached_pos.decision_lane or cached_pos.entry_admission_lane,
@@ -7512,6 +7530,9 @@ class KalshiPositionCache:
                                 # so the exit policy can distinguish recovered from unknown.
                                 entry_provenance_snapshot_id=cached_pos.entry_provenance_snapshot_id,
                                 provenance_state=cached_pos.provenance_state,
+                                position_version=cached_pos.position_version or 1,
+                                position_key=cached_pos.position_key,
+                                known_aliases=cached_pos.known_aliases,
                             )
 
                             monitor.upsert_position(monitor_position, caller="rest_sync")
