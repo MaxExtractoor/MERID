@@ -7794,25 +7794,38 @@ def _compute_trade_decision_impl(
     # as the pf guard above.  ``regime_entry_block`` returns None for
     # trend-aligned and deep-ITM sides, so this only restricts genuine
     # countertrend admission; NEUTRAL-regime lane probes are unaffected.
+    #
+    # 2026-12-14: hard veto for rescue lanes.  The original binding used
+    # ``_X_regime_ok`` which incorporates the counter-regime penalty mode —
+    # for NO the default is "penalty" with min_edge 0.0, so ANY positive
+    # edge overrode the regime block.  Rescue lanes are thin-edge bounded
+    # probes by design; they lack the model confidence margin to justify
+    # penalty-mode countertrend admission.  The 2026-11-17 incident (0/5
+    # cheap_no losses in rallies) and the 2026-12-14 post-restart losses
+    # (3/4 settlement losses were countertrend cheap_no in RALLY_CONFIRMED)
+    # both trace to this gap.  The guard now checks ``_X_regime_block``
+    # directly — a non-None block is a categorical veto for rescue lanes,
+    # regardless of penalty mode or edge magnitude.  Normal-path entries
+    # keep the soft penalty-mode behavior through ``_X_regime_ok``.
     if MERID_RESCUE_LANE_REGIME_GUARD:
-        if _yes_trend_hi_qualifies and not _yes_regime_ok:
+        if _yes_trend_hi_qualifies and _yes_regime_block is not None:
             _yes_trend_hi_qualifies = False
             indicators["yes_trend_hi_regime_blocked"] = _yes_regime_block
             indicators["yes_trend_hi_qualifies"] = False
-        if _yes_drift_qualifies and not _yes_regime_ok:
+        if _yes_drift_qualifies and _yes_regime_block is not None:
             _yes_drift_qualifies = False
             indicators["yes_drift_regime_blocked"] = _yes_regime_block
-        if _no_drift_qualifies and not _no_regime_ok:
+        if _no_drift_qualifies and _no_regime_block is not None:
             _no_drift_qualifies = False
             indicators["no_drift_regime_blocked"] = _no_regime_block
-        if _no_cheap_qualifies and not _no_regime_ok:
+        if _no_cheap_qualifies and _no_regime_block is not None:
             _no_cheap_qualifies = False
             indicators["no_cheap_regime_blocked"] = _no_regime_block
             indicators["no_cheap_qualifies"] = False
-        if _yes_late_taker_qualifies and not _yes_regime_ok:
+        if _yes_late_taker_qualifies and _yes_regime_block is not None:
             _yes_late_taker_qualifies = False
             indicators["yes_late_taker_regime_blocked"] = _yes_regime_block
-        if _no_late_taker_qualifies and not _no_regime_ok:
+        if _no_late_taker_qualifies and _no_regime_block is not None:
             _no_late_taker_qualifies = False
             indicators["no_late_taker_regime_blocked"] = _no_regime_block
 
@@ -10415,14 +10428,19 @@ def _compute_trade_decision_impl(
 
     # 2026-12-14: negative-EV ride-to-settlement invariant.
     # When loss stops and loss exits are disabled, positions ride to settlement
-    # with zero salvage.  Entering negative-EV binary contracts in this regime
-    # is guaranteed negative expectation with asymmetric tail risk — losers go
-    # to settlement 0 (full stake loss) while winners pay only the residual.
-    # No lane floor, probe budget, or operator experiment overrides this.
-    # Observed 2026-12-14: 3/4 cheap_no_settle losses had negative EV at entry
-    # (-1.5c to -4.5c), admitted by the lane's -10c floor while loss stops were
-    # disabled.  All 5 settlement losses were NO-side entries in adverse regimes
-    # or negative-EV configurations.  This invariant prevents recurrence.
+    # with zero salvage.  Entering materially negative-EV binary contracts in
+    # this regime is guaranteed negative expectation with asymmetric tail risk
+    # — losers go to settlement 0 (full stake loss) while winners pay only the
+    # residual.  Observed 2026-12-14: 3/4 cheap_no_settle losses had negative
+    # EV at entry (-1.5c to -4.5c), admitted by the lane's -10c floor while
+    # loss stops were disabled.
+    #
+    # The materiality threshold (default -1c) accounts for calibration error:
+    # small negative edges within ±1c are inside the model's own uncertainty
+    # band at binary prices and may reflect systematic model underestimation
+    # (e.g. pinned_fav settlement convergence).  Entries beyond the threshold
+    # are material adverse selection that no lane floor or probe budget can
+    # justify under ride-to-settlement.
     if selected_outcome is not None and edge_breakdown is not None:
         try:
             _loss_stops_off = os.environ.get(
@@ -10432,15 +10450,21 @@ def _compute_trade_decision_impl(
                 "MERID_LOSS_EXITS_ENABLED", "1"
             ).strip().lower() in ("0", "false", "no", "off")
             if _loss_stops_off and _loss_exits_off:
+                _neg_ev_threshold = float(
+                    os.environ.get(
+                        "MERID_NEG_EV_RIDE_TO_SETTLEMENT_THRESHOLD", "-0.01"
+                    )
+                )
                 _net_edge = float(edge_breakdown.net_edge)
-                if math.isfinite(_net_edge) and _net_edge < -1e-12:
+                if math.isfinite(_net_edge) and _net_edge < _neg_ev_threshold:
                     logger.info(
                         "[NEG-EV-RIDE-TO-SETTLE-VETO] asset=%s ticker=%s vetoed %s@%.1fc: "
-                        "net_edge=%.4f < 0 with loss stops disabled — negative-EV entries "
-                        "ride to settlement 0 with asymmetric tail risk (lane=%s)",
+                        "net_edge=%.4f < threshold=%.4f with loss stops disabled — "
+                        "materially negative-EV entries ride to settlement 0 with "
+                        "asymmetric tail risk (lane=%s)",
                         asset, ticker, selected_outcome.upper(),
                         float(edge_breakdown.executable_entry_price) * 100.0,
-                        _net_edge,
+                        _net_edge, _neg_ev_threshold,
                         str(indicators.get("decision_lane") or "(unstamped)"),
                     )
                     no_trade_reason = "negative_ev_ride_to_settlement"

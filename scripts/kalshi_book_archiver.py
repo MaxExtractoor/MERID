@@ -99,7 +99,7 @@ _HEARTBEAT_PATH = os.environ.get(
     "MERID_BOOK_ARCHIVE_HEARTBEAT",
     str(_REPO_ROOT / "data" / "kalshi_book_archiver.heartbeat.json"),
 )
-_RETENTION_S = float(os.environ.get("MERID_BOOK_ARCHIVE_RETENTION_H", "24")) * 3600.0
+_RETENTION_S = float(os.environ.get("MERID_BOOK_ARCHIVE_RETENTION_H", "168")) * 3600.0
 _DISCOVERY_S = float(os.environ.get("MERID_BOOK_DISCOVERY_S", "20"))
 _CLOSE_GRACE_S = float(os.environ.get("MERID_BOOK_CLOSE_GRACE_S", "120"))
 _SNAPSHOT_TIMEOUT_S = float(os.environ.get("MERID_BOOK_SNAPSHOT_TIMEOUT_S", "20"))
@@ -114,7 +114,8 @@ _OVERFLOW_MAX = int(
 )
 _HEARTBEAT_S = float(os.environ.get("MERID_BOOK_HEARTBEAT_S", "15"))
 _SILENCE_RECONNECT_S = float(os.environ.get("MERID_BOOK_SILENCE_RECONNECT_S", "45"))
-_PRUNE_EVERY_S = 14400.0  # 4h — a 24h retention window does not need 15min sweeps
+_PRUNE_EVERY_S = 3600.0  # 1h — frequent enough to keep retention enforced
+                          # even when the writer never goes idle.
 _STATS_EVERY_S = 60.0
 # Hard WAL ceiling for the checkpoint escalation above (Litestream-style
 # emergency brake): beyond this the ckpt thread switches PASSIVE -> TRUNCATE
@@ -122,6 +123,12 @@ _STATS_EVERY_S = 60.0
 # without bound again (21.6GB/24GB incidents, 2026-11).
 _WAL_CEILING_BYTES = int(
     os.environ.get("MERID_BOOK_WAL_CEILING_MB", "512")) * 1024 * 1024
+# 2026-12-14: hard backpressure cap — when the WAL exceeds this multiple of
+# the soft ceiling, the writer pauses to let the checkpoint thread catch up.
+# Without this the writer outruns any checkpoint cadence on a slow disk and
+# the WAL grows without bound (observed: 110.8GB WAL, 2026-12-14).
+_WAL_BACKPRESSURE_BYTES = int(
+    os.environ.get("MERID_BOOK_WAL_BACKPRESSURE_MB", "1024")) * 1024 * 1024
 _WRITER_POLL_S = 0.25
 # Discovery looks back far enough to keep just-closed windows under grace
 # coverage, and forward covers upcoming windows Kalshi already lists.
@@ -366,8 +373,33 @@ def main() -> int:
         last_prune = time.monotonic()
         last_cov_flush = time.monotonic()
         cov_pending = {}
+        _backpressure_logged_at = [0.0]
         while not stop.is_set() or ingest.depth:
             iter_t0 = time.monotonic()
+
+            # 2026-12-14: WAL backpressure — when the WAL exceeds the hard
+            # cap, pause the writer so the checkpoint thread can catch up.
+            # Without this the writer outruns any checkpoint cadence on a
+            # slow disk and the WAL grows without bound (110.8GB incident).
+            try:
+                _wal_path = _DB_PATH + "-wal"
+                if os.path.exists(_wal_path):
+                    _wal_sz = os.path.getsize(_wal_path)
+                    if _wal_sz >= _WAL_BACKPRESSURE_BYTES:
+                        if time.monotonic() - _backpressure_logged_at[0] >= 30:
+                            _backpressure_logged_at[0] = time.monotonic()
+                            print(
+                                f"[book-archiver] WAL backpressure: "
+                                f"wal={_wal_sz/1e6:.0f}MB >= "
+                                f"{_WAL_BACKPRESSURE_BYTES/1e6:.0f}MB — "
+                                f"pausing writer for checkpoint catch-up",
+                                flush=True,
+                            )
+                        time.sleep(2.0)
+                        continue
+            except Exception:
+                pass
+
             if not ingest.depth:
                 time.sleep(_WRITER_POLL_S)
             t_drain = time.monotonic()
@@ -555,22 +587,11 @@ def main() -> int:
                     )
                 del alerts_pending[:len(pending_alerts)]
 
-            # 6. retention — only while idle: the DELETE scans received_at
-            # (not a left-prefix of any index) and the TRUNCATE checkpoint
-            # copies the WAL back; either freezes the writer for minutes if
-            # it fires mid-flood.
-            if (
-                not ingest.depth
-                and time.monotonic() - last_prune > _PRUNE_EVERY_S
-            ):
-                last_prune = time.monotonic()
-                try:
-                    cutoff = time.time_ns() - int(_RETENTION_S * 1e9)
-                    n = db.prune(cutoff)
-                    if n:
-                        print(f"[book-archiver] pruned {n} events", flush=True)
-                except Exception as exc:
-                    print(f"[book-archiver] prune error: {exc}", flush=True)
+            # 6. retention — moved to the checkpoint thread (2026-12-14).
+            # The idle-only gate meant prune never fired at sustained data
+            # rates: the writer queue never emptied, so old data accumulated
+            # forever and the WAL grew to 110.8GB.  The checkpoint thread
+            # now runs prune on a fixed schedule with its own connection.
 
             writer_stats["iters"] += 1
             writer_stats["batch"] = len(batch)
@@ -755,15 +776,44 @@ def main() -> int:
         # rewinds the file.  Never RESTART-only: blocking writers on slow
         # readers stalled the drain before.  journal_size_limit only bounds
         # the file once resets resume; it cannot fix starvation by itself.
+        #
+        # 2026-12-14: prune moved here from the writer loop.  The writer's
+        # idle-only gate meant prune never fired at sustained data rates —
+        # the queue never emptied, old data accumulated forever, and the WAL
+        # grew to 110.8GB.  This thread runs prune on a fixed schedule with
+        # its own connection, independent of writer state.  Prune-then-
+        # checkpoint in the same pass reclaims both row space and WAL frames.
         try:
             ck = sqlite3.connect(_DB_PATH, timeout=30)
             ck.execute("PRAGMA busy_timeout = 15000")
         except Exception:
             return
         _starve_log_at = [0.0]
+        _last_prune = [time.monotonic()]
         try:
             while not stop.is_set():
                 stop.wait(60)
+                # Retention sweep — fixed schedule, not writer-idle-gated.
+                if time.monotonic() - _last_prune[0] > _PRUNE_EVERY_S:
+                    _last_prune[0] = time.monotonic()
+                    try:
+                        cutoff = time.time_ns() - int(_RETENTION_S * 1e9)
+                        cur = ck.execute(
+                            "DELETE FROM book_events WHERE received_at_utc_ns < ?",
+                            (cutoff,),
+                        )
+                        n = cur.rowcount
+                        ck.commit()
+                        if n:
+                            print(
+                                f"[book-archiver] pruned {n} events "
+                                f"(retention={_RETENTION_S/3600:.0f}h)",
+                                flush=True,
+                            )
+                    except Exception as exc:
+                        print(f"[book-archiver] prune error: {exc}",
+                              flush=True)
+                # Checkpoint pass
                 try:
                     wal = _DB_PATH + "-wal"
                     if not os.path.exists(wal):

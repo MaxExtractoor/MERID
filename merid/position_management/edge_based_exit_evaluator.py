@@ -33,15 +33,20 @@ class EdgeBasedExitEvaluator:
         """
         Compute current edge percentage for position.
 
-        The canonical current edge is the model's entry probability for the
-        selected side minus the current market probability for that same side.
-        This preserves the entry signal (p_yes/p_no) and stays consistent with
-        the decision engine as the market price moves.
+        2026-12-14: the canonical path now prefers a FRESH model probability
+        from the market state store over the static entry probability.  Using
+        entry probability as the "current" model input meant that any price
+        increase toward settlement mechanically looked like edge erosion —
+        a NO position's bid rising from 37c to 45c flipped the computed edge
+        negative even when the model agreed with the convergence.  This
+        manufactured phantom edge-decay/reversal signals.
 
-        If the entry model probability is not available (e.g. a position that
-        arrived via REST sync without provenance), we fall back to
-        UnifiedEdgeComputer using the market's actual strike price, never the
-        fill price.
+        Resolution order:
+          1. Fresh ``settlement_fair_prob`` / ``model_fair_prob`` from the
+             market state store (same freshness bar as the overpay exit).
+          2. Entry model probability (legacy fallback — stale but better
+             than nothing for positions without live model coverage).
+          3. UnifiedEdgeComputer fallback for unprovenanced positions.
 
         Args:
             position: Position to compute edge for
@@ -69,7 +74,52 @@ class EdgeBasedExitEvaluator:
                 logger.warning("[EDGE-BASED-EXIT-EVALUATOR] No spot data for asset=%s", asset)
                 return None
 
-            # Canonical path: use the model probability that opened the position.
+            # 2026-12-14: try fresh model probability first.  The market
+            # state store carries settlement_fair_prob / model_fair_prob
+            # with publication timestamps — the same source the overpay
+            # exit uses.  Convert to held-side probability space.
+            current_model_probability = None
+            try:
+                from merid.event_venues.kalshi.market_state import (
+                    get_kalshi_market_state_store,
+                )
+                from merid.event_venues.kalshi.stop_candidate import (
+                    _get_model_fair_value_cents,
+                )
+                _store = get_kalshi_market_state_store()
+                _state = (
+                    _store.get_unified(position.market_id)
+                    if hasattr(_store, "get_unified")
+                    else None
+                ) or _store.get(position.market_id)
+                if _state is not None:
+                    _fair_cents = _get_model_fair_value_cents(
+                        _state, position.side.value
+                    )
+                    if _fair_cents is not None and 1 <= _fair_cents <= 99:
+                        current_model_probability = float(_fair_cents) / 100.0
+            except Exception:
+                pass
+
+            if (
+                current_model_probability is not None
+                and current_price_cents is not None
+                and 0 < current_price_cents < 100
+            ):
+                current_market_probability = current_price_cents / 100.0
+                edge = float(current_model_probability) - current_market_probability
+                logger.debug(
+                    "[EDGE-BASED-EXIT-EVALUATOR] Fresh-model edge=%.4f "
+                    "model_p=%.4f current_p=%.4f for asset=%s position=%s",
+                    edge,
+                    current_model_probability,
+                    current_market_probability,
+                    asset,
+                    getattr(position, 'position_id', 'unknown')[:8]
+                )
+                return edge
+
+            # Legacy fallback: use the model probability that opened the position.
             # current_price_cents is the own-side bid, so current_market_probability
             # is already the selected-side market price (cents -> fraction).
             entry_model_probability = self._extract_entry_model_probability(position)
@@ -81,7 +131,7 @@ class EdgeBasedExitEvaluator:
                 current_market_probability = current_price_cents / 100.0
                 edge = float(entry_model_probability) - current_market_probability
                 logger.debug(
-                    "[EDGE-BASED-EXIT-EVALUATOR] Signal-based edge=%.4f "
+                    "[EDGE-BASED-EXIT-EVALUATOR] Entry-prob edge=%.4f "
                     "model_p=%.4f current_p=%.4f for asset=%s position=%s",
                     edge,
                     entry_model_probability,

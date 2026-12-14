@@ -102,3 +102,41 @@ def test_exit_evaluator_requires_fresh_model_source():
     assert "_fresh_model_sources" in source
     assert "settlement_fair_prob" in source
     assert "_continuation_fresh" in source
+
+
+def test_exit_envelope_profit_lock_disabled_when_loss_stops_off(monkeypatch):
+    """When loss stops are disabled, the profit-lock arm must not admit
+    discretionary exits — small-profit scalping contradicts ride-to-settlement
+    policy.  Only the bid arm (>=85c) and TTE arm (<=120s) may admit exits."""
+    monkeypatch.setenv("MERID_DISABLE_LOSS_STOPS", "1")
+    monkeypatch.setenv("MERID_LOSS_EXITS_ENABLED", "0")
+    monkeypatch.setenv("MERID_EXIT_ENVELOPE_PROFIT_LOCK_C", "5.0")
+    from merid.event_venues.kalshi.settlement_aligned_exit import exit_envelope_allows
+    # +8c profit at 48c bid in mid-book — the exact pattern that caused
+    # premature exits post-restart.  Must be rejected.
+    allowed, detail = exit_envelope_allows(
+        "signal_reversal", 48, 600.0, entry_price_cents=40,
+    )
+    assert not allowed, f"profit-lock arm should be disabled but allowed exit: {detail}"
+    # High bid arm still works.
+    allowed, detail = exit_envelope_allows(
+        "signal_reversal", 85, 600.0, entry_price_cents=40,
+    )
+    assert allowed, f"bid arm should still allow exit: {detail}"
+    # TTE arm still works.
+    allowed, detail = exit_envelope_allows(
+        "signal_reversal", 48, 100.0, entry_price_cents=40,
+    )
+    assert allowed, f"tte arm should still allow exit: {detail}"
+
+
+def test_exit_envelope_profit_lock_enabled_when_loss_stops_on(monkeypatch):
+    """When loss stops are enabled, the profit-lock arm works normally."""
+    monkeypatch.setenv("MERID_DISABLE_LOSS_STOPS", "0")
+    monkeypatch.setenv("MERID_LOSS_EXITS_ENABLED", "1")
+    monkeypatch.setenv("MERID_EXIT_ENVELOPE_PROFIT_LOCK_C", "5.0")
+    from merid.event_venues.kalshi.settlement_aligned_exit import exit_envelope_allows
+    allowed, detail = exit_envelope_allows(
+        "signal_reversal", 48, 600.0, entry_price_cents=40,
+    )
+    assert allowed, f"profit-lock arm should allow exit when loss stops on: {detail}"

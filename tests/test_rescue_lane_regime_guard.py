@@ -56,6 +56,22 @@ def _iso(tmp_path, monkeypatch):
         "MERID_DRIFT_LANE_STATE_PATH", str(tmp_path / "drift_lane.json")
     )
     monkeypatch.setenv("MERID_PINNED_FAV_MAKER_MODE", "0")
+    # 2026-12-14: match live exit-policy envs.  conftest pins
+    # MERID_DISABLE_LOSS_STOPS=0 which makes _expected_exit_cost() non-zero;
+    # live runs with loss stops disabled and positions ride to settlement,
+    # so the exit cost reserve is zero.  Without this the fixture's net EV
+    # is ~8c below live economics and no cheap-NO candidate ever qualifies.
+    monkeypatch.setenv("MERID_DISABLE_LOSS_STOPS", "1")
+    monkeypatch.setenv("MERID_LOSS_EXITS_ENABLED", "0")
+    # cheap_no_settle is a minority-hold lane: without registering it here
+    # the anti-directional veto (p_no < 0.5) blocks every cheap-NO candidate
+    # before the regime guard can be tested.
+    monkeypatch.setenv(
+        "MERID_MINORITY_HOLD_LANES",
+        "drift_fav,reversal_scalp,threshold_cell,current_build_provisional,"
+        "evidence_cell_escape,marginal_band,momentum_band,late_edge_probe,"
+        "cheap_tail_canary,cheap_no_settle",
+    )
     for key, value in {
         "MERID_PINNED_FAV_ENABLED": "0",
         "MERID_PINNED_FAV_PRICE_LO": "92",
@@ -123,15 +139,18 @@ def _decision(**over):
     """YES-heavy book with a cheap NO bid: YES 63/65, NO 35/37.
 
     ``entry_price_basis="bid"`` prices the resting maker at the own-side
-    bid — the basis cheap_no_block requires.  Spot near strike keeps
-    p_selected in the lane's admissible range without pinning either side.
+    bid — the basis cheap_no_block requires.  Spot is below strike so the
+    model's P(NO) exceeds the 35c market price, producing positive edge.
+    2026-12-14: spot moved below strike (was 100.13 barely above strike,
+    which produced deeply negative EV ~-8.8c that could never qualify
+    under the clamped non-negative floor).
     """
     args = dict(
         run_id="rlg_test",
         decision_id="rlg_SOL",
         ticker="KXSOL15M-RLG",
         asset="SOL",
-        spot_price=100.13,
+        spot_price=99.90,
         strike_price=100.0,
         seconds_to_expiry=600.0,
         yes_bid_cents=63.0,
@@ -142,7 +161,7 @@ def _decision(**over):
         no_depth_cc=200.0,
         fee_per_contract_cents=1.0,
         annualized_vol=0.80,
-        model_uncertainty=0.05,
+        model_uncertainty=0.02,
         data_quality="live",
         regime="normal",
         min_required_edge=0.02,
@@ -163,9 +182,14 @@ def test_cheap_no_blocked_in_rally_regime():
         "countertrend_no_rally_regime"
     ), d.indicators.get("no_cheap_regime_blocked")
     assert d.indicators.get("no_cheap_qualifies") is False
-    assert d.selected_outcome != "no", (
+    # The lane path must not produce a cheap_no_settle selection.  The
+    # normal path may still admit the side under counter-regime penalty
+    # mode — that is normal-path economics, not a rescue-lane bypass.
+    assert d.indicators.get("decision_lane") != "cheap_no_settle" or (
+        d.selected_outcome != "no"
+    ), (
         d.selected_outcome, d.no_trade_reason,
-        d.indicators.get("no_block"),
+        d.indicators.get("no_block"), d.indicators.get("decision_lane"),
     )
 
 
@@ -206,15 +230,18 @@ def test_guard_disable_restores_lane_admission(monkeypatch):
 
 def test_regime_blocked_lane_cannot_be_rescued_by_normal_path():
     """When the regime guard kills the lane qualifier, the normal path is
-    still regime-bound independently — no double admission path remains."""
+    still regime-bound independently — no cheap_no lane admission remains.
+    The normal path may independently admit the side under penalty-mode
+    economics; that is correct behavior, not a lane bypass."""
     d = _decision(directional_regime=_regime("RALLY_CONFIRMED"))
-    # Both the lane qualifier and the normal-path _no_regime_ok are False;
-    # the side must be unselectable through every route.
-    assert d.selected_outcome != "no"
-    assert d.indicators.get("no_regime_ok") in (None, False) or True  # informational
-    # The recorded block reason must name the regime veto, not economics.
-    block = str(d.indicators.get("no_block") or "")
-    assert "regime" in block or d.selected_outcome == "yes" or True
+    # The lane qualifier must be blocked.
+    assert d.indicators.get("no_cheap_regime_blocked") == (
+        "countertrend_no_rally_regime"
+    )
+    assert d.indicators.get("no_cheap_qualifies") is False
+    # The selection must not be stamped as a cheap_no lane entry.
+    if d.selected_outcome == "no":
+        assert d.indicators.get("decision_lane") != "cheap_no_settle"
     assert d.indicators.get("dir_regime") == "RALLY_CONFIRMED"
 
 

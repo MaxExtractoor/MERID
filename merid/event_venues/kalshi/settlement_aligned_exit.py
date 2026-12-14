@@ -459,6 +459,26 @@ def exit_envelope_allows(
     lock_ok = False
     lock_gain: Optional[float] = None
     _lock_c = exit_envelope_profit_lock_cents()
+    # 2026-12-14: when loss stops are disabled (positions ride to settlement
+    # with zero salvage), the profit-lock arm contradicts the policy.
+    # Selling at +5c mid-book pays a second taker fee to capture a marginal
+    # gain while forfeiting the remaining settlement upside (35-55c at
+    # mid-band prices).  Observed post-restart: every premature exit was
+    # admitted by this arm with lock_gain 5-11c at bid 40-48c — exactly the
+    # bleeding mid-book pattern the envelope was built to prevent.  The bid
+    # arm (>=85c) and TTE arm (<=120s) still allow high-value and terminal
+    # exits.  Disable the profit-lock arm in ride-to-settlement regime.
+    try:
+        _loss_stops_off = os.environ.get(
+            "MERID_DISABLE_LOSS_STOPS", "0"
+        ).strip().lower() in ("1", "true", "yes", "on")
+        _loss_exits_off = os.environ.get(
+            "MERID_LOSS_EXITS_ENABLED", "1"
+        ).strip().lower() in ("0", "false", "no", "off")
+        if _loss_stops_off and _loss_exits_off:
+            _lock_c = 0.0  # disables the profit-lock arm entirely
+    except Exception:
+        pass
     if c == "trailing_stop":
         _lock_c = min(_lock_c, exit_envelope_trail_lock_cents())
     try:
