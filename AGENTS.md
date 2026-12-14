@@ -5050,3 +5050,74 @@ Total markets traded: 15 (11 winners, 4 settlement losses). Net PnL on winners: 
    - In `merid/event_venues/kalshi/resting_order_monitor.py`: when `amend_order_and_validate` fails with 404/not-found/invalid-order, query `client.get_order`. If verified terminal (`executed`, `filled`, `canceled`, `expired`), refresh terminal fill evidence, unregister the order, and release dedupe rather than leaving it registered to retry indefinitely. Added regression test `test_amend_404_terminal_unregisters_from_monitor`.
 3. **REST-covered fill provenance preservation in `position_cache.py`:**
    - In `merid/event_venues/kalshi/position_cache.py`: when `_snapshot_covers_fill` triggers and entry risk contract is backfilled, synchronize the upgraded position to `PositionMonitor` via `_upsert_monitor_position` so the monitor replaces the unprovenanced synthesized contract with the true policy contract.
+
+## 2026-12-14 (post-restart loss remediation) — cheap_no_settle rollback + stale-model exit repair
+
+Post-restart cohort replay (30 fills, 5 settlement losses, net +$1.53 before
+the loss tail) identified two systematic loss sources.  The rollback condition
+documented in the 2026-12-01 operator directive has now re-fired for
+`cheap_no_settle`: 3/4 of its post-restart entries were negative-EV admissions
+(-1.5c to -4.5c) in adverse regimes that rode to settlement 0.
+
+**Rollback applied (`.env` + code, commit `4adbed61`):**
+
+1. **`MERID_CHEAP_NO_LANE_ENABLED=0`** — lane disabled.  `cheap_no_settle`
+   removed from `MERID_MINORITY_HOLD_LANES`.  The lane's edge was phantom
+   per favorite-longshot-bias literature (longshots overpriced, not under);
+   realized -$9.08 + -$5.75 across ~23 fills pre-restart, plus 3/4 negative-EV
+   settlement losses post-restart.
+2. **EV floors clamped to >= 0.0** in `drift_lane.py`:
+   `cheap_no_min_ev_cents()` and `drift_min_ev_cents()` now return
+   `max(0.0, env_value)` regardless of env.  Negative-EV binary entries ride
+   to settlement 0 with asymmetric tail risk — no lane floor or probe budget
+   can justify guaranteed negative expectation.
+3. **`MERID_RESCUE_LANE_REGIME_GUARD=1`** — re-armed.  Countertrend rescue-lane
+   entries in confirmed adverse regimes (e.g. NO buys in RALLY_CONFIRMED)
+   were a documented loss class on 2026-11-17 and recurred post-restart.
+4. **Negative-EV ride-to-settlement invariant** in `trade_decision.py`:
+   when `MERID_DISABLE_LOSS_STOPS=1` and `MERID_LOSS_EXITS_ENABLED=0`, any
+   selected outcome with negative net_edge is vetoed with
+   `negative_ev_ride_to_settlement`.  This is a hard invariant — no lane,
+   probe budget, or experiment overrides it.
+
+**Stale-model exit evaluation repair (same commit):**
+
+Post-restart exit telemetry showed **47/50 approved exits had model fair
+values >15s old** (mean 155s, median 82.5s, max 553s).  The exit path trusted
+`settlement_fair_prob` up to 120s while entries required <=15s — a 8x
+freshness asymmetry that produced phantom overpay exits on stale data.
+
+- `MERID_MODEL_FAIR_VALUE_MAX_AGE_MS` default tightened 120s -> 15s in
+  `stop_candidate.py`.  On 15-minute binaries, fair values older than 15s
+  are structurally stale.
+- `model_inputs_satisfactory` in `settlement_aligned_exit.py` now requires
+  a fresh, model-derived continuation source (`settlement_fair_prob`,
+  `model_fair_prob`, or `external_fair_value`).  `implied_prob` (market-mid
+  tautology) and `caller_supplied` (unverifiable freshness) no longer count
+  as satisfactory model inputs.
+- `loop_15m.py` passes `fair_value_cents=None` to the exit evaluator so it
+  resolves provenance itself, instead of pre-resolving with
+  `_get_fair_value_cents` which silently injected `implied_prob` as a
+  caller-supplied value.
+
+**Residual risks / open items:**
+
+- **Archiver containment:** pid 10020 (`pythonw.exe` book archiver) still
+  running with `kalshi_book_archive_live3.db-wal` at 110.8GB.  Must be
+  resolved before restart — either graceful shutdown + WAL checkpoint, or
+  clean replacement.
+- **Rescue-lane regime guard test fixture** (`test_rescue_lane_regime_guard.py`)
+  needs repair: the fixture never creates an economically qualifying cheap-NO
+  candidate, so the regime blocking assertion can't fire.  5/7 tests were
+  already failing pre-change; the fixture needs live-like exit-policy envs.
+- **Exit envelope profit-lock arm** (`MERID_EXIT_ENVELOPE_PROFIT_LOCK_C=5.0`)
+  still allows discretionary exits at +5c gain outside the normal bid/TTE
+  envelope.  With stale-model repair this is less dangerous, but the arm
+  itself doesn't verify model freshness — it only checks bid-vs-entry gain.
+  Consider tightening or removing if premature exits persist.
+- **`compute_current_edge` uses static entry probability** as the "current
+  model" input.  This means edge decay/reversal triggers compare entry-time
+  model confidence against current market price — a price increase toward
+  settlement mechanically looks like edge erosion even when the model agrees.
+  Not directly causing losses (edge-decay exits are suppressed by profit-only
+  policy), but the semantic mismatch should be documented.
