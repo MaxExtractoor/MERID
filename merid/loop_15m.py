@@ -2862,7 +2862,13 @@ def _run_exit_price_guard(
                 quantity_contracts=count,
                 kalshi_state=ks,
                 unified_state=us,
-                fair_value_cents=_get_fair_value_cents(us or ks, held_outcome),
+                # 2026-12-14: pass None so the evaluator resolves fair-value
+                # provenance itself.  Pre-resolving with _get_fair_value_cents
+                # silently injects implied_prob (market-mid tautology) as a
+                # caller-supplied value, preventing the evaluator from knowing
+                # the continuation source is self-referential rather than
+                # model-derived.
+                fair_value_cents=None,
                 executable_bid_cents=best_bid,
                 book_age_ms=quote_age_ms,
                 seconds_to_expiry=seconds_to_expiry,

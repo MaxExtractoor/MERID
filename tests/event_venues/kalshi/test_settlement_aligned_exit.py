@@ -630,7 +630,9 @@ def test_no_side_probability_normalized_after_calibration():
         rti_observation=_make_rti(),
     )
     assert ev.p_held_calibrated_cents == 80
-    assert ev.model_inputs_satisfactory is True
+    # 2026-12-14: caller-supplied fair values can't be freshness-verified,
+    # so model_inputs_satisfactory is False. Calibration math still applies.
+    assert ev.model_inputs_satisfactory is False
 
 
 def test_fee_boundary_blocks_marginal_sell():
@@ -1169,7 +1171,8 @@ def test_tail_calibration_caps_hold_value_at_eval():
     assert ev.p_held_calibrated_cents == 10
     assert ev.p_held_raw_cents == 50
     assert ev.model_calibration_version.startswith("tail_pava:n30:sha256:")
-    assert ev.model_inputs_satisfactory is True
+    # 2026-12-14: caller-supplied fair values can't be freshness-verified.
+    assert ev.model_inputs_satisfactory is False
     # cons_hold uses the calibrated 10c, not the raw 50c.
     assert Decimal(ev.conservative_hold_cents) < Decimal(20)
 
@@ -1194,7 +1197,8 @@ def test_above_floor_price_is_calibration_identity():
         rti_observation=_make_rti(),
     )
     assert ev.p_held_calibrated_cents == 20
-    assert ev.model_inputs_satisfactory is True
+    # 2026-12-14: caller-supplied fair values can't be freshness-verified.
+    assert ev.model_inputs_satisfactory is False
 
 
 def test_no_held_tail_with_dual_curve_is_provisional():

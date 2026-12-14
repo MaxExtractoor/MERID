@@ -1462,10 +1462,12 @@ def _locked_ws_divergent_rest_bid(
 
 
 def _model_fair_value_max_age_s() -> float:
+    # 2026-12-14: tighten default from 120s to 15s — model fair values older than this
+    # are structurally stale for 15-minute binaries and produce phantom overpay exits.
     try:
-        return max(1.0, float(os.environ.get("MERID_MODEL_FAIR_VALUE_MAX_AGE_MS", "120000")) / 1000.0)
+        return max(1.0, float(os.environ.get("MERID_MODEL_FAIR_VALUE_MAX_AGE_MS", "15000")) / 1000.0)
     except Exception:
-        return 120.0
+        return 15.0
 
 
 # Volatility sources that mean "no real volatility estimate was resolved" —

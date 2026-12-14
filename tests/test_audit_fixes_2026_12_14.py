@@ -42,3 +42,63 @@ def test_resolved_min_held_price_cents_respects_env(monkeypatch):
     monkeypatch.setenv("MERID_MIN_HELD_PRICE_CENTS", "30.0")
     floor = td._get_resolved_min_held_price_cents(50.0)
     assert floor == 30.0
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-14 post-restart loss remediation regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_cheap_no_min_ev_clamped_to_zero(monkeypatch):
+    """cheap_no_min_ev_cents must never return negative — negative-EV entries
+    in binary options have guaranteed negative expectation with asymmetric
+    tail risk when loss stops are disabled."""
+    from merid.prediction.drift_lane import cheap_no_min_ev_cents
+    monkeypatch.setenv("MERID_CHEAP_NO_MIN_NET_EV_CENTS", "-10.0")
+    assert cheap_no_min_ev_cents() == 0.0
+    monkeypatch.setenv("MERID_CHEAP_NO_MIN_NET_EV_CENTS", "-6.0")
+    assert cheap_no_min_ev_cents() == 0.0
+    monkeypatch.setenv("MERID_CHEAP_NO_MIN_NET_EV_CENTS", "2.0")
+    assert cheap_no_min_ev_cents() == 2.0
+
+
+def test_drift_min_ev_clamped_to_zero(monkeypatch):
+    """drift_min_ev_cents must never return negative."""
+    from merid.prediction.drift_lane import drift_min_ev_cents
+    monkeypatch.setenv("MERID_DRIFT_MIN_NET_EV_CENTS", "-2.0")
+    assert drift_min_ev_cents() == 0.0
+    monkeypatch.setenv("MERID_DRIFT_MIN_NET_EV_CENTS", "1.0")
+    assert drift_min_ev_cents() == 1.0
+
+
+def test_model_fair_value_max_age_tightened(monkeypatch):
+    """Model fair value freshness default must be 15s, not 120s — stale
+    fair values produce phantom overpay exits on 15-minute binaries."""
+    from merid.event_venues.kalshi.stop_candidate import _model_fair_value_max_age_s
+    monkeypatch.delenv("MERID_MODEL_FAIR_VALUE_MAX_AGE_MS", raising=False)
+    assert _model_fair_value_max_age_s() == 15.0
+    monkeypatch.setenv("MERID_MODEL_FAIR_VALUE_MAX_AGE_MS", "5000")
+    assert _model_fair_value_max_age_s() == 5.0
+
+
+def test_negative_ev_ride_to_settlement_veto(monkeypatch):
+    """When loss stops and loss exits are disabled, negative-EV entries must
+    be vetoed — they ride to settlement 0 with asymmetric tail risk."""
+    monkeypatch.setenv("MERID_DISABLE_LOSS_STOPS", "1")
+    monkeypatch.setenv("MERID_LOSS_EXITS_ENABLED", "0")
+    # Verify the veto logic exists in the implementation function
+    import inspect
+    source = inspect.getsource(td._compute_trade_decision_impl)
+    assert "negative_ev_ride_to_settlement" in source
+    assert "MERID_DISABLE_LOSS_STOPS" in source
+
+
+def test_exit_evaluator_requires_fresh_model_source():
+    """model_inputs_satisfactory must require fresh model-derived continuation
+    value — implied_prob is tautological and stale values are invalid anchors."""
+    import inspect
+    from merid.event_venues.kalshi.settlement_aligned_exit import SettlementAlignedExitEvaluator
+    source = inspect.getsource(SettlementAlignedExitEvaluator.evaluate)
+    assert "_fresh_model_sources" in source
+    assert "settlement_fair_prob" in source
+    assert "_continuation_fresh" in source

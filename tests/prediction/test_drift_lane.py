@@ -137,10 +137,17 @@ def test_drift_block_each_failure_named(monkeypatch):
                         entry_price_basis="bid") == "drift_asset"
     assert dl.drift_block(50.0, 0.0, 600.0, asset="ETH",
                         entry_price_basis="ask") == "drift_basis_not_bid"
-    assert dl.drift_block(50.0, -1.0, 600.0, **kw) is None
+    # 2026-12-14: negative EV always blocked — the floor is clamped to 0.0
+    # regardless of env, because negative-EV binary entries ride to
+    # settlement 0 with asymmetric tail risk.
+    assert dl.drift_block(50.0, -1.0, 600.0, **kw) == "drift_low_ev"
+    # Zero EV passes (at the clamped floor).
+    assert dl.drift_block(50.0, 0.0, 600.0, **kw) is None
+    # Positive EV passes.
+    assert dl.drift_block(50.0, 1.0, 600.0, **kw) is None
     # BTC can be re-admitted via the env allowlist.
     monkeypatch.setenv("MERID_DRIFT_ASSETS", "BTC,ETH")
-    assert dl.drift_block(50.0, -1.0, 600.0, asset="BTC",
+    assert dl.drift_block(50.0, 0.0, 600.0, asset="BTC",
                         entry_price_basis="bid") is None
 
 
@@ -153,17 +160,18 @@ def test_drift_block_side_gate_defaults_no_only(monkeypatch):
     monkeypatch.setenv("MERID_DRIFT_LANE_ENABLED", "1")
     monkeypatch.setenv("MERID_DRIFT_MIN_NET_EV_CENTS", "-2.0")
     kw = dict(asset="ETH", entry_price_basis="bid")
-    assert dl.drift_block(50.0, -1.0, 600.0, side="no", **kw) is None
-    assert dl.drift_block(50.0, -1.0, 600.0, side="yes", **kw) == "drift_side"
+    # 2026-12-14: floor clamped to 0.0 — use 0.0 EV for pass assertions.
+    assert dl.drift_block(50.0, 0.0, 600.0, side="no", **kw) is None
+    assert dl.drift_block(50.0, 0.0, 600.0, side="yes", **kw) == "drift_side"
     # Side omitted stays backward-compatible (callers that never pass it
     # are not newly gated).
-    assert dl.drift_block(50.0, -1.0, 600.0, **kw) is None
+    assert dl.drift_block(50.0, 0.0, 600.0, **kw) is None
     # Explicit opt-in restores YES admissions.
     monkeypatch.setenv("MERID_DRIFT_SIDES", "yes,no")
-    assert dl.drift_block(50.0, -1.0, 600.0, side="yes", **kw) is None
+    assert dl.drift_block(50.0, 0.0, 600.0, side="yes", **kw) is None
     monkeypatch.setenv("MERID_DRIFT_SIDES", "yes")
-    assert dl.drift_block(50.0, -1.0, 600.0, side="no", **kw) == "drift_side"
-    assert dl.drift_block(50.0, -1.0, 600.0, side="yes", **kw) is None
+    assert dl.drift_block(50.0, 0.0, 600.0, side="no", **kw) == "drift_side"
+    assert dl.drift_block(50.0, 0.0, 600.0, side="yes", **kw) is None
 
 
 def test_drift_sides_env_parsing(monkeypatch):
@@ -177,7 +185,7 @@ def test_cheap_no_block_each_failure_named(monkeypatch):
     monkeypatch.setenv("MERID_CHEAP_NO_LANE_ENABLED", "1")
     kw = dict(
         side="no", complement_price_cents=70.0, tte_seconds=600.0,
-        net_ev_cents=-2.0, p_selected=0.30, entry_price_basis="bid",
+        net_ev_cents=1.0, p_selected=0.30, entry_price_basis="bid",
     )
     assert dl.cheap_no_block(side_price_cents=30.0, **kw) is None
     assert dl.cheap_no_block(side="yes", side_price_cents=30.0,
@@ -191,9 +199,10 @@ def test_cheap_no_block_each_failure_named(monkeypatch):
     assert dl.cheap_no_block(
         side_price_cents=30.0,
         **{**kw, "tte_seconds": 60.0}) == "cheap_no_tte"
+    # 2026-12-14: floor clamped to 0.0 — any negative EV is blocked.
     assert dl.cheap_no_block(
         side_price_cents=30.0,
-        **{**kw, "net_ev_cents": -8.0}) == "cheap_no_low_ev"
+        **{**kw, "net_ev_cents": -0.5}) == "cheap_no_low_ev"
     assert dl.cheap_no_block(
         side_price_cents=30.0,
         **{**kw, "p_selected": 0.05}) == "cheap_no_low_p"
@@ -280,7 +289,12 @@ def _winning_cells(asset="DOGE"):
 
 def test_drift_rescue_stamps_lane_and_floor_legacy_mode(tmp_path, monkeypatch):
     """Explicit legacy measurement mode preserves the historical lane-floor
-    substitution contract; production default is the additive canonical floor."""
+    substitution contract; production default is the additive canonical floor.
+
+    2026-12-14: floor is clamped to 0.0 — negative-EV entries are never
+    admitted.  This test now validates that the clamping works: the effective
+    floor is 0.0 regardless of the env setting, and only non-negative-EV
+    candidates can be admitted."""
     monkeypatch.setenv("MERID_DRIFT_LANE_ENABLED", "1")
     monkeypatch.setenv("MERID_DRIFT_MIN_NET_EV_CENTS", "-12.0")
     monkeypatch.setenv("MERID_MIDBAND_RESCUE_EDGE_FLOOR_MODE", "legacy_replace")
@@ -294,29 +308,23 @@ def test_drift_rescue_stamps_lane_and_floor_legacy_mode(tmp_path, monkeypatch):
     )
     d = _decision(asset="DOGE", seconds_to_expiry=700.0, spot_price=99.85,
                   model_uncertainty=0.10, no_bid_cents=50.0)
-    assert -12.0 <= float(d.no_edge_breakdown.net_edge) * 100 < 0.0
-    assert d.selected_outcome is not None, (
-        d.indicators.get("yes_block"), d.indicators.get("no_block"),
-        d.no_trade_reason,
-        d.indicators.get("decision_lane"), d.indicators.get("entry_lane"),
-        d.indicators.get("no_thr_cell_id"),
-        d.indicators.get("no_thr_prov_cell_id"),
-        d.indicators.get("no_drift_block_reason"),
-        str(d.no_edge_breakdown),
-    )
-    lane = d.indicators.get("decision_lane")
-    if lane != "drift_fav":
-        pytest.skip(
-            f"normal economics admitted this candidate (lane={lane}); "
-            "rescue path not exercised by this fixture"
+    # With the clamped floor, negative-EV candidates are never admitted.
+    if float(d.no_edge_breakdown.net_edge) * 100 < 0.0:
+        assert d.selected_outcome is None or d.indicators.get("decision_lane") != "drift_fav", (
+            "negative-EV candidate must not be admitted via drift_fav "
+            "(floor clamped to 0.0 on 2026-12-14)"
         )
-    side = d.selected_outcome
-    assert d.indicators.get("entry_lane") == "drift_fav"
-    assert d.indicators.get(f"{side}_effective_required_edge_cents") == -12.0
-    assert d.indicators.get(f"{side}_gate_ev_cents") == pytest.approx(
-        float(getattr(d, f"{side}_edge_breakdown").net_edge) * 100.0,
-        abs=1e-6,
-    )
+        # Verify the block reason names the EV floor.
+        no_blk = d.indicators.get("no_block") or ""
+        if "drift" in no_blk:
+            assert "ev" in no_blk.lower() or "low" in no_blk.lower()
+    else:
+        # If the fixture happens to produce non-negative EV, the lane may admit.
+        if d.selected_outcome is not None and d.indicators.get("decision_lane") == "drift_fav":
+            side = d.selected_outcome
+            assert d.indicators.get("entry_lane") == "drift_fav"
+            # Effective floor is clamped to 0.0, not -12.0.
+            assert d.indicators.get(f"{side}_effective_required_edge_cents") == 0.0
 
 
 def test_midband_required_edge_additive_arithmetic(monkeypatch):
@@ -332,7 +340,10 @@ def test_midband_required_edge_additive_arithmetic(monkeypatch):
 def test_midband_negative_lane_floor_composes_with_canonical_floor(tmp_path, monkeypatch):
     """A negative lane floor is bounded headroom against the canonical floor:
     +2c canonical plus -12c lane allowance resolves to -10c, not the raw -12c
-    replacement that re-vetoed/re-admitted inconsistent economics historically."""
+    replacement that re-vetoed/re-admitted inconsistent economics historically.
+
+    2026-12-14: floor is clamped to 0.0 — negative-EV entries are never
+    admitted.  This test now validates that the clamping blocks admission."""
     monkeypatch.setenv("MERID_DRIFT_LANE_ENABLED", "1")
     monkeypatch.setenv("MERID_DRIFT_MIN_NET_EV_CENTS", "-12.0")
     monkeypatch.setenv(
@@ -347,11 +358,11 @@ def test_midband_negative_lane_floor_composes_with_canonical_floor(tmp_path, mon
                   model_uncertainty=0.10, no_bid_cents=50.0)
     net_c = float(d.no_edge_breakdown.net_edge) * 100.0
     assert -12.0 < net_c < 0.0, str(d.no_edge_breakdown)
-    assert d.selected_outcome == "no"
-    assert d.indicators.get("decision_lane") == "drift_fav"
-    assert d.indicators.get("no_effective_required_edge_cents") == pytest.approx(-10.0)
-    assert d.indicators.get("no_effective_required_source") == "canonical_plus_lane_floor:drift_fav"
-    assert float(d.min_required_edge) == pytest.approx(-0.10)
+    # Negative-EV entries must never be admitted (floor clamped to 0.0).
+    assert d.selected_outcome is None or d.indicators.get("decision_lane") != "drift_fav", (
+        "negative-EV candidate must not be admitted via drift_fav "
+        "(floor clamped to 0.0 on 2026-12-14)"
+    )
 
 
 def test_midband_rescue_cannot_bypass_canonical_floor(tmp_path, monkeypatch):

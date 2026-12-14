@@ -10413,6 +10413,44 @@ def _compute_trade_decision_impl(
                     selected_action = None
                     edge_breakdown = None
 
+    # 2026-12-14: negative-EV ride-to-settlement invariant.
+    # When loss stops and loss exits are disabled, positions ride to settlement
+    # with zero salvage.  Entering negative-EV binary contracts in this regime
+    # is guaranteed negative expectation with asymmetric tail risk — losers go
+    # to settlement 0 (full stake loss) while winners pay only the residual.
+    # No lane floor, probe budget, or operator experiment overrides this.
+    # Observed 2026-12-14: 3/4 cheap_no_settle losses had negative EV at entry
+    # (-1.5c to -4.5c), admitted by the lane's -10c floor while loss stops were
+    # disabled.  All 5 settlement losses were NO-side entries in adverse regimes
+    # or negative-EV configurations.  This invariant prevents recurrence.
+    if selected_outcome is not None and edge_breakdown is not None:
+        try:
+            _loss_stops_off = os.environ.get(
+                "MERID_DISABLE_LOSS_STOPS", "0"
+            ).strip().lower() in ("1", "true", "yes", "on")
+            _loss_exits_off = os.environ.get(
+                "MERID_LOSS_EXITS_ENABLED", "1"
+            ).strip().lower() in ("0", "false", "no", "off")
+            if _loss_stops_off and _loss_exits_off:
+                _net_edge = float(edge_breakdown.net_edge)
+                if math.isfinite(_net_edge) and _net_edge < -1e-12:
+                    logger.info(
+                        "[NEG-EV-RIDE-TO-SETTLE-VETO] asset=%s ticker=%s vetoed %s@%.1fc: "
+                        "net_edge=%.4f < 0 with loss stops disabled — negative-EV entries "
+                        "ride to settlement 0 with asymmetric tail risk (lane=%s)",
+                        asset, ticker, selected_outcome.upper(),
+                        float(edge_breakdown.executable_entry_price) * 100.0,
+                        _net_edge,
+                        str(indicators.get("decision_lane") or "(unstamped)"),
+                    )
+                    no_trade_reason = "negative_ev_ride_to_settlement"
+                    indicators["negative_ev_ride_to_settlement_veto"] = True
+                    selected_outcome = None
+                    selected_action = None
+                    edge_breakdown = None
+        except Exception:
+            pass  # fail-open on evaluation errors; the edge gate already rejected
+
     # 2026-10-20: bounded-lane admission bound must flow into
     # decision.min_required_edge -> intent.min_required_edge -> the
     # router's submit-time revalidation bound.  Without this the positive

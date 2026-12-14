@@ -1354,10 +1354,29 @@ class SettlementAlignedExitEvaluator:
         # A NO-held position in the tail zone has only a dual (YES-derived)
         # calibration — provisional, treated as uncalibrated like entry policy.
         no_dual_block = held == "no" and calib_no_dual and tail_zone
+        # 2026-12-14: model_inputs_ok must require a fresh, model-derived
+        # continuation value.  implied_prob is market-derived (tautological
+        # for sell-vs-hold), caller_supplied may be stale or self-referential,
+        # and a settlement_fair_prob older than the freshness bound is not a
+        # valid anchor for 15-minute binary exit decisions.  Observed: 47/50
+        # approved exits had model age >15s (mean 155s, max 553s) because
+        # model_inputs_ok ignored freshness — the hold veto fired on stale
+        # data and manufactured premature exits.
+        _fresh_model_sources = frozenset({
+            "settlement_fair_prob", "model_fair_prob", "external_fair_value",
+        })
+        _continuation_source = (
+            fair_prov.get("source", "") if fair_prov else ""
+        )
+        _continuation_fresh = (
+            bool(fair_prov.get("model_fresh")) if fair_prov else False
+        )
         model_inputs_ok = (
             vol_source.lower() not in _UNTRUSTED_VOL_SOURCES
             and bool(calib_version)
             and not no_dual_block
+            and _continuation_source in _fresh_model_sources
+            and _continuation_fresh
         )
         rti_phase = self._rti_phase(s2e)
 
