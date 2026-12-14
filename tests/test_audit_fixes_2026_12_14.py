@@ -140,3 +140,63 @@ def test_exit_envelope_profit_lock_enabled_when_loss_stops_on(monkeypatch):
         "signal_reversal", 48, 600.0, entry_price_cents=40,
     )
     assert allowed, f"profit-lock arm should allow exit when loss stops on: {detail}"
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-14 BTC-1730 YES@85 settled-0 replay — spike-created pin guard
+# ---------------------------------------------------------------------------
+
+
+def _spike_regime(label):
+    import time
+    from merid.prediction import directional_regime as dr
+    sign = 1.0 if "RALLY" in label else (-1.0 if "SELL" in label else 0.0)
+    return dr.DirectionalRegime(
+        label=label, breadth60_pos=5 if sign > 0 else 0, breadth60_total=5,
+        btc_r60=0.001 * sign,
+        asset_r60={a: 0.001 * sign for a in ("BTC", "ETH", "SOL", "XRP", "DOGE")},
+        ts=time.time(), score=0.8 * sign, label_age_s=120.0,
+    )
+
+
+def test_spike_pin_guard_vetoes_btc1730_loss_shape():
+    """The exact loss replication: YES@85, strong up-leg (weighted +24bp),
+    NEUTRAL cross-asset tape.  The binary ran 45->85c in six choppy minutes,
+    the driftless model priced the fresh spike at face value, and the maker
+    bid filled at the exact peak 11s after posting.  Must veto."""
+    from merid.prediction.directional_regime import spike_pin_entry_block
+    rets = {"rti_return_30s": 0.0018, "rti_return_60s": 0.0022, "rti_return_120s": 0.0028}
+    block = spike_pin_entry_block("yes", 85.0, rets, _spike_regime("NEUTRAL"))
+    assert block is not None and "spike_created_yes_pin" in block
+
+
+def test_spike_pin_guard_exempts_confirmed_trend():
+    """A confirmed-trend pin is the trend lanes' own admission contract —
+    breadth-backed sustained flow genuinely supports the displacement."""
+    from merid.prediction.directional_regime import spike_pin_entry_block
+    rets = {"rti_return_30s": 0.0018, "rti_return_60s": 0.0022, "rti_return_120s": 0.0028}
+    assert spike_pin_entry_block("yes", 85.0, rets, _spike_regime("RALLY_CONFIRMED")) is None
+    down = {"rti_return_30s": -0.002, "rti_return_60s": -0.0025, "rti_return_120s": -0.003}
+    assert spike_pin_entry_block("no", 85.0, down, _spike_regime("SELL_OFF_CONFIRMED")) is None
+
+
+def test_spike_pin_guard_ignores_quiet_tape_and_cheap_entries():
+    """Quiet-tape pins (small legs) and sub-80c entries must be untouched —
+    the XRP NO@60-78 winner cohort of the same session stays admissible."""
+    from merid.prediction.directional_regime import spike_pin_entry_block
+    quiet = {"rti_return_30s": 0.0002, "rti_return_60s": 0.0003, "rti_return_120s": 0.0004}
+    assert spike_pin_entry_block("yes", 90.0, quiet, _spike_regime("NEUTRAL")) is None
+    spike = {"rti_return_30s": 0.0018, "rti_return_60s": 0.0022, "rti_return_120s": 0.0028}
+    assert spike_pin_entry_block("yes", 75.0, spike, _spike_regime("NEUTRAL")) is None
+    down = {"rti_return_30s": -0.002, "rti_return_60s": -0.0025, "rti_return_120s": -0.003}
+    assert spike_pin_entry_block("no", 78.0, down, _spike_regime("NEUTRAL")) is None
+
+
+def test_spike_pin_guard_never_catches_fade_entries():
+    """Countertrend/fade entries have momentum AGAINST the pin — the guard
+    structurally cannot catch reversal_scalp or countertrend probes."""
+    from merid.prediction.directional_regime import spike_pin_entry_block
+    down = {"rti_return_30s": -0.002, "rti_return_60s": -0.0025, "rti_return_120s": -0.003}
+    up = {"rti_return_30s": 0.0018, "rti_return_60s": 0.0022, "rti_return_120s": 0.0028}
+    assert spike_pin_entry_block("yes", 85.0, down, _spike_regime("NEUTRAL")) is None
+    assert spike_pin_entry_block("no", 85.0, up, _spike_regime("NEUTRAL")) is None

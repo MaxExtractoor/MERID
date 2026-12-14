@@ -5121,3 +5121,75 @@ freshness asymmetry that produced phantom overpay exits on stale data.
   settlement mechanically looks like edge erosion even when the model agrees.
   Not directly causing losses (edge-decay exits are suppressed by profit-only
   policy), but the semantic mismatch should be documented.
+
+## 2026-12-14 (eve) — BTC-1730 YES@85 settled-0 replay: spike-created pin guard + pf categorical countertrend veto
+
+**Loss replay.** `KXBTC15M-26DEC141730-30` YES@85c x1 maker (`current_build_provisional`,
+entry 22:22:48 UTC, TTE 443s) settled NO — full-stake loss (-85c).  Reconstruction
+from the audit spine:
+
+- The binary ran **45c -> 85c in six minutes of choppy tape** — the regime label
+  oscillated SELL_OFF_CONFIRMED / RALLY_CONFIRMED repeatedly and sat at NEUTRAL
+  at entry.  YES 74c at 22:19:31, 85c at 22:21:31, entry 22:22:48 = **the exact
+  peak**.  BTC mean-reverted through the strike in the final 7 minutes.
+- Model p_cal 0.885 vs market 85-86c: net +1.17c at the 85c maker bid (required
+  0.5c), but **the taker path rejected the same candidate 0.65s earlier at
+  -0.23c net at the 86c ask**.  The entire admission was 1c of maker spread
+  credit on a fill-conditioned resting bid — the bid filled 11 SECONDS after
+  posting.  Mettu (2026): resting binary bids fill ~99% of the time when the
+  market is moving against them; the spread credit on such fills is phantom.
+- The 2026-11-30 momentum countertrend veto structurally cannot catch this:
+  at a spike peak the fast momentum is in the PIN direction, not against it.
+  The trendside exhaustion guard cannot catch it either: it only arms on
+  confirmed trend labels, and the breadth label oscillates back to NEUTRAL
+  exactly at spike peaks (the move is too fresh to confirm).
+
+**Fix 1 — spike-created pin guard** (`spike_pin_entry_block` in
+`directional_regime.py`, wired into every admission path in
+`trade_decision.py` alongside the momentum veto).  Veto high-price entries
+(price >= `MERID_SPIKE_PIN_MIN_PRICE_C`, default 80c) when the pin-direction
+fast leg (agreement-weighted 30/60/120s momentum) clears
+`MERID_SPIKE_PIN_MIN_MOM` (default 15bp) AND the cross-asset regime is NOT
+confirmed in the pin direction.  Rationale: the driftless pin probability is
+only meaningful for STABLE displacements; a pin created by a fast move carries
+the move's reversal variance, which the ~5:1 payoff asymmetry at 80c+ cannot
+afford.  Confirmed-trend pins are exempt (the trend_yes_hi/drift lanes' own
+breadth-backed contract); quiet-tape pins, sub-80c entries (the XRP NO@60-78
+winner cohort of the same session), and fade/countertrend entries are
+structurally untouched.  Kill switch: `MERID_SPIKE_PIN_GUARD_ENABLED=0`.
+
+**Fix 2 — pinned-fav categorical countertrend veto** (research-driven, same
+commit series).  The pre-existing `MERID_PINNED_FAV_REGIME_GUARD` had two
+compounding flaws: (a) it consulted the SOFT `_X_regime_ok` verdict, so
+penalty-mode admitted countertrend entries whose measured edge — computed
+by the SAME driftless model whose pin probability is upward-biased
+countertrend — exceeded the penalty threshold (the edge IS the bias;
+circularity); (b) the deep-ITM exemption (z>=0.6, Phi=73%) exempted exactly
+the lane's documented loss cohort — SOL NO@95 in RALLY_CONFIRMED 2026-11-28
+(-$1.90) and DOGE NO@87 settled YES 2026-11-18 (-$4.94) both sat inside the
+exempt cohort, at a z threshold SHALLOWER than the lane's own pin filter
+(p>=0.85, z~1.04).  External evidence (2026-12-14 review): crypto intraday
+momentum continuation is documented (Shen 2022; Wen et al. 2022);
+first-passage theory makes driftless pin probabilities upward-biased under
+adverse drift; 0DTE pins break in trend regimes and accelerate once broken;
+at the lane's 10-19:1 payoff asymmetry a 90c countertrend entry needs true
+hold-probability above ~91%, which under even 0.5 sigma of adverse drift
+requires driftless z>1.84 — a pin the market would price at 96-97c, never
+inside the lane band, so countertrend band entries cannot be systematically
+positive-EV.  The guard now evaluates `regime_entry_block` with
+`allow_deep_itm_exemption=False` for the pf lane only — a categorical veto
+in CONFIRMED adverse regimes.  Trend-aligned and NEUTRAL pins unaffected.
+`.env`: `MERID_PINNED_FAV_REGIME_GUARD=1` (the code default was already 1;
+the .env had it pinned off).  Binds at next restart.
+
+**Residual / documented for next audit:**
+
+- The maker-spread-credit admission channel remains open for sub-80c entries:
+  a taker-negative candidate can still admit maker-positive purely on spread
+  credit.  The spike guard covers the >=80c asymmetric zone; the general
+  fill-conditioning question (maker edge haircuts should scale with
+  fill-toxicity evidence, per Mettu fill-loss correlation) is unaddressed.
+- The exit-side wins of the same session (XRP/ETH NO positions exited at
+  84-91c within minutes instead of riding to settlement) are wins but leave
+  settlement upside — exit envelope behavior for momentum-favored positions
+  deserves review once entry-side bleeding is confirmed stopped.

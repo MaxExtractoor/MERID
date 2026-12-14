@@ -585,9 +585,10 @@ MERID_COUNTER_REGIME_MODE_NO = os.environ.get(
 # ``yes_qualifies``/``no_qualifies``), so a pf-band favorite could enter
 # against a confirmed adverse regime signal — observed live as a SOL NO fill
 # during ``RALLY_CONFIRMED`` that reversed to a loss.  When enabled, an
-# in-band pf side must also clear the same countertrend regime check the
-# normal path uses (including its deep-ITM exception and per-side
-# veto/penalty mode).  Default on; set 0 to restore the regime-free probe.
+# in-band pf side must clear a categorical countertrend regime veto —
+# unlike the normal path there is no deep-ITM exemption for this lane
+# (2026-12-14; see the guard site for the full research rationale).
+# Default on; set 0 to restore the regime-free probe.
 MERID_PINNED_FAV_REGIME_GUARD = os.environ.get(
     "MERID_PINNED_FAV_REGIME_GUARD", "1"
 ).strip().lower() in ("1", "true", "yes", "on")
@@ -7323,14 +7324,31 @@ def _compute_trade_decision_impl(
     # Reads the same feature_snapshot RTI returns as the velocity stack.
     _yes_mom_block = None
     _no_mom_block = None
+    _yes_spike_pin_block = None
+    _no_spike_pin_block = None
     try:
         _mom_sl = (feature_snapshot.by_asset or {}).get(str(asset).upper())
         _mom_rets = getattr(_mom_sl, "rti_returns", None) if _mom_sl is not None else None
         if _mom_rets:
             _yes_mom_block = _dr.momentum_countertrend_block("yes", _mom_rets, asset)
             _no_mom_block = _dr.momentum_countertrend_block("no", _mom_rets, asset)
+            # 2026-12-14 (BTC-1730 YES@85 settled-0 replay): spike-created
+            # pin guard.  The momentum veto above only catches fading —
+            # it structurally cannot fire at a spike PEAK, where the fast
+            # momentum is in the pin direction.  High-price favorites whose
+            # displacement was created by a fast leg in an unconfirmed tape
+            # carry the move's reversal variance at ~5:1 payoff asymmetry;
+            # the driftless model prices the fresh displacement at face
+            # value.  Binds every admission path like the momentum veto.
+            _yes_spike_pin_block = _dr.spike_pin_entry_block(
+                "yes", yes_price_cents, _mom_rets, _dir_reg
+            )
+            _no_spike_pin_block = _dr.spike_pin_entry_block(
+                "no", no_price_cents, _mom_rets, _dir_reg
+            )
     except Exception:
         _yes_mom_block = _no_mom_block = None
+        _yes_spike_pin_block = _no_spike_pin_block = None
     # 2026-11-08 (reversal-scalp lane): the same confirmed-regime +
     # opposite fast-leg signature that vetoes the exhausted trend side is
     # the momentum-flip signature that admits the countertrend side — the
@@ -7608,6 +7626,8 @@ def _compute_trade_decision_impl(
         "no_ct_lane_block": _no_ct_lane_block,
         "yes_momentum_block": _yes_mom_block,
         "no_momentum_block": _no_mom_block,
+        "yes_spike_pin_block": _yes_spike_pin_block,
+        "no_spike_pin_block": _no_spike_pin_block,
         "yes_bookflow_block": _yes_bookflow_block,
         "no_bookflow_block": _no_bookflow_block,
         "yes_coinflip_block": _yes_coinflip_eff,
@@ -7788,17 +7808,55 @@ def _compute_trade_decision_impl(
     # qualifiers now that the regime verdict is known.  Rebinding the
     # variables (not just the yes/no_qualifies expression) keeps every
     # downstream consumer — selection, lane stamping, per-side block
-    # reasons — consistent.  The deep-ITM exception inside
-    # ``regime_entry_block`` still applies, so genuinely settled favorites
-    # are unaffected; this only tightens the marginal-z countertrend cases.
+    # reasons — consistent.
+    #
+    # 2026-12-14: categorical countertrend veto, deep-ITM exemption removed
+    # for this lane.  The prior binding had two compounding flaws:
+    #
+    #   1. Penalty-mode circularity — the soft ``_X_regime_ok`` check admits
+    #      countertrend entries when measured edge exceeds the penalty
+    #      threshold, but the edge is measured against the SAME driftless
+    #      model whose pin probability is upward-biased countertrend.  The
+    #      apparent edge IS the bias; no positive penalty threshold can
+    #      compensate for it.
+    #   2. The deep-ITM exemption swallowed the guard for exactly the
+    #      lane's loss cohort.  z>=0.6 (Phi=73%) is shallower than the
+    #      lane's own pin filter (p>=0.85, z~1.04), so "exempt" entries
+    #      were never genuinely settlement-aligned in the lane's own
+    #      terms.  Both documented countertrend pin-breaks (SOL NO@95 in
+    #      RALLY_CONFIRMED 2026-11-28, -$1.90; DOGE NO@87 settled YES
+    #      2026-11-18, -$4.94) sat inside the exempt cohort.
+    #
+    # External evidence (2026-12-14 review): crypto intraday momentum
+    # continuation is documented (Shen 2022; Wen et al. 2022); first-
+    # passage theory makes driftless pin probabilities upward-biased
+    # under adverse drift; resting binary bids fill ~99% of the time
+    # when the market moves against them (Mettu 2026) and one-sided
+    # informed flow predicts maker losses (Bartlett & O'Hara, 41.6M
+    # Kalshi trades); 0DTE pin behavior is regime-dependent — pins
+    # break in trend regimes and accelerate once broken.  At the lane's
+    # 10-19:1 payoff asymmetry, a 90c countertrend entry needs true
+    # hold-probability above ~91% to clear breakeven; under even 0.5
+    # sigma of adverse drift that requires driftless z>1.84 — a pin the
+    # market would price at 96-97c, never inside the lane band.  The
+    # edge signal in countertrend conditions is therefore anti-correlated
+    # with truth exactly when it looks strongest.  Trend-aligned and
+    # NEUTRAL-regime pins are unaffected: the block only fires for
+    # CONFIRMED adverse regimes.
     if MERID_PINNED_FAV_REGIME_GUARD:
-        if _yes_pf_qualifies and not _yes_regime_ok:
+        _yes_pf_regime_block = _dr.regime_entry_block(
+            _dir_reg, "yes", z, allow_deep_itm_exemption=False
+        )
+        _no_pf_regime_block = _dr.regime_entry_block(
+            _dir_reg, "no", z, allow_deep_itm_exemption=False
+        )
+        if _yes_pf_qualifies and _yes_pf_regime_block is not None:
             _yes_pf_qualifies = False
-            indicators["yes_pf_regime_blocked"] = _yes_regime_block
+            indicators["yes_pf_regime_blocked"] = _yes_pf_regime_block
             indicators["yes_pinned_fav_qualifies"] = False
-        if _no_pf_qualifies and not _no_regime_ok:
+        if _no_pf_qualifies and _no_pf_regime_block is not None:
             _no_pf_qualifies = False
-            indicators["no_pf_regime_blocked"] = _no_regime_block
+            indicators["no_pf_regime_blocked"] = _no_pf_regime_block
             indicators["no_pinned_fav_qualifies"] = False
 
     # 2026-11-17: extend the same regime binding to the sibling rescue
@@ -8436,9 +8494,13 @@ def _compute_trade_decision_impl(
             # lane except reversal_scalp, whose whipsaw-fade IS the thesis —
             # it stays exempt.  The contract-price momentum veto in
             # entry_book_veto remains the universal downstream backstop.
-            (_yes_pf_qualifies and _yes_mom_block is None)
-            or (_yes_trend_hi_qualifies and _yes_mom_block is None)
-            or (_yes_drift_qualifies and _yes_mom_block is None)
+            # 2026-12-14: spike-created pin guard binds the same paths —
+            # a reversal-scalp entry fades the move, so its momentum is
+            # structurally against the pin and it can never trigger the
+            # guard; no exemption needed.
+            (_yes_pf_qualifies and _yes_mom_block is None and _yes_spike_pin_block is None)
+            or (_yes_trend_hi_qualifies and _yes_mom_block is None and _yes_spike_pin_block is None)
+            or (_yes_drift_qualifies and _yes_mom_block is None and _yes_spike_pin_block is None)
             or _yes_rev_qualifies
             or (
                 # 2026-11-17 rescue-lane: suppress the normal path only
@@ -8466,6 +8528,7 @@ def _compute_trade_decision_impl(
                 and _yes_conv_block is None
                 and _yes_ct_lane_block is None
                 and _yes_mom_block is None
+                and _yes_spike_pin_block is None
                 and _yes_price_cap_block is None
                 # 2026-11-13 (late-edge probe): the probe bar is an extra
                 # veto on the normal path for its TTE-floor domain — it
@@ -8488,9 +8551,10 @@ def _compute_trade_decision_impl(
             # 2026-12-01: momentum countertrend veto extended to the
             # non-countertrend lane paths (pf/drift/cheap); reversal_scalp
             # stays exempt (fade is its thesis).  See YES branch above.
-            (_no_pf_qualifies and _no_mom_block is None)
-            or (_no_drift_qualifies and _no_mom_block is None)
-            or (_no_cheap_qualifies and _no_mom_block is None)
+            # 2026-12-14: spike-created pin guard binds the same paths.
+            (_no_pf_qualifies and _no_mom_block is None and _no_spike_pin_block is None)
+            or (_no_drift_qualifies and _no_mom_block is None and _no_spike_pin_block is None)
+            or (_no_cheap_qualifies and _no_mom_block is None and _no_spike_pin_block is None)
             or _no_rev_qualifies
             or (
                 # 2026-11-17 rescue-lane: same qualify-keyed suppression
@@ -8512,6 +8576,7 @@ def _compute_trade_decision_impl(
                 and _no_conv_block is None
                 and _no_ct_lane_block is None
                 and _no_mom_block is None
+                and _no_spike_pin_block is None
                 and _no_price_cap_block is None
                 # 2026-11-13 (late-edge probe): same additive veto as YES.
                 and _no_late_block is None

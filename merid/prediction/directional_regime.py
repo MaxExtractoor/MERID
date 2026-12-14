@@ -438,6 +438,8 @@ def regime_entry_block(
     regime: Optional[DirectionalRegime],
     side: str,
     zscore: Optional[float],
+    *,
+    allow_deep_itm_exemption: bool = True,
 ) -> Optional[str]:
     """Countertrend side block.
 
@@ -445,17 +447,32 @@ def regime_entry_block(
     selloff) is rejected unless the contract is already deep-ITM on the held
     side (|z| >= deep_itm_z with the safe sign), which is the only near-money
     exception that survived the loss audit.
+
+    ``allow_deep_itm_exemption=False`` disables the deep-ITM carve-out for
+    callers whose fill economics make the exemption unsafe.  The pinned-fav
+    lane is the motivating case (2026-12-14 research): at the lane's 10-19:1
+    payoff asymmetry, even a modest adverse drift over the remaining window
+    shifts the true pin-hold probability below breakeven for any entry the
+    market prices inside the lane band, because the market prices pins
+    efficiently on average — the apparent edge in countertrend conditions
+    is the driftless model's failure to price momentum, not a real
+    discrepancy.  The exemption's z>=0.6 threshold (Phi=73%) is also far
+    shallower than the lane's own pin filter (p>=0.85, z~1.04), so the
+    exempt cohort was never genuinely "aligned with settlement" in the
+    lane's own terms.  Documented countertrend pin-breaks (SOL NO@95 in a
+    confirmed rally 2026-11-28; DOGE NO@87 settled YES 2026-11-18) were
+    both inside the exempt cohort.
     """
     if regime is None or not directional_regime_enabled():
         return None
     deep = _deep_itm_z()
     z = zscore if (zscore is not None and math.isfinite(zscore)) else None
     if regime.label == "RALLY_CONFIRMED" and side == "no":
-        if z is not None and z <= -deep:
+        if allow_deep_itm_exemption and z is not None and z <= -deep:
             return None  # deep-ITM NO is already aligned with settlement
         return "countertrend_no_rally_regime"
     if regime.label == "SELL_OFF_CONFIRMED" and side == "yes":
-        if z is not None and z >= deep:
+        if allow_deep_itm_exemption and z is not None and z >= deep:
             return None
         return "countertrend_yes_selloff_regime"
     return None
@@ -861,6 +878,122 @@ def momentum_countertrend_block(
         if agree >= 2:
             return f"momentum_countertrend_no_rip(mom={mom:.5f})"
     return None
+
+
+def spike_pin_entry_block(
+    side: str,
+    price_cents: Optional[float],
+    rti_returns: Optional[Dict[str, Any]],
+    regime: Optional[DirectionalRegime],
+) -> Optional[str]:
+    """Veto high-price favorite entries whose pin was freshly spike-created
+    in an unconfirmed tape.
+
+    Loss class (2026-12-14 KXBTC15M 1730 YES@85c, settled 0, -85c): the
+    binary ran 45c -> 85c in six minutes of choppy tape (regime oscillating
+    SELL_OFF/RALLY, NEUTRAL at entry), the driftless pin model priced the
+    fresh displacement at face value (p_cal 0.885 vs market 85-86c), the
+    maker bid filled at the exact peak 11s after posting, and the
+    underlying mean-reverted through the strike inside the final 7
+    minutes.  The taker path had rejected the same candidate 0.65s
+    earlier (-0.23c net at the ask) — the entire admission was 1c of
+    maker spread credit on an adversely-conditioned fill.
+
+    The driftless pin probability is only meaningful when the current
+    displacement is *stable*.  A pin created by a fast move in the last
+    few minutes carries the move's own reversal variance, and the
+    asymmetric payoff at >=80c (risking ~5x the reward) cannot tolerate
+    it.  The cross-asset regime guard cannot catch this structurally: the
+    60s breadth label oscillates back to NEUTRAL exactly at spike peaks —
+    the move is too fresh to confirm — which is when reversal risk is
+    highest (in the loss window the label flipped SELL_OFF_CONFIRMED ->
+    RALLY_CONFIRMED -> NEUTRAL within 90s of entry).
+
+    Veto when ALL of:
+
+      * entry price >= ``MERID_SPIKE_PIN_MIN_PRICE_C`` (default 80c) —
+        the asymmetric-favorite zone where reversal variance is
+        unaffordable;
+      * the pin-direction fast leg (agreement-weighted 30/60/120s
+        momentum in the direction that created the displacement) clears
+        ``MERID_SPIKE_PIN_MIN_MOM`` (default 15bp) with at least two of
+        the three windows agreeing in sign;
+      * the cross-asset regime is NOT confirmed in the pin direction —
+        a confirmed trend is the trend_yes_hi / drift lanes' own
+        admission contract, where sustained breadth-backed flow
+        genuinely supports the pin.
+
+    Quiet-tape pins (small momentum legs), sub-80c entries, and
+    countertrend/fade entries (momentum against the pin — reversal_scalp
+    included) are structurally untouched.  Applies to maker and taker
+    bases alike: the toxicity is the entry itself, not the order type.
+    """
+    if not _env_flag("MERID_SPIKE_PIN_GUARD_ENABLED", True):
+        return None
+    if price_cents is None:
+        return None
+    try:
+        price = float(price_cents)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(price) or price < _env_float(
+        "MERID_SPIKE_PIN_MIN_PRICE_C", 80.0
+    ):
+        return None
+    if not rti_returns:
+        return None
+    side_l = str(side).lower()
+    if side_l not in ("yes", "no"):
+        return None
+
+    def _f(key: str) -> Optional[float]:
+        v = rti_returns.get(key)
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        return f if math.isfinite(f) else None
+
+    r30 = _f("rti_return_30s")
+    r60 = _f("rti_return_60s")
+    r120 = _f("rti_return_120s")
+    vals = [v for v in (r30, r60, r120) if v is not None]
+    if len(vals) < 2:
+        return None
+    wsum = wtot = 0.0
+    for w, v in ((0.2, r30), (0.3, r60), (0.5, r120)):
+        if v is not None:
+            wsum += w * v
+            wtot += w
+    if wtot <= 0:
+        return None
+    mom = wsum / wtot
+    thr = _env_float("MERID_SPIKE_PIN_MIN_MOM", 0.0015)
+
+    label = getattr(regime, "label", None) if regime is not None else None
+    if side_l == "yes":
+        # YES pin = up displacement; a strong up-leg created it.
+        if mom < thr:
+            return None
+        agree = sum(1 for v in (r30, r60, r120) if v is not None and v > 0)
+        if agree < 2:
+            return None
+        if label == "RALLY_CONFIRMED":
+            return None  # confirmed-trend pin — the trend lanes' own contract
+        return (
+            f"spike_created_yes_pin(mom={mom:+.5f},regime={label or 'none'})"
+        )
+    # NO pin = down displacement; a strong down-leg created it.
+    if mom > -thr:
+        return None
+    agree = sum(1 for v in (r30, r60, r120) if v is not None and v < 0)
+    if agree < 2:
+        return None
+    if label == "SELL_OFF_CONFIRMED":
+        return None  # confirmed-trend pin
+    return (
+        f"spike_created_no_pin(mom={mom:+.5f},regime={label or 'none'})"
+    )
 
 
 def countertrend_lane_block(
