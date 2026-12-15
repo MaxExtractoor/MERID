@@ -74,6 +74,34 @@ def _iso(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "merid.prediction.trade_decision.MERID_COUNTER_MODEL_GATE", False
     )
+    # 2026-12-15 (test-debt remediation): isolate the guard mechanics
+    # from production cost-stack economics that postdate these tests.
+    # The scenarios must admit a minority-side candidate with POSITIVE
+    # net EV — the deliberate 2026-12-13/14 negative-EV clamp
+    # (drift_min_ev floor max(0.0, ...)) falsified the original
+    # negative-EV probe construction.  Admission is only possible when
+    # the reserve stack is small enough that a p_no~0.45 minority hold
+    # clears 40c + costs:
+    #  - Bayesian LCB (production-on) charges z*sigma = 8.2c straight
+    #    from the uncertainty parameter, bypassing the env-overridable
+    #    model_risk_reserve path — disabled here like the suite already
+    #    pins adverse_selection_reserve.
+    #  - model_risk_reserve pinned to 1c for the generic stack.
+    #  - legacy_replace floor mode: the post-incident additive floor
+    #    makes the drift lane require the full dynamic threshold, which
+    #    a thin positive-EV minority probe cannot clear.
+    #  - evidence-transfer extra margin pinned to 0: the pooled-transfer
+    #    tier requires net_ev >= side_bound + 1.0c of corroboration
+    #    margin — production evidence economics incidental to the
+    #    anti-directional stamping under test.
+    monkeypatch.setenv("MERID_MODEL_RISK_RESERVE_CENTS", "1.0")
+    monkeypatch.setenv("MERID_MIDBAND_RESCUE_EDGE_FLOOR_MODE", "legacy_replace")
+    monkeypatch.setattr(
+        "merid.prediction.trade_decision.MERID_ENABLE_BAYESIAN_LCB", False
+    )
+    monkeypatch.setattr(
+        "merid.prediction.trade_decision.MERID_EVIDENCE_TRANSFER_EXTRA_C", 0.0
+    )
     for name in tuple(os.environ):
         if name.startswith(("MERID_DRIFT_", "MERID_CHEAP_NO_")) and not name.endswith("STATE_PATH"):
             monkeypatch.delenv(name, raising=False)
@@ -92,7 +120,7 @@ def _write_live_evidence(tmp_path, cells):
     return str(p)
 
 
-def _minority_drift_decision(tmp_path, monkeypatch, **over):
+def _minority_drift_decision(tmp_path, monkeypatch, _asr=2.0, **over):
     """DOGE drift-band candidate: NO bid 40/ask 42 on a book where the
     model leans mildly YES (p_no ~0.45 < 0.5) — a minority-side hold
     admitted through the drift_fav lane's own floor."""
@@ -111,14 +139,19 @@ def _minority_drift_decision(tmp_path, monkeypatch, **over):
     monkeypatch.setattr(
         "merid.prediction.current_build_provisional."
         "adverse_selection_reserve_cents",
-        lambda *args, **kwargs: 2.0,
+        lambda *args, _v=_asr, **kwargs: _v,
     )
     args = dict(
         run_id="adr_test",
         decision_id="adr_doge",
         ticker="KXDOGE15M-ADR",
         asset="DOGE",
-        spot_price=100.05,
+        # 2026-12-15: spot gap narrowed 100.05 -> 100.01.  The negative-EV
+        # clamp requires positive net EV for admission; at the pinned 1c
+        # reserve stack the wider gap priced p_no too low (edge negative).
+        # At 100.01 the model leans YES mildly (p_no ~= 0.448 < 0.5 — a
+        # minority hold) while gross edge covers the pinned cost stack.
+        spot_price=100.01,
         strike_price=100.0,
         seconds_to_expiry=700.0,
         yes_bid_cents=58.0,
@@ -191,7 +224,14 @@ def test_hard_floor_vetoes_even_registered_lane(tmp_path, monkeypatch):
     — the model's own FLB means realized odds below it are worse than
     priced."""
     monkeypatch.setenv("MERID_ANTI_DIRECTIONAL_HARD_FLOOR", "0.45")
-    d = _minority_drift_decision(tmp_path, monkeypatch)
+    # 2026-12-15: this scenario needs p_no < 0.45 (extreme minority) AND
+    # positive net EV (the post-clamp drift floor).  The wider spot gap
+    # pushes p_no below 0.45; the lower asr pin shrinks the pinned cost
+    # stack enough that gross edge at p_no~0.445 still clears it.
+    d = _minority_drift_decision(
+        tmp_path, monkeypatch, _asr=0.5, spot_price=100.04,
+        decision_id="adr_doge_hard",
+    )
     ind = d.indicators
     assert float(d.no_edge_breakdown.p_selected) < 0.45
     assert ind.get("anti_directional_hard_veto") is True

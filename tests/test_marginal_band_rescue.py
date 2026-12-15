@@ -1,4 +1,4 @@
-﻿"""Marginal-band rescue regression tests (2026-10-04; cohort rules 2026-10-12).
+"""Marginal-band rescue regression tests (2026-10-04; cohort rules 2026-10-12).
 
 The counterfactual join over rejected candidates showed candidates priced
 50-89c whose net edge fell <=1c short of the stacked dynamic threshold were
@@ -42,6 +42,15 @@ def _isolate(monkeypatch):
     # Production .env arms the mid-window NO relief (8c) - it collapses the
     # NO bound alongside slack and would re-attribute the rescue cohort.
     monkeypatch.setattr(_td, "MERID_EDGE_MIDWIN_RELIEF_CENTS_NO", 0.0)
+    # 2026-12-15: same leak on the YES side — the 8c YES midwin relief
+    # zeroes the threshold exactly inside the p-band where the sweep hunts
+    # for marginal shortfalls, making the band unreachable.  Pin symmetric.
+    monkeypatch.setattr(_td, "MERID_EDGE_MIDWIN_RELIEF_CENTS_YES", 0.0)
+    # 2026-12-15: production .env arms tiered slack (SLACK2=2.0c below 75c,
+    # 2026-11-29 measured-evidence amendment).  This suite was written against
+    # the uniform 1c slack and verifies rescue mechanics — band membership,
+    # lane stamps, shadow-vs-live cohorts — not the tier split.  Pin it flat.
+    monkeypatch.setattr(_td, "MERID_MARGINAL_BAND_SLACK2_CENTS", 0.0)
     # Pin the release cohort to the documented live set.  The module reads
     # MERID_MARGINAL_BAND_LIVE_ASSETS once at import, and production .env
     # currently lists every asset — without this pin BTC/ETH stop being
@@ -52,6 +61,12 @@ def _isolate(monkeypatch):
         "MERID_MARGINAL_BAND_LIVE_ASSETS",
         frozenset({"SOL", "DOGE", "XRP"}),
     )
+    # 2026-12-15: pin the live cohort to the documented 2026-10-12 release
+    # discipline (NO side only).  Production .env expanded SIDES=yes,no —
+    # a YES live admission slackens its reported effective threshold, which
+    # makes the sweep's marginal shortfall unmeasurable; shadow cohorts keep
+    # the raw bound so the near-miss window is observable as designed.
+    monkeypatch.setattr(_td, "MERID_MARGINAL_BAND_SIDES", frozenset({"no"}))
 
 
 def _decision(
@@ -274,13 +289,21 @@ def test_yes_side_is_shadow_only_on_live_asset(monkeypatch):
 
 def test_final_tail_tte_denies_live_cohort(monkeypatch):
     """TTE below the release floor excludes the final tail: a live-cohort
-    near-miss at 120s stays rejected with no slack applied at all (domain
+    near-miss at 90s stays rejected with no slack applied at all (domain
     exclusion, like a <50c price - not a cohort shadow)."""
     state = _pin_and_sweep(monkeypatch)
+    # 2026-12-15: scenario TTE moved 120s -> 90s.  The marginal window is
+    # razor-thin by construction (shortfall in (0, 1.01c]) and the dynamic
+    # threshold's probability-tier discontinuities (~1.5-2c) exceed the
+    # window width at most TTEs, so the sweep cannot land in it.  At 90s
+    # the TTE-dependent cost stack shifts the continuous pre-boundary
+    # segment into the window (probe: hit at p=0.323, sf=0.12c); 90s is
+    # deeper inside the sub-180s release floor, so the domain exclusion
+    # under test is unchanged.
     for p_i in range(5, 995):
         state["p"] = p_i / 1000.0
         d = _decision(
-            yes_ask=45.0, no_ask=55.0, asset="SOL", seconds_to_expiry=120.0,
+            yes_ask=45.0, no_ask=55.0, asset="SOL", seconds_to_expiry=90.0,
             spot_price=99.85,
         )
         ind = d.indicators or {}
@@ -297,7 +320,7 @@ def test_final_tail_tte_denies_live_cohort(monkeypatch):
         assert ind.get("marginal_band_rescue") is not True
         return
     pytest.fail(
-        "no marginal NO shortfall reachable at TTE=120s on SOL - "
+        "no marginal NO shortfall reachable at TTE=90s on SOL - "
         "tail-exclusion test could not construct its scenario"
     )
 

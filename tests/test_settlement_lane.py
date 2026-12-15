@@ -137,6 +137,19 @@ def _lane_enabled(monkeypatch):
     monkeypatch.setattr(td, "MERID_SETTLEMENT_LANE_MIN_OBSERVED", 10)
     monkeypatch.setattr(td, "MERID_SETTLEMENT_LANE_MIN_TTE_S", 10.0)
     monkeypatch.setattr(td, "MERID_SETTLEMENT_LANE_MAX_PRICE_CENTS", 97.0)
+    # 2026-12-15: pin the lane price floor below this suite's synthetic
+    # entries (the default book is 48/52c; some tests use 85-88c).
+    # Production .env floors at 90c (2026-12-07 incident rollback of the
+    # 12-03 85c directive); these tests exercise lane mechanics (TTE
+    # bypass, reserve parity, cap mirroring) orthogonal to the floor,
+    # which has its own production behavior and is not under test here.
+    monkeypatch.setattr(td, "MERID_SETTLEMENT_LANE_MIN_PRICE_CENTS", 40.0)
+    # Production .env arms the 2026-11-29 operator uncertainty override
+    # (MERID_MODEL_RISK_RESERVE_CENTS=2.0 / MERID_MODEL_UNCERTAINTY=0.0);
+    # _compute_model_risk_reserve prefers those over the parameter under
+    # test, so delete both for deterministic reserve-math assertions.
+    monkeypatch.delenv("MERID_MODEL_RISK_RESERVE_CENTS", raising=False)
+    monkeypatch.delenv("MERID_MODEL_UNCERTAINTY", raising=False)
     monkeypatch.setattr(td, "MERID_ENTRY_MIN_SECONDS_TO_EXPIRY", 180.0)
     monkeypatch.setenv("MERID_PINNED_FAV_ENABLED", "0")
     monkeypatch.setenv("MERID_EXIT_ONLY_CUTOFF_S", "30")

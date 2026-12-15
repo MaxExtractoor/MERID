@@ -59,6 +59,13 @@ def _configure_canary(monkeypatch):
     # those guards; dedicated coverage lives in
     # tests/test_counter_model_lotto_fixes_2026_12_15.py.
     monkeypatch.setattr(_trade_decision_module, "MERID_COUNTER_MODEL_GATE", False)
+    # 2026-12-15: isolate the canary economics from the Bayesian LCB
+    # reserve.  The fixture scenario (uncertainty 0.02) prices LCB at
+    # 1.645*0.02 = 3.29c — a measured-evidence reserve mode that postdates
+    # these tests — which drags the scenario net edge to 7.9%, just under
+    # the lane's own 8% minimum, masking the selection mechanics under
+    # test.  With the generic stack the scenario clears at 9.2%.
+    monkeypatch.setattr(_trade_decision_module, "MERID_ENABLE_BAYESIAN_LCB", False)
     monkeypatch.setenv("MERID_CHEAP_LOTTO_GUARD_ENABLED", "0")
     monkeypatch.setenv("MERID_ESCAPE_MIN_PRICE_CENTS", "1")
 

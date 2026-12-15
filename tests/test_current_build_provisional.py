@@ -73,6 +73,11 @@ def _isolate_lane(monkeypatch, tmp_path):
         "MERID_ADV_SEL_CAP_CENTS",
         "MERID_ADV_SEL_FLOOR_CENTS",
         "MERID_ADV_SEL_MIN_SAMPLES",
+        # 2026-12-15: production .env silently carries =0 despite AGENTS.md
+        # documenting the 2026-11-30 re-arm at =1; these tests exercise the
+        # measured-reserve logic itself, so pin the code default (enabled)
+        # for determinism regardless of the production config dispute.
+        "MERID_ADV_SEL_RESERVE_ENABLED",
         "MERID_PROVISIONAL_DAILY_MAX_FILLS_PER_ASSET",
         "MERID_PROVISIONAL_DAILY_MAX_FILLS_TOTAL",
         "MERID_PROVISIONAL_DAILY_MAX_FILLS_YES",
@@ -909,6 +914,26 @@ _COINFLIP_P = 0.62
 def _coinflip_decision(monkeypatch, **kwargs):
     monkeypatch.setenv("MERID_MONEYNESS_GATE_ENABLED", "1")
     monkeypatch.setattr(_td, "MERID_TRADE_DECISION_ALLOW_HYBRID_P", True)
+    # 2026-12-15: isolate the coinflip-exemption mechanics from the hardened
+    # production stack.  These tests verify the exemption flag's interaction
+    # with the provisional lane — orthogonal to the layers that now (by
+    # deliberate design) shape or veto this entry class in production:
+    #   * the shipped tail-calibrator artifact compresses YES@30c to p~0.24
+    #     (negative edge — the test's premise needs the lane-owned positive
+    #     economics, so the artifact is pinned off like other suites do);
+    #   * trend_yes_hi sentinel leakage, the restored 60c escape floor, the
+    #     cheap-longshot FLB guard, and the canary overlay each intercept
+    #     this 30c shape upstream of the mechanism under test.
+    monkeypatch.setattr(
+        "merid.prediction.trade_decision.load_tail_calibrator",
+        lambda *args, **kw: None,
+    )
+    monkeypatch.setenv("MERID_TREND_YES_HI_ENABLED", "0")
+    monkeypatch.setenv("MERID_ESCAPE_MIN_PRICE_CENTS", "1")
+    monkeypatch.setenv("MERID_CHEAP_LOTTO_GUARD_ENABLED", "0")
+    monkeypatch.setattr(_td, "MERID_EDGE_MIDWIN_RELIEF_CENTS_YES", 0.0)
+    monkeypatch.setattr(_td, "MERID_EDGE_MIDWIN_RELIEF_CENTS_NO", 0.0)
+    monkeypatch.setattr(_td, "MERID_CHEAP_TAIL_CANARY_ENABLED", False)
     args = dict(_COINFLIP_BOOK)
     args.update(kwargs)
     return _decision(p_yes_model=_COINFLIP_P, **_COINFLIP_SPOT, **args)

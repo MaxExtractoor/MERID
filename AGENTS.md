@@ -5477,3 +5477,58 @@ carry pre-existing rot unrelated to this change (verified failing at
 clean HEAD with pre-session .env values: drift EV floors, trend-guard
 .env leakage, cbp lane-ownership drift since the tests were written) —
 repairing them is a separate test-debt workstream, not bundled here.
+
+## 2026-12-15 (pm) test-debt remediation + cbp corroboration-arrival production fix
+
+The test-debt workstream flagged in the section above is **resolved**.
+All five rotted suites were failing at clean HEAD because production
+`.env` values leak into the test process (conftest loads with
+`override=False`, so production wins over test defaults) and because of
+deliberate production economics that postdate the tests.  Fixed suites:
+settlement_lane 31/31, marginal_band_rescue 13/13,
+current_build_provisional 84/84, anti_directional_guard 5/5,
+cheap_tail_canary 5/5 — 330/330 across those plus the 2026-12-15
+regression set.  The repair pattern is **fixture isolation pins with
+explanatory comments**, never weakening production guards:
+
+- Module-level constants read at import: `monkeypatch.setattr` on the
+  module (e.g. `MERID_ENABLE_BAYESIAN_LCB`, `MERID_MARGINAL_BAND_SIDES`,
+  `MERID_COUNTER_MODEL_GATE`).
+- Runtime-read env vars: `monkeypatch.setenv` (e.g.
+  `MERID_MODEL_RISK_RESERVE_CENTS`, `MERID_MIDBAND_RESCUE_EDGE_FLOOR_MODE`).
+- Autouse fixtures are module-scoped: probes must live inside the same
+  test file or they run with production config (this cost several
+  invalid probe iterations).
+
+Key production-economics interactions discovered (do not "fix" these —
+they are deliberate):
+
+- `MERID_ENABLE_BAYESIAN_LCB` (default on) prices the reserve as
+  z*sigma straight from the uncertainty parameter, bypassing the
+  `MERID_MODEL_RISK_RESERVE_CENTS` env override entirely.  Any test
+  constructed pre-LCB with thin edges needs the LCB pinned off.
+- The 2026-12-13/14 negative-EV clamp (`drift_min_ev_cents` floors at
+  `max(0.0, ...)`) makes negative-EV probe constructions inert — the
+  anti-directional scenarios had to be re-engineered for positive net
+  EV at p_no~0.448 (minority but edge-positive at a pinned cost stack).
+- The marginal-band rescue window is razor-thin by construction
+  (shortfall in (0, 1.01c]) and the dynamic threshold has
+  probability-tier discontinuities (~1.5-2c) wider than the window;
+  whether a sweep can land in it is TTE-dependent
+  (`test_final_tail_tte_denies_live_cohort` moved 120s -> 90s, deeper
+  in the sub-180s tail, where the continuous pre-boundary segment
+  crosses the window).
+
+**Production fix (behavioral):** cbp `_evaluate_suspension` first-fill
+PnL corroboration re-adjudicates when EITHER the settled PnL or the
+corroborating markout value changes (new `pnl_mo` adjudication key).
+The 2026-12-02 adjudicate-once semantics gated re-evaluation solely on
+the PnL value — a late-arriving or refined 30s markout could never
+corroborate an already-adjudicated PnL breach, so the documented
+2026-10-14 suspension path (settled loss + persistent adverse markout
+= toxic fill, not variance) was dead for that arrival order.  Same
+immutable value pairs still never re-convict, so the 2026-12-02
+suspension-loop fix is preserved.  Production impact: cells whose
+first fill settles beyond the stress bound AND whose markout arrives
+(or refines) adverse after the settlement row now suspend as
+originally designed — a slight tightening of the fail-closed lane stop.

@@ -2291,7 +2291,23 @@ def _evaluate_suspension(cell_id: str) -> None:
         cand = first.get("candidate_ev_cents")
         _pnl_fire = False
         _m_persist = None
-        if pnl is not None and cand is not None and _adj_needs("pnl", pnl):
+        # 2026-12-15 (corroboration-arrival fix): the pnl rule's corroboration
+        # evidence is the markout, which can ARRIVE after the settlement row
+        # is first adjudicated (30s refinement superseding the 5s value, or a
+        # late post-settlement markout join).  Gating re-evaluation solely on
+        # the pnl value changing meant the corroboration path could never
+        # fire for that arrival order — the rule was dead unless the markout
+        # predated the settlement.  Re-adjudicate when EITHER value changes;
+        # once a pair has fired (or been seen) the same immutable values still
+        # never re-convict, preserving the 2026-12-02 suspension-loop fix.
+        _m_persist_now = _markout_value(first) if pnl is not None else None
+        _pnl_new = bool(
+            pnl is not None and cand is not None and _adj_needs("pnl", pnl)
+        )
+        _pnl_mo_new = bool(
+            pnl is not None and _adj_needs("pnl_mo", _m_persist_now)
+        )
+        if pnl is not None and cand is not None and (_pnl_new or _pnl_mo_new):
             # 2026-10-14 (suspension audit): a settled binary loss is
             # always -premium, which always breaches -(edge+2c) — the
             # unmodified rule meant "first trade must win", a ~40%
@@ -2303,7 +2319,7 @@ def _evaluate_suspension(cell_id: str) -> None:
             # experiment budget working as designed.
             bound = -(float(cand) + 2.0)
             if float(pnl) < bound:
-                _m_persist = _markout_value(first)
+                _m_persist = _m_persist_now
                 if _m_persist is not None and float(_m_persist) < 0.0:
                     _pnl_fire = True
 
