@@ -200,3 +200,93 @@ def test_spike_pin_guard_never_catches_fade_entries():
     up = {"rti_return_30s": 0.0018, "rti_return_60s": 0.0022, "rti_return_120s": 0.0028}
     assert spike_pin_entry_block("yes", 85.0, down, _spike_regime("NEUTRAL")) is None
     assert spike_pin_entry_block("no", 85.0, up, _spike_regime("NEUTRAL")) is None
+
+
+def test_spike_pin_chop_tier_vetoes_btc1845_loss_shape(monkeypatch):
+    """2026-12-14 KXBTC15M-1845 NO@60 (eval 62c) settled YES, -60c: the NO
+    price oscillated 45->64->49->62 inside four minutes — pure chop — and
+    the entry at 62c was a spike-peak buy exempted from every guard by a
+    SELL_OFF_CONFIRMED label that was really a 30-60s noise burst.  The
+    chop tier must veto this even though the label is 'confirmed'."""
+    from merid.prediction import directional_regime as dr
+    monkeypatch.setattr(dr, "rti_path_efficiency", lambda asset, **kw: 0.08)
+    down = {"rti_return_30s": -0.004, "rti_return_60s": -0.003, "rti_return_120s": -0.002}
+    r = dr.spike_pin_entry_block("no", 62.0, down, _spike_regime("SELL_OFF_CONFIRMED"), asset="BTC")
+    assert r is not None and "spike_created_no_pin" in r and "tier=chop" in r
+    r = dr.spike_pin_entry_block("no", 62.0, down, _spike_regime("NEUTRAL"), asset="BTC")
+    assert r is not None and "tier=chop" in r
+
+
+def test_spike_pin_chop_tier_preserves_trending_winners(monkeypatch):
+    """The same-price entries in a measurably persistent tape are the XRP
+    sustained-selloff winner cohort — high path efficiency means the
+    displacement is continuation, not an oscillation extreme."""
+    from merid.prediction import directional_regime as dr
+    monkeypatch.setattr(dr, "rti_path_efficiency", lambda asset, **kw: 0.62)
+    down = {"rti_return_30s": -0.004, "rti_return_60s": -0.003, "rti_return_120s": -0.002}
+    assert dr.spike_pin_entry_block("no", 65.0, down, _spike_regime("SELL_OFF_CONFIRMED"), asset="XRP") is None
+    assert dr.spike_pin_entry_block("no", 65.0, down, _spike_regime("NEUTRAL"), asset="XRP") is None
+    up = {"rti_return_30s": 0.004, "rti_return_60s": 0.003, "rti_return_120s": 0.002}
+    assert dr.spike_pin_entry_block("yes", 70.0, up, _spike_regime("NEUTRAL"), asset="BTC") is None
+
+
+def test_spike_pin_chop_tier_fails_open_without_asset_or_ticks():
+    """No asset / no tick history -> ER unknown -> mid-band entries pass
+    unchanged (backward compatible with the pre-extension guard)."""
+    from merid.prediction import directional_regime as dr
+    down = {"rti_return_30s": -0.004, "rti_return_60s": -0.003, "rti_return_120s": -0.002}
+    assert dr.spike_pin_entry_block("no", 62.0, down, _spike_regime("NEUTRAL")) is None
+    assert dr.spike_pin_entry_block("no", 62.0, down, _spike_regime("NEUTRAL"), asset="DOGE") is None
+
+
+def test_spike_pin_asym_tier_rejects_hollow_confirmation(monkeypatch):
+    """A 'confirmed' breadth label sitting on measurably low path efficiency
+    is chop confirming noise — at >=80c asymmetry pricing the exemption is
+    void.  Genuine confirmed trends (high ER) keep their exemption."""
+    from merid.prediction import directional_regime as dr
+    down = {"rti_return_30s": -0.003, "rti_return_60s": -0.003, "rti_return_120s": -0.003}
+    monkeypatch.setattr(dr, "rti_path_efficiency", lambda asset, **kw: 0.05)
+    r = dr.spike_pin_entry_block("no", 85.0, down, _spike_regime("SELL_OFF_CONFIRMED"), asset="BTC")
+    assert r is not None and "tier=asym" in r
+    monkeypatch.setattr(dr, "rti_path_efficiency", lambda asset, **kw: 0.55)
+    assert dr.spike_pin_entry_block("no", 85.0, down, _spike_regime("SELL_OFF_CONFIRMED"), asset="XRP") is None
+
+
+def test_rti_path_efficiency_computation():
+    """End-to-end ER computation over the real adapter history: sustained
+    drift -> near 1, oscillation -> near 0, thin/empty history -> None."""
+    import math as _math
+    import time as _time
+    from merid.data import cf_rti_adapter as adapter
+    from merid.data.cf_rti_adapter import CfbRtiObservation
+    from merid.prediction.directional_regime import rti_path_efficiency
+
+    def _feed(asset, prices, end_ms, step_ms=1000):
+        start = end_ms - (len(prices) - 1) * step_ms
+        for i, p in enumerate(prices):
+            adapter._record_rti_history(
+                asset,
+                CfbRtiObservation(asset=asset, cfb_symbol="X", value=p, source_ts_ms=start + i * step_ms),
+            )
+
+    now_ms = int(_time.time() * 1000)
+    adapter.reset_state()
+    px, prices = 100.0, []
+    for _ in range(300):
+        px *= _math.exp(-0.0002)
+        prices.append(px)
+    _feed("BTC", prices, now_ms)
+    er = rti_path_efficiency("BTC")
+    assert er is not None and er > 0.8
+
+    adapter.reset_state()
+    prices = [100.0 * _math.exp(0.001 * _math.sin(i / 8.0)) for i in range(300)]
+    _feed("XRP", prices, now_ms)
+    er = rti_path_efficiency("XRP")
+    assert er is not None and er < 0.25
+
+    adapter.reset_state()
+    assert rti_path_efficiency("DOGE") is None
+    _feed("SOL", [100.0, 100.01], now_ms)
+    assert rti_path_efficiency("SOL") is None
+    adapter.reset_state()

@@ -7341,10 +7341,10 @@ def _compute_trade_decision_impl(
             # the driftless model prices the fresh displacement at face
             # value.  Binds every admission path like the momentum veto.
             _yes_spike_pin_block = _dr.spike_pin_entry_block(
-                "yes", yes_price_cents, _mom_rets, _dir_reg
+                "yes", yes_price_cents, _mom_rets, _dir_reg, asset=asset
             )
             _no_spike_pin_block = _dr.spike_pin_entry_block(
-                "no", no_price_cents, _mom_rets, _dir_reg
+                "no", no_price_cents, _mom_rets, _dir_reg, asset=asset
             )
     except Exception:
         _yes_mom_block = _no_mom_block = None

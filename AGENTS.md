@@ -5193,3 +5193,85 @@ the .env had it pinned off).  Binds at next restart.
   84-91c within minutes instead of riding to settlement) are wins but leave
   settlement upside — exit envelope behavior for momentum-favored positions
   deserves review once entry-side bleeding is confirmed stopped.
+
+## 2026-12-14 (late) — BTC-1845 NO@60 settled-0 replay: chop-tier spike guard (path-efficiency extension)
+
+**Loss replay.** `KXBTC15M-26DEC141845-45` NO@60c x1 maker_bid
+(`evidence_cell_escape`, entry 23:34:08 UTC, TTE 657s) settled YES — full-stake
+loss (-60c).  The admission economics were within noise: net EV **+0.14c**,
+LCB **-0.68c**, side edge gate FAILED (`passed_edge_gate=0`) — admitted on
+cell evidence.  Reconstruction from the audit spine:
+
+- The NO price oscillated **45 -> 64 -> 49 -> 62 inside four minutes** — pure
+  chop, no directional persistence.  The entry at 62c was the SECOND spike
+  peak of the oscillation: NO spiked 51 -> 62c in the ~30-60s before entry.
+  BTC then mean-reverted UP through the strike; NO collapsed and expired
+  worthless.  Same spike-peak anatomy as BTC-1730 but mid-band (62c) — below
+  the wave-3 guard's 80c floor.
+- The entry was exempted from every guard by `SELL_OFF_CONFIRMED` — in chop
+  the breadth label "confirms" 30-60s noise bursts.  The label flipped
+  NEUTRAL/SELL_OFF/RALLY_WEAKENING six times in the four minutes before entry.
+- Same window, same thesis, opposite luck: `KXXRP15M-1845` NO@62 entered
+  23:38:32, exited +12.7c 41s later — then settled YES anyway (would have
+  been a second full-stake loss).  The pair netted **-47c**: the fast-exit
+  "wins" in this tape are survivorship timing variance of the same toxic
+  entry shape, not evidence the entries are good.
+- Session accounting: wins +206c (all fast scalps in trending tape),
+  settlement deaths -180c (BTC-1345 -35, BTC-1730 -85, BTC-1845 -60);
+  **net since the 20:43 restart is negative** — the losses are structurally
+  bigger than the wins because winners cap at partial gains while losers
+  ride to 100%.
+
+**External evidence (deep research, 2026-12-14).**  Crypto mean-reverts at
+exactly this product's horizon: 90% of 183 high-volume Binance pairs carry
+significant directional reversal at 15-minute candles vs 2.7% of US equities
+(arXiv 2608.21888, matched out-of-sample protocol) — "simply betting against
+the previous candle captures most of the effect"; negative first-order
+autocorrelation at 1-4h with larger moves reversing harder (Ledger 2021);
+minute-level runs tests show mean reversion (MDPI 2026).  Whipsaw-detection
+literature (SSRN 7292518, Turtle-on-trial 7573918): default-parameter chop
+indicators are weak as trend-entry timing, but path-efficiency/expansion
+measures materially reduce drawdowns — and our use is the easier inverse
+problem (blocking oscillation-extreme entries, not timing trends).  Kaufman
+ER practice: thresholds must be tuned to sampling; at the implemented
+300s/10s sampling a random walk scores ~0.09-0.15, sustained trends 0.5+,
+mean-reverting chop below ~0.10 (verified on synthetic ticks).
+
+**Fix — chop-tier extension of the spike-created pin guard**
+(`directional_regime.py`).  New `rti_path_efficiency(asset)`: Kaufman-style
+efficiency ratio |net|/sum|increments| of the RTI tick path over
+`MERID_CHOP_ER_WINDOW_S` (300s) at `MERID_CHOP_ER_SAMPLE_S` (10s) — the
+direct measure of directional persistence the breadth label cannot provide.
+`spike_pin_entry_block` gains an `asset` kwarg and a tiered structure:
+
+- **>=80c (asymmetry tier)** — unchanged veto; the confirmed-trend exemption
+  is now voided when ER is measurably low (a "confirmed" label on chop is
+  hollow).  High-ER confirmed trends keep the exemption.
+- **55-80c (chop tier, `MERID_SPIKE_PIN_CHOP_PRICE_LO_C`)** — veto when the
+  spike signature is present AND ER < `MERID_CHOP_ER_MAX` (0.25),
+  regardless of label.  Trending tapes (high ER) keep their continuation
+  entries — the XRP sustained-selloff winner cohort is structurally
+  preserved; ER unknown -> fail open.
+- **<55c** — untouched (coinflip/midband gates own that zone).
+
+Regression coverage: `tests/test_audit_fixes_2026_12_14.py` — BTC-1845 shape
+vetoed incl. the hollow-confirmation case, trending winners preserved,
+fail-open without asset/ticks, asym tier unchanged, end-to-end ER
+computation on real adapter history.
+
+**Residuals.**
+
+- The chop tier still requires the spike signature (weighted 30/60/120s
+  momentum + 2/3 agreement).  In low-ER tape even quiet-tape displacement
+  entries carry the mean-reversion premium; broadening is a measurement
+  decision for the next audit, not speculation.
+- The escape lane admitted an edge-gate failure at net +0.14c/LCB -0.68c on
+  cell evidence whose realized record is contaminated by exit-timing luck
+  (survivorship of the same toxic entries).  Cell-evidence attribution
+  needs entry-thesis conditioning in a future audit.
+- The escape knife-edge/mid-band margin checks only engage at 40-60c; the
+  62c eval escaped by 2c.  Extending the band upward is a calibration
+  decision deferred to evidence.
+- **Deployment**: this fix (and the wave-2/3 fixes) bind only at the next
+  production restart — the running server (pid restarted 20:43 UTC) is
+  wave-1-only code.

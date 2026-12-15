@@ -880,11 +880,88 @@ def momentum_countertrend_block(
     return None
 
 
+def rti_path_efficiency(
+    asset: str,
+    window_s: Optional[float] = None,
+    sample_s: Optional[float] = None,
+) -> Optional[float]:
+    """Kaufman-style efficiency ratio of the asset's RTI path.
+
+    ``|net log move| / sum(|log increments|)`` over the trailing
+    ``window_s`` seconds, downsampled to ~``sample_s`` increments.  ER near
+    1 = the path moved in a straight line (persistent trend); ER near 0 =
+    oscillation with no net progress (chop).  Returns ``None`` when the
+    tick history is unavailable or too thin — callers must fail open.
+
+    Why this exists (2026-12-14, KXBTC15M-1845 NO@60 settled-0 replay):
+    crypto mean-reverts at exactly this product's horizon — 90% of
+    high-volume Binance pairs carry significant directional reversal at
+    15-minute candles vs 2.7% of US equities (arXiv 2608.21888), with
+    larger moves reversing harder (Ledger 2021).  In a no-persistence
+    tape the driftless pin model's apparent edge at displacement extremes
+    IS the mean-reversion premium the market prices and the model
+    ignores.  The cross-asset breadth label cannot detect this: a 30-60s
+    burst in chop "confirms" a trend that does not exist — the BTC-1845
+    loss entry was admitted under SELL_OFF_CONFIRMED while the NO price
+    oscillated 45->64->49->62 inside four minutes.
+
+    Sampling guidance (intraday KER practice): short lookbacks on noisy
+    ticks sit low on average, so the chop threshold must be tuned to the
+    sampling, not copied from daily-bar lore.  At the defaults (300s
+    window, 10s samples -> up to 30 increments) a random walk scores
+    ~0.15, sustained trends 0.5+, mean-reverting chop below ~0.10.
+    """
+    try:
+        from merid.data.cf_rti_adapter import get_rti_history
+    except Exception:
+        return None
+    win = float(window_s if window_s is not None else _env_float("MERID_CHOP_ER_WINDOW_S", 300.0))
+    step = float(sample_s if sample_s is not None else _env_float("MERID_CHOP_ER_SAMPLE_S", 10.0))
+    if win <= 0 or step <= 0:
+        return None
+    try:
+        obs = get_rti_history(str(asset).upper(), max_age_s=win)
+    except Exception:
+        return None
+    if not obs or len(obs) < 4:
+        return None
+    # Downsample: keep the first observation, then the first observation
+    # at least ``step`` seconds after the previously kept one.
+    pts: List[Tuple[float, float]] = []
+    last_kept_ms: Optional[int] = None
+    for o in obs:
+        ts = getattr(o, "source_ts_ms", None)
+        px = getattr(o, "value", None)
+        if ts is None or px is None:
+            continue
+        try:
+            pxf = float(px)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(pxf) or pxf <= 0:
+            continue
+        if last_kept_ms is None or (int(ts) - last_kept_ms) >= int(step * 1000):
+            pts.append((float(ts), pxf))
+            last_kept_ms = int(ts)
+    if len(pts) < 8:
+        return None
+    logs = [math.log(p) for _, p in pts]
+    net = abs(logs[-1] - logs[0])
+    gross = 0.0
+    for i in range(1, len(logs)):
+        gross += abs(logs[i] - logs[i - 1])
+    if gross <= 0:
+        return None
+    return net / gross
+
+
 def spike_pin_entry_block(
     side: str,
     price_cents: Optional[float],
     rti_returns: Optional[Dict[str, Any]],
     regime: Optional[DirectionalRegime],
+    *,
+    asset: Optional[str] = None,
 ) -> Optional[str]:
     """Veto high-price favorite entries whose pin was freshly spike-created
     in an unconfirmed tape.
@@ -911,9 +988,25 @@ def spike_pin_entry_block(
 
     Veto when ALL of:
 
-      * entry price >= ``MERID_SPIKE_PIN_MIN_PRICE_C`` (default 80c) —
-        the asymmetric-favorite zone where reversal variance is
-        unaffordable;
+      * entry price is in a covered tier:
+        - >= ``MERID_SPIKE_PIN_MIN_PRICE_C`` (default 80c) — the
+          asymmetric-favorite zone where reversal variance is
+          unaffordable at any tape quality; or
+        - >= ``MERID_SPIKE_PIN_CHOP_PRICE_LO_C`` (default 55c) when the
+          RTI path efficiency is measurably low — the chop tier added
+          for the 2026-12-14 KXBTC15M-1845 NO@60 settled-0 loss (-60c):
+          same spike-peak anatomy as BTC-1730 but mid-band, in a tape
+          where NO oscillated 45->64->49->62 inside four minutes.  The
+          entry was exempted from every guard by a SELL_OFF_CONFIRMED
+          label that was really a 30-60s noise burst — in chop the
+          breadth label "confirms" trends that do not exist.  Crypto
+          mean-reverts at exactly this product's horizon (90% of
+          high-volume Binance pairs carry significant 15-minute
+          directional reversal — arXiv 2608.21888 — and larger moves
+          reverse harder, Ledger 2021), so in a no-persistence tape the
+          driftless model's apparent edge at a displacement extreme IS
+          the mean-reversion premium the market prices and the model
+          ignores;
       * the pin-direction fast leg (agreement-weighted 30/60/120s
         momentum in the direction that created the displacement) clears
         ``MERID_SPIKE_PIN_MIN_MOM`` (default 15bp) with at least two of
@@ -921,12 +1014,18 @@ def spike_pin_entry_block(
       * the cross-asset regime is NOT confirmed in the pin direction —
         a confirmed trend is the trend_yes_hi / drift lanes' own
         admission contract, where sustained breadth-backed flow
-        genuinely supports the pin.
+        genuinely supports the pin.  The confirmation is only honored
+        when the path efficiency does not contradict it: a "confirmed"
+        label sitting on measurably low ER (chop) is hollow and does
+        not exempt.
 
-    Quiet-tape pins (small momentum legs), sub-80c entries, and
-    countertrend/fade entries (momentum against the pin — reversal_scalp
-    included) are structurally untouched.  Applies to maker and taker
-    bases alike: the toxicity is the entry itself, not the order type.
+    Quiet-tape pins (small momentum legs), sub-55c entries,
+    spike-created entries in measurably persistent tapes (the XRP
+    sustained-selloff winners), and countertrend/fade entries (momentum
+    against the pin — reversal_scalp included) are structurally
+    untouched.  ER is fail-open: no tick history -> no chop-tier veto.
+    Applies to maker and taker bases alike: the toxicity is the entry
+    itself, not the order type.
     """
     if not _env_flag("MERID_SPIKE_PIN_GUARD_ENABLED", True):
         return None
@@ -936,9 +1035,11 @@ def spike_pin_entry_block(
         price = float(price_cents)
     except (TypeError, ValueError):
         return None
-    if not math.isfinite(price) or price < _env_float(
-        "MERID_SPIKE_PIN_MIN_PRICE_C", 80.0
-    ):
+    if not math.isfinite(price):
+        return None
+    asym_lo = _env_float("MERID_SPIKE_PIN_MIN_PRICE_C", 80.0)
+    chop_lo = _env_float("MERID_SPIKE_PIN_CHOP_PRICE_LO_C", 55.0)
+    if price < chop_lo:
         return None
     if not rti_returns:
         return None
@@ -971,6 +1072,44 @@ def spike_pin_entry_block(
     thr = _env_float("MERID_SPIKE_PIN_MIN_MOM", 0.0015)
 
     label = getattr(regime, "label", None) if regime is not None else None
+
+    # Path efficiency is computed lazily — only once the spike signature
+    # is otherwise established — and only when the caller supplied the
+    # asset.  ``er=None`` means unknown (fail open everywhere below).
+    def _er() -> Optional[float]:
+        if not asset:
+            return None
+        try:
+            return rti_path_efficiency(str(asset).upper())
+        except Exception:
+            return None
+
+    def _veto_tier(er: Optional[float]) -> Optional[str]:
+        """Return the tier stem when the entry is covered, else None.
+
+        >= ``asym_lo``: covered unconditionally (asymmetry tier).
+        ``chop_lo``..``asym_lo``: covered only when ER is measurably low
+        (chop tier) — trending tapes keep their continuation entries.
+        """
+        if price >= asym_lo:
+            return "asym"
+        if er is not None and er < _env_float("MERID_CHOP_ER_MAX", 0.25):
+            return "chop"
+        return None
+
+    def _confirmed_exempts(confirm_label: str, er: Optional[float]) -> bool:
+        if label != confirm_label:
+            return False
+        if price >= asym_lo:
+            # At asymmetry-tier prices a "confirmed" label on measurably
+            # low path efficiency is hollow — chop confirming noise.
+            if er is not None and er < _env_float("MERID_CHOP_ER_MAX", 0.25):
+                return False
+            return True
+        # Chop tier: the veto only fires when ER is measurably low, which
+        # already contradicts the confirmation — no exemption.
+        return False
+
     if side_l == "yes":
         # YES pin = up displacement; a strong up-leg created it.
         if mom < thr:
@@ -978,10 +1117,15 @@ def spike_pin_entry_block(
         agree = sum(1 for v in (r30, r60, r120) if v is not None and v > 0)
         if agree < 2:
             return None
-        if label == "RALLY_CONFIRMED":
+        er = _er()
+        tier = _veto_tier(er)
+        if tier is None:
+            return None
+        if _confirmed_exempts("RALLY_CONFIRMED", er):
             return None  # confirmed-trend pin — the trend lanes' own contract
+        er_txt = f",er={er:.2f}" if er is not None else ""
         return (
-            f"spike_created_yes_pin(mom={mom:+.5f},regime={label or 'none'})"
+            f"spike_created_yes_pin(mom={mom:+.5f},regime={label or 'none'},tier={tier}{er_txt})"
         )
     # NO pin = down displacement; a strong down-leg created it.
     if mom > -thr:
@@ -989,10 +1133,15 @@ def spike_pin_entry_block(
     agree = sum(1 for v in (r30, r60, r120) if v is not None and v < 0)
     if agree < 2:
         return None
-    if label == "SELL_OFF_CONFIRMED":
+    er = _er()
+    tier = _veto_tier(er)
+    if tier is None:
+        return None
+    if _confirmed_exempts("SELL_OFF_CONFIRMED", er):
         return None  # confirmed-trend pin
+    er_txt = f",er={er:.2f}" if er is not None else ""
     return (
-        f"spike_created_no_pin(mom={mom:+.5f},regime={label or 'none'})"
+        f"spike_created_no_pin(mom={mom:+.5f},regime={label or 'none'},tier={tier}{er_txt})"
     )
 
 
