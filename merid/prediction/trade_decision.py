@@ -7349,6 +7349,24 @@ def _compute_trade_decision_impl(
     except Exception:
         _yes_mom_block = _no_mom_block = None
         _yes_spike_pin_block = _no_spike_pin_block = None
+    # 2026-12-15 (KXDOGE15M-2130 NO@90 settled-YES photo-finish replay):
+    # strike-orbiter guard.  The settlement banked-average model computes
+    # extreme confidence from spot's instantaneous strike distance, but
+    # when spot orbits the strike the contract is a knife-edge gamma
+    # coin-flip — the distance was zero minutes ago and will be again.
+    # Strike-crossing count is the direct measure; binds the same paths
+    # as the spike guard (reversal/fade entries structurally exempt —
+    # oscillation IS their thesis).  Side-agnostic: orbiting is equally
+    # toxic for YES and NO favorites.
+    try:
+        _yes_orbiter_block = _dr.strike_orbiter_block(asset, strike_price, yes_price_cents)
+        _no_orbiter_block = _dr.strike_orbiter_block(asset, strike_price, no_price_cents)
+    except Exception:
+        _yes_orbiter_block = _no_orbiter_block = None
+    if _yes_orbiter_block is not None:
+        indicators["yes_orbiter_block"] = _yes_orbiter_block
+    if _no_orbiter_block is not None:
+        indicators["no_orbiter_block"] = _no_orbiter_block
     # 2026-11-08 (reversal-scalp lane): the same confirmed-regime +
     # opposite fast-leg signature that vetoes the exhausted trend side is
     # the momentum-flip signature that admits the countertrend side — the
@@ -7628,6 +7646,8 @@ def _compute_trade_decision_impl(
         "no_momentum_block": _no_mom_block,
         "yes_spike_pin_block": _yes_spike_pin_block,
         "no_spike_pin_block": _no_spike_pin_block,
+        "yes_orbiter_block": _yes_orbiter_block,
+        "no_orbiter_block": _no_orbiter_block,
         "yes_bookflow_block": _yes_bookflow_block,
         "no_bookflow_block": _no_bookflow_block,
         "yes_coinflip_block": _yes_coinflip_eff,
@@ -8498,9 +8518,9 @@ def _compute_trade_decision_impl(
             # a reversal-scalp entry fades the move, so its momentum is
             # structurally against the pin and it can never trigger the
             # guard; no exemption needed.
-            (_yes_pf_qualifies and _yes_mom_block is None and _yes_spike_pin_block is None)
-            or (_yes_trend_hi_qualifies and _yes_mom_block is None and _yes_spike_pin_block is None)
-            or (_yes_drift_qualifies and _yes_mom_block is None and _yes_spike_pin_block is None)
+            (_yes_pf_qualifies and _yes_mom_block is None and _yes_spike_pin_block is None and _yes_orbiter_block is None)
+            or (_yes_trend_hi_qualifies and _yes_mom_block is None and _yes_spike_pin_block is None and _yes_orbiter_block is None)
+            or (_yes_drift_qualifies and _yes_mom_block is None and _yes_spike_pin_block is None and _yes_orbiter_block is None)
             or _yes_rev_qualifies
             or (
                 # 2026-11-17 rescue-lane: suppress the normal path only
@@ -8529,6 +8549,7 @@ def _compute_trade_decision_impl(
                 and _yes_ct_lane_block is None
                 and _yes_mom_block is None
                 and _yes_spike_pin_block is None
+                and _yes_orbiter_block is None
                 and _yes_price_cap_block is None
                 # 2026-11-13 (late-edge probe): the probe bar is an extra
                 # veto on the normal path for its TTE-floor domain — it
@@ -8552,9 +8573,9 @@ def _compute_trade_decision_impl(
             # non-countertrend lane paths (pf/drift/cheap); reversal_scalp
             # stays exempt (fade is its thesis).  See YES branch above.
             # 2026-12-14: spike-created pin guard binds the same paths.
-            (_no_pf_qualifies and _no_mom_block is None and _no_spike_pin_block is None)
-            or (_no_drift_qualifies and _no_mom_block is None and _no_spike_pin_block is None)
-            or (_no_cheap_qualifies and _no_mom_block is None and _no_spike_pin_block is None)
+            (_no_pf_qualifies and _no_mom_block is None and _no_spike_pin_block is None and _no_orbiter_block is None)
+            or (_no_drift_qualifies and _no_mom_block is None and _no_spike_pin_block is None and _no_orbiter_block is None)
+            or (_no_cheap_qualifies and _no_mom_block is None and _no_spike_pin_block is None and _no_orbiter_block is None)
             or _no_rev_qualifies
             or (
                 # 2026-11-17 rescue-lane: same qualify-keyed suppression
@@ -8577,6 +8598,7 @@ def _compute_trade_decision_impl(
                 and _no_ct_lane_block is None
                 and _no_mom_block is None
                 and _no_spike_pin_block is None
+                and _no_orbiter_block is None
                 and _no_price_cap_block is None
                 # 2026-11-13 (late-edge probe): same additive veto as YES.
                 and _no_late_block is None

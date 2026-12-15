@@ -880,6 +880,103 @@ def momentum_countertrend_block(
     return None
 
 
+def strike_orbiter_block(
+    asset: Optional[str],
+    strike_price: Optional[float],
+    price_cents: Optional[float],
+) -> Optional[str]:
+    """Veto favorite-side entries whose strike is being actively orbited.
+
+    Loss class (2026-12-15 KXDOGE15M-2130 NO@90 x3.94ct settled YES by a
+    0.0000026 photo-finish, -$3.55 — the session's largest loss): with 38s
+    to close the settlement-convergence lane bought NO at 90c because the
+    zero-drift banked-average model computed p_no 0.94-0.97.  The tape
+    truth: DOGE had crossed the strike up (~02:26) and back down
+    (~02:29:00) inside the prior four minutes — part of at least four
+    crossings in seven minutes — and the final settlement minute printed
+    a 1.6% high-low range around the strike.  The strike was a magnet,
+    not a pin: the binary itself whipsawed 16c -> 98c in sixteen seconds
+    before the entry.
+
+    The settlement-averaging variance collapse (Strike15: sigma_eff shrinks
+    ~(1-tau/60)^1.5/sqrt(3) as samples bank) is only valid for a diffusion
+    that does not straddle the barrier.  When spot orbits the strike the
+    contract is a knife-edge gamma coin-flip — and knife-edge NO entries
+    are structurally worse than they look because ties settle YES
+    ("at least" the strike, per the Kalshi rules).  A z-score computed
+    from spot's instantaneous distance to the strike is meaningless in
+    this regime: the distance was zero minutes ago and will be zero again.
+
+    The measure is the direct one: count sign changes of (rti - strike)
+    over the trailing ``MERID_ORBITER_WINDOW_S`` (default 240s).  A stable
+    pin — the profitable final-minute cohort — has zero crossings; a
+    failed trend has one; an orbiting strike has two or more.  Vetoes
+    entries at or above ``MERID_ORBITER_MIN_PRICE_C`` (default 55c) when
+    crossings >= ``MERID_ORBITER_MIN_CROSSINGS`` (default 2).  Cheaper
+    entries are owned by the coinflip/midband gates; fail-open when tick
+    history or the strike is missing.  Reversal/fade entries are exempt
+    by construction at the binding site (the reversal lane's thesis IS
+    the oscillation).
+    """
+    if not _env_flag("MERID_ORBITER_GUARD_ENABLED", True):
+        return None
+    if not asset or strike_price is None or price_cents is None:
+        return None
+    try:
+        strike = float(strike_price)
+        price = float(price_cents)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(strike) and strike > 0 and math.isfinite(price)):
+        return None
+    if price < _env_float("MERID_ORBITER_MIN_PRICE_C", 55.0):
+        return None
+    try:
+        from merid.data.cf_rti_adapter import get_rti_history
+    except Exception:
+        return None
+    window_s = _env_float("MERID_ORBITER_WINDOW_S", 240.0)
+    try:
+        obs = get_rti_history(str(asset).upper(), max_age_s=window_s)
+    except Exception:
+        return None
+    if not obs or len(obs) < 10:
+        return None
+    min_crossings = int(_env_float("MERID_ORBITER_MIN_CROSSINGS", 2.0))
+    crossings = 0
+    last_sign = 0
+    first_ts = last_ts = None
+    for o in obs:
+        v = getattr(o, "value", None)
+        try:
+            vf = float(v)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(vf) or vf <= 0:
+            continue
+        ts = getattr(o, "source_ts_ms", None)
+        if ts is not None:
+            if first_ts is None:
+                first_ts = int(ts)
+            last_ts = int(ts)
+        diff = vf - strike
+        sign = 1 if diff > 0 else (-1 if diff < 0 else 0)
+        if sign == 0:
+            continue  # exact-strike prints neither reset nor extend a side
+        if last_sign == 0:
+            last_sign = sign
+            continue
+        if sign != last_sign:
+            crossings += 1
+            last_sign = sign
+    if crossings < min_crossings:
+        return None
+    span_s = ((last_ts - first_ts) / 1000.0) if (first_ts and last_ts) else 0.0
+    return (
+        f"strike_orbiter(crossings={crossings},span={span_s:.0f}s,window={window_s:.0f}s)"
+    )
+
+
 def rti_path_efficiency(
     asset: str,
     window_s: Optional[float] = None,

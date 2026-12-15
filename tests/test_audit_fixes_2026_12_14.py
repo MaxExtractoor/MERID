@@ -290,3 +290,82 @@ def test_rti_path_efficiency_computation():
     _feed("SOL", [100.0, 100.01], now_ms)
     assert rti_path_efficiency("SOL") is None
     adapter.reset_state()
+
+
+def _feed_rti(asset, series, end_ms):
+    """series: list of (seconds_before_end, price). Feeds synthetic RTI ticks."""
+    from merid.data import cf_rti_adapter as adapter
+    from merid.data.cf_rti_adapter import CfbRtiObservation
+    for off, p in series:
+        adapter._record_rti_history(
+            asset,
+            CfbRtiObservation(asset=asset, cfb_symbol="X", value=p, source_ts_ms=end_ms - int(off * 1000)),
+        )
+
+
+def test_strike_orbiter_guard_vetoes_doge2130_loss_shape():
+    """2026-12-15 KXDOGE15M-2130 NO@90 x3.94ct settled YES by 0.0000026 (-$3.55).
+    DOGE crossed the strike up (~02:26) then back down (~02:29:00) inside the
+    four minutes before entry — the strike was a magnet, not a pin.  The
+    zero-drift banked-average model computed p_no 0.94-0.97 for what was a
+    knife-edge gamma coin-flip (final minute printed a 1.6% range)."""
+    import time as _time
+    from merid.data import cf_rti_adapter as adapter
+    from merid.prediction.directional_regime import strike_orbiter_block
+    strike = 0.045676
+    now_ms = int(_time.time() * 1000)
+    adapter.reset_state()
+    series = []
+    for s in range(240, 0, -2):
+        if s > 150:
+            p = strike * 0.999    # below strike early
+        elif s > 30:
+            p = strike * 1.001    # crossed up ~150s before entry
+        else:
+            p = strike * 0.9995   # crossed back down ~30s before entry
+        series.append((s, p))
+    _feed_rti("DOGE", series, now_ms)
+    r = strike_orbiter_block("DOGE", strike, 90.0)
+    assert r is not None and "strike_orbiter" in r
+    adapter.reset_state()
+
+
+def test_strike_orbiter_guard_preserves_stable_pins():
+    """The profitable final-minute cohort — spot stably displaced on one
+    side of the strike for minutes — has zero crossings and must pass."""
+    import time as _time
+    from merid.data import cf_rti_adapter as adapter
+    from merid.prediction.directional_regime import strike_orbiter_block
+    strike = 0.045676
+    now_ms = int(_time.time() * 1000)
+    adapter.reset_state()
+    _feed_rti("XRP", [(s, strike * 0.998) for s in range(240, 0, -2)], now_ms)
+    assert strike_orbiter_block("XRP", strike, 90.0) is None
+    # A single crossing (fresh trend displacement) passes at threshold 2 —
+    # momentum-aligned fresh pins are the trend lanes' contract.
+    adapter.reset_state()
+    series = [(s, strike * 0.999 if s > 100 else strike * 1.001) for s in range(240, 0, -2)]
+    _feed_rti("BTC", series, now_ms)
+    assert strike_orbiter_block("BTC", strike, 90.0) is None
+    adapter.reset_state()
+
+
+def test_strike_orbiter_guard_scope_and_failopen():
+    """Sub-55c entries, missing strike/price, and missing tick history all
+    pass — the guard only governs favorite-side pin-stability claims."""
+    import time as _time
+    from merid.data import cf_rti_adapter as adapter
+    from merid.prediction.directional_regime import strike_orbiter_block
+    strike = 0.045676
+    now_ms = int(_time.time() * 1000)
+    adapter.reset_state()
+    # heavy orbiting tape
+    series = [(s, strike * (0.999 if (s // 40) % 2 == 0 else 1.001)) for s in range(240, 0, -2)]
+    _feed_rti("ETH", series, now_ms)
+    assert strike_orbiter_block("ETH", strike, 52.0) is None  # sub-55c untouched
+    assert strike_orbiter_block("ETH", strike, 80.0) is not None  # heavy orbit vetoes
+    assert strike_orbiter_block("ETH", None, 90.0) is None
+    assert strike_orbiter_block("ETH", strike, None) is None
+    adapter.reset_state()
+    assert strike_orbiter_block("SOL", strike, 90.0) is None  # no history
+    adapter.reset_state()

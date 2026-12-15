@@ -5275,3 +5275,49 @@ computation on real adapter history.
 - **Deployment**: this fix (and the wave-2/3 fixes) bind only at the next
   production restart — the running server (pid restarted 20:43 UTC) is
   wave-1-only code.
+
+## 2026-12-15 (early) — DOGE-2130 NO@90 photo-finish replay: strike-orbiter guard
+
+**Loss replay.** `KXDOGE15M-26DEC142130-30` NO@90c x3.94ct TAKER
+(`settlement_convergence`, entry 02:29:25 UTC, TTE 38s) settled YES by a
+**0.0000026 photo-finish** — the session's largest loss (~$3.55).  Model
+p_no 0.94-0.97, net +3.1..+6.1c, LCB positive — the admission looked strong
+because the zero-drift banked-average settlement math suppresses variance
+super-linearly as samples bank.  Tape truth (Kraken reconstruction): spot
+stayed within **+-18bp of the strike the entire window** — below 02:22-25,
+crossed up ~02:26, crossed back down at ~02:29:00 (the crash that spiked NO
+16c -> 98c in sixteen seconds), then rallied back through in the final
+seconds.  **Four-plus strike crossings in seven minutes** — the strike was
+a magnet, not a pin.  The final settlement minute printed a 1.6% high-low
+range.  This is the same loss class as the lane's prior falsification
+(KXDOGE15M-231515 NO@97 -> settled YES, -560c, countertrend forecast) one
+level down: the in_window banked phase's first big loss, same asset, same
+side, same anatomy.
+
+**Research verdicts (2026-12-15).**  Strike15's variance-collapse math
+(sigma_eff ~ (1-tau/60)^1.5/sqrt(3)) is exactly what the lane prices — but
+it is derived for a diffusion that does not straddle the barrier; orbiting
+tapes violate the premise.  The final-60s cohort IS externally measured
++2.67c/contract (PMP tape, 1,258 windows) — the lane concept is sound, the
+toxic cohort is the orbiter subset.  The doom 237-live-trade replication of
+naive favorite-buying realized -1.21c — execution/selection decide whether
+the edge exists at all.  **Ties settle YES** ("at least" the strike) — a
+structural asymmetry against knife-edge NO entries at photo-finishes.
+
+**Fix — strike-orbiter guard** (`strike_orbiter_block` in
+`directional_regime.py`, bound into every admission path in
+`trade_decision.py` alongside the spike veto).  Counts sign changes of
+(rti - strike) over the trailing `MERID_ORBITER_WINDOW_S` (240s); vetoes
+favorite-side entries >= `MERID_ORBITER_MIN_PRICE_C` (55c) when crossings
+>= `MERID_ORBITER_MIN_CROSSINGS` (2).  A stable pin — the profitable
+final-minute cohort — has zero crossings; a failed trend has one; an
+orbiting strike has two-plus.  Reversal/fade entries are exempt by
+construction (oscillation is their thesis).  Fail-open without tick
+history.  Validated against the real tape: even minute-granularity
+reconstruction yields 2 crossings in the trailing window.  Regression
+coverage: `tests/test_audit_fixes_2026_12_14.py` — DOGE loss shape, stable
+pins preserved, single-crossing trend entries preserved, scope/fail-open.
+
+**Deployment state.**  The trading server is DOWN (port 8011 closed) as of
+this writing.  Waves 2-4 + this guard all bind at the next restart;
+startup validation requires a committed tree, which this commit satisfies.
