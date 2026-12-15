@@ -1443,6 +1443,19 @@ MERID_EDGE_MIDWIN_TTE_HI_S = float(
 MERID_EDGE_MIDWIN_MIN_PRICE_CENTS_NO = float(
     os.environ.get("MERID_EDGE_MIDWIN_MIN_PRICE_CENTS_NO", "35")
 )
+# 2026-12-15 (ETH-2345 NO@35 settled-YES replay): the midwin relief's
+# documented safety composition requires "the model-edge floor (raw claim
+# >=4c) gates every released candidate" (.env comment 2026-10-20) — but
+# no claim floor existed in code, so an 8c relief silently zeroed the
+# edge bound for ANY positive-edge candidate in the 180-660s window,
+# including +1.27c thin-edge noise entries.  The relief now requires
+# the candidate's gross edge (the raw model-vs-market claim before
+# cost/reserve haircuts) to clear this floor, restoring the documented
+# composition: relief decides which strong-claim near-misses emit;
+# it never rescues a thin claim.
+MERID_EDGE_MIDWIN_MIN_CLAIM_CENTS = float(
+    os.environ.get("MERID_EDGE_MIDWIN_MIN_CLAIM_CENTS", "4.0")
+)
 MERID_EDGE_MIDWIN_MIN_PRICE_CENTS_YES = float(
     os.environ.get("MERID_EDGE_MIDWIN_MIN_PRICE_CENTS_YES", "35")
 )
@@ -7367,6 +7380,30 @@ def _compute_trade_decision_impl(
         indicators["yes_orbiter_block"] = _yes_orbiter_block
     if _no_orbiter_block is not None:
         indicators["no_orbiter_block"] = _no_orbiter_block
+    # 2026-12-15 (KXETH15M-2345 NO@35 settled-YES replay): cheap-longshot
+    # FLB guard.  The driftless model priced NO at 38.6% while spot sat
+    # 15-26bp above the strike — the market's 35c already embeds the
+    # favorite-longshot overpricing documented at 20-49c in Kalshi
+    # crypto ladders (ContractTax: 30-39c settles 14.3%, -20.7pp;
+    # NBER WP 35845: 20c settles 11-13%).  Claimed edges of +1-3c in
+    # this band are phantom — the gap between a driftless idealization
+    # and a market that prices more information than the model has.
+    # Binds the same paths as the orbiter guard above.
+    try:
+        _yes_lotto_block = _dr.cheap_longshot_edge_block(
+            "yes", yes_price_cents,
+            float(yes_breakdown.net_edge) * 100.0,
+        )
+        _no_lotto_block = _dr.cheap_longshot_edge_block(
+            "no", no_price_cents,
+            float(no_breakdown.net_edge) * 100.0,
+        )
+    except Exception:
+        _yes_lotto_block = _no_lotto_block = None
+    if _yes_lotto_block is not None:
+        indicators["yes_cheap_lotto_block"] = _yes_lotto_block
+    if _no_lotto_block is not None:
+        indicators["no_cheap_lotto_block"] = _no_lotto_block
     # 2026-11-08 (reversal-scalp lane): the same confirmed-regime +
     # opposite fast-leg signature that vetoes the exhausted trend side is
     # the momentum-flip signature that admits the countertrend side — the
@@ -7392,9 +7429,18 @@ def _compute_trade_decision_impl(
     ) if _no_rev_match else None
     _yes_rev_qualifies = (
         _yes_rev_match and _dr.reversal_scalp_enabled() and _yes_rev_block is None
+        # 2026-12-15: reversal entries are exempt from the FLB premium
+        # tier (fading is the thesis) but NOT the sub-20c hard floor —
+        # even a fade cannot justify a documented ~zero-win-rate tail.
+        and _dr.cheap_longshot_hard_floor_block(
+            float(yes_price_cents) if yes_price_cents else None
+        ) is None
     )
     _no_rev_qualifies = (
         _no_rev_match and _dr.reversal_scalp_enabled() and _no_rev_block is None
+        and _dr.cheap_longshot_hard_floor_block(
+            float(no_price_cents) if no_price_cents else None
+        ) is None
     )
     indicators["yes_reversal_scalp_match"] = bool(_yes_rev_match)
     indicators["no_reversal_scalp_match"] = bool(_no_rev_match)
@@ -8005,6 +8051,8 @@ def _compute_trade_decision_impl(
         and no_min_edge > 0.0
         and MERID_EDGE_MIDWIN_TTE_LO_S <= float(seconds_to_expiry) <= MERID_EDGE_MIDWIN_TTE_HI_S
         and no_breakdown.executable_entry_price * 100.0 >= MERID_EDGE_MIDWIN_MIN_PRICE_CENTS_NO
+        # 2026-12-15: raw-claim floor — see MERID_EDGE_MIDWIN_MIN_CLAIM_CENTS.
+        and float(no_breakdown.gross_edge) * 100.0 >= MERID_EDGE_MIDWIN_MIN_CLAIM_CENTS
     ):
         _mw_no_relief = MERID_EDGE_MIDWIN_RELIEF_CENTS_NO / 100.0
         indicators["no_midwin_relief_cents"] = _mw_no_relief * 100.0
@@ -8020,6 +8068,8 @@ def _compute_trade_decision_impl(
         and MERID_EDGE_MIDWIN_TTE_LO_S <= float(seconds_to_expiry) <= MERID_EDGE_MIDWIN_TTE_HI_S
         and yes_breakdown.executable_entry_price * 100.0 >= MERID_EDGE_MIDWIN_MIN_PRICE_CENTS_YES
         and str(asset).upper() not in MERID_EDGE_MIDWIN_EXCLUDED_ASSETS_YES
+        # 2026-12-15: raw-claim floor — symmetric with the NO side.
+        and float(yes_breakdown.gross_edge) * 100.0 >= MERID_EDGE_MIDWIN_MIN_CLAIM_CENTS
     ):
         _mw_yes_relief = MERID_EDGE_MIDWIN_RELIEF_CENTS_YES / 100.0
         indicators["yes_midwin_relief_cents"] = _mw_yes_relief * 100.0
@@ -8518,9 +8568,9 @@ def _compute_trade_decision_impl(
             # a reversal-scalp entry fades the move, so its momentum is
             # structurally against the pin and it can never trigger the
             # guard; no exemption needed.
-            (_yes_pf_qualifies and _yes_mom_block is None and _yes_spike_pin_block is None and _yes_orbiter_block is None)
-            or (_yes_trend_hi_qualifies and _yes_mom_block is None and _yes_spike_pin_block is None and _yes_orbiter_block is None)
-            or (_yes_drift_qualifies and _yes_mom_block is None and _yes_spike_pin_block is None and _yes_orbiter_block is None)
+            (_yes_pf_qualifies and _yes_mom_block is None and _yes_spike_pin_block is None and _yes_orbiter_block is None and _yes_lotto_block is None)
+            or (_yes_trend_hi_qualifies and _yes_mom_block is None and _yes_spike_pin_block is None and _yes_orbiter_block is None and _yes_lotto_block is None)
+            or (_yes_drift_qualifies and _yes_mom_block is None and _yes_spike_pin_block is None and _yes_orbiter_block is None and _yes_lotto_block is None)
             or _yes_rev_qualifies
             or (
                 # 2026-11-17 rescue-lane: suppress the normal path only
@@ -8550,6 +8600,7 @@ def _compute_trade_decision_impl(
                 and _yes_mom_block is None
                 and _yes_spike_pin_block is None
                 and _yes_orbiter_block is None
+                and _yes_lotto_block is None
                 and _yes_price_cap_block is None
                 # 2026-11-13 (late-edge probe): the probe bar is an extra
                 # veto on the normal path for its TTE-floor domain — it
@@ -8573,9 +8624,9 @@ def _compute_trade_decision_impl(
             # non-countertrend lane paths (pf/drift/cheap); reversal_scalp
             # stays exempt (fade is its thesis).  See YES branch above.
             # 2026-12-14: spike-created pin guard binds the same paths.
-            (_no_pf_qualifies and _no_mom_block is None and _no_spike_pin_block is None and _no_orbiter_block is None)
-            or (_no_drift_qualifies and _no_mom_block is None and _no_spike_pin_block is None and _no_orbiter_block is None)
-            or (_no_cheap_qualifies and _no_mom_block is None and _no_spike_pin_block is None and _no_orbiter_block is None)
+            (_no_pf_qualifies and _no_mom_block is None and _no_spike_pin_block is None and _no_orbiter_block is None and _no_lotto_block is None)
+            or (_no_drift_qualifies and _no_mom_block is None and _no_spike_pin_block is None and _no_orbiter_block is None and _no_lotto_block is None)
+            or (_no_cheap_qualifies and _no_mom_block is None and _no_spike_pin_block is None and _no_orbiter_block is None and _no_lotto_block is None)
             or _no_rev_qualifies
             or (
                 # 2026-11-17 rescue-lane: same qualify-keyed suppression
@@ -8599,6 +8650,7 @@ def _compute_trade_decision_impl(
                 and _no_mom_block is None
                 and _no_spike_pin_block is None
                 and _no_orbiter_block is None
+                and _no_lotto_block is None
                 and _no_price_cap_block is None
                 # 2026-11-13 (late-edge probe): same additive veto as YES.
                 and _no_late_block is None

@@ -62,6 +62,18 @@ def _iso(tmp_path, monkeypatch):
         "merid.prediction.trade_decision.load_tail_calibrator",
         lambda *args, **kwargs: None,
     )
+    # 2026-12-15: isolate the anti-directional hold guard from the
+    # re-enabled counter-model gate and the cheap-longshot FLB guard.
+    # This suite deliberately constructs minority-side cheap entries to
+    # test lane-registration stamping — the new production guards veto
+    # that shape upstream by design, which would mask the mechanism
+    # under test.  Dedicated coverage for the new guards lives in
+    # tests/test_counter_model_lotto_fixes_2026_12_15.py.
+    monkeypatch.setenv("MERID_CHEAP_LOTTO_GUARD_ENABLED", "0")
+    monkeypatch.setenv("MERID_ESCAPE_MIN_PRICE_CENTS", "1")
+    monkeypatch.setattr(
+        "merid.prediction.trade_decision.MERID_COUNTER_MODEL_GATE", False
+    )
     for name in tuple(os.environ):
         if name.startswith(("MERID_DRIFT_", "MERID_CHEAP_NO_")) and not name.endswith("STATE_PATH"):
             monkeypatch.delenv(name, raising=False)

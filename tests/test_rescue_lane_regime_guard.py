@@ -107,6 +107,17 @@ def _iso(tmp_path, monkeypatch):
     monkeypatch.setattr(_td, "MERID_MARKET_ANCHOR_MAX_W", 0)
     monkeypatch.setattr(_td, "MERID_USE_REALIZED_VOL", False)
     monkeypatch.setattr(_td, "MERID_ANCHOR_VOL_TO_MARKET", False)
+    # 2026-12-15: isolate lane-mechanics tests from the cheap-longshot FLB
+    # guard, the restored escape-lane price floor, and the re-enabled
+    # counter-model gate.  This suite verifies regime-guard binding on
+    # rescue lanes — the entries it constructs are intentionally cheap
+    # counter-model probes, which the new production guards correctly
+    # veto.  The guards carry their own dedicated coverage in
+    # tests/test_counter_model_lotto_fixes_2026_12_15.py and
+    # tests/test_audit_fixes_2026_12_14.py.
+    monkeypatch.setenv("MERID_CHEAP_LOTTO_GUARD_ENABLED", "0")
+    monkeypatch.setenv("MERID_ESCAPE_MIN_PRICE_CENTS", "1")
+    monkeypatch.setattr(_td, "MERID_COUNTER_MODEL_GATE", False)
     yield
 
 

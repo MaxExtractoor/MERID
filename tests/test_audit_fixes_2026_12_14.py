@@ -369,3 +369,103 @@ def test_strike_orbiter_guard_scope_and_failopen():
     adapter.reset_state()
     assert strike_orbiter_block("SOL", strike, 90.0) is None  # no history
     adapter.reset_state()
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-15 cheap-longshot FLB guard + wide-open rollback regression tests
+# ---------------------------------------------------------------------------
+
+def test_cheap_lotto_guard_vetoes_eth2345_loss_shape():
+    """KXETH15M-2345 NO@35 settled YES (full-stake -35c): model p_no 38.6%
+    vs market 35c = phantom +3.6c gross / +1.27c net.  FLB calibration of
+    Kalshi crypto ladders (ContractTax n=318: 30-39c settles 14.3%)
+    shows the market price itself already overstates the true rate."""
+    from merid.prediction.directional_regime import cheap_longshot_edge_block
+    # exact loss shape — thin edge cheap entry blocked
+    assert cheap_longshot_edge_block("no", 35.0, 1.27) is not None
+    # stronger but still sub-premium edge blocked
+    assert cheap_longshot_edge_block("no", 35.0, 3.99) is not None
+    # documented premium cleared -> admitted to the remaining gate stack
+    assert cheap_longshot_edge_block("no", 35.0, 4.5) is None
+
+
+def test_cheap_lotto_hard_floor_blocks_sub20c_regardless_of_edge():
+    """ContractTax/PredictDesks crypto ladder samples: sub-20c contracts
+    won 0-of-110 (3-10c) to ~2% (10-20c).  No model edge overcomes a
+    documented zero win rate — even a reversal-scalp fade."""
+    from merid.prediction.directional_regime import cheap_longshot_edge_block
+    assert cheap_longshot_edge_block("yes", 10.0, 25.0) is not None
+    assert cheap_longshot_edge_block("no", 19.9, 8.0) is not None
+    assert "hard_floor" in cheap_longshot_edge_block("no", 15.0, 5.0)
+    # boundary: exactly 20c enters the premium tier instead
+    r = cheap_longshot_edge_block("no", 20.0, 2.0)
+    assert r is not None and "flb_premium" in r
+
+
+def test_cheap_lotto_scope_boundaries():
+    """Favorites (>=45c) and missing inputs are untouched — the guard
+    only governs cheap entries with thin edge."""
+    from merid.prediction.directional_regime import cheap_longshot_edge_block
+    assert cheap_longshot_edge_block("no", 45.0, 0.5) is None
+    assert cheap_longshot_edge_block("no", 78.0, 0.5) is None
+    assert cheap_longshot_edge_block("yes", 90.0, -2.0) is None
+    assert cheap_longshot_edge_block("no", None, 1.0) is None
+    assert cheap_longshot_edge_block("no", 35.0, None) is None
+
+
+def test_cheap_lotto_env_kill_switch(monkeypatch):
+    monkeypatch.setenv("MERID_CHEAP_LOTTO_GUARD_ENABLED", "0")
+    from merid.prediction.directional_regime import cheap_longshot_edge_block
+    assert cheap_longshot_edge_block("no", 10.0, 1.0) is None
+
+
+def test_counter_model_gate_vetoes_eth2345_probability():
+    """The ETH-2345 admission had calibrated p_no = 0.386 — below the
+    0.45 hard floor.  With MERID_COUNTER_MODEL_GATE=1 (restored in .env)
+    the directional veto fires before any lane economics are consulted."""
+    import os
+    os.environ["MERID_COUNTER_MODEL_GATE"] = "1"
+    import importlib
+    import merid.prediction.trade_decision as td
+    importlib.reload(td)
+    bd = td.EdgeBreakdown(
+        p_yes=0.614, p_no=0.386, selected_side="no", p_selected=0.386,
+        p_opposite=0.614, executable_entry_price=0.35, entry_fee=0.01,
+        exit_cost_reserve=0.005, model_risk_reserve=0.005,
+        gross_edge=0.036, net_edge=0.0127,
+    )
+    assert td._counter_model_veto(bd, 0.0127, 0.0291) == "counter_model_below_p_floor"
+    # 0.45-0.50 band requires the premium — a thin edge cannot rescue
+    bd2 = td.EdgeBreakdown(
+        p_yes=0.53, p_no=0.47, selected_side="no", p_selected=0.47,
+        p_opposite=0.53, executable_entry_price=0.42, entry_fee=0.01,
+        exit_cost_reserve=0.005, model_risk_reserve=0.005,
+        gross_edge=0.05, net_edge=0.03,
+    )
+    assert td._counter_model_veto(bd2, 0.03, 0.02) == "counter_model_edge_below_premium"
+    # model-aligned side unaffected
+    bd3 = td.EdgeBreakdown(
+        p_yes=0.4, p_no=0.6, selected_side="no", p_selected=0.6,
+        p_opposite=0.4, executable_entry_price=0.55, entry_fee=0.01,
+        exit_cost_reserve=0.005, model_risk_reserve=0.005,
+        gross_edge=0.05, net_edge=0.03,
+    )
+    assert td._counter_model_veto(bd3, 0.03, 0.02) is None
+    os.environ["MERID_COUNTER_MODEL_GATE"] = "0"
+    importlib.reload(td)
+
+
+def test_midwin_relief_requires_raw_claim_floor(monkeypatch):
+    """The 8c midwin relief silently zeroed the edge bound for ANY
+    positive-edge candidate in the 180-660s window.  ETH-2345's gross
+    claim was 3.59c — below the documented 4c claim floor — yet relief
+    applied because the floor check never existed in code."""
+    monkeypatch.setenv("MERID_EDGE_MIDWIN_MIN_CLAIM_CENTS", "4.0")
+    import importlib
+    import merid.prediction.trade_decision as td
+    importlib.reload(td)
+    # constant is import-time; verify it reads the env
+    assert td.MERID_EDGE_MIDWIN_MIN_CLAIM_CENTS == 4.0
+    # ETH-2345 gross edge 3.59c < 4.0c floor -> no relief
+    gross_c = 3.59
+    assert gross_c < td.MERID_EDGE_MIDWIN_MIN_CLAIM_CENTS

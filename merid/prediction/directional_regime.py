@@ -3535,3 +3535,107 @@ def pf_taker_enforce_max_contracts() -> int:
         return max(1, int(os.environ.get("MERID_PF_TAKER_ENFORCE_MAX_CONTRACTS", "3")))
     except Exception:
         return 3
+
+
+def cheap_longshot_edge_block(
+    side: str,
+    price_cents: Optional[float],
+    net_ev_cents: Optional[float],
+) -> Optional[str]:
+    """Veto cheap out-of-the-money entries whose edge cannot overcome the
+    favorite-longshot bias documented in short-dated crypto binary markets.
+
+    Loss class (2026-12-15 KXETH15M-2345 NO@35 settled YES — full-stake
+    -35c): the driftless Bachelier model computed p_no = 0.386 when spot
+    was 15-26bp above the strike with 10 minutes remaining.  The market
+    priced NO at 35c.  The system read a phantom +3.6c gross edge
+    (38.6 - 35) and entered.  ETH stayed above the strike the entire
+    window; the contract expired worthless.
+
+    The phantom edge is structural, not incidental.  Calibration studies
+    of Kalshi crypto binary ladders (ContractTax, n=318 settled markets;
+    PredictDesks, n=93 daily markets; NBER WP 35845) document that
+    contracts priced at 30-39c settle in-the-money only 14.3% of the
+    time — a 20.7pp overpricing.  At 40-49c the settle rate is 37%
+    (-8pp).  At 20c the true rate is 11-13% (-7-9pp).  Below 10-15c the
+    documented win rate is approximately zero (0/110 in one sample).
+    The favorite-longshot bias means the market price of a cheap binary
+    is ALREADY inflated above the true probability by retail demand for
+    lottery tickets.  When a driftless diffusion model says p = 38.6%
+    and the market is at 35c, the model is not seeing alpha — it is
+    seeing the gap between a continuous-diffusion idealization and a
+    market that has already priced in more information than the model
+    possesses.
+
+    The magnitude of overpricing far exceeds any plausible model edge:
+    even a perfectly calibrated model would need to overcome a 5-20pp
+    structural haircut before reaching zero EV.  A claimed edge of
+    +1-3c on a sub-45c binary is noise relative to the documented
+    mispricing — the entry is a negative-expectation lottery ticket
+    purchased at retail-inflated prices.
+
+    Tiers:
+      * price < ``MERID_CHEAP_LOTTO_HARD_FLOOR_C`` (default 20c):
+        unconditional veto.  The documented win rate approaches zero
+        and no model edge can overcome it.
+      * ``HARD_FLOOR <= price < MERID_CHEAP_LOTTO_PREMIUM_BELOW_C``
+        (default 45c): veto unless net_ev >=
+        ``MERID_CHEAP_LOTTO_MIN_EDGE_C`` (default 4.0c).  The 4c
+        premium approximates the documented FLB overpricing in the
+        20-45c band; anything less is phantom edge.
+      * price >= 45c: no additional constraint (the FLB magnitude is
+        small enough that normal edge requirements suffice).
+
+    Binds every admission path at the same sites as the spike/orbiter
+    guards.  Reversal/fade entries are exempt at the binding site
+    (consistent with spike/orbiter treatment) but the sub-20c hard
+    floor has no exemptions — even a reversal scalp should never buy
+    a contract with a documented ~zero win rate.
+    """
+    if not _env_flag("MERID_CHEAP_LOTTO_GUARD_ENABLED", True):
+        return None
+    if price_cents is None or net_ev_cents is None:
+        return None
+    try:
+        px = float(price_cents)
+        nev = float(net_ev_cents)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(px) or not math.isfinite(nev):
+        return None
+    hard_floor = _env_float("MERID_CHEAP_LOTTO_HARD_FLOOR_C", 20.0)
+    if px < hard_floor:
+        return f"cheap_longshot_hard_floor(px={px:.0f}c<{hard_floor:.0f}c)"
+    premium_below = _env_float("MERID_CHEAP_LOTTO_PREMIUM_BELOW_C", 45.0)
+    if px < premium_below:
+        min_edge = _env_float("MERID_CHEAP_LOTTO_MIN_EDGE_C", 4.0)
+        if nev < min_edge:
+            return (
+                f"cheap_longshot_flb_premium(px={px:.0f}c,"
+                f"ev={nev:.1f}c<{min_edge:.1f}c)"
+            )
+    return None
+
+
+def cheap_longshot_hard_floor_block(
+    price_cents: Optional[float],
+) -> Optional[str]:
+    """Sub-20c hard floor ONLY — binds admission paths (reversal_scalp)
+    that are exempt from the FLB premium tier because fading is their
+    structural thesis.  Even a fade thesis cannot justify a contract
+    with a documented ~zero win rate (PredictDesks: sub-10c won 0/110;
+    ContractTax: 10-19c settles 4.7%)."""
+    if not _env_flag("MERID_CHEAP_LOTTO_GUARD_ENABLED", True):
+        return None
+    if price_cents is None:
+        return None
+    try:
+        px = float(price_cents)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(px):
+        return None
+    hard_floor = _env_float("MERID_CHEAP_LOTTO_HARD_FLOOR_C", 20.0)
+    if px < hard_floor:
+        return f"cheap_longshot_hard_floor(px={px:.0f}c<{hard_floor:.0f}c)"
+    return None

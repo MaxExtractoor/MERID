@@ -5356,3 +5356,124 @@ pre_window (both re-enabled 2026-12-01) produced no fresh settlement deaths
 in the census window — retained with their falsification thresholds intact.
 current_build_provisional produced 2 deaths, both spike-peak anatomy now
 guarded — retained as a core lane with the guard stack binding it.
+
+## 2026-12-15 — counter-model cheap-longshot loss pattern: end-to-end dissection + repair
+
+**Loss dissected:** `KXETH15M-26DEC142345-45` NO@35c at TTE 620s
+(spot 1376.12 vs strike 1374.67) — spot stayed ABOVE the strike the
+entire window, settled YES for full-stake -35c.  Same class as the
+cheap_no cohort (SOL NO@35, BTC NO@35, XRP NO@40, ETH NO@39).  Operator
+report: "why would we be taking trades on the opposite side when price
+was nowhere near the strike or below it."
+
+### The admission anatomy (upstream -> downstream)
+
+**Upstream (model):** spot above strike -> log-moneyness > 0 -> z > 0 ->
+Bachelier p_no_raw = 0.407, calibrated 0.386.  The model itself scored
+NO as the underdog — but market price 35c < 38.6c produced phantom edge
+(+3.6c gross / +1.27c net vs a required 2.91c the edge gate correctly
+demanded).  KEY STRUCTURAL FACT: a cheap binary is cheap precisely
+because moneyness says it is unlikely — EVERY cheap-longshot entry is
+counter-model by construction.  The phantom edge is the documented
+favorite-longshot bias, not alpha: Kalshi crypto ladders price 30-39c
+contracts that settle 14.3% (-20.7pp overpricing, ContractTax n=318);
+40-49c settle 37% (-8pp); NBER WP 35845: 20c settles 11-13%;
+PredictDesks: sub-10c won 0-of-110.  Bartlett & O'Hara (41.6M Kalshi
+trades): 45c settles 37% (-8.6pp).  The market price of a cheap binary
+is ALREADY inflated above true probability by retail lottery demand —
+a driftless diffusion model cannot overcome a 5-20pp structural haircut
+with a +1-3c claimed edge.  Mettu: resting binary bids fill ~99% of
+eventual losers vs ~31% of winners, so even the counterfactual
+measurements that justified relaxing these gates are overstated.
+
+**Midstream — FIVE protections failed simultaneously:**
+
+1. `MERID_COUNTER_MODEL_GATE=0` (wide-open experiment 2026-12-09) —
+   the p<0.45 hard floor designed for exactly this pattern was disabled.
+   The experiment's own AGENTS.md safeguard says the mode "must not
+   lower the resolved net-edge floor, bypass canonical lane/side price
+   bands" — the bundled flag flips violated that invariant.
+2. `MERID_ESCAPE_MIN_PRICE_CENTS=1` (.env line, comment always said
+   favorites-only 60-75c) — the escape lane's price floor was silently
+   overwritten to 1c, letting it admit ETH-2345's 35c entry despite the
+   edge gate correctly rejecting it (net +1.27c vs req 2.91c).
+3. `MERID_EDGE_MIDWIN_RELIEF=8c` applied unconditionally — the .env
+   comment claims safety because "the model-edge floor (raw claim >=4c)
+   gates every released candidate" but NO claim floor existed in code.
+   Relief zeroed the edge bound (2.91c -> 0.0c) for ANY positive-edge
+   candidate in the 180-660s window.  ETH-2345's gross claim was 3.59c
+   — below the documented 4c floor — yet full relief applied.
+4. `MERID_COUNTER_REGIME_MIN_EDGE_NO_CENTS=0.0` — countertrend regime
+   veto passed on any positive edge; BTC-2300 NO@63 in RALLY_CONFIRMED
+   rode to settlement zero through this hole (the veto correctly fired
+   in telemetry but the 0.0 floor neutralized it).
+5. Strike-orbiter/spike guards floored at 55c — correctly scoped for
+   favorite-side pin vulnerability, but meant nothing protected the
+   20-45c cheap-longshot band.
+
+**Downstream:** loss stops remain disabled (operator directive), so
+every one of these entries rode to settlement zero with no salvage.
+
+### The repairs (this commit + .env, binds at restart)
+
+**Code:**
+- `cheap_longshot_edge_block` in directional_regime.py — sub-20c
+  unconditional veto (documented ~zero win rate, no exemptions even
+  for reversal); 20-45c requires net edge >= 4c FLB premium (the
+  documented overpricing magnitude); >= 45c unaffected.  Binds the same
+  qualify paths as the spike/orbiter guards (lane branches + generic).
+- `MERID_EDGE_MIDWIN_MIN_CLAIM_CENTS` (default 4.0) — midwin relief now
+  requires gross edge >= 4c, restoring the documented composition.
+  Both YES and NO sides.
+
+**.env (config reversals):**
+- `MERID_COUNTER_MODEL_GATE=1` — THE defense against "opposite side"
+  trades: p<0.45 hard veto binds every admission path (top-level AND
+  in the qualify structure, no escape-lane exemption exists).
+- `MERID_ESCAPE_MIN_PRICE_CENTS=60` — restores the documented
+  favorites-only quarantine for the escape lane.
+- `MERID_COUNTER_REGIME_MIN_EDGE_NO_CENTS=2.0` — rollback of the
+  2026-11-30 relaxation; the n=24 counterfactual assumed fills at
+  decision price, overstated under Mettu's fill asymmetry, and the
+  live fills since have lost for real.
+- Retained: WIDE_OPEN_SCALP_MODE (allocator-confidence relaxation only,
+  per its own safeguard), dead zone stays off — its blunt 30-80c block
+  on both sides would kill the profitable fast-scalp favorite cohort
+  (NO@56-89 winners); the lotto guard is the surgical replacement.
+
+**Lane exemptions audit:** cheap_no/drift counter-model exemptions in
+code only fire when those lanes qualify — both are DISABLED.  The
+reversal_scalp exemption is principled (fade is the thesis) but the
+sub-20c hard floor has no exemptions.  cbp's PROV_EXEMPT defaults OFF
+and is unset in .env.
+
+**Regression coverage:** tests/test_counter_model_lotto_fixes_2026_12_15.py
+(5 end-to-end tests — exact ETH-2345 replication through the full
+decision pipeline), 6 unit tests in test_audit_fixes_2026_12_14.py.
+Lane-mechanics suites (pinned_fav_lane, rescue_lane_regime_guard) pin
+the new guards off in fixtures — their synthetic cheap-entry scenarios
+test lane ownership/stamping, orthogonal to the FLB guard which now
+correctly vetoes that shape in production.
+
+**Residual watch items:** reversal_scalp remains exempt from both the
+counter-model gate and the lotto premium tiers by design — its cheap
+fade entries are the same structural shape the FLB research falsifies;
+if it produces losses, its exemption is the first place to re-audit.
+The settlement lane's pre_window cohort can still admit mid-price
+entries countertrend — bounded by the same qualify structure now.
+
+**Canary interaction (2026-12-15):** `cheap_tail_canary` remains enabled
+in `.env` but is now effectively neutered in production — the re-enabled
+counter-model gate hard-vetoes any candidate the model prices below
+0.45, and cheap-tail candidates are cheap precisely because the model
+prices them low.  This is the correct end state per the FLB evidence
+(the probe's premise — cheap tails may be mispriced upward — is
+falsified: the mispricing runs the other way, 5-20pp overpricing).
+The lane is left enabled-but-inert rather than formally disabled
+because the 2026-12-01 operator directive re-enabled it; if the
+operator wants it formally retired, that is a one-line .env flip.
+`tests/test_anti_directional_guard.py` and `test_cheap_tail_canary.py`
+carry pre-existing rot unrelated to this change (verified failing at
+clean HEAD with pre-session .env values: drift EV floors, trend-guard
+.env leakage, cbp lane-ownership drift since the tests were written) —
+repairing them is a separate test-debt workstream, not bundled here.

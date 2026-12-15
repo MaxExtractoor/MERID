@@ -51,6 +51,16 @@ def _configure_canary(monkeypatch):
     monkeypatch.setattr(_trade_decision_module, "MERID_TAIL_CALIBRATION_ENABLED", False)
     monkeypatch.setattr(_trade_decision_module, "MERID_ORDER_DECISION_LEDGER_ENABLED", False)
     monkeypatch.setattr(_trade_decision_module, "MERID_MIN_HELD_PRICE_CENTS", 35)
+    # 2026-12-15: isolate canary mechanics from the re-enabled counter-model
+    # gate and the cheap-longshot FLB guard.  The canary probes cheap tails
+    # by design — exactly the shape the new production guards veto upstream
+    # (deliberately: the FLB evidence falsifies the cohort).  This suite
+    # verifies the canary's own selection/threshold logic, orthogonal to
+    # those guards; dedicated coverage lives in
+    # tests/test_counter_model_lotto_fixes_2026_12_15.py.
+    monkeypatch.setattr(_trade_decision_module, "MERID_COUNTER_MODEL_GATE", False)
+    monkeypatch.setenv("MERID_CHEAP_LOTTO_GUARD_ENABLED", "0")
+    monkeypatch.setenv("MERID_ESCAPE_MIN_PRICE_CENTS", "1")
 
 
 def _make_canary_decision(decision_id: str = "test-dec", **kwargs):
@@ -127,6 +137,10 @@ def test_main_lane_does_not_select_cheap_tail(monkeypatch):
     with open(_tmp_daily, "w", encoding="utf-8") as _:
         pass  # reset daily count
     monkeypatch.setattr(_trade_decision_module, "MERID_CHEAP_TAIL_CANARY_ENABLED", False)
+    # 2026-12-15: this test asserts production-like rejection of the cheap
+    # tail — re-enable the counter-model gate that the module fixture pins
+    # off for canary-mechanics isolation (p_yes~0.44 < 0.45 hard floor).
+    monkeypatch.setattr(_trade_decision_module, "MERID_COUNTER_MODEL_GATE", True)
     decision = _make_canary_decision(decision_id="test-main-lane-only")
     assert decision.selected_outcome is None
     assert decision.indicators.get("decision_lane") != "cheap_tail_canary"
