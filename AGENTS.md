@@ -5321,3 +5321,38 @@ pins preserved, single-crossing trend entries preserved, scope/fail-open.
 **Deployment state.**  The trading server is DOWN (port 8011 closed) as of
 this writing.  Waves 2-4 + this guard all bind at the next restart;
 startup validation requires a committed tree, which this commit satisfies.
+
+## 2026-12-15 (early, cont.) — cross-asset settlement-death census + drift_fav re-falsification rollback
+
+**Census (Dec 12-15, all five assets):** 13 positions rode to settlement-zero.
+Lane attribution and coverage of the post-restart guard stack:
+
+| Loss | Lane | Anatomy | Coverage |
+|------|------|---------|----------|
+| BTC-0800 NO@83 (12-13) | current_build_provisional | mid-window pin | spike/orbiter guards |
+| BTC-0915 NO@73 (12-13) | drift_fav | chop trend-reversal | **lane disabled** |
+| BTC-1215 NO@61 (12-13) | drift_fav | chop trend-reversal | **lane disabled** |
+| BTC-1730 NO@63 (12-13) | drift_fav | chop trend-reversal | **lane disabled** |
+| BTC-1345 NO@35 (12-14) | cheap_no_settle | negative-EV cheap tail | lane disabled (wave-1) |
+| BTC-1730 YES@85 (12-14) | current_build_provisional | spike-peak pin | spike guard (wave-3) |
+| BTC-1845 NO@60 (12-14) | evidence_cell_escape | chop spike-peak | chop-tier guard (wave-4) |
+| ETH-0900 NO@39 (12-14) | cheap_no_settle | negative-EV cheap tail | lane disabled (wave-1) |
+| SOL-0730 NO@35 (12-14) | cheap_no_settle | negative-EV cheap tail | lane disabled (wave-1) |
+| XRP-0445 NO@62 (12-13) | drift_fav | chop trend-reversal | **lane disabled** |
+| XRP-0830 NO@40 (12-14) | cheap_no_settle | negative-EV cheap tail | lane disabled (wave-1) |
+| XRP-0915 NO@63 (12-14) | drift_fav | chop trend-reversal | **lane disabled** |
+| DOGE-2130 NO@90 (12-15) | settlement_convergence | strike-orbiter knife-edge | orbiter guard |
+
+**drift_fav re-falsification rollback** (`.env`, binds at restart):
+`MERID_DRIFT_LANE_ENABLED=0`.  The 2026-12-01 operator re-enablement carried
+its own rollback rule; the settled-fill census is the re-audit.  Structural
+math independent of entry filtering: win_rate ~= price (drought audit) +
+model loses to market mid (forecast audit) => 60-73c ride-to-settlement
+entries are fee-negative by construction.  Re-enable only with a
+settled-fill audit showing win_rate > price net of fees.
+
+**Remaining enabled-lane watch items:** trend_yes_hi and settlement
+pre_window (both re-enabled 2026-12-01) produced no fresh settlement deaths
+in the census window — retained with their falsification thresholds intact.
+current_build_provisional produced 2 deaths, both spike-peak anatomy now
+guarded — retained as a core lane with the guard stack binding it.
