@@ -912,11 +912,17 @@ def strike_orbiter_block(
     pin — the profitable final-minute cohort — has zero crossings; a
     failed trend has one; an orbiting strike has two or more.  Vetoes
     entries at or above ``MERID_ORBITER_MIN_PRICE_C`` (default 55c) when
-    crossings >= ``MERID_ORBITER_MIN_CROSSINGS`` (default 2).  Cheaper
-    entries are owned by the coinflip/midband gates; fail-open when tick
-    history or the strike is missing.  Reversal/fade entries are exempt
-    by construction at the binding site (the reversal lane's thesis IS
-    the oscillation).
+    crossings >= ``MERID_ORBITER_MIN_CROSSINGS`` (default 2).  A second
+    independent measure — the near-strike residence fraction (share of
+    trailing ticks within ``MERID_ORBITER_NEAR_BP`` of the strike) —
+    vetoes the same price zone when it reaches
+    ``MERID_ORBITER_NEAR_FRAC_MAX`` even without literal crossings:
+    near-strike chop can park on one side of the strike between
+    straddles, and the contract is the same knife-edge coin-flip there
+    (2026-12-15 XRP NO@60 death replay).  Cheaper entries are owned by
+    the coinflip/midband gates; fail-open when tick history or the
+    strike is missing.  Reversal/fade entries are exempt by construction
+    at the binding site (the reversal lane's thesis IS the oscillation).
     """
     if not _env_flag("MERID_ORBITER_GUARD_ENABLED", True):
         return None
@@ -943,8 +949,28 @@ def strike_orbiter_block(
     if not obs or len(obs) < 10:
         return None
     min_crossings = int(_env_float("MERID_ORBITER_MIN_CROSSINGS", 2.0))
+    # 2026-12-15 (XRP knife-edge death replay): near-strike residence
+    # fraction.  The crossing counter above only sees literal straddles —
+    # but KXXRP15M-26DEC151400-00 (NO@60, settled YES, -60c) died in a
+    # window where spot oscillated +-10bp around the strike for minutes
+    # WITHOUT necessarily printing literal sign flips on the sampled
+    # ticks: the contract whipsawed 33c<->66c while the crossing count
+    # stayed low because near-strike ticks cluster on one side between
+    # crossings.  A favorite entry whose strike neighborhood is where
+    # spot has spent most of the trailing window is buying a contested
+    # knife-edge regardless of the literal crossing count — the z-score
+    # at the entry instant is noise, not information.  The measure is
+    # scale-free: fraction of trailing-window ticks within
+    # ``MERID_ORBITER_NEAR_BP`` (default 15bp) of the strike.  Vetoes
+    # when that fraction reaches ``MERID_ORBITER_NEAR_FRAC_MAX``
+    # (default 0.5).  Stable pins — the profitable converged cohort —
+    # sit far from the strike the whole window and score ~0.
+    near_bp = _env_float("MERID_ORBITER_NEAR_BP", 15.0)
+    near_frac_max = _env_float("MERID_ORBITER_NEAR_FRAC_MAX", 0.5)
     crossings = 0
     last_sign = 0
+    near_ticks = 0
+    valid_ticks = 0
     first_ts = last_ts = None
     for o in obs:
         v = getattr(o, "value", None)
@@ -954,6 +980,9 @@ def strike_orbiter_block(
             continue
         if not math.isfinite(vf) or vf <= 0:
             continue
+        valid_ticks += 1
+        if abs(vf - strike) / strike * 10000.0 <= near_bp:
+            near_ticks += 1
         ts = getattr(o, "source_ts_ms", None)
         if ts is not None:
             if first_ts is None:
@@ -969,12 +998,18 @@ def strike_orbiter_block(
         if sign != last_sign:
             crossings += 1
             last_sign = sign
-    if crossings < min_crossings:
-        return None
+    near_frac = (near_ticks / valid_ticks) if valid_ticks else 0.0
     span_s = ((last_ts - first_ts) / 1000.0) if (first_ts and last_ts) else 0.0
-    return (
-        f"strike_orbiter(crossings={crossings},span={span_s:.0f}s,window={window_s:.0f}s)"
-    )
+    if crossings >= min_crossings:
+        return (
+            f"strike_orbiter(crossings={crossings},span={span_s:.0f}s,window={window_s:.0f}s)"
+        )
+    if valid_ticks >= 10 and near_frac >= near_frac_max:
+        return (
+            f"strike_orbiter_near(near_frac={near_frac:.2f},near_bp={near_bp:.0f},"
+            f"span={span_s:.0f}s,window={window_s:.0f}s)"
+        )
+    return None
 
 
 def rti_path_efficiency(
@@ -1168,6 +1203,50 @@ def spike_pin_entry_block(
     mom = wsum / wtot
     thr = _env_float("MERID_SPIKE_PIN_MIN_MOM", 0.0015)
 
+    # 2026-12-15 (XRP NO@80 mean-reversion death replay): slow-bleed pin
+    # signature.  The fast-leg test above only fires when the pin was
+    # created by a burst inside the 30/60/120s windows — but
+    # KXXRP15M-26DEC151215-15 (NO@80, settled YES, -80c) was created by a
+    # PERSISTENT 10-minute bleed: XRP slid ~40bp 16:55->17:05 in a tape
+    # whose contract price walked 45c->80c, and at the entry instant the
+    # fast momentum had already zeroed at the bottom of the dip.  The
+    # system bought the exact local extreme of a completed move; the
+    # mean-reversion rally over the next 6 minutes killed the position.
+    # Crypto mean-reverts at exactly this horizon (arXiv 2608.21888), so
+    # a pin created by cumulative displacement carries the same reversal
+    # variance as a spiked one regardless of how fast the move arrived.
+    # The measure: cumulative log return over the trailing
+    # ``MERID_SPIKE_PIN_BLEED_WINDOW_S`` (default 300s) from the RTI tick
+    # history.  When the pin-direction bleed clears
+    # ``MERID_SPIKE_PIN_BLEED_MIN_MOVE`` (default 20bp) it substitutes
+    # for the fast-leg signature below.  The confirmed-trend exemption
+    # still applies — sustained breadth-backed flow is the trend lanes'
+    # own contract — and fail-open when tick history is unavailable.
+    bleed_window_s = _env_float("MERID_SPIKE_PIN_BLEED_WINDOW_S", 300.0)
+    bleed_min = _env_float("MERID_SPIKE_PIN_BLEED_MIN_MOVE", 0.002)
+    bleed_ret: Optional[float] = None
+    if asset:
+        try:
+            from merid.data.cf_rti_adapter import get_rti_history as _grh
+            _obs = _grh(str(asset).upper(), max_age_s=bleed_window_s)
+        except Exception:
+            _obs = None
+        if _obs and len(_obs) >= 4:
+            _first_px = _last_px = None
+            for _o in _obs:
+                _v = getattr(_o, "value", None)
+                try:
+                    _vf = float(_v)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(_vf) or _vf <= 0:
+                    continue
+                if _first_px is None:
+                    _first_px = _vf
+                _last_px = _vf
+            if _first_px and _last_px and _first_px > 0:
+                bleed_ret = math.log(_last_px / _first_px)
+
     label = getattr(regime, "label", None) if regime is not None else None
 
     # Path efficiency is computed lazily — only once the spike signature
@@ -1208,11 +1287,14 @@ def spike_pin_entry_block(
         return False
 
     if side_l == "yes":
-        # YES pin = up displacement; a strong up-leg created it.
-        if mom < thr:
-            return None
-        agree = sum(1 for v in (r30, r60, r120) if v is not None and v > 0)
-        if agree < 2:
+        # YES pin = up displacement; a strong up-leg created it — either a
+        # fast burst (agreement-weighted fast windows) or a cumulative
+        # slow bleed over the trailing minutes.
+        fast_sig = mom >= thr and sum(
+            1 for v in (r30, r60, r120) if v is not None and v > 0
+        ) >= 2
+        bleed_sig = bleed_ret is not None and bleed_ret >= bleed_min
+        if not (fast_sig or bleed_sig):
             return None
         er = _er()
         tier = _veto_tier(er)
@@ -1221,14 +1303,16 @@ def spike_pin_entry_block(
         if _confirmed_exempts("RALLY_CONFIRMED", er):
             return None  # confirmed-trend pin — the trend lanes' own contract
         er_txt = f",er={er:.2f}" if er is not None else ""
+        sig_txt = "bleed" if (bleed_sig and not fast_sig) else "spike"
         return (
-            f"spike_created_yes_pin(mom={mom:+.5f},regime={label or 'none'},tier={tier}{er_txt})"
+            f"spike_created_yes_pin(mom={mom:+.5f},regime={label or 'none'},tier={tier}{er_txt},sig={sig_txt})"
         )
     # NO pin = down displacement; a strong down-leg created it.
-    if mom > -thr:
-        return None
-    agree = sum(1 for v in (r30, r60, r120) if v is not None and v < 0)
-    if agree < 2:
+    fast_sig = mom <= -thr and sum(
+        1 for v in (r30, r60, r120) if v is not None and v < 0
+    ) >= 2
+    bleed_sig = bleed_ret is not None and bleed_ret <= -bleed_min
+    if not (fast_sig or bleed_sig):
         return None
     er = _er()
     tier = _veto_tier(er)
@@ -1237,8 +1321,9 @@ def spike_pin_entry_block(
     if _confirmed_exempts("SELL_OFF_CONFIRMED", er):
         return None  # confirmed-trend pin
     er_txt = f",er={er:.2f}" if er is not None else ""
+    sig_txt = "bleed" if (bleed_sig and not fast_sig) else "spike"
     return (
-        f"spike_created_no_pin(mom={mom:+.5f},regime={label or 'none'},tier={tier}{er_txt})"
+        f"spike_created_no_pin(mom={mom:+.5f},regime={label or 'none'},tier={tier}{er_txt},sig={sig_txt})"
     )
 
 

@@ -7483,18 +7483,44 @@ def _compute_trade_decision_impl(
     _no_coinflip_eff = _coinflip_block
     if _coinflip_block is not None:
         if _provisional_coinflip_exempt():
+            # 2026-12-15 (XRP NO@60 knife-edge death replay): the paid-
+            # telemetry exemption is price-capped.  Buying settlement data
+            # in unqualified pinned-to-strike cells is cheap tuition at
+            # 25-45c, but KXXRP15M-26DEC151400-00 paid 60c for a contract
+            # whose spot sat ~3bp from the strike (z~0.05) — a pure coin
+            # flip at favorite prices — and settled YES for the full
+            # -60c.  The exemption's purpose (data acquisition) does not
+            # scale with price: a coin-flip cell's information content is
+            # the same at 60c as at 35c while the tuition doubles.
+            # Above ``MERID_PROVISIONAL_COINFLIP_EXEMPT_MAX_PRICE_C``
+            # (default 50c) the veto binds even provisional-owned cells.
+            _cf_exempt_cap = float(os.environ.get(
+                "MERID_PROVISIONAL_COINFLIP_EXEMPT_MAX_PRICE_C", "50"
+            ))
             if (
                 _yes_edge_thr is not None
                 and _yes_edge_thr.provisional_cell_id is not None
+                and (yes_price_cents is None or float(yes_price_cents) < _cf_exempt_cap)
             ):
                 _yes_coinflip_eff = None
                 indicators["yes_coinflip_exempt"] = _coinflip_block
+            elif (
+                _yes_edge_thr is not None
+                and _yes_edge_thr.provisional_cell_id is not None
+            ):
+                indicators["yes_coinflip_exempt_price_capped"] = _coinflip_block
             if (
                 _no_edge_thr is not None
                 and _no_edge_thr.provisional_cell_id is not None
+                and (no_price_cents is None or float(no_price_cents) < _cf_exempt_cap)
             ):
                 _no_coinflip_eff = None
                 indicators["no_coinflip_exempt"] = _coinflip_block
+            elif (
+                _no_edge_thr is not None
+                and _no_edge_thr.provisional_cell_id is not None
+            ):
+                indicators["no_coinflip_exempt_price_capped"] = _coinflip_block
         if _no_cheap_qualifies:
             _no_coinflip_eff = None
             indicators["no_coinflip_cheap_exempt"] = _coinflip_block

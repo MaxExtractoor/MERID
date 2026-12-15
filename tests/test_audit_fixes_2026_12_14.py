@@ -239,6 +239,45 @@ def test_spike_pin_chop_tier_fails_open_without_asset_or_ticks():
     assert dr.spike_pin_entry_block("no", 62.0, down, _spike_regime("NEUTRAL"), asset="DOGE") is None
 
 
+def test_spike_pin_bleed_signature_vetoes_slow_mean_reversion_trap():
+    """2026-12-15 KXXRP15M-26DEC151215-15 anatomy: XRP slid ~40bp over ten
+    PERSISTENT minutes — no single 30/60/120s window clears the 15bp fast
+    threshold at the entry instant because the move zeroed at the bottom
+    of the dip — then mean-reverted up through the strike.  The contract
+    walked 45c->80c and the system bought the exact completed-move extreme.
+    The cumulative bleed measure sees what the burst test cannot."""
+    import time as _time
+    from merid.data import cf_rti_adapter as adapter
+    from merid.prediction import directional_regime as dr
+    now_ms = int(_time.time() * 1000)
+    adapter.reset_state()
+    # persistent bleed: -32bp distributed over the first 150s of the 300s
+    # window, then FLAT for the last 150s — fast windows read ~zero.
+    base = 0.744
+    series = []
+    for s in range(300, 0, -3):
+        if s > 150:
+            frac = 1.0 - 0.0032 * (300 - s) / 150.0   # sliding down
+        else:
+            frac = 1.0 - 0.0032                        # flat at the bottom
+        series.append((s, base * frac))
+    _feed_rti("XRP", series, now_ms)
+    # fast momentum ~zero — the pre-extension guard structurally passes this
+    flat = {"rti_return_30s": 0.00001, "rti_return_60s": 0.00002, "rti_return_120s": -0.00003}
+    r = dr.spike_pin_entry_block("no", 82.0, flat, _spike_regime("NEUTRAL"), asset="XRP")
+    assert r is not None and "spike_created_no_pin" in r and "sig=bleed" in r
+    # the confirmed-trend exemption still governs: sustained breadth-backed
+    # flow is the trend lanes' own admission contract
+    assert dr.spike_pin_entry_block(
+        "no", 82.0, flat, _spike_regime("SELL_OFF_CONFIRMED"), asset="XRP"
+    ) is None
+    # quiet tape control: no displacement, no veto even in unconfirmed tape
+    adapter.reset_state()
+    _feed_rti("XRP", [(s, base) for s in range(300, 0, -3)], now_ms)
+    assert dr.spike_pin_entry_block("no", 82.0, flat, _spike_regime("NEUTRAL"), asset="XRP") is None
+    adapter.reset_state()
+
+
 def test_spike_pin_asym_tier_rejects_hollow_confirmation(monkeypatch):
     """A 'confirmed' breadth label sitting on measurably low path efficiency
     is chop confirming noise — at >=80c asymmetry pricing the exemption is
@@ -341,12 +380,45 @@ def test_strike_orbiter_guard_preserves_stable_pins():
     adapter.reset_state()
     _feed_rti("XRP", [(s, strike * 0.998) for s in range(240, 0, -2)], now_ms)
     assert strike_orbiter_block("XRP", strike, 90.0) is None
-    # A single crossing (fresh trend displacement) passes at threshold 2 —
-    # momentum-aligned fresh pins are the trend lanes' contract.
+    # A single crossing with GENUINE displacement (±50bp — well outside the
+    # near-strike knife-edge zone) passes at threshold 2 — momentum-aligned
+    # fresh pins are the trend lanes' contract.  Note the displacement must
+    # clear the 15bp near-zone: a "displacement" of ±10bp is physically
+    # still the contested knife-edge for a 15-minute binary (z~0.2-0.3 at
+    # mid-window vols) and the near-residence measure correctly vetoes it.
     adapter.reset_state()
-    series = [(s, strike * 0.999 if s > 100 else strike * 1.001) for s in range(240, 0, -2)]
+    series = [(s, strike * 0.995 if s > 100 else strike * 1.005) for s in range(240, 0, -2)]
     _feed_rti("BTC", series, now_ms)
     assert strike_orbiter_block("BTC", strike, 90.0) is None
+    adapter.reset_state()
+
+
+def test_strike_orbiter_near_residence_vetoes_glued_chop():
+    """2026-12-15 KXXRP15M-26DEC151400-00 anatomy: spot parked within ±10bp
+    of the strike for the whole trailing window WITHOUT literal sign flips
+    on sampled ticks — the contract whipsawed 33c<->66c while the crossing
+    count stayed at zero.  The near-residence fraction is the measure that
+    sees it: the strike neighborhood is where spot lived, so any favorite
+    entry is buying a contested knife-edge."""
+    import time as _time
+    from merid.data import cf_rti_adapter as adapter
+    from merid.prediction.directional_regime import strike_orbiter_block
+    strike = 0.7501
+    now_ms = int(_time.time() * 1000)
+    adapter.reset_state()
+    # oscillating ±5-10bp around the strike but always staying positive-side
+    # on sampled ticks — zero literal crossings, near_frac ~1.0
+    series = []
+    for s in range(240, 0, -2):
+        frac = 1.0003 + 0.0004 * ((s // 20) % 3)  # +3bp..+11bp, always above
+        series.append((s, strike * frac))
+    _feed_rti("XRP", series, now_ms)
+    r = strike_orbiter_block("XRP", strike, 60.0)
+    assert r is not None and "strike_orbiter_near" in r
+    adapter.reset_state()
+    # contrast: spot genuinely displaced 30bp+ the whole window — passes
+    _feed_rti("XRP", [(s, strike * 1.003) for s in range(240, 0, -2)], now_ms)
+    assert strike_orbiter_block("XRP", strike, 60.0) is None
     adapter.reset_state()
 
 

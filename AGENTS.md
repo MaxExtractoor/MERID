@@ -5634,3 +5634,107 @@ the bias audit should re-run on post-containment fills.
   proven uncleanable by relief/probes.
 - `test_settlement_lane.py` fixture pins the bands off (lane-mechanics
   tests construct 85-88c entries orthogonal to band economics) — 31/31.
+
+## 2026-12-15 (late pm) — post-containment death replay: knife-edge chop + mean-reversion trap anatomy, orbiter/spike/exemption hardening
+
+**Trigger:** operator report — "we are still losing!!" — plus deep-research
+mandate.  Both deaths since the containment commit were pre-restart process
+artifacts (the running process still had `MERID_MONEYNESS_GATE_ENABLED=0`
+and no blocked bands); the containment itself has never been live — no
+post-`d7262cd8` production restart has occurred.
+
+### The two death anatomies (audit-spine + contract-price path reconstruction)
+
+**Death 1 — KXXRP15M-26DEC151400-00 NO@60 (-60c, knife-edge chop).**
+Strike 0.7501.  In the five minutes before entry the YES contract
+whipsawed 44->66->34 while spot oscillated within +-13bp of the strike —
+at the entry instant spot sat ~3bp away (z~0.05 at the first eval,
+~13.7bp/-0.55z at the selected one).  The coin-flip veto's instantaneous
+conjunct (|dist|<5bp AND |z|<0.5) does not fire at 13.7bp, and the
+cbp-lane entries were exempt anyway under
+`MERID_PROVISIONAL_COINFLIP_EXEMPT=1` — a price-blind exemption that
+paid 60c tuition for settlement data worth the same at 35c.  Claimed
+edge +2.9c — phantom.
+
+**Death 2 — KXXRP15M-26DEC151215-15 NO@80 (-80c, mean-reversion trap).**
+Strike 0.744.  XRP slid ~40bp over ten PERSISTENT minutes (16:55->17:05);
+the NO contract walked 45c->80c; the system bought the exact local
+extreme at the bottom of the dip (z=-1.14, dist=-25.7bp, claimed edge
++5.0c) — then the mean-reversion rally over the next six minutes killed
+the position.  The spike guard could not fire: the fast-leg test needs
+>=15bp inside 30/60/120s windows, but a slow bleed zeroes its own fast
+momentum at the bottom — no single window ever clears the threshold.
+Regime was SELL_OFF_CONFIRMED (exemption would have applied regardless).
+This death IS inside the containment band (70-89.99) — blocked on
+restart — but the anatomy generalizes to the still-open sub-70 zone.
+
+### External research verdict (prediction-market / binary-option literature)
+
+- **Martingale calibration**: a 75c->55c repricing means ~55% recovery,
+  not 75% — the post-move price is approximately calibrated (Gandar 1998;
+  BetClutch drift study: drifted outcomes win at the NEW price).  A model
+  that doesn't update on repricing is stale, not virtuous — the
+  exit-edge circularity hypothesis is real but the correction is at
+  ENTRY: riding losers is martingale-neutral, cutting them pays the
+  spread for nothing IF the market is calibrated.
+- **Strike15 microstructure study (1,000+ KXBTC15M markets)**: identical
+  signals — taker+auto-exit -3.43% ROI, taker+hold -2.08%, passive maker
+  +hold **+3.30%** — a +6.7% swing from execution architecture alone.
+  Mid-window exits COST money; the EV lever is entry quality.
+- **Crypto mean-reverts at exactly this horizon** (arXiv 2608.21888:
+  90% of high-volume Binance pairs show 15-min directional reversal,
+  larger moves reversing harder) — the driftless pin model's apparent
+  edge at displacement extremes IS the mean-reversion premium the
+  market prices and the model ignores.
+- **OddsReference (72.1M trades)**: genuine hold-to-expiry edge ~+1.2c
+  vs ~3c round-trip cost — the product is near-efficient; what edge
+  exists comes from execution quality and timing, not mispricing.
+
+### Implemented hardening (this session)
+
+1. **Orbiter near-residence measure** (`strike_orbiter_block`): vetoes
+   >=55c entries when the fraction of trailing-240s ticks within 15bp
+   of the strike reaches 0.5 — catches glued-to-strike chop that never
+   prints literal crossings on sampled ticks (death-1 anatomy).
+   `MERID_ORBITER_NEAR_BP` / `MERID_ORBITER_NEAR_FRAC_MAX` tunable.
+   Stable pins score ~0; the single-crossing trend contract still
+   requires genuine displacement (+-10bp is physically inside the
+   knife-edge zone for a 15m binary — test scale corrected).
+2. **Coin-flip exemption price cap**: the provisional paid-telemetry
+   exemption now only applies below
+   `MERID_PROVISIONAL_COINFLIP_EXEMPT_MAX_PRICE_C` (default 50c) —
+   above that the veto binds even provisional-owned cells.  Data
+   tuition doesn't scale with price; 60c coin flips are not worth
+   buying.  `*_coinflip_exempt_price_capped` telemetry when the cap
+   binds.
+3. **Spike-guard slow-bleed signature**: cumulative pin-direction log
+   return over trailing `MERID_SPIKE_PIN_BLEED_WINDOW_S` (300s) from
+   RTI history substitutes for the fast-burst signature when it clears
+   `MERID_SPIKE_PIN_BLEED_MIN_MOVE` (20bp) — catches mean-reversion
+   traps whose fast momentum zeroes at the dip bottom.  The
+   confirmed-trend exemption is unchanged (trend lanes' contract);
+   `sig=bleed`/`sig=spike` in the veto reason.
+
+### What was deliberately NOT changed
+
+- **No exit-side changes.**  The research consensus + the operator's
+  own earlier analysis agree: mechanical mid-window exits leak in thin
+  books, and riding losers is martingale-neutral when the market is
+  calibrated.  The loss problem is born at entry.  Loss stops remain
+  disabled per durable operator policy.
+- **No XRP-specific band extension.**  Fresh evidence: XRP-NO sub-70
+  +1.7c avg (18.4% death rate — cheaper deaths, positive EV); the
+  chop/knife-edge deaths are covered by the orbiter near-measure, and
+  70+ is inside the containment band.  The historical "unpriceable"
+  hard-block is stale evidence contradicted by current flow.
+- **Sub-70 entries remain open** — death rates of 17-26% there are the
+  inherent variance of cheap binaries, not a flaw: EV stays positive
+  (+1.1..+9.1c by asset).  Operator expectation-setting: roughly 1 in
+  4 cheap entries will settle at zero even when the cohort is
+  profitable — that IS the winning profile's cost.
+
+Regression coverage: `test_strike_orbiter_near_residence_vetoes_glued_chop`,
+`test_spike_pin_bleed_signature_vetoes_slow_mean_reversion_trap` in
+`tests/test_audit_fixes_2026_12_14.py`; the stable-pin test's
+displacement scale corrected to +-50bp with the physical reasoning
+documented.

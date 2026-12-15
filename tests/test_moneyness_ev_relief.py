@@ -137,7 +137,20 @@ def test_decision_price_veto_relief_is_side_specific(monkeypatch, tmp_path, asse
     )
     ind = d.indicators
     breakdown = d.yes_edge_breakdown if side == "yes" else d.no_edge_breakdown
-    relieved = enabled and float(breakdown.net_edge) * 100 >= 2.0
+    # 2026-12-15 hardened semantics (falsified-band containment): the EV
+    # relief may clear NON-BAND price-cap vetoes only — a blocked-band veto
+    # is never relievable because the band's settled-fill evidence is the
+    # same evidence the relief claim ignores.  The parametrization exercises
+    # both classes: cap=1 yields the plain ``gt_1c`` cap block (the cap
+    # check precedes the band check in entry_price_cap_block_reason), while
+    # cap=75 leaves the 51-64c band as the only veto — a band veto, which
+    # must survive even a strong-edge relief claim.
+    is_band_veto_case = cap == 75
+    relieved = (
+        enabled
+        and not is_band_veto_case
+        and float(breakdown.net_edge) * 100 >= 2.0
+    )
     assert (ind.get(f"{side}_price_cap_block") is None) == relieved
     assert bool(ind.get(f"{side}_moneyness_ev_relief")) == relieved
     if relieved:
