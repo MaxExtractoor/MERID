@@ -163,6 +163,17 @@ def _lane_enabled(monkeypatch):
     monkeypatch.setenv("MERID_PRICE_CAP_EXCEPT_SOL_NO", "0")
     monkeypatch.setenv("MERID_PRICE_CAP_EXCEPT_DOGE_NO", "0")
     monkeypatch.setenv("MERID_PRICE_CAP_EXCEPT_XRP_NO", "0")
+    # 2026-12-15: production .env blocks the falsified 70-89.99c moneyness
+    # band on both sides (realized -7..-13c/mkt, four independent audits).
+    # These tests exercise lane mechanics (probability ceiling, reserve
+    # parity, cap mirroring) with synthetic 85-88c entries that sit inside
+    # the production band by construction — orthogonal to the band, which
+    # has its own coverage in test_moneyness_band_containment_2026_12_15.
+    for scope in ("", "_YES", "_NO", "_YES_BTC", "_NO_BTC", "_YES_ETH",
+                  "_NO_ETH", "_YES_SOL", "_NO_SOL", "_YES_DOGE", "_NO_DOGE",
+                  "_YES_XRP", "_NO_XRP"):
+        monkeypatch.delenv(f"MERID_MONEYNESS_BLOCK_BAND_LO_CENTS{scope}", raising=False)
+        monkeypatch.delenv(f"MERID_MONEYNESS_BLOCK_BAND_HI_CENTS{scope}", raising=False)
     monkeypatch.setattr(td, "MERID_MARKET_ANCHOR_MIN_W", 0.0)
     monkeypatch.setattr(td, "MERID_MARKET_ANCHOR_MAX_W", 0.0)
 

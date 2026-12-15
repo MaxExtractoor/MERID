@@ -5532,3 +5532,105 @@ suspension-loop fix is preserved.  Production impact: cells whose
 first fill settles beyond the stress bound AND whose markout arrives
 (or refines) adverse after the settlement row now suspend as
 originally designed — a slight tightening of the fail-closed lane stop.
+
+## 2026-12-15 (pm) — loss dissection: falsified-band containment + the YES/NO-skew verdict
+
+**Trigger:** operator report — losses continuing post-counter-model fix,
+and ~every trade is down/NO: "is there a flawed bias across our setup?"
+
+### The dissection (canonical yes-frame fill accounting, Dec 1-15)
+
+Full-cohort realized economics across 405 closed 15m markets (scalp
+exits AND settlement rides, per held-side entry price band):
+
+| band | dir | n | total | avg/mkt |
+|---|---|---|---|---|
+| 50-69 | NO | 99 | -78c | -0.8c |
+| 70-89 | NO | 70 | **-887c** | **-12.7c** |
+| 70-89 | YES | 20 | -143c | -7.1c |
+| 90+ | NO | 123 | +32c | +0.3c |
+| 90+ | YES | 66 | +189c | +2.9c |
+| sub50 | NO | 26 | +233c | +9.0c |
+| TOTAL | | 405 | **-609c** | -1.5c |
+
+Lane x band on the toxic zone: cbp 70-89c = **-29.4c/mkt (n=42, 81%
+win rate)** — the bleed engine; settlement_convergence 70-89c = -7.5c
+(n=16); evidence_cell_escape 70-89c = +5.2c (n=22, noise-level
+positive, forfeited); drift 70-89c n=2.
+
+**The win-rate paradox decoded:** XRP-NO 75-80c entries WON 88% of
+their markets yet realized -41.4c/mkt.  The lifecycle asymmetry is the
+mechanism: winners scalp-exit at +8..+13c through the EV-gated
+discretionary path (108/108 scalp exits profitable — pure selection),
+while losers — loss stops disabled by durable operator policy — ride
+to full -70..-90c settlement deaths (26 sub-90 settlement deaths, all
+but one NO).  Even a genuinely above-breakeven win rate cannot survive
+the capped-win/full-loss magnitude asymmetry at 70-89c entry prices.
+This is the fourth independent falsification of the same cohort
+(2026-10-12 >55c both sides; 2026-10-31 <=91c -1405c/82ct; 2026-11-28
+"no viable sub-90 band under ride-to-settlement") — and the first
+measured on the post-reset stack with scalp-exit profits counted.
+
+### Why the protection stack allowed it — the usual rot pattern
+
+1. `MERID_MONEYNESS_GATE_ENABLED=0` in production .env — the ENTIRE
+   moneyness cap/band/coin-flip structure disabled, with zero
+   documentation of when or why (same failure class as the
+   counter-model gate and the escape floor).
+2. The 2026-11-12 operator-directed reset had released all per-asset
+   caps to the permissive shared 89c "pending fresh settled-fill
+   evidence" — the evidence-taking protocol was correct, but nobody
+   closed the loop when the evidence arrived.
+3. `PRICE_CAP_EXCEPT` probes armed for BTC/DOGE/SOL-NO + all YES with
+   `MIN_EV_NO=0.3c` — a floor trivially cleared by any candidate — as
+   the 2026-12-03 .env comment itself warned ("SIDE EFFECT: the same
+   tunables also loosen the 75-89.99c probes to +0.3c").
+4. `MONEYNESS_EV_RELIEF_ENABLED=1` — cleared ANY cap/band veto at
+   claimed net-EV >= 2c; every band entry claims edge by construction.
+
+### The containment (this commit)
+
+- `MERID_MONEYNESS_GATE_ENABLED=1` — gate re-earned on fresh evidence.
+- Blocked bands (never clearable by cap-except probes, and the EV
+  relief is now off + code-hardened so it can never clear `_band_`
+  vetoes even if re-armed): NO 70-89.99 global, YES 70-89.99 global,
+  BTC-NO extended 60-89.99 (60-65 pocket ran -15.6c/n=11, matching the
+  2026-10-14 pocket), SOL-NO extended 50-89.99 (50-69 pooled -14.9c/
+  n=18, matching "SOL-NO profitable only >=85c deep-tail").
+- `PRICE_CAP_EXCEPT_{BTC_NO,YES,DOGE_NO,SOL_NO}=0` — measurement
+  complete, result negative; re-arming requires an exit-lifecycle fix,
+  not more entry evidence.
+- Open cohorts (unchanged): sub-70 both sides (+0.8..+9c/mkt realized),
+  90+ via settlement/pinned-fav lanes (+0.3..+6.5c/mkt — those lanes
+  carry their own 98/99 mirror caps and produce essentially 100% of
+  the 90+ flow, so the normal-path 89c cap forfeits nothing).
+- Gate re-enable also re-activates the 2026-10-07 coin-flip veto on
+  the generic/formula path (cbp-owned cells and in-window settlement
+  evals keep their documented exemptions).
+
+### The YES/NO-skew verdict (operator question 2)
+
+Measured fact: 162 NO vs 13 YES entries since Dec 10 (92.6% NO).  The
+skew is **structural lane scope, not model bias**: drift_fav is NO-only
+by design (YES cohorts measured negative in prior audits), cheap lanes
+are NO by construction, evidence cells qualified predominantly on NO
+cohorts.  The original economic rationale is the FLB asymmetry in
+crypto binaries — retail overprices YES-upside convexity, so NO is
+where the sell-side edge lives — and the sub-50/90+ cohort data still
+supports it.  BUT the skew is not the loss cause: YES entries in the
+same 70-89c band lose too (-7.1c/mkt) — the band, not the direction,
+was toxic.  Post-containment the residual flow is side-balanced where
+it matters: 90+ YES (+2.9c) actually out-earns 90+ NO (+0.3c), and the
+settlement lane already enters both.  No lane-scope changes warranted;
+the bias audit should re-run on post-containment fills.
+
+### Validation
+
+- New `tests/test_moneyness_band_containment_2026_12_15.py` (20
+  parametrized + integration cases): every death shape from the
+  dissection (BTC-NO@77 cbp, XRP-NO@78, YES@85, SOL-NO@55, BTC-NO@62
+  pocket) is band-vetoed through the real decision path; profitable
+  control cells (XRP-NO@65, BTC-NO@55, sub-50) stay open; band vetoes
+  proven uncleanable by relief/probes.
+- `test_settlement_lane.py` fixture pins the bands off (lane-mechanics
+  tests construct 85-88c entries orthogonal to band economics) — 31/31.

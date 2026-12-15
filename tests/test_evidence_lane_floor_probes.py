@@ -17,8 +17,9 @@ admissions:
    (``req_edge``) required the generic positive uplift for candidates that
    were *already inside an armed bounded lane* — structurally incapable of
    admitting the exact negative-floor candidates the lanes exist to rescue.
-   The lane's own EV floor now substitutes (drift ~-6c, cheap_no -6c,
-   pf -12c) whenever the candidate sits in the lane's armed band; the
+   The lane's own EV floor now substitutes whenever the candidate sits
+   in the lane's armed band (floors were negative at the time; the
+   2026-12-13/14 negative-EV clamp now bounds them at >= 0); the
    lane's own downstream gates (basis/asset/TTE/per-ticker cap) still bind
    admission, and a candidate below its lane floor stays blocked.
 """
@@ -92,17 +93,25 @@ def _isolate_env(tmp_path, monkeypatch):
     monkeypatch.setenv("MERID_DRIFT_LANE_ENABLED", "0")
     monkeypatch.setenv("MERID_CHEAP_NO_LANE_ENABLED", "0")
     monkeypatch.setenv("MERID_PINNED_FAV_ENABLED", "0")
+    # 2026-12-15: pin the generic sparse uplift wide (production .env has
+    # 1.0, too thin to discriminate substitution).  With the 2026-12-13/14
+    # negative-EV clamp the lane floors can no longer go negative, so the
+    # substitution tests use a positive floor (+0.5c) and a +1.0c edge:
+    # the edge clears the lane floor but fails the generic 3c uplift —
+    # the same substitution semantics the negative-floor construction
+    # originally tested.
+    monkeypatch.setenv("MERID_EVIDENCE_SPARSE_UPLIFT_C", "3.0")
     yield
 
 
-def _drift_on(monkeypatch, floor=-6.0):
+def _drift_on(monkeypatch, floor=0.5):
     monkeypatch.setenv("MERID_DRIFT_LANE_ENABLED", "1")
     monkeypatch.setenv("MERID_DRIFT_MIN_NET_EV_CENTS", str(floor))
     monkeypatch.setenv("MERID_DRIFT_PRICE_LO", "40")
     monkeypatch.setenv("MERID_DRIFT_PRICE_HI", "74")
 
 
-def _cheap_on(monkeypatch, floor=-6.0):
+def _cheap_on(monkeypatch, floor=0.5):
     monkeypatch.setenv("MERID_CHEAP_NO_LANE_ENABLED", "1")
     monkeypatch.setenv("MERID_CHEAP_NO_MIN_NET_EV_CENTS", str(floor))
     monkeypatch.setenv("MERID_CHEAP_NO_PRICE_LO", "25")
@@ -123,9 +132,9 @@ def _contradicting_doge_cell():
 def test_challenge_admits_at_drift_floor(monkeypatch):
     """In-band drift candidate with EV >= lane floor must challenge-admit —
     the generic positive uplift is structurally unachievable by design."""
-    _drift_on(monkeypatch, floor=-6.0)
+    _drift_on(monkeypatch, floor=0.5)
     d = _eval(dict(_contradicting_doge_cell()),
-              entry_price_cents=56.0, net_edge_cents=-4.0)
+              entry_price_cents=56.0, net_edge_cents=1.0)
     assert d.code == "CHALLENGE_ELIGIBLE"
     assert d.allowed and d.escape_required
 
@@ -133,16 +142,16 @@ def test_challenge_admits_at_drift_floor(monkeypatch):
 def test_challenge_generic_margin_when_lane_disabled():
     """Same contradiction, lane off -> the generic positive margin applies."""
     d = _eval(dict(_contradicting_doge_cell()),
-              entry_price_cents=56.0, net_edge_cents=-4.0)
+              entry_price_cents=56.0, net_edge_cents=1.0)
     assert d.code == "CHALLENGE_INSUFFICIENT"
     assert not d.allowed
 
 
 def test_challenge_lane_floor_still_binds_below_floor(monkeypatch):
-    """The lane floor is a bound, not a bypass: -7c < -6c stays blocked."""
-    _drift_on(monkeypatch, floor=-6.0)
+    """The lane floor is a bound, not a bypass: +0.2c < +0.5c stays blocked."""
+    _drift_on(monkeypatch, floor=0.5)
     d = _eval(dict(_contradicting_doge_cell()),
-              entry_price_cents=56.0, net_edge_cents=-7.0)
+              entry_price_cents=56.0, net_edge_cents=0.2)
     assert d.code == "CHALLENGE_INSUFFICIENT"
     assert not d.allowed
 
@@ -154,25 +163,25 @@ def test_challenge_lane_floor_still_binds_below_floor(monkeypatch):
 def test_sparse_matched_pass_at_drift_floor(monkeypatch):
     """No price-matched dense cell -> economic bound = lane floor, not the
     max sparse uplift."""
-    _drift_on(monkeypatch, floor=-6.0)
+    _drift_on(monkeypatch, floor=0.5)
     cells = {"DOGE|no|75-89|late": _cell(w=8, l=12, entry=80)}
-    d = _eval(cells, entry_price_cents=56.0, net_edge_cents=-4.0)
+    d = _eval(cells, entry_price_cents=56.0, net_edge_cents=1.0)
     assert d.code == "SPARSE_MATCHED_PASS"
     assert d.allowed and d.escape_required
-    assert d.required_margin_cents == pytest.approx(-6.0)
+    assert d.required_margin_cents == pytest.approx(0.5)
 
 
 def test_sparse_matched_insufficient_without_lane():
     cells = {"DOGE|no|75-89|late": _cell(w=8, l=12, entry=80)}
-    d = _eval(cells, entry_price_cents=56.0, net_edge_cents=-4.0)
+    d = _eval(cells, entry_price_cents=56.0, net_edge_cents=1.0)
     assert d.code == "SPARSE_MATCHED_INSUFFICIENT"
     assert not d.allowed
 
 
 def test_evidence_empty_pass_at_cheap_no_floor(monkeypatch):
     """No cell evidence at all -> lane floor substitutes the uplift bound."""
-    _cheap_on(monkeypatch, floor=-6.0)
-    d = _eval({}, side="no", entry_price_cents=30.0, net_edge_cents=-4.0)
+    _cheap_on(monkeypatch, floor=0.5)
+    d = _eval({}, side="no", entry_price_cents=30.0, net_edge_cents=1.0)
     assert d.code == "EVIDENCE_EMPTY_PASS"
     assert d.allowed and d.escape_required
 
@@ -180,8 +189,8 @@ def test_evidence_empty_pass_at_cheap_no_floor(monkeypatch):
 def test_cheap_no_floor_is_no_side_only(monkeypatch):
     """cheap_no is a NO-side lane; a YES candidate in-band gets the generic
     bound instead."""
-    _cheap_on(monkeypatch, floor=-6.0)
-    d = _eval({}, side="yes", entry_price_cents=30.0, net_edge_cents=-4.0)
+    _cheap_on(monkeypatch, floor=0.5)
+    d = _eval({}, side="yes", entry_price_cents=30.0, net_edge_cents=1.0)
     assert d.code == "EVIDENCE_EMPTY_INSUFFICIENT"
     assert not d.allowed
 

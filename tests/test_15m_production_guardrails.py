@@ -261,10 +261,12 @@ class TestArchitectureDocumentation(BaseTestGuardrails):
     
     def test_profile_architecture_doc_exists(self):
         """Architecture doc for profile as single source of truth should exist."""
-        arch_doc = Path("docs/15M_KALSHI_PROFILE_ARCHITECTURE.md")
+        # 2026-12-15: the doc moved under docs/archive/ in the dd96b2a4
+        # docs-sprawl archival; the architecture contract is unchanged.
+        arch_doc = Path("docs/archive/15M_KALSHI_PROFILE_ARCHITECTURE.md")
         
         assert arch_doc.exists(), \
-            "docs/15M_KALSHI_PROFILE_ARCHITECTURE.md not found"
+            "docs/archive/15M_KALSHI_PROFILE_ARCHITECTURE.md not found"
         
         content = self._read_file_utf8(arch_doc)
         assert "single source of truth" in content.lower(), \

@@ -7659,9 +7659,19 @@ def _compute_trade_decision_impl(
             ("yes", yes_price_cents, yes_breakdown, _yes_price_cap_block),
             ("no", no_price_cents, no_breakdown, _no_price_cap_block),
         ):
-            if _relief_block is not None and _relief_bd is not None and _dr.moneyness_ev_relief(
-                _relief_side, asset, _relief_px,
-                float(_relief_bd.net_edge) * 100.0 if _relief_bd.net_edge is not None else None,
+            # 2026-12-15: blocked-band vetoes are never cleared by the EV
+            # relief — same rule as the cap-except probes.  The band is a
+            # realized-fill falsification (70-89.99c ran -7..-13c/mkt four
+            # independent times); every band entry claims >=2c edge by
+            # construction, so a relief keyed on the edge claim re-opens
+            # the exact cohort the band exists to close.
+            if (
+                _relief_block is not None
+                and "_band_" not in str(_relief_block)
+                and _relief_bd is not None and _dr.moneyness_ev_relief(
+                    _relief_side, asset, _relief_px,
+                    float(_relief_bd.net_edge) * 100.0 if _relief_bd.net_edge is not None else None,
+                )
             ):
                 indicators[f"{_relief_side}_legacy_price_veto"] = _relief_block
                 indicators[f"{_relief_side}_moneyness_ev_relief"] = True
