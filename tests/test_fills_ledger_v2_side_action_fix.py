@@ -35,6 +35,20 @@ def _record_intent(ledger, side, action, order_id=None, client_order_id=None, en
     ledger.record_intent(intent)
 
 
+def _isolate_position_cache_from_ledger(cache, monkeypatch):
+    monkeypatch.setattr(cache, "_get_fills_ledger", lambda: None)
+
+
+def _install_cache_ledger(cache, ledger, monkeypatch):
+    monkeypatch.setattr(cache, "_fills_ledger", ledger)
+    monkeypatch.setattr(cache, "_get_fills_ledger", lambda: ledger)
+
+
+def _store_fill(ledger, fill):
+    ledger._fills[fill.fill_id] = fill
+    ledger._fills_by_market.setdefault(fill.market_ticker, []).append(fill.fill_id)
+
+
 class TestV2FillSideActionDerivation:
     """_parse_fill must preserve raw exchange execution fields and derive the
     canonical position effect from them.  Per Kalshi's documented
@@ -229,9 +243,10 @@ class TestPositionCacheNoPnl:
     """Long NO position PnL must use (exit - entry) in own-side cents."""
 
     @pytest.mark.asyncio
-    async def test_no_position_realized_pnl(self):
+    async def test_no_position_realized_pnl(self, monkeypatch):
         from merid.event_venues.kalshi.position_cache import get_position_cache
         cache = get_position_cache()
+        _isolate_position_cache_from_ledger(cache, monkeypatch)
         # Fresh singleton per test run; use a unique market
         market_id = "KXETH15M-PNL-TEST"
         cache._positions = {}
@@ -386,10 +401,11 @@ class TestEquivalentOrderPairCanonicalization:
         assert pos.avg_price_cents == 36
 
     @pytest.mark.asyncio
-    async def test_buy_no_closes_long_yes(self):
+    async def test_buy_no_closes_long_yes(self, monkeypatch):
         """BUY NO is a valid close of an existing long YES position."""
         from merid.event_venues.kalshi.position_cache import get_position_cache
         cache = get_position_cache()
+        _isolate_position_cache_from_ledger(cache, monkeypatch)
         cache._positions = {}
         cache._applied_fill_ids.clear()
         cache._reconciliation_halted.clear()
@@ -430,10 +446,11 @@ class TestEquivalentOrderPairCanonicalization:
         assert float(pos.realized_pnl_usd) == pytest.approx(0.28)
 
     @pytest.mark.asyncio
-    async def test_sell_no_closes_long_no(self):
+    async def test_sell_no_closes_long_no(self, monkeypatch):
         """SELL NO is a valid close of an existing long NO position."""
         from merid.event_venues.kalshi.position_cache import get_position_cache
         cache = get_position_cache()
+        _isolate_position_cache_from_ledger(cache, monkeypatch)
         cache._positions = {}
         cache._applied_fill_ids.clear()
         cache._reconciliation_halted.clear()
@@ -469,10 +486,11 @@ class TestEquivalentOrderPairCanonicalization:
         assert float(pos.realized_pnl_usd) == pytest.approx(-0.10)
 
     @pytest.mark.asyncio
-    async def test_buy_yes_closes_long_no(self):
+    async def test_buy_yes_closes_long_no(self, monkeypatch):
         """BUY YES is a valid close of an existing long NO position."""
         from merid.event_venues.kalshi.position_cache import get_position_cache
         cache = get_position_cache()
+        _isolate_position_cache_from_ledger(cache, monkeypatch)
         cache._positions = {}
         cache._applied_fill_ids.clear()
         cache._reconciliation_halted.clear()
@@ -513,10 +531,11 @@ class TestEquivalentOrderPairCanonicalization:
         assert float(pos.realized_pnl_usd) == pytest.approx(0.15)
 
     @pytest.mark.asyncio
-    async def test_sell_yes_closes_long_yes(self):
+    async def test_sell_yes_closes_long_yes(self, monkeypatch):
         """SELL YES is a valid close of an existing long YES position."""
         from merid.event_venues.kalshi.position_cache import get_position_cache
         cache = get_position_cache()
+        _isolate_position_cache_from_ledger(cache, monkeypatch)
         cache._positions = {}
         cache._applied_fill_ids.clear()
         cache._reconciliation_halted.clear()
@@ -572,13 +591,14 @@ class TestExitClassificationAndIdempotency:
         yield
 
     @pytest.mark.asyncio
-    async def test_sell_yes_reduce_only_closes_long_yes_no_inversion(self):
+    async def test_sell_yes_reduce_only_closes_long_yes_no_inversion(self, monkeypatch):
         """SELL_YES with reduce_only closes long YES and never creates long NO."""
         from merid.event_venues.kalshi.position_cache import get_position_cache
         from merid.event_venues.kalshi.fills_ledger import KalshiFillsLedger, OrderIntent
 
         cache = get_position_cache()
         ledger = KalshiFillsLedger()
+        _install_cache_ledger(cache, ledger, monkeypatch)
 
         # Record an entry intent and fill it.
         ledger.record_intent(OrderIntent(
@@ -606,6 +626,7 @@ class TestExitClassificationAndIdempotency:
         }
         entry_fill = ledger._parse_fill(entry_raw, "http_poller")
         assert entry_fill.is_exit is False
+        _store_fill(ledger, entry_fill)
 
         await cache.on_fill(
             market_id="KXETH15M-REDUCE-SELL-YES",
@@ -657,6 +678,7 @@ class TestExitClassificationAndIdempotency:
         assert exit_fill.canonical_position_side == "yes"
         assert exit_fill.canonical_position_action == "sell"
         assert exit_fill.price_cents == 60
+        _store_fill(ledger, exit_fill)
 
         await cache.on_fill(
             market_id="KXETH15M-REDUCE-SELL-YES",
@@ -676,13 +698,14 @@ class TestExitClassificationAndIdempotency:
         assert float(pos.realized_pnl_usd) == pytest.approx(0.10)
 
     @pytest.mark.asyncio
-    async def test_buy_no_reduce_only_closes_long_yes_never_creates_long_no(self):
+    async def test_buy_no_reduce_only_closes_long_yes_never_creates_long_no(self, monkeypatch):
         """BUY_NO with reduce_only closes long YES and never creates long NO."""
         from merid.event_venues.kalshi.position_cache import get_position_cache
         from merid.event_venues.kalshi.fills_ledger import KalshiFillsLedger, OrderIntent
 
         cache = get_position_cache()
         ledger = KalshiFillsLedger()
+        _install_cache_ledger(cache, ledger, monkeypatch)
 
         # Create a long-YES position via BUY_YES entry.
         ledger.record_intent(OrderIntent(
@@ -710,6 +733,7 @@ class TestExitClassificationAndIdempotency:
         }
         entry_fill = ledger._parse_fill(entry_raw, "http_poller")
         assert entry_fill.is_exit is False
+        _store_fill(ledger, entry_fill)
 
         await cache.on_fill(
             market_id="KXETH15M-REDUCE-BUY-NO",
@@ -757,6 +781,7 @@ class TestExitClassificationAndIdempotency:
         exit_fill = ledger._parse_fill(exit_raw, "http_poller")
         assert exit_fill.is_exit is True
         assert exit_fill.reduce_only is True
+        _store_fill(ledger, exit_fill)
 
         await cache.on_fill(
             market_id="KXETH15M-REDUCE-BUY-NO",
@@ -1097,3 +1122,51 @@ class TestPositionCacheLabelRobustness:
         assert pos.side == "no"
         assert pos.quantity_cc == 100
         assert pos.avg_price_cents == 40
+
+
+@pytest.mark.asyncio
+async def test_modern_dollars_fill_derives_missing_complement_leg(ledger):
+    """Modern ``*_dollars`` fill prices share the unified binary execution price.
+
+    Kalshi's low-latency fill WS documents only ``yes_price_dollars``.  That is
+    not missing/ambiguous legacy evidence: the NO cost of the same binary trade
+    is exactly the dollar complement.  The ledger must materialize that leg so
+    cross-leg position cost basis does not quarantine a valid modern fill.
+    """
+    raw = {
+        "fill_id": "fill-modern-derived-no",
+        "market_ticker": "KXETH15M-TEST",
+        "outcome_side": "no",
+        "book_side": "ask",
+        "action": "buy",
+        "yes_price_dollars": "0.6800",
+        "count_fp": "1",
+        "fee_cost": "0",
+    }
+    fill = ledger._parse_fill(raw, "websocket")
+    assert fill.yes_price_dollars == Decimal("0.6800")
+    assert fill.no_price_dollars == Decimal("0.3200")
+    assert fill.price_cents == 32
+
+
+@pytest.mark.asyncio
+async def test_legacy_integer_fill_does_not_derive_missing_complement_leg(ledger):
+    """Legacy integer-cent fields are not enough provenance for complementing.
+
+    They predate the normalized direction/pricing contract and may arrive with
+    swapped or partial labels through old adapters.  Those fills remain
+    evidence-incomplete instead of inventing a held-side price.
+    """
+    raw = {
+        "fill_id": "fill-legacy-no-complement",
+        "market_ticker": "KXETH15M-TEST",
+        "outcome_side": "no",
+        "book_side": "ask",
+        "action": "buy",
+        "yes_price": 68,
+        "count_fp": "1",
+        "fee_cost": "0",
+    }
+    fill = ledger._parse_fill(raw, "websocket")
+    assert fill.yes_price_dollars == Decimal("0.68")
+    assert fill.no_price_dollars is None

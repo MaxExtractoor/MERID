@@ -552,3 +552,486 @@ class TestFractionalTailPositionAccounting:
         assert pos.side == "no"
         assert pos.avg_price_cents == pytest.approx(4.7)
         assert pos.entry_price_cost_usd == Decimal("0.047")
+
+
+class TestCrossLegWindowExposureNotional:
+    """Window exposure must be accounted in the acquired outcome's price space."""
+
+    @pytest.mark.asyncio
+    async def test_sell_yes_opening_long_no_uses_no_leg_notional(self, monkeypatch):
+        """A maker BUY_NO reported as SELL_YES@40c acquires NO at 60c.
+
+        If the cache accounts the YES execution leg instead, it releases only
+        $0.40 of the $0.60 resting reservation and records only $0.40 of real
+        exposure: $0.20 leaks as permanent resting exposure while the live
+        position is undercounted by the same amount.
+        """
+        from datetime import datetime, timezone
+
+        import merid.event_venues.kalshi.offset_hedging as offset_hedging
+        import merid.event_venues.kalshi.round_trip_monitor as round_trip_monitor
+        import merid.event_venues.kalshi.bankroll_service_v2 as bankroll_service_v2
+        import merid.risk.profiles.kalshi_crypto_15m_risk_envelope as envelope_mod
+
+        envelope_calls = []
+
+        class _Envelope:
+            def release_resting_order_exposure(self, *, agent_id, order_notional_usd):
+                envelope_calls.append(("release", agent_id, Decimal(str(order_notional_usd))))
+
+            def record_order_execution(self, *, agent_id, order_notional_usd, asset=None):
+                envelope_calls.append(("execute", agent_id, Decimal(str(order_notional_usd)), asset))
+
+        async def _no_bankroll_service():
+            return None
+
+        async def _no_hedge(*args, **kwargs):
+            return None
+
+        class _RoundTripMonitor:
+            def record_entry(self, record):
+                return None
+
+        monkeypatch.setattr(envelope_mod, "get_kalshi_crypto_15m_risk_envelope", lambda *a, **k: _Envelope())
+        monkeypatch.setattr(bankroll_service_v2, "get_bankroll_service", _no_bankroll_service)
+        monkeypatch.setattr(offset_hedging, "handle_fill_for_hedging", _no_hedge)
+        monkeypatch.setattr(round_trip_monitor, "get_round_trip_monitor", lambda: _RoundTripMonitor())
+
+        fill = SimpleNamespace(
+            fill_id="fill-crossleg-no-entry",
+            order_id="order-crossleg-no-entry",
+            created_time=datetime.now(timezone.utc),
+            canonical_position_side="yes",
+            canonical_position_action="sell",
+            canonical_leg_price_cents=40,
+            canonical_yes_delta_cc=-100,
+            yes_price_dollars=Decimal("0.4000"),
+            no_price_dollars=Decimal("0.6000"),
+            proceeds_dollars=Decimal("-0.6000"),
+            quantity_cc=100,
+            count_fp=Decimal("1.00"),
+            exchange_index=2,
+            unmatched=False,
+            is_exit=False,
+            reduce_only=False,
+            entry_or_exit="entry",
+            raw_payload={},
+            client_order_id="merid-crossleg-no-entry",
+            agent_id="XRP_15M",
+        )
+
+        class _Ledger:
+            def get_fill_by_id(self, fill_id):
+                return fill if fill_id == fill.fill_id else None
+
+        cache = KalshiPositionCache()
+        cache._positions.clear()
+        cache._applied_fill_ids.clear()
+        cache._fills_ledger = _Ledger()
+        monkeypatch.setattr(cache, "_upsert_monitor_position", lambda *a, **k: None)
+        monkeypatch.setattr(cache, "_save_applied_fill_ids", lambda: None)
+
+        await cache.on_fill(
+            market_id="KXXRP15M-30DEC010000-00",
+            contracts=1,
+            price_cents=40,
+            fee_cents=0,
+            side="yes",
+            action="sell",
+            is_exit=False,
+            client_order_id="merid-crossleg-no-entry",
+            fill_id=fill.fill_id,
+            quantity_cc=100,
+            canonicalization_state="TRUSTED_LIVE_V1",
+            yes_price_cents=40,
+            no_price_cents=60,
+        )
+
+        execute_calls = [c for c in envelope_calls if c[0] == "execute"]
+        release_calls = [c for c in envelope_calls if c[0] == "release"]
+        assert execute_calls, "entry fill must record execution exposure"
+        assert release_calls, "entry fill must release the resting reservation"
+        assert execute_calls[0][2] == Decimal("0.6")
+        assert release_calls[0][2] == Decimal("0.6")
+
+        position = cache._positions["KXXRP15M-30DEC010000-00"]
+        assert position.side == "no"
+        assert position.thesis_side == "no"
+        assert position.avg_price_cents == 60
+        assert position.entry_fill_price_cents == 60
+        assert position.all_in_entry_basis_cents == 60
+        assert position.entry_price_cost_usd == Decimal("0.6000")
+        assert position.entry_cash_proceeds_usd == Decimal("-0.6000")
+
+
+def test_monitor_upsert_crossleg_entry_uses_held_side_price_for_targets(monkeypatch):
+    """The monitor must not arm TP/scale geometry from the execution leg.
+
+    For SELL_YES@40 opening long NO@60, a fallback target derived from 40c
+    would sit below the true entry and harvest an immediate loss.  The monitor
+    position must use the cached NO@60 basis.
+    """
+    import merid.position_management.position_monitor as position_monitor
+
+    captured = {}
+
+    class _Monitor:
+        def upsert_position(self, position, caller=None):
+            captured["position"] = position
+            captured["caller"] = caller
+
+    monkeypatch.setattr(position_monitor, "get_position_monitor", lambda: _Monitor())
+
+    cache = KalshiPositionCache()
+    cached = CachedPosition(
+        market_id="KXXRP15M-CROSS-MONITOR",
+        agent_id="XRP_15M",
+        contracts=1,
+        quantity_cc=100,
+        side="no",
+        thesis_side="no",
+        outcome_side="no",
+        avg_price_cents=60,
+        entry_fill_price_cents=60,
+        all_in_entry_basis_cents=60,
+        realized_pnl_usd=Decimal("0"),
+        unrealized_pnl_usd=Decimal("0"),
+    )
+
+    cache._upsert_monitor_position(
+        cached_position=cached,
+        client_order_id="merid-crossleg-monitor",
+        fill_id="fill-crossleg-monitor",
+        fill_source="alpha",
+        is_exit=False,
+        price_cents=40,  # execution YES leg; must not drive target geometry
+    )
+
+    monitored = captured.get("position")
+    assert monitored is not None
+    assert monitored.side.value.lower() == "no"
+    assert monitored.avg_entry_price_cents == 60
+    assert monitored.entry_fill_price_cents == 60
+    assert monitored.take_profit_price_cents is not None
+    assert monitored.take_profit_price_cents > 60
+
+
+def _install_fill_side_effect_stubs(monkeypatch):
+    """Neutralize external fill side effects and capture window exposure calls."""
+    import merid.event_venues.kalshi.offset_hedging as offset_hedging
+    import merid.event_venues.kalshi.round_trip_monitor as round_trip_monitor
+    import merid.event_venues.kalshi.bankroll_service_v2 as bankroll_service_v2
+    import merid.risk.profiles.kalshi_crypto_15m_risk_envelope as envelope_mod
+
+    envelope_calls = []
+
+    class _Envelope:
+        def release_resting_order_exposure(self, *, agent_id, order_notional_usd):
+            envelope_calls.append(("release", agent_id, Decimal(str(order_notional_usd))))
+
+        def record_order_execution(self, *, agent_id, order_notional_usd, asset=None):
+            envelope_calls.append(("execute", agent_id, Decimal(str(order_notional_usd)), asset))
+
+        def record_position_closure(self, *, agent_id, position_notional_usd, asset=None):
+            envelope_calls.append(("close", agent_id, Decimal(str(position_notional_usd)), asset))
+
+    async def _no_bankroll_service():
+        return None
+
+    async def _no_hedge(*args, **kwargs):
+        return None
+
+    class _RoundTripMonitor:
+        def record_entry(self, record):
+            return None
+
+        def record_exit(self, *args, **kwargs):
+            return None
+
+    monkeypatch.setattr(envelope_mod, "get_kalshi_crypto_15m_risk_envelope", lambda *a, **k: _Envelope())
+    monkeypatch.setattr(bankroll_service_v2, "get_bankroll_service", _no_bankroll_service)
+    monkeypatch.setattr(offset_hedging, "handle_fill_for_hedging", _no_hedge)
+    monkeypatch.setattr(round_trip_monitor, "get_round_trip_monitor", lambda: _RoundTripMonitor())
+    return envelope_calls
+
+
+@pytest.mark.asyncio
+async def test_sell_no_opening_long_yes_uses_yes_leg_notional(monkeypatch):
+    """Reverse cross-leg form: SELL_NO@40 acquires long YES at 60c."""
+    from datetime import datetime, timezone
+
+    envelope_calls = _install_fill_side_effect_stubs(monkeypatch)
+    fill = SimpleNamespace(
+        fill_id="fill-crossleg-yes-entry",
+        order_id="order-crossleg-yes-entry",
+        created_time=datetime.now(timezone.utc),
+        canonical_position_side="no",
+        canonical_position_action="sell",
+        canonical_leg_price_cents=40,
+        canonical_yes_delta_cc=100,
+        yes_price_dollars=Decimal("0.6000"),
+        no_price_dollars=Decimal("0.4000"),
+        proceeds_dollars=Decimal("-0.6000"),
+        quantity_cc=100,
+        count_fp=Decimal("1.00"),
+        exchange_index=3,
+        unmatched=False,
+        is_exit=False,
+        reduce_only=False,
+        entry_or_exit="entry",
+        raw_payload={},
+        client_order_id="merid-crossleg-yes-entry",
+        agent_id="XRP_15M",
+    )
+
+    class _Ledger:
+        def get_fill_by_id(self, fill_id):
+            return fill if fill_id == fill.fill_id else None
+
+    cache = KalshiPositionCache()
+    cache._positions.clear()
+    cache._applied_fill_ids.clear()
+    cache._fills_ledger = _Ledger()
+    monkeypatch.setattr(cache, "_upsert_monitor_position", lambda *a, **k: None)
+    monkeypatch.setattr(cache, "_save_applied_fill_ids", lambda: None)
+
+    await cache.on_fill(
+        market_id="KXXRP15M-30DEC010000-00",
+        contracts=1,
+        price_cents=40,
+        fee_cents=0,
+        side="no",
+        action="sell",
+        is_exit=False,
+        client_order_id="merid-crossleg-yes-entry",
+        fill_id=fill.fill_id,
+        quantity_cc=100,
+        canonicalization_state="TRUSTED_LIVE_V1",
+        yes_price_cents=60,
+        no_price_cents=40,
+    )
+
+    execute_calls = [c for c in envelope_calls if c[0] == "execute"]
+    release_calls = [c for c in envelope_calls if c[0] == "release"]
+    assert execute_calls and release_calls
+    assert execute_calls[0][2] == Decimal("0.6")
+    assert release_calls[0][2] == Decimal("0.6")
+
+    position = cache._positions["KXXRP15M-30DEC010000-00"]
+    assert position.side == "yes"
+    assert position.avg_price_cents == 60
+    assert position.entry_fill_price_cents == 60
+    assert position.entry_price_cost_usd == Decimal("0.6000")
+
+
+@pytest.mark.asyncio
+async def test_crossleg_partial_fill_uses_exact_partial_notional(monkeypatch):
+    """Partial cross-leg fills account only the filled fraction, at the held leg."""
+    from datetime import datetime, timezone
+
+    envelope_calls = _install_fill_side_effect_stubs(monkeypatch)
+    fill = SimpleNamespace(
+        fill_id="fill-crossleg-no-partial",
+        order_id="order-crossleg-no-partial",
+        created_time=datetime.now(timezone.utc),
+        canonical_position_side="yes",
+        canonical_position_action="sell",
+        canonical_leg_price_cents=40,
+        canonical_yes_delta_cc=-50,
+        yes_price_dollars=Decimal("0.4000"),
+        no_price_dollars=Decimal("0.6000"),
+        proceeds_dollars=Decimal("-0.3000"),
+        quantity_cc=50,
+        count_fp=Decimal("0.50"),
+        exchange_index=4,
+        unmatched=False,
+        is_exit=False,
+        reduce_only=False,
+        entry_or_exit="entry",
+        raw_payload={},
+        client_order_id="merid-crossleg-no-partial",
+        agent_id="XRP_15M",
+    )
+
+    class _Ledger:
+        def get_fill_by_id(self, fill_id):
+            return fill if fill_id == fill.fill_id else None
+
+    cache = KalshiPositionCache()
+    cache._positions.clear()
+    cache._applied_fill_ids.clear()
+    cache._fills_ledger = _Ledger()
+    monkeypatch.setattr(cache, "_upsert_monitor_position", lambda *a, **k: None)
+    monkeypatch.setattr(cache, "_save_applied_fill_ids", lambda: None)
+
+    await cache.on_fill(
+        market_id="KXXRP15M-30DEC010000-00",
+        contracts=1,
+        price_cents=40,
+        fee_cents=0,
+        side="yes",
+        action="sell",
+        is_exit=False,
+        client_order_id="merid-crossleg-no-partial",
+        fill_id=fill.fill_id,
+        quantity_cc=50,
+        canonicalization_state="TRUSTED_LIVE_V1",
+        yes_price_cents=40,
+        no_price_cents=60,
+    )
+
+    execute_calls = [c for c in envelope_calls if c[0] == "execute"]
+    release_calls = [c for c in envelope_calls if c[0] == "release"]
+    assert execute_calls and release_calls
+    assert execute_calls[0][2] == Decimal("0.3")
+    assert release_calls[0][2] == Decimal("0.3")
+    position = cache._positions["KXXRP15M-30DEC010000-00"]
+    assert position.quantity_cc == 50
+    assert position.entry_price_cost_usd == Decimal("0.3000")
+
+
+@pytest.mark.asyncio
+async def test_crossleg_entry_missing_held_leg_fails_closed(monkeypatch):
+    """No complement synthesis: missing held-leg evidence quarantines the fill."""
+    from datetime import datetime, timezone
+
+    envelope_calls = _install_fill_side_effect_stubs(monkeypatch)
+    fill = SimpleNamespace(
+        fill_id="fill-crossleg-missing-no-leg",
+        order_id="order-crossleg-missing-no-leg",
+        created_time=datetime.now(timezone.utc),
+        canonical_position_side="yes",
+        canonical_position_action="sell",
+        canonical_leg_price_cents=40,
+        canonical_yes_delta_cc=-100,
+        yes_price_dollars=Decimal("0.4000"),
+        no_price_dollars=None,
+        proceeds_dollars=None,
+        quantity_cc=100,
+        count_fp=Decimal("1.00"),
+        exchange_index=5,
+        unmatched=False,
+        is_exit=False,
+        reduce_only=False,
+        entry_or_exit="entry",
+        raw_payload={},
+        client_order_id="merid-crossleg-missing-no-leg",
+        agent_id="XRP_15M",
+    )
+
+    class _Ledger:
+        def get_fill_by_id(self, fill_id):
+            return fill if fill_id == fill.fill_id else None
+
+    cache = KalshiPositionCache()
+    cache._positions.clear()
+    cache._applied_fill_ids.clear()
+    cache._reconciliation_halted.clear()
+    cache._fills_ledger = _Ledger()
+    monkeypatch.setattr(cache, "_upsert_monitor_position", lambda *a, **k: None)
+    monkeypatch.setattr(cache, "_save_applied_fill_ids", lambda: None)
+
+    await cache.on_fill(
+        market_id="KXXRP15M-30DEC010000-00",
+        contracts=1,
+        price_cents=40,
+        fee_cents=0,
+        side="yes",
+
+        action="sell",
+        is_exit=False,
+        client_order_id="merid-crossleg-missing-no-leg",
+        fill_id=fill.fill_id,
+        quantity_cc=100,
+        canonicalization_state="TRUSTED_LIVE_V1",
+        yes_price_cents=40,
+        no_price_cents=None,
+    )
+
+    assert not envelope_calls
+    assert "KXXRP15M-30DEC010000-00" not in cache._positions
+    assert cache._reconciliation_halted.get("KXXRP15M-30DEC010000-00") is True
+    assert fill.fill_id not in cache._applied_fill_ids
+
+
+@pytest.mark.asyncio
+async def test_crossleg_exit_releases_entry_basis_not_exit_leg(monkeypatch):
+    """BUY_NO@40 closing long YES executes at YES@60 in position space.
+
+    Window exposure was reserved at the entry acquisition cost (50c), so the
+    close must release that basis rather than either the NO execution leg (40c)
+    or the YES exit proceeds (60c).
+    """
+    from datetime import datetime, timezone
+
+    envelope_calls = _install_fill_side_effect_stubs(monkeypatch)
+    market_id = "KXXRP15M-30DEC010000-00"
+    fill = SimpleNamespace(
+        fill_id="fill-crossleg-yes-exit",
+        order_id="order-crossleg-yes-exit",
+        created_time=datetime.now(timezone.utc),
+        canonical_position_side="no",
+        canonical_position_action="buy",
+        canonical_leg_price_cents=40,
+        canonical_yes_delta_cc=-100,
+        yes_price_dollars=Decimal("0.6000"),
+        no_price_dollars=Decimal("0.4000"),
+        proceeds_dollars=Decimal("0.6000"),
+        quantity_cc=100,
+        count_fp=Decimal("1.00"),
+        exchange_index=6,
+        unmatched=False,
+        is_exit=True,
+        reduce_only=True,
+        entry_or_exit="exit",
+        raw_payload={},
+        client_order_id="merid-crossleg-yes-exit",
+        agent_id="XRP_15M",
+    )
+
+    class _Ledger:
+        def get_fill_by_id(self, fill_id):
+            return fill if fill_id == fill.fill_id else None
+
+    cache = KalshiPositionCache()
+    cache._positions.clear()
+    cache._applied_fill_ids.clear()
+    cache._fills_ledger = _Ledger()
+    cache._positions[market_id] = CachedPosition(
+        market_id=market_id,
+        agent_id="XRP_15M",
+        contracts=1,
+        quantity_cc=100,
+        side="yes",
+        thesis_side="yes",
+        outcome_side="yes",
+        avg_price_cents=50,
+        entry_fill_price_cents=50,
+        all_in_entry_basis_cents=50,
+        entry_cash_proceeds_usd=Decimal("-0.5000"),
+        entry_price_cost_usd=Decimal("0.5000"),
+        realized_pnl_usd=Decimal("0"),
+        unrealized_pnl_usd=Decimal("0"),
+    )
+    monkeypatch.setattr(cache, "_upsert_monitor_position", lambda *a, **k: None)
+    monkeypatch.setattr(cache, "_save_applied_fill_ids", lambda: None)
+
+    await cache.on_fill(
+        market_id=market_id,
+        contracts=1,
+        price_cents=40,
+        fee_cents=0,
+        side="no",
+        action="buy",
+        is_exit=True,
+        client_order_id="merid-crossleg-yes-exit",
+        fill_id=fill.fill_id,
+        quantity_cc=100,
+        canonicalization_state="TRUSTED_LIVE_V1",
+        yes_price_cents=60,
+        no_price_cents=40,
+    )
+
+    close_calls = [c for c in envelope_calls if c[0] == "close"]
+    assert close_calls, "exit fill must release window exposure"
+    assert close_calls[0][2] == Decimal("0.5")

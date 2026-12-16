@@ -694,6 +694,7 @@ async def reconcile_attempt(
 
     order = None
     source = "inconclusive"
+    client_absence_proven = False
     if attempt.order_id:
         try:
             res = await client.get_order_result(attempt.order_id)
@@ -719,6 +720,12 @@ async def reconcile_attempt(
             if getattr(res, "success", False):
                 order = res.unwrap_or(None)
                 source = "client_order_id_lookup"
+                if order is None:
+                    _meta = getattr(res, "metadata", {}) or {}
+                    client_absence_proven = (
+                        _meta.get("historical_scanned") is True
+                        and not _meta.get("historical_error")
+                    )
         except Exception as exc:
             logger.warning(
                 "[EXIT-RECONCILE] client-id lookup failed key=%s: %s",
@@ -729,6 +736,14 @@ async def reconcile_attempt(
             arb.resolve_reconcile(position_key, ReconcileEvidence(
                 order_found=False, terminal=True, filled_cc=0,
                 source="local_no_transmit"))
+        elif client_absence_proven:
+            # The scoped lookup covered every live order view plus the
+            # complete historical archive for this ticker/attempt window.
+            # That is positive exchange evidence of non-existence, unlike a
+            # transport failure or a live-tier-only miss.
+            arb.resolve_reconcile(position_key, ReconcileEvidence(
+                order_found=False, terminal=True, filled_cc=0,
+                source="live_historical_absent"))
         elif _market_is_terminal(
                 market_id or position_key.split("|", 1)[0]):
             # Market close cancels every resting order — an unfindable

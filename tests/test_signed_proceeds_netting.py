@@ -122,3 +122,138 @@ def test_buy_no_form_netted_against_held_yes():
                   count="0.60", qty_cc=60, fee="0.0036")
     # proceeds_side=no -> proceeds_price=0.09, opposite=yes 0.91
     assert p == Decimal("0.91") * Decimal("0.60") - Decimal("0.0036")
+
+
+def test_trusted_unmatched_fills_still_count_as_cash_exposure():
+    """Intent-correlation uncertainty must not erase a venue execution.
+
+    Restart restore marks legacy rows ``legacy_identity_unverified`` even when
+    their direction is trusted.  Those rows are still real account executions:
+    excluding them from prior exposure turns a complement-buy close into a
+    fresh buy and injects a spurious -$1/contract cash inversion on every
+    restart migration.
+    """
+    from datetime import datetime, timezone, timedelta
+    from merid.event_venues.kalshi.fills_ledger import KalshiFill
+
+    ledger = KalshiFillsLedger()
+    t0 = datetime(2026, 10, 9, 15, 24, tzinfo=timezone.utc)
+    entry = KalshiFill(
+        fill_id="entry-unmatched",
+        market_ticker="KXDOGE15M-TEST",
+        side="yes",
+        action="sell",
+        count_fp=Decimal("1.00"),
+        quantity_cc=100,
+        yes_price_dollars=Decimal("0.60"),
+        no_price_dollars=Decimal("0.40"),
+        fee_cost=Decimal("0"),
+        proceeds_dollars=Decimal("-0.40"),
+        canonical_position_side="yes",
+        canonical_position_action="sell",
+        canonical_leg_price_cents=60,
+        canonical_yes_delta_cc=-100,
+        canonicalization_state="TRUSTED_LIVE_V1",
+        unmatched=True,
+        unmatched_reason="legacy_identity_unverified",
+        created_time=t0,
+    )
+    exit_fill = KalshiFill(
+        fill_id="exit-unmatched",
+        market_ticker="KXDOGE15M-TEST",
+        side="yes",
+        action="buy",
+        count_fp=Decimal("1.00"),
+        quantity_cc=100,
+        yes_price_dollars=Decimal("0.20"),
+        no_price_dollars=Decimal("0.80"),
+        fee_cost=Decimal("0"),
+        proceeds_dollars=Decimal("0.80"),
+        canonical_position_side="yes",
+        canonical_position_action="buy",
+        canonical_leg_price_cents=20,
+        canonical_yes_delta_cc=100,
+        canonicalization_state="TRUSTED_LIVE_V1",
+        unmatched=True,
+        unmatched_reason="legacy_identity_unverified",
+        created_time=t0 + timedelta(minutes=4),
+    )
+    ledger._fills[entry.fill_id] = entry
+    ledger._fills[exit_fill.fill_id] = exit_fill
+
+    assert ledger._fill_position_effective(entry) is True
+    assert ledger._prior_signed_yes_cc(
+        "KXDOGE15M-TEST",
+        before_time=exit_fill.created_time,
+        exclude_fill_id=exit_fill.fill_id,
+    ) == -100
+    proceeds = ledger._compute_signed_fill_proceeds(
+        "KXDOGE15M-TEST",
+        execution_action="buy",
+        proceeds_side="yes",
+        proceeds_price=Decimal("0.20"),
+        opposite_price=Decimal("0.80"),
+        count_fp=Decimal("1.00"),
+        quantity_cc=100,
+        before_time=exit_fill.created_time,
+        exclude_fill_id=exit_fill.fill_id,
+    )
+    assert proceeds == Decimal("0.8")
+
+
+def test_same_order_authoritative_partials_count_as_prior_exposure():
+    """Only mirror rows, not earlier authoritative partials, are order-excluded.
+
+    Production regression KXXRP15M-26SEP231345-45: a 0.10 YES partial flipped
+    a 0.01 NO dust position, then a second 0.90 YES partial of the SAME order
+    arrived 2.6s later.  Excluding every row with the second fill's order_id
+    erased the first partial from prior exposure and booked -$0.404 instead of
+    the venue-correct -$0.414.
+    """
+    from datetime import datetime, timezone, timedelta
+    from merid.event_venues.kalshi.fills_ledger import KalshiFill
+
+    ledger = KalshiFillsLedger()
+    t0 = datetime(2026, 9, 23, 17, 36, 53, tzinfo=timezone.utc)
+
+    def fill(fid, oid, minutes, action, delta, count):
+        return KalshiFill(
+            fill_id=fid,
+            order_id=oid,
+            market_ticker="KXXRP15M-TEST",
+            side="yes",
+            action=action,
+            count_fp=Decimal(count),
+            quantity_cc=int(Decimal(count) * 100),
+            yes_price_dollars=Decimal("0.46"),
+            no_price_dollars=Decimal("0.54"),
+            fee_cost=Decimal("0"),
+            canonical_position_side="yes",
+            canonical_position_action=action,
+            canonical_yes_delta_cc=delta,
+            canonicalization_state="TRUSTED_LIVE_V1",
+            created_time=t0 + timedelta(seconds=minutes),
+        )
+
+    # Opening SELL_YES @64 creates 0.01 long-NO dust (signed YES -1).
+    dust = fill("dust-entry", "order-dust", 0, "sell", -1, "0.01")
+    dust.yes_price_dollars = Decimal("0.64")
+    dust.no_price_dollars = Decimal("0.36")
+    first = fill("order-partial-1", "order-main", 37, "buy", 10, "0.10")
+    second = fill("order-partial-2", "order-main", 40, "buy", 90, "0.90")
+    for f in (dust, first, second):
+        ledger._fills[f.fill_id] = f
+
+    proceeds = ledger._compute_signed_fill_proceeds(
+        "KXXRP15M-TEST",
+        execution_action="buy",
+        proceeds_side="yes",
+        proceeds_price=Decimal("0.46"),
+        opposite_price=Decimal("0.54"),
+        count_fp=Decimal("0.90"),
+        quantity_cc=90,
+        before_time=second.created_time,
+        exclude_fill_id=second.fill_id,
+        exclude_order_id=second.order_id,
+    )
+    assert proceeds == Decimal("-0.414")

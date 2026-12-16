@@ -1208,3 +1208,400 @@ def test_fee_aware_gate_uses_stamped_floor_and_role_fee():
 
     assert not (error or "").startswith("fee_aware_gate_failed"), \
         f"Stamped floor + maker fee should pass: {error}"
+
+
+def test_snapshot_book_preserves_no_outcome_bbo_and_sizes():
+    """Regression: NO-side snapshot fields must stay in NO price space.
+
+    For a YES 60/65 book, the complementary NO book is 35/40.  The NO-bid
+    ladder level at 35 is the source of the YES ask (65), not the NO ask;
+    complementing it into the NO-ask field corrupts every downstream NO-side
+    maker/taker placement check.
+    """
+    import time
+    from types import SimpleNamespace
+
+    from merid.event_venues.kalshi.order_router import _snapshot_book
+
+    state = SimpleNamespace(
+        last_book_update_wall_ts=time.time(),
+        yes_bids=[(60, 7)],
+        no_bids=[(35, 4)],
+        best_bid_cents=60,
+        best_ask_cents=65,
+        best_no_bid_cents=35,
+        best_no_ask_cents=40,
+        best_bid_size=7,
+        best_ask_size=4,
+        mid_cents=62.5,
+        sequence=1,
+        book_initialized=True,
+    )
+
+    snapshot = _snapshot_book(state)
+
+    assert snapshot is not None
+    assert snapshot.best_bid_cents == 60
+    assert snapshot.best_ask_cents == 65
+    assert snapshot.best_no_bid_cents == 35
+    assert snapshot.best_no_ask_cents == 40
+    # NO-bid size comes from the YES-ask ladder; NO-ask size comes from the
+    # YES-bid ladder.  These are not interchangeable.
+    assert snapshot.best_no_bid_size == 4
+    assert snapshot.best_no_ask_size == 7
+
+
+def test_snapshot_book_missing_freshness_evidence_does_not_look_fresh():
+    """Absent book timestamps must remain unknown/stale, not become age zero."""
+    from types import SimpleNamespace
+
+    from merid.event_venues.kalshi.order_router import _snapshot_book
+
+    state = SimpleNamespace(
+        yes_bids=[(60, 7)],
+        no_bids=[(35, 4)],
+        best_bid_cents=60,
+        best_ask_cents=65,
+        best_no_bid_cents=35,
+        best_no_ask_cents=40,
+        best_bid_size=7,
+        best_ask_size=4,
+        mid_cents=62.5,
+        sequence=1,
+        book_initialized=True,
+    )
+
+    snapshot = _snapshot_book(state)
+
+    assert snapshot is not None
+    assert snapshot.last_book_update_wall_ts == 0.0
+    assert snapshot.age_ms > 5_000
+
+
+def test_snapshot_book_mid_is_derived_from_canonical_ladder_bbo():
+    """A stale scalar mid must not override the executable ladder truth."""
+    import time
+    from types import SimpleNamespace
+
+    from merid.event_venues.kalshi.order_router import _snapshot_book
+
+    state = SimpleNamespace(
+        last_book_update_wall_ts=time.time(),
+        yes_bids=[(60, 7)],
+        no_bids=[(35, 4)],
+        best_bid_cents=60,
+        best_ask_cents=65,
+        best_no_bid_cents=35,
+        best_no_ask_cents=40,
+        best_bid_size=7,
+        best_ask_size=4,
+        mid_cents=50.0,  # stale scalar contradicts YES 60/65
+        sequence=1,
+        book_initialized=True,
+    )
+
+    snapshot = _snapshot_book(state)
+
+    assert snapshot is not None
+    assert snapshot.mid_cents == 62.5
+
+
+def test_snapshot_book_no_side_validation_uses_true_no_ask():
+    """A valid NO taker at the true NO ask must pass, while a NO maker there
+    must be rejected as crossing."""
+    import time
+    from types import SimpleNamespace
+
+    from merid.event_venues.kalshi.order_router import (
+        OrderIntent,
+        _snapshot_book,
+        _validate_outcome_price_placement,
+    )
+
+    state = SimpleNamespace(
+        last_book_update_wall_ts=time.time(),
+        yes_bids=[(60, 7)],
+        no_bids=[(35, 4)],
+        best_bid_cents=60,
+        best_ask_cents=65,
+        best_no_bid_cents=35,
+        best_no_ask_cents=40,
+        best_bid_size=7,
+        best_ask_size=4,
+        mid_cents=62.5,
+        sequence=1,
+        book_initialized=True,
+    )
+    snapshot = _snapshot_book(state)
+    intent = OrderIntent(
+        ticker="KXBTC15M-TEST",
+        side="no",
+        action="buy",
+        price_cents=40,
+        count=1,
+    )
+
+    valid, error = _validate_outcome_price_placement(intent, "taker", 40, snapshot)
+    assert valid, error
+
+    valid, error = _validate_outcome_price_placement(intent, "maker", 40, snapshot)
+    assert not valid
+    assert "would cross" in (error or "")
+
+
+def test_live_book_from_store_rejects_lagged_book_despite_recent_apply(monkeypatch):
+    """Regression: revalidation must use honest data age, not apply recency.
+
+    A lagged-but-contiguous delta is applied to catch the book up.  That apply
+    updates ``last_update_ts`` to now, while ``last_book_update_ts`` is
+    backdated by the measured event age.  Treating apply recency as freshness
+    lets stale books pass the stale-decision revalidation as ``live_store``.
+    """
+    import time
+    from types import SimpleNamespace
+
+    import merid.event_venues.kalshi.market_state as market_state
+    from merid.event_venues.kalshi.order_router import _live_book_from_store
+
+    now = time.monotonic()
+    state = SimpleNamespace(
+        executable=True,
+        best_bid_cents=60,
+        best_ask_cents=65,
+        last_update_ts=now,          # applied just now
+        last_book_update_ts=now - 5.0,  # but the served data is 5s old
+    )
+
+    class _Store:
+        def get(self, ticker):
+            return state if ticker == "KXBTC15M-TEST" else None
+
+    monkeypatch.setenv("MERID_REVALIDATE_REST_CACHE_MAX_AGE_S", "2.0")
+    monkeypatch.setattr(market_state, "get_kalshi_market_state_store", lambda: _Store())
+
+    assert _live_book_from_store("KXBTC15M-TEST") is None
+
+
+def test_market_state_book_data_age_uses_rest_clock_when_rest_owns_quote():
+    """REST-verified degraded books are fresh on the REST poll clock.
+
+    The WS delta that caused degradation may be seconds old.  Submit-time
+    staleness must not read that stale WS timestamp after ownership has already
+    transferred to a fresh verified REST quote.
+    """
+    import time
+    from types import SimpleNamespace
+
+    from merid.event_venues.kalshi.order_router import _market_state_book_data_age_ms
+
+    now = time.monotonic()
+    state = SimpleNamespace(
+        quote_owner="REST_VERIFIED_DEGRADED",
+        last_rest_quote_update_ts=now - 0.050,
+        last_book_update_ts=now - 8.0,
+        last_book_update_wall_ts=time.time() - 8.0,
+    )
+
+    age_ms = _market_state_book_data_age_ms(state)
+
+    assert age_ms is not None
+    assert age_ms < 1000.0
+
+
+def test_market_state_book_data_age_ignores_apply_recency():
+    """WS freshness uses the backdated event-data timestamp, not when the
+    lagged delta happened to be applied locally."""
+    import time
+    from types import SimpleNamespace
+
+    from merid.event_venues.kalshi.order_router import _market_state_book_data_age_ms
+
+    now = time.monotonic()
+    state = SimpleNamespace(
+        quote_owner="WS_FRESH_VERIFIED",
+        last_update_ts=now,
+        last_book_update_ts=now - 5.0,
+    )
+
+    age_ms = _market_state_book_data_age_ms(state)
+
+    assert age_ms is not None
+    assert age_ms >= 4000.0
+
+
+def test_snapshot_book_age_uses_rest_clock_when_rest_owns_quote():
+    """The immutable snapshot carries the effective quote's freshness."""
+    import time
+    from types import SimpleNamespace
+
+    from merid.event_venues.kalshi.order_router import _snapshot_book
+
+    now = time.monotonic()
+    state = SimpleNamespace(
+        quote_owner="REST_VERIFIED_DEGRADED",
+        last_rest_quote_update_ts=now - 0.050,
+        last_book_update_ts=now - 8.0,
+        yes_bids=[(60, 7)],
+        no_bids=[(35, 4)],
+        best_bid_cents=60,
+        best_ask_cents=65,
+        best_no_bid_cents=35,
+        best_no_ask_cents=40,
+        best_bid_size=7,
+        best_ask_size=4,
+        mid_cents=62.5,
+        sequence=1,
+        book_initialized=True,
+    )
+
+    snapshot = _snapshot_book(state)
+
+    assert snapshot is not None
+    assert snapshot.age_ms < 1000
+
+
+def test_repricer_snapshot_uses_executable_ladder_over_stale_scalar_no_bbo():
+    """The repricer's downstream snapshot must be the same ladder truth it
+    priced from, not a stale scalar NO BBO overlay.
+
+    Regression shape: YES 60/65 implies NO 35/40.  A stale scalar
+    ``best_no_ask=30`` used to replace the ladder-derived NO ask after
+    repricing, producing a crossed validation snapshot (35/30) even though the
+    executable ladder was coherent.
+    """
+    import time
+    from types import SimpleNamespace
+
+    from merid.event_venues.kalshi.order_router import (
+        OrderIntent,
+        _adjust_order_price_for_fill_rate,
+    )
+
+    state = SimpleNamespace(
+        ticker="KXBTC15M-TEST",
+        book_initialized=True,
+        last_book_update_wall_ts=time.time(),
+        yes_bids=[(60, 7)],
+        no_bids=[(35, 4)],
+        best_bid_cents=60,
+        best_ask_cents=65,
+        best_no_bid_cents=35,
+        best_no_ask_cents=30,  # stale scalar contradicts the ladder complement
+        best_bid_size=7,
+        best_ask_size=4,
+        mid_cents=62.5,
+        sequence=1,
+    )
+    intent = OrderIntent(
+        ticker="KXBTC15M-TEST",
+        side="no",
+        action="buy",
+        price_cents=38,
+        count=1,
+        order_type="limit",
+        aggressiveness=0.0,
+    )
+
+    _adjust_order_price_for_fill_rate(intent, state)
+
+    snapshot = intent._book_snapshot
+    assert snapshot is not None
+    assert snapshot.best_no_bid_cents == 35
+    assert snapshot.best_no_ask_cents == 40
+    assert snapshot.best_no_bid_size == 4
+    assert snapshot.best_no_ask_size == 7
+    # Snapshot metadata keeps the canonical YES-space mid even for NO orders.
+    assert snapshot.mid_cents == 62.5
+
+
+def test_book_divergence_compares_canonical_current_ladder_not_stale_scalars():
+    """Divergence detection must compare like-for-like canonical books.
+
+    The snapshot is ladder-derived.  Raw mutable scalar NO fields may still
+    describe an emptied/stale top level; comparing those representations caused
+    perpetual false divergence even when the executable ladder was unchanged.
+    """
+    import time
+    from types import SimpleNamespace
+
+    from merid.event_venues.kalshi.order_router import (
+        OrderIntent,
+        _book_diverged,
+        _snapshot_book,
+    )
+
+    state = SimpleNamespace(
+        last_book_update_wall_ts=time.time(),
+        yes_bids=[(60, 7)],
+        no_bids=[(35, 4)],
+        best_bid_cents=60,
+        best_ask_cents=65,
+        best_no_bid_cents=35,
+        best_no_ask_cents=30,  # stale scalar contradicted by the executable ladder
+        best_bid_size=7,
+        best_ask_size=4,
+        mid_cents=62.5,
+        sequence=1,
+        book_initialized=True,
+    )
+    snapshot = _snapshot_book(state)
+    # Force the stored snapshot to the ladder truth even though the scalar is stale.
+    snapshot.best_no_ask_cents = 40
+    intent = OrderIntent(ticker="KXBTC15M-TEST", side="no", action="buy", price_cents=38, count=1)
+
+    assert not _book_diverged(intent, snapshot, state, threshold_cents=0.5)
+
+
+def test_price_validation_uses_repricer_snapshot_over_mutated_state():
+    """The legacy price validator must not re-read a raced/mutated book after
+    the repricer has already captured the executable ladder snapshot."""
+    import time
+    from types import SimpleNamespace
+
+    from merid.event_venues.kalshi.order_router import (
+        OrderIntent,
+        _snapshot_book,
+        _validate_price_against_orderbook,
+    )
+
+    good_state = SimpleNamespace(
+        last_book_update_wall_ts=time.time(),
+        yes_bids=[(60, 7)],
+        no_bids=[(35, 4)],
+        best_bid_cents=60,
+        best_ask_cents=65,
+        best_no_bid_cents=35,
+        best_no_ask_cents=40,
+        best_bid_size=7,
+        best_ask_size=4,
+        mid_cents=62.5,
+        sequence=1,
+        book_initialized=True,
+    )
+    intent = OrderIntent(
+        ticker="KXBTC15M-TEST",
+        side="no",
+        action="buy",
+        price_cents=38,
+        count=1,
+        order_type="limit",
+        liquidity_role="maker",
+    )
+    intent._book_snapshot = _snapshot_book(good_state)
+
+    mutated_state = SimpleNamespace(
+        last_book_update_wall_ts=time.time(),
+        yes_bids=[(70, 7)],
+        no_bids=[(25, 4)],
+        best_bid_cents=70,
+        best_ask_cents=75,
+        best_no_bid_cents=25,
+        best_no_ask_cents=30,
+        best_bid_size=7,
+        best_ask_size=4,
+        mid_cents=72.5,
+        sequence=2,
+        book_initialized=True,
+    )
+
+    assert _validate_price_against_orderbook(intent, mutated_state) is None

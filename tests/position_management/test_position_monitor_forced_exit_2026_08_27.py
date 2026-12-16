@@ -206,9 +206,11 @@ async def test_reconcile_uses_latest_wire_id_not_original(monitor, tmp_path, mon
     monkeypatch.setattr("merid.event_venues.kalshi.client.get_kalshi_client", lambda: client)
 
     await monitor._reconcile_exit_intent(position.position_id, "original")
-    client.get_order_by_client_id_result.assert_awaited_once_with(
-        "wire-child", market_id=position.market_id,
-    )
+    client.get_order_by_client_id_result.assert_awaited_once()
+    call = client.get_order_by_client_id_result.await_args
+    assert call.args == ("wire-child",)
+    assert call.kwargs["market_id"] == position.market_id
+    assert isinstance(call.kwargs["min_ts"], int)
 
 
 @pytest.mark.asyncio
@@ -572,3 +574,92 @@ def test_startup_cleanup_preserves_expired_unknown_intent(monitor):
     assert position.position_id in monitor._open_positions
     assert client_order_id in monitor._recent_exit_submissions
     fake_store.update_status.assert_not_called()  # cleanup does not touch store directly
+
+
+async def _dead_release_reconcile_setup(monitor, tmp_path, monkeypatch, coid):
+    store = _isolated_attempt_store(tmp_path, monkeypatch)
+    position = _make_position()
+    monitor.add_position(position)
+    rec = store.create_exit_attempt(
+        exit_intent_id=f"ei-{coid}",
+        position_key=position.position_id,
+        ticker=position.market_id,
+        reason="take_profit",
+        client_order_id=coid,
+        requested_quantity=100,
+    )
+    conn = store._get_conn()
+    conn.execute(
+        "UPDATE exit_order_attempts SET created_at = ? WHERE attempt_id = ?",
+        (time.time() - 200.0, rec.attempt_id),
+    )
+    conn.commit()
+    store.transition_exit_attempt(rec.attempt_id, "SUBMITTING", "test", reason="submit")
+    store.transition_exit_attempt(rec.attempt_id, "SUBMISSION_UNKNOWN", "test", reason="lost_ack")
+    monitor._position_to_client_order[position.position_id] = coid
+    monitor._exit_intent_in_flight[position.position_id] = {
+        "state": "SUBMISSION_UNKNOWN",
+        "timestamp": 0.0,
+        "client_order_id": coid,
+        "reason": ExitReason.TAKE_PROFIT.value,
+    }
+    monkeypatch.setattr(
+        monitor,
+        "_resolve_exchange_confirmed_flat",
+        AsyncMock(return_value=False),
+    )
+    return store, position, rec
+
+
+@pytest.mark.asyncio
+async def test_live_only_order_absence_does_not_dead_release_ioc(monitor, tmp_path, monkeypatch):
+    """A successful live-tier miss without the historical archive is still
+    inconclusive; transport-tier boundaries are not non-existence evidence."""
+    coid = "exit_liveonly_dead_release"
+    store, position, rec = await _dead_release_reconcile_setup(
+        monitor, tmp_path, monkeypatch, coid
+    )
+    fake_client = MagicMock()
+    fake_client.get_order_by_client_id_result = AsyncMock(
+        return_value=OperationResult.ok(None, historical_scanned=False)
+    )
+    monkeypatch.setattr(
+        "merid.event_venues.kalshi.client.get_kalshi_client", lambda: fake_client
+    )
+
+    await monitor._reconcile_exit_intent(position.position_id, coid)
+
+    assert monitor._is_exit_intent_in_flight(position.position_id) is True
+    assert store.get_exit_attempt(rec.attempt_id).state in (
+        "SUBMISSION_UNKNOWN",
+        "RESOLVING_ON_EXCHANGE",
+    )
+
+
+@pytest.mark.asyncio
+async def test_complete_live_historical_absence_dead_releases_ioc(monitor, tmp_path, monkeypatch):
+    """The dead-wire release requires the same complete live+historical
+    absence proof used by stale-PERSISTED reconciliation."""
+    coid = "exit_complete_dead_release"
+    store, position, rec = await _dead_release_reconcile_setup(
+        monitor, tmp_path, monkeypatch, coid
+    )
+    fake_client = MagicMock()
+    fake_client.get_order_by_client_id_result = AsyncMock(
+        return_value=OperationResult.ok(
+            None,
+            historical_scanned=True,
+            historical_orders_scanned=2,
+        )
+    )
+    monkeypatch.setattr(
+        "merid.event_venues.kalshi.client.get_kalshi_client", lambda: fake_client
+    )
+
+    await monitor._reconcile_exit_intent(position.position_id, coid)
+
+    assert monitor._is_exit_intent_in_flight(position.position_id) is False
+    assert store.get_exit_attempt(rec.attempt_id).state == "NOT_ACCEPTED_CONFIRMED"
+    kwargs = fake_client.get_order_by_client_id_result.await_args.kwargs
+    assert kwargs["market_id"] == position.market_id
+    assert isinstance(kwargs["min_ts"], int)

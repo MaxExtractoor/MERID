@@ -20,7 +20,7 @@ import threading
 import time as _time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone, timedelta
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional, Callable, Set, Tuple
 from enum import Enum
 
@@ -475,11 +475,23 @@ class KalshiSettlement:
             except (TypeError, ValueError):
                 settlement_price_cents = None
 
-        # settlement_value is gross payout/revenue in cents.
+        # settlement_value is gross payout/revenue in cents.  Prefer the
+        # exact fixed-point ``revenue_dollars`` field: legacy ``revenue`` is
+        # whole cents rounded down, so it can under-record fractional-cent
+        # settlement payouts.  Keep the legacy field as the fallback for older
+        # payloads and existing mocks.
         settlement_value: Optional[float] = None
         revenue = item.get("revenue")
         exchange_revenue_cents: Optional[Decimal] = None
-        if revenue is not None:
+        revenue_dollars_raw = item.get("revenue_dollars")
+        if revenue_dollars_raw is not None:
+            try:
+                exchange_revenue_cents = Decimal(str(revenue_dollars_raw)) * Decimal("100")
+                settlement_value = float(exchange_revenue_cents)
+            except (TypeError, ValueError, InvalidOperation):
+                exchange_revenue_cents = None
+                settlement_value = None
+        if exchange_revenue_cents is None and revenue is not None:
             try:
                 settlement_value = float(revenue)
                 exchange_revenue_cents = Decimal(str(revenue))
@@ -502,7 +514,11 @@ class KalshiSettlement:
         realized_pnl_cents: Optional[float] = None
         try:
             fee_cost = Decimal(str(item.get("fee_cost") or "0"))
-            revenue_dec = Decimal(str(revenue)) if revenue is not None else Decimal("0")
+            revenue_dec = (
+                exchange_revenue_cents
+                if exchange_revenue_cents is not None
+                else Decimal("0")
+            )
             yes_count = Decimal(str(item.get("yes_count_fp") or "0"))
             no_count = Decimal(str(item.get("no_count_fp") or "0"))
             yes_cost = Decimal(str(item.get("yes_total_cost_dollars") or "0"))
@@ -796,6 +812,8 @@ class KalshiSettlementPoller:
         # State
         self._running = False
         self._task: Optional[asyncio.Task] = None
+        self._position_reconcile_task: Optional[asyncio.Task] = None
+        self._position_backfill_last_attempt = 0.0
         # EVENT-LOOP-FIX: Lazy-initialize to avoid binding to wrong event loop
         self._lock: Optional[asyncio.Lock] = None
         
@@ -965,6 +983,11 @@ class KalshiSettlementPoller:
         
         self._running = True
         self._task = asyncio.create_task(self._poll_loop(), name="settlement-poller")
+        if os.getenv("MERID_SETTLEMENT_POSITION_BACKFILL_ENABLED", "1") not in ("0", "false", "no"):
+            self._position_reconcile_task = asyncio.create_task(
+                self._position_reconcile_loop(),
+                name="settlement-position-backfill",
+            )
         def _task_done_cb(task: asyncio.Task) -> None:
             if not task.cancelled() and task.exception():
                 logger.error("SettlementPoller task crashed: %s", task.exception())
@@ -978,6 +1001,12 @@ class KalshiSettlementPoller:
             self._task.cancel()
             try:
                 await self._task
+            except asyncio.CancelledError:
+                pass
+        if self._position_reconcile_task:
+            self._position_reconcile_task.cancel()
+            try:
+                await self._position_reconcile_task
             except asyncio.CancelledError:
                 pass
         # Cleanup Redis connection to prevent leaks
@@ -1010,6 +1039,255 @@ class KalshiSettlementPoller:
             except asyncio.CancelledError:
                 break
     
+    async def _position_reconcile_loop(self) -> None:
+        """Periodic detached scan for settled positions missing payout rows."""
+        while self._running:
+            try:
+                await self._reconcile_missing_settlement_proceeds()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "[SETTLEMENT-POSITION-BACKFILL] reconcile failed: %s", exc
+                )
+            try:
+                await asyncio.sleep(
+                    float(os.getenv("MERID_SETTLEMENT_POSITION_BACKFILL_CHECK_S", "300"))
+                )
+            except asyncio.CancelledError:
+                break
+
+    async def _fetch_all_settled_positions(self) -> List[Dict[str, Any]]:
+        """Fetch the complete unarchived settled-positions tier.
+
+        Position pagination is event-based and cursor-specific.  Any malformed
+        page, repeated cursor, or page-limit exhaustion raises: partial position
+        coverage is not evidence that a settlement leg is missing.
+        """
+        positions: List[Dict[str, Any]] = []
+        cursor: Optional[str] = None
+        seen_cursors: Set[str] = set()
+        max_pages = int(os.getenv("MERID_SETTLEMENT_POSITION_BACKFILL_MAX_PAGES", "30"))
+        for page in range(max_pages):
+            params: Dict[str, Any] = {
+                "settlement_status": "settled",
+                "limit": 200,
+            }
+            if cursor:
+                params["cursor"] = cursor
+            response = await self._api_call_with_retry(
+                method="GET",
+                endpoint="/portfolio/positions",
+                params=params,
+            )
+            if not isinstance(response, dict) or not isinstance(
+                response.get("market_positions"), list
+            ):
+                raise RuntimeError("settled positions response missing market_positions list")
+            positions.extend(response.get("market_positions") or [])
+            cursor = response.get("cursor")
+            if not cursor:
+                return positions
+            if cursor in seen_cursors:
+                raise RuntimeError("settled positions cursor repeated")
+            seen_cursors.add(cursor)
+        raise RuntimeError(
+            f"settled positions pagination exceeded {max_pages} pages; refusing partial scan"
+        )
+
+    @staticmethod
+    def _positions_backfill_ts(value: Any) -> Optional[float]:
+        if not value:
+            return None
+        try:
+            if isinstance(value, (int, float)):
+                return float(value)
+            dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except Exception:
+            return None
+
+    async def _reconcile_missing_settlement_proceeds(self) -> int:
+        """Backfill settlement rows proven missing by settled positions.
+
+        The account settlement feed is a moving recent tier and historically
+        starved under the orphan sweep, so a small number of held-to-settlement
+        positions never received their ``settlement:*`` cash row.  The live
+        positions tier is venue-authoritative for realized PnL.  This scan is
+        deliberately proof-based:
+
+        * local execution coverage must be verified complete (or complete except
+          for superseded mirrors);
+        * the reconstructed signed residual must be nonzero;
+        * the market result must come from a direct ``/markets/{ticker}`` read;
+        * execution cash plus the binary payout implied by that residual must
+          match the venue's realized PnL within half a cent before any row is
+          written.
+
+        That last cross-check prevents incomplete local fill history from
+        fabricating settlement cash.  Writes remain idempotent through the
+        durable ``settlement:{ticker}:{side}`` primary key.
+        """
+        if os.getenv("MERID_SETTLEMENT_POSITION_BACKFILL_ENABLED", "1") in ("0", "false", "no"):
+            return 0
+        now = _time.monotonic()
+        interval = float(os.getenv("MERID_SETTLEMENT_POSITION_BACKFILL_INTERVAL_S", "21600"))
+        if now - self._position_backfill_last_attempt < interval:
+            return 0
+
+        try:
+            from merid.event_venues.kalshi.fills_ledger import get_fills_ledger
+            ledger = get_fills_ledger()
+        except Exception as exc:
+            logger.debug("[SETTLEMENT-POSITION-BACKFILL] ledger unavailable: %s", exc)
+            return 0
+        if not getattr(ledger, "_load_complete", False):
+            return 0
+
+        positions = await self._fetch_all_settled_positions()
+        # Mark the attempt only after complete position coverage was fetched;
+        # startup/API failures may retry on the next short check rather than
+        # waiting a full interval.
+        self._position_backfill_last_attempt = now
+        coverage_deferred = 0
+        candidates: List[Tuple[Dict[str, Any], int]] = []
+        for pos in positions:
+            ticker = str(pos.get("ticker") or "")
+            if "15M" not in ticker:
+                continue
+            try:
+                has_settlement_row = any(
+                    getattr(f, "market_ticker", None) == ticker
+                    and (
+                        str(getattr(f, "fill_id", "")).startswith("settlement:")
+                        or str(getattr(f, "fill_source", "") or "").lower() == "settlement"
+                    )
+                    for f in ledger._fills.values()
+                )
+            except Exception:
+                continue
+            if has_settlement_row:
+                continue
+            try:
+                coverage = (ledger.get_market_accounting_coverage(ticker) or {}).get("coverage_status")
+            except Exception:
+                coverage = "coverage_unavailable"
+            if coverage not in ("verified_complete", "verified_with_excluded_mirrors"):
+                coverage_deferred += 1
+                logger.debug(
+                    "[SETTLEMENT-POSITION-BACKFILL-DEFER] %s coverage=%s",
+                    ticker,
+                    coverage,
+                )
+                continue
+            cutoff = self._positions_backfill_ts(pos.get("last_updated_ts"))
+            residual = ledger.get_market_residual_yes_cc(ticker, asof_ts=cutoff)
+            if not residual:
+                continue
+            candidates.append((pos, int(residual)))
+
+        written = 0
+        examined = 0
+        proof_or_write_failures = 0
+        max_candidates = int(os.getenv("MERID_SETTLEMENT_POSITION_BACKFILL_MAX_CANDIDATES", "25"))
+        for pos, _initial_residual in candidates[:max_candidates]:
+            ticker = str(pos.get("ticker") or "")
+            examined += 1
+            try:
+                market_response = await self._api_call_with_retry(
+                    method="GET",
+                    endpoint=f"/markets/{ticker}",
+                    params=None,
+                )
+                market = market_response.get("market") if isinstance(market_response, dict) else None
+                if not isinstance(market, dict):
+                    raise RuntimeError("market response missing market object")
+                outcome = str(market.get("result") or "").strip().lower()
+                if outcome not in ("yes", "no"):
+                    raise RuntimeError(f"market result unavailable: {market.get('result')!r}")
+                settlement_time = (
+                    market.get("settlement_time")
+                    or market.get("expiration_time")
+                    or market.get("close_time")
+                    or pos.get("last_updated_ts")
+                )
+                close_ts = self._positions_backfill_ts(settlement_time)
+                residual = ledger.get_market_residual_yes_cc(ticker, asof_ts=close_ts)
+                if not residual:
+                    continue
+                residual = int(residual)
+                held_side = "yes" if residual > 0 else "no"
+                payout = Decimal(abs(residual)) / Decimal(100) if held_side == outcome else Decimal("0")
+
+                view = ledger.get_canonical_fills(market_ticker=ticker)
+                execution_cash = sum(
+                    Decimal(str(getattr(f, "proceeds_dollars", None) or 0))
+                    for f in view.authoritative
+                )
+                execution_fees = sum(
+                    Decimal(str(getattr(f, "fee_cost", None) or 0))
+                    for f in view.authoritative
+                )
+                venue_realized = Decimal(str(pos.get("realized_pnl_dollars") or "0"))
+                predicted = execution_cash + execution_fees + payout
+                if abs(predicted - venue_realized) > Decimal("0.005"):
+                    logger.warning(
+                        "[SETTLEMENT-POSITION-BACKFILL-SKIP] %s predicted=%s venue=%s residual=%s outcome=%s (local fills incomplete or inconsistent)",
+                        ticker,
+                        predicted,
+                        venue_realized,
+                        residual,
+                        outcome,
+                    )
+                    continue
+
+                written += await ledger.record_settlement_proceeds_async(
+                    ticker,
+                    outcome,
+                    yes_count=0.0,
+                    no_count=0.0,
+                    residual_yes_cc=residual,
+                    revenue_dollars=None,
+                    settlement_time=settlement_time,
+                )
+                logger.warning(
+                    "[SETTLEMENT-POSITION-BACKFILL] %s outcome=%s residual_yes_cc=%s payout=%s validated against venue realized=%s",
+                    ticker,
+                    outcome,
+                    residual,
+                    payout,
+                    venue_realized,
+                )
+            except Exception as exc:
+                proof_or_write_failures += 1
+                logger.warning(
+                    "[SETTLEMENT-POSITION-BACKFILL-SKIP] %s proof/write failed: %s",
+                    ticker,
+                    exc,
+                )
+
+        retry_s: Optional[float] = None
+        if proof_or_write_failures:
+            retry_s = float(os.getenv("MERID_SETTLEMENT_POSITION_BACKFILL_RETRY_S", "300"))
+        if coverage_deferred:
+            deferred_s = float(os.getenv("MERID_SETTLEMENT_POSITION_BACKFILL_DEFERRED_RETRY_S", "1800"))
+            retry_s = deferred_s if retry_s is None else min(retry_s, deferred_s)
+        if retry_s is not None:
+            self._position_backfill_last_attempt = now - interval + min(interval, retry_s)
+
+        if candidates or written or coverage_deferred:
+            logger.warning(
+                "[SETTLEMENT-POSITION-BACKFILL] positions=%d candidates=%d examined=%d written=%d coverage_deferred=%d",
+                len(positions),
+                len(candidates),
+                examined,
+                written,
+                coverage_deferred,
+            )
+        return written
+
     async def _poll_once(self) -> None:
         """
         Execute a single poll cycle with cursor pagination per Contract §4.1.
@@ -1804,8 +2082,7 @@ class KalshiSettlementPoller:
                     settlement.market_id) or {}).get("coverage_status")
             except Exception:
                 _cov_status = "coverage_unavailable"
-            if _cov_status in ("conflict_quarantined", "incomplete_coverage",
-                               "provisional_unverified"):
+            if _cov_status not in ("verified_complete", "verified_with_excluded_mirrors"):
                 logger.warning(
                     "[SETTLEMENT-COVERAGE] %s local accounting incomplete "
                     "(coverage_status=%s) — residual/pnl treated as "

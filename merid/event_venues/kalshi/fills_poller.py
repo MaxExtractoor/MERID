@@ -1111,18 +1111,20 @@ class FillsPoller:
             logger.warning("[SUBMISSION-RECONCILE-POLLER] setup failed: %s", _e)
 
     async def _reconcile_persisted_attempts(self, client: Any) -> None:
-        """Reconcile stale PERSISTED entry attempts against the venue.
+        """Reconcile stale PERSISTED order-attempt wire identities against the venue.
 
-        ``PERSISTED`` means ``persist_attempt`` wrote the durable row but
-        ``claim_for_submission`` never ran — the atomic claim is the gate
-        immediately before the exchange request, so these orders were almost
-        certainly never transmitted.  Each stale row is still verified
-        against the venue by ``client_order_id`` across resting/executed/
-        canceled views: a venue hit routes through the full
-        submission-unknown reconcile (fills, quantities, gate promotion); a
-        confirmed venue miss terminalizes ``REJECTED`` with an explicit
-        never-transmitted reason.  Lookup failures leave the row untouched —
-        transport failure is not evidence of absence.  Never resubmits.
+        ``PERSISTED`` means ``persist_attempt`` wrote the durable row but the
+        submission state never advanced.  That is consistent with a pre-wire
+        crash, but it is also consistent with bytes reaching Kalshi while the
+        local state transition/ack path failed, so the row is uncertain rather
+        than provably unsent.  Each stale row is verified against the venue by
+        ``client_order_id`` across the live resting/executed/canceled views and
+        the bounded historical order archive: a venue hit routes through the
+        full submission-unknown reconcile (fills, quantities, gate promotion);
+        only a complete live+historical miss terminalizes ``REJECTED`` with an
+        explicit never-transmitted reason.  Lookup failures and live-only
+        misses leave the row untouched — they are not evidence of absence.
+        Never resubmits.
         """
         try:
             from merid.event_venues.kalshi.order_attempt_store import (
@@ -1203,18 +1205,14 @@ class FillsPoller:
                             rec.intent_id,
                         )
                     )
-                    if (
-                        _order.get("type") == "exit_order_attempt"
-                        or _order.get("entry_or_exit") == "exit"
-                        or _order.get("is_exit")
-                        or _order.get("reduce_only")
-                        or "exit" in (rec.decision_id or "").lower()
-                        or "exit_" in _blob
-                        or "stop_candidate" in _blob
-                        or "stopcand" in _blob
-                        or "flatten" in _blob
-                    ):
-                        continue
+                    # Exit-owned rows are not skipped here.  The exit FSM owns
+                    # the economic obligation, but this row is the durable wire
+                    # identity for one specific client_order_id.  A complete
+                    # venue absence proof is therefore valid evidence that this
+                    # attempt never reached the exchange; a venue hit is routed
+                    # through the same evidence-based reconcile.  We explicitly
+                    # do not infer this row's fate from a different exit FSM
+                    # record or client_tag.
                     coid = rec.client_order_id
                     if not coid:
                         continue
@@ -1222,6 +1220,7 @@ class FillsPoller:
 
                     order_data: Any = None
                     lookup_ok = False
+                    lookup_metadata: Dict[str, Any] = {}
                     raw_client = getattr(client, "_client", None)
                     lookup = (
                         getattr(raw_client, "get_order_by_client_id_result", None)
@@ -1231,12 +1230,17 @@ class FillsPoller:
                     if lookup is not None:
                         try:
                             _res = await asyncio.wait_for(
-                                lookup(coid, market_id=ticker or None),
+                                lookup(
+                                    coid,
+                                    market_id=ticker or None,
+                                    min_ts=max(0, int(float(rec.created_at or now)) - 120),
+                                ),
                                 timeout=timeout_s,
                             )
                             if getattr(_res, "success", False):
                                 lookup_ok = True
                                 order_data = getattr(_res, "data", None)
+                                lookup_metadata = dict(getattr(_res, "metadata", {}) or {})
                             else:
                                 logger.debug(
                                     "[PERSISTED-RECONCILE] venue lookup failed "
@@ -1307,6 +1311,99 @@ class FillsPoller:
                             )
                         continue
 
+                    if not ticker or lookup_metadata.get("historical_scanned") is not True:
+                        _att = int(_st.get("attempts") or 0) + 1
+                        recon_state[rec.order_attempt_id] = {
+                            "attempts": _att,
+                            "next_at": now + min(60.0 * (2 ** _att), 1800.0),
+                            "last_result": "absence_unproven_missing_historical_scope",
+                        }
+                        continue
+
+                    # A nonterminal exit-FSM row with the exact same wire
+                    # client_order_id is not a sibling inference: it is the
+                    # economic lifecycle owner for this wire identity.  Complete
+                    # live+historical absence is positive non-acceptance evidence
+                    # for that exact wire, so close the FSM as well as the
+                    # identity row.  Conflicting exchange/fill evidence blocks
+                    # both writes — the venue scan and local evidence disagree,
+                    # which is precisely the ambiguous case reconciliation must
+                    # not paper over.  Tombstones/replacement parents are not
+                    # followed here; their wires require their own evidence.
+                    exact_exit_attempt = None
+                    try:
+                        exact_exit_attempt = store.get_exit_attempt_by_client_order_id(coid)
+                    except Exception as _xe:
+                        logger.debug(
+                            "[PERSISTED-RECONCILE] exact exit lookup failed for %s: %s",
+                            coid,
+                            _xe,
+                        )
+                    if (
+                        exact_exit_attempt is not None
+                        and not OrderAttemptStore.is_terminal_state(exact_exit_attempt.state)
+                    ):
+                        _conflicting_evidence = bool(
+                            getattr(exact_exit_attempt, "exchange_order_id", None)
+                        )
+                        try:
+                            _confirmed_cc = int(exact_exit_attempt.confirmed_quantity or 0)
+                        except (TypeError, ValueError):
+                            _confirmed_cc = 0
+                            _conflicting_evidence = True
+                        if _confirmed_cc > 0:
+                            _conflicting_evidence = True
+                        if _conflicting_evidence:
+                            _att = int(_st.get("attempts") or 0) + 1
+                            recon_state[rec.order_attempt_id] = {
+                                "attempts": _att,
+                                "next_at": now + min(60.0 * (2 ** _att), 1800.0),
+                                "last_result": "exact_exit_conflicting_evidence",
+                            }
+                            continue
+
+                        _exit_target = (
+                            "TERMINAL_UNFILLED"
+                            if exact_exit_attempt.state == "INTENT_PERSISTED"
+                            else "NOT_ACCEPTED_CONFIRMED"
+                        )
+                        _exit_evidence = {
+                            "client_order_id": coid,
+                            "age_s": round(age_s, 1),
+                            "ticker": str(ticker) if ticker else None,
+                            "live_order_views_checked": ["resting", "executed", "canceled"],
+                            "historical_scanned": lookup_metadata.get("historical_scanned"),
+                            "historical_orders_scanned": lookup_metadata.get("historical_orders_scanned"),
+                            "identity_order_attempt_id": rec.order_attempt_id,
+                        }
+                        _transitioned_exit = store.transition_exit_attempt(
+                            exact_exit_attempt.attempt_id,
+                            _exit_target,
+                            "fills_poller",
+                            reason="persisted_venue_absent_after_reconciliation",
+                            raw_payload=_exit_evidence,
+                        )
+                        if _transitioned_exit is not None:
+                            reconciled += 1
+                            recon_state.pop(rec.order_attempt_id, None)
+                            logger.warning(
+                                "[PERSISTED-RECONCILE] terminalized venue-absent "
+                                "exact exit attempt=%s identity=%s coid=%s ticker=%s age_s=%.0f",
+                                exact_exit_attempt.attempt_id[:8],
+                                rec.order_attempt_id[:8],
+                                coid,
+                                ticker or "-",
+                                age_s,
+                            )
+                            continue
+                        _att = int(_st.get("attempts") or 0) + 1
+                        recon_state[rec.order_attempt_id] = {
+                            "attempts": _att,
+                            "next_at": now + min(60.0 * (2 ** _att), 1800.0),
+                            "last_result": "exact_exit_transition_failed",
+                        }
+                        continue
+
                     if store.terminalize_entry_attempt(
                         rec.order_attempt_id,
                         "REJECTED",
@@ -1316,6 +1413,9 @@ class FillsPoller:
                             "client_order_id": coid,
                             "age_s": round(age_s, 1),
                             "ticker": str(ticker) if ticker else None,
+                            "live_order_views_checked": ["resting", "executed", "canceled"],
+                            "historical_scanned": lookup_metadata.get("historical_scanned"),
+                            "historical_orders_scanned": lookup_metadata.get("historical_orders_scanned"),
                         },
                     ):
                         reconciled += 1
@@ -1939,6 +2039,135 @@ class FillsPoller:
                     return 0
         return 0
 
+    async def _reconcile_unverified_router_mirrors(self, client, ledger) -> int:
+        """Resolve old provisional router mirrors through bounded fills-archive reads.
+
+        ``live_router_*`` rows are local intent/ack evidence, not venue
+        executions.  Normally the HTTP/WS fill arrives within seconds and the
+        mirror is superseded.  If that delivery was missed, the row otherwise
+        remains provisional forever: canonical accounting excludes it, entry
+        lineage stays unresolved, and realized PnL is understated.  The normal
+        24h backfill cannot heal old cases, so each deep backfill cycle performs
+        a small order-scoped lookup in both fills tiers for long-unconfirmed
+        mirrors.  Ledger fill-id dedupe makes overlap with the broad backfill
+        harmless; absence of a venue fill never promotes or terminalizes the
+        mirror.
+        """
+        if _os.getenv("MERID_ROUTER_MIRROR_FILL_RECONCILE", "1") in ("0", "false", "no"):
+            return 0
+        try:
+            mirrors = ledger.unresolved_router_fills(
+                min_age_seconds=float(_os.getenv("MERID_ROUTER_MIRROR_MIN_AGE_S", "300")),
+                live_only=False,
+            )
+        except Exception as exc:
+            logger.debug("Router-mirror fill reconcile: unable to enumerate mirrors: %s", exc)
+            return 0
+        if not mirrors:
+            return 0
+
+        max_rows = int(_os.getenv("MERID_ROUTER_MIRROR_RECONCILE_MAX_ROWS", "10"))
+        healed = 0
+        for mirror in mirrors[:max_rows]:
+            order_id = getattr(mirror, "order_id", None)
+            if not order_id:
+                continue
+            port_fills: List[Any] = []
+            seen_fill_ids = set()
+            for method_name in ("get_historical_fills", "get_fills"):
+                try:
+                    method = getattr(client, method_name)
+                    response = await method(limit=1000, order_id=order_id)
+                    for fill in list(getattr(response, "fills", []) or []):
+                        if getattr(fill, "order_id", None) != order_id:
+                            continue
+                        fid = getattr(fill, "fill_id", None) or getattr(fill, "trade_id", None)
+                        if fid and fid in seen_fill_ids:
+                            continue
+                        if fid:
+                            seen_fill_ids.add(fid)
+                        port_fills.append(fill)
+                except Exception as exc:
+                    logger.debug(
+                        "Router-mirror fill reconcile: %s failed for order=%s: %s",
+                        method_name,
+                        order_id,
+                        exc,
+                    )
+            if not port_fills:
+                continue
+
+            ledger_fills: List[Dict[str, Any]] = []
+            for fill in port_fills:
+                try:
+                    ledger_fills.append(port_fill_to_ledger_dict(fill))
+                except PortLedgerAdapterError as exc:
+                    logger.warning(
+                        "Router-mirror fill reconcile: malformed authoritative fill order=%s: %s",
+                        order_id,
+                        exc,
+                    )
+            if not ledger_fills:
+                continue
+            try:
+                before_ids = set(ledger._fills)
+                new_count, _ = await ledger.ingest_http_fills(ledger_fills, agent_map=None)
+                # Promotion rewrites the mirror row in-place to the
+                # authoritative fill id and ingest_http_fills intentionally
+                # consumes it as a duplicate.  Count those id rewrites as
+                # healed evidence even though new_count remains zero.
+                promoted_ids = [
+                    str(raw.get("fill_id") or raw.get("trade_id") or "")
+                    for raw in ledger_fills
+                    if str(raw.get("fill_id") or raw.get("trade_id") or "") in ledger._fills
+                    and str(raw.get("fill_id") or raw.get("trade_id") or "") not in before_ids
+                ]
+                healed_count = max(int(new_count or 0), len(promoted_ids))
+                healed += healed_count
+                if healed_count:
+                    logger.warning(
+                        "[ROUTER-MIRROR-FILL-HEALED] order=%s ticker=%s authoritative_fills=%d",
+                        order_id,
+                        getattr(mirror, "market_ticker", ""),
+                        healed_count,
+                    )
+                    # Startup settlement repair necessarily runs before this
+                    # late archive heal.  Re-run the bounded market-local pass
+                    # now so a pre-existing pseudo-row synthesized from the
+                    # unproven mirror is corrected to the authoritative
+                    # residual (null losing payouts become explicit zero, and
+                    # any winning payout becomes visible).
+                    try:
+                        settlement_changed = await ledger._repair_settlement_rows_after_canonicalization(
+                            {str(getattr(mirror, "market_ticker", "") or "")}
+                        )
+                        if settlement_changed:
+                            await ledger._persist()
+                            logger.warning(
+                                "[ROUTER-MIRROR-SETTLEMENT-REPAIR] ticker=%s rows=%d",
+                                getattr(mirror, "market_ticker", ""),
+                                settlement_changed,
+                            )
+                    except Exception as repair_exc:
+                        logger.warning(
+                            "[ROUTER-MIRROR-SETTLEMENT-REPAIR] ticker=%s failed: %s",
+                            getattr(mirror, "market_ticker", ""),
+                            repair_exc,
+                        )
+            except Exception as exc:
+                logger.warning(
+                    "Router-mirror fill reconcile: ingest failed for order=%s: %s",
+                    order_id,
+                    exc,
+                )
+        if len(mirrors) > max_rows:
+            logger.warning(
+                "[ROUTER-MIRROR-FILL-RECONCILE] %d unresolved mirrors exceed per-cycle cap=%d",
+                len(mirrors),
+                max_rows,
+            )
+        return healed
+
     async def _execute_backfill(self) -> int:
         """Execute the actual backfill logic (extracted for retry wrapping)."""
         client = self._get_client()
@@ -1952,9 +2181,26 @@ class FillsPoller:
         since_ts = int((datetime.now(timezone.utc) - timedelta(hours=24)).timestamp() * 1000)
         response = await client.get_fills(limit=500, since_ts=since_ts)
         self._note_fills_watermark(response.fills)
+        all_fills = list(response.fills)
+
+        # Live /portfolio/fills is a moving recent tier, not a complete 24h
+        # archive.  Union it with the historical tier over the same bounded
+        # window; ledger fill_id dedupe makes overlap harmless, while an
+        # archive outage must not block the still-valuable live-tier ingest.
+        try:
+            historical = await client.get_historical_fills(
+                limit=1000,
+                since_ts=since_ts,
+            )
+            all_fills.extend(historical.fills)
+        except Exception as hist_exc:
+            logger.warning(
+                "FillsPoller backfill: historical fills tier unavailable; live tier only: %s",
+                hist_exc,
+            )
 
         fills: List[Dict[str, Any]] = []
-        for fill in response.fills:
+        for fill in all_fills:
             try:
                 fills.append(port_fill_to_ledger_dict(fill))
             except PortLedgerAdapterError as exc:
@@ -1974,10 +2220,14 @@ class FillsPoller:
         # No agent map for backfill — just ensure completeness (no fill_bus: avoid toast spam)
         new_count, _ = await ledger.ingest_http_fills(fills, agent_map=None)
 
+        mirror_healed = await self._reconcile_unverified_router_mirrors(client, ledger)
+
         if new_count > 0:
             logger.info(f"Backfill added {new_count} fills (from {len(fills)} fetched)")
+        if mirror_healed:
+            logger.info("Backfill healed %d authoritative fills for unresolved router mirrors", mirror_healed)
 
-        return new_count
+        return new_count + mirror_healed
     
     # ── Helpers ───────────────────────────────────────────────────────────────
     

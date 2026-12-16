@@ -679,9 +679,22 @@ def _fill_created_time_dt(fill_record: Any) -> Optional[datetime]:
     return None
 
 
-_UNTRUSTED_FILL_STATES = frozenset(
-    {"UNTRUSTED_LEGACY", "UNTRUSTED_RAW", "UNTRUSTED_SIDE_CONFLICT"}
-)
+_TRUSTED_FILL_STATES = frozenset({
+    "TRUSTED_LIVE_V1",
+    "TRUSTED_BACKFILLED_V1",
+    "TRUSTED_PAPER_V1",
+})
+
+
+def _is_untrusted_fill_state(state: Any) -> bool:
+    """Fail closed for present and future UNTRUSTED_* canonicalization states.
+
+    Canonicalization states are evidence verdicts, not a closed enum a caller
+    may cherry-pick.  A new UNTRUSTED_* state must become safer by default;
+    requiring every consumer to update a hand-maintained list previously let
+    UNTRUSTED_POST_POSITION rows mutate positions.
+    """
+    return state is None or str(state).startswith("UNTRUSTED_")
 
 
 def _trusted_fill_yes_delta_cc(fill: Any) -> Optional[int]:
@@ -695,7 +708,7 @@ def _trusted_fill_yes_delta_cc(fill: Any) -> Optional[int]:
     if fill is None:
         return None
     state = getattr(fill, "canonicalization_state", None)
-    if state is None or state in _UNTRUSTED_FILL_STATES:
+    if state not in _TRUSTED_FILL_STATES:
         return None
     if getattr(fill, "unmatched", False) or getattr(fill, "derived_id", False):
         return None
@@ -2273,6 +2286,18 @@ class KalshiPositionCache:
                 return
             side_enum = PositionSide.YES if side.lower() == "yes" else PositionSide.NO
 
+            # ``price_cents`` is the execution-leg fill price passed by the
+            # ingestion path.  For cross-leg forms (BUY_NO reported as
+            # SELL_YES@40) the position's basis is the held leg (NO@60).
+            # Mandatory TP, fallback TP, risk distance, and scale-out geometry
+            # must therefore use the cached held-side entry price; using the
+            # execution leg silently arms exits in the wrong price space.
+            entry_price_cents = (
+                cached_position.entry_fill_price_cents
+                or cached_position.avg_price_cents
+                or price_cents
+            )
+
             # TP/SL target resolution: client_order_id, then fill_id, then cached fields.
             tp_targets = {}
             if client_order_id:
@@ -2301,13 +2326,13 @@ class KalshiPositionCache:
                     adapter = get_active_profile()
                     profile = adapter.profile
                     if getattr(profile, "mandatory_profit_exit_enabled", False):
-                        if price_cents < getattr(profile, "mandatory_profit_exit_threshold_low_cents", 30):
+                        if entry_price_cents < getattr(profile, "mandatory_profit_exit_threshold_low_cents", 30):
                             profit_pct = getattr(profile, "mandatory_profit_exit_target_pct_low", 0.30)
-                        elif price_cents < getattr(profile, "mandatory_profit_exit_threshold_high_cents", 50):
+                        elif entry_price_cents < getattr(profile, "mandatory_profit_exit_threshold_high_cents", 50):
                             profit_pct = getattr(profile, "mandatory_profit_exit_target_pct_mid", 0.25)
                         else:
                             profit_pct = getattr(profile, "mandatory_profit_exit_target_pct_high", 0.20)
-                        mandatory_tp_price = price_cents + ((100 - price_cents) * profit_pct)
+                        mandatory_tp_price = entry_price_cents + ((100 - entry_price_cents) * profit_pct)
             except Exception:
                 pass
 
@@ -2318,14 +2343,14 @@ class KalshiPositionCache:
             # intent, derive a conservative target that clears round-trip fees and the
             # minimum profit margin. A fallback TP below the fee buffer would be
             # rejected by the exit guard and leave the position unmonitored.
-            if take_profit_enabled and tp_price is None and price_cents and 0 < price_cents < 100:
+            if take_profit_enabled and tp_price is None and entry_price_cents and 0 < entry_price_cents < 100:
                 try:
                     from merid.event_venues.kalshi.fees import (
                         min_profitable_exit_price_cents,
                         MERID_TAKE_PROFIT_MIN_GROSS_PROFIT_CENTS,
                     )
                     from merid.position_management.position import TAKE_PROFIT_MIN_PROFIT_CENTS
-                    entry_ref = float(price_cents)
+                    entry_ref = float(entry_price_cents)
                     size_fp = Decimal(cached_position.quantity_cc) / Decimal("100") if cached_position.quantity_cc else Decimal("0")
                     fee_aware_floor = min_profitable_exit_price_cents(
                         entry_ref,
@@ -2354,7 +2379,7 @@ class KalshiPositionCache:
                         _tp_floor = MERID_TAKE_PROFIT_MIN_GROSS_PROFIT_CENTS
                     except Exception:
                         pass
-                    tp_price = min(99, price_cents + _tp_floor)
+                    tp_price = min(99, entry_price_cents + _tp_floor)
                     tp_r = tp_r or 1.5
 
             final_tp_price = (
@@ -2390,15 +2415,15 @@ class KalshiPositionCache:
             # Scale-out target. Use 75% of the TP distance (matching the original
             # heuristic) but enforce a minimum gross profit that covers round-trip
             # taker fees and the configured minimum profit margin.
-            risk_cents = abs(price_cents - final_sl_price) if final_sl_price is not None else 0
+            risk_cents = abs(entry_price_cents - final_sl_price) if final_sl_price is not None else 0
             if final_sl_price is not None and risk_cents > 0:
-                scale_out_price = price_cents + (risk_cents * 1.5)
-            elif final_tp_price and final_tp_price > price_cents and side.lower() == "yes":
-                scale_out_price = price_cents + ((final_tp_price - price_cents) * 0.75)
+                scale_out_price = entry_price_cents + (risk_cents * 1.5)
+            elif final_tp_price and final_tp_price > entry_price_cents and side.lower() == "yes":
+                scale_out_price = entry_price_cents + ((final_tp_price - entry_price_cents) * 0.75)
             else:
                 scale_out_price = None
 
-            if side.lower() == "yes" and price_cents and scale_out_price is not None:
+            if side.lower() == "yes" and entry_price_cents and scale_out_price is not None:
                 try:
                     from merid.event_venues.kalshi.fees import (
                         min_profitable_exit_price_cents,
@@ -2406,7 +2431,7 @@ class KalshiPositionCache:
                     )
                     size_fp = Decimal(cached_position.quantity_cc) / Decimal("100") if cached_position.quantity_cc else Decimal("0")
                     _min_scale_out = min_profitable_exit_price_cents(
-                        price_cents,
+                        entry_price_cents,
                         size_fp,
                         gross_min_cents=0,
                         net_min_cents=MERID_EXIT_MIN_PROFIT_CENTS,
@@ -2554,8 +2579,8 @@ class KalshiPositionCache:
                 entry_executable_bid_cents=cached_position.entry_executable_bid_cents,
                 entry_executable_ask_cents=cached_position.entry_executable_ask_cents,
                 entry_book_capture_quality=cached_position.entry_book_capture_quality,
-                entry_fill_price_cents=cached_position.entry_fill_price_cents or price_cents,
-                all_in_entry_basis_cents=cached_position.all_in_entry_basis_cents or cached_position.entry_fill_price_cents or cached_position.avg_price_cents or price_cents,
+                entry_fill_price_cents=cached_position.entry_fill_price_cents or entry_price_cents,
+                all_in_entry_basis_cents=cached_position.all_in_entry_basis_cents or cached_position.entry_fill_price_cents or cached_position.avg_price_cents or entry_price_cents,
                 basis_state=cached_position.basis_state,
                 basis_version=cached_position.basis_version,
                 basis_sources=list(cached_position.basis_sources or []),
@@ -2998,7 +3023,7 @@ class KalshiPositionCache:
             # deployment, stale persisted data, or a caller that failed to propagate
             # the field.  Such fills are retained for audit only and require a fresh
             # exchange REST snapshot before the ticker can be traded again.
-            if canonicalization_state is None or canonicalization_state in ("UNTRUSTED_LEGACY", "UNTRUSTED_RAW", "UNTRUSTED_SIDE_CONFLICT"):
+            if _is_untrusted_fill_state(canonicalization_state):
                 if canonicalization_state is None:
                     canonicalization_state = "UNTRUSTED_RAW"
                 self.require_rest_reconciliation(
@@ -3008,6 +3033,18 @@ class KalshiPositionCache:
                 logger.warning(
                     "[POSITION-CACHE-UNTRUSTED-FILL] fill_id=%s market=%s state=%s | "
                     "Skipping live position application; retain for audit and reconcile via REST.",
+                    fill_id, market_id, canonicalization_state,
+                )
+                return
+
+            if canonicalization_state not in _TRUSTED_FILL_STATES:
+                self.require_rest_reconciliation(
+                    market_id,
+                    reason=f"unknown_canonicalization_state:{canonicalization_state}",
+                )
+                logger.warning(
+                    "[POSITION-CACHE-UNKNOWN-FILL-STATE] fill_id=%s market=%s state=%s | "
+                    "Skipping live position application; unrecognized trust verdict fails closed.",
                     fill_id, market_id, canonicalization_state,
                 )
                 return
@@ -3151,6 +3188,85 @@ class KalshiPositionCache:
                 else:
                     fill_yes_delta = 0
             expected_post_yes = pre_position_yes + fill_yes_delta
+
+            # Fail closed before any exposure/position mutation when a
+            # cross-leg fill lacks the explicit price of the outcome whose
+            # basis/PnL it affects.  ``price_cents`` is the execution leg;
+            # complementing it would fabricate venue evidence.  For entries the
+            # affected side is the signed exposure being opened; for closes or
+            # adds it is the pre-existing position's own side.  ``apply_fill``
+            # already raises on this condition, but doing so after exposure or
+            # idempotency bookkeeping would be worse — validate at the boundary
+            # and require authoritative REST reconstruction instead.
+            _price_required_side = None
+            try:
+                _pre_qty_for_price = int(getattr(pre_position, "quantity_cc", 0) or 0) if pre_position is not None else 0
+            except Exception:
+                _pre_qty_for_price = 0
+            if pre_position is not None and _pre_qty_for_price > 0:
+                _price_required_side = (
+                    getattr(pre_position, "side", None)
+                    or getattr(pre_position, "thesis_side", None)
+                    or ""
+                ).lower()
+            elif fill_yes_delta > 0:
+                _price_required_side = "yes"
+            elif fill_yes_delta < 0:
+                _price_required_side = "no"
+
+            # 2026-12-16: the quarantine protects basis/PnL *mutations*.  A
+            # known exit fill with no held basis (no pre-position or a flat
+            # one) can never mutate anything — it is terminalized downstream
+            # by the exit-without-position path, which rejects the phantom
+            # and marks the fill applied so duplicate ingestion dedupes
+            # (2026-11-09 wedge prevention).  Quarantining it here instead
+            # would (a) never mark it applied, so every poller replay
+            # re-fires the critical path forever, and (b) defeat the
+            # stale-cleanup deferral release.  Unmatched *entry* fills in
+            # cross-leg execution form keep the full protection — they can
+            # open exposure, so fabricating the held-leg price stays banned.
+            _known_exit_fill = is_exit is True or (
+                is_exit is None
+                and fill_record is not None
+                and getattr(fill_record, "is_exit", None) is True
+            )
+            _no_basis_to_affect = _pre_qty_for_price <= 0
+            _crossleg_guard_inert = _known_exit_fill and _no_basis_to_affect
+
+            if (
+                _price_required_side in ("yes", "no")
+                and (side or "").lower() in ("yes", "no")
+                and _price_required_side != (side or "").lower()
+                and not _crossleg_guard_inert
+            ):
+                _required_leg_price = (
+                    fill_yes_price_cents
+                    if _price_required_side == "yes"
+                    else fill_no_price_cents
+                )
+                try:
+                    _required_leg_price_valid = (
+                        _required_leg_price is not None
+                        and Decimal("0") < Decimal(str(_required_leg_price)) < Decimal("100")
+                    )
+                except Exception:
+                    _required_leg_price_valid = False
+                if not _required_leg_price_valid:
+                    self.require_rest_reconciliation(
+                        market_id,
+                        reason=(
+                            f"missing_position_side_price:execution={side},"
+                            f"required={_price_required_side}"
+                        ),
+                    )
+                    logger.critical(
+                        "[POSITION-CACHE-PRICE-MISSING-LEG-QUARANTINED] fill_id=%s market=%s "
+                        "execution_side=%s required_side=%s yes_price=%s no_price=%s - "
+                        "refusing to apply cross-leg fill without explicit position-side price",
+                        fill_id, market_id, side, _price_required_side,
+                        fill_yes_price_cents, fill_no_price_cents,
+                    )
+                    return
 
             # 2026-10-06: REST-snapshot coverage guard (exactly-once across
             # snapshot and event paths).  A REST position snapshot is absolute
@@ -3401,11 +3517,51 @@ class KalshiPositionCache:
                     # Prefer the exact fixed-point held-leg price from the
                     # canonical fill record; integer ``price_cents`` is only a
                     # display/fallback quantity and requantizes mixed/sub-cent
-                    # executions.
-                    order_notional_usd = Decimal(quantity_cc) * Decimal(price_cents) / Decimal("10000")
-                    if fill_record is not None and side in ("yes", "no"):
+                    # executions.  ``side``/``price_cents`` are the execution
+                    # form (e.g. SELL_YES@40 for a BUY_NO entry), not
+                    # necessarily the acquired outcome.  Window exposure and
+                    # resting-reservation release must use the held leg
+                    # (NO@60 in that example); otherwise the complement is
+                    # left behind as phantom resting exposure and live
+                    # exposure is undercounted.
+                    exposure_price_side = (side or "").lower()
+                    exposure_price_cents = price_cents
+                    if BINARY_PRICE_SPACE_AVAILABLE:
                         try:
-                            exact_leg_price = _fill_position_side_price_dollars(fill_record, side)
+                            _fill_yes_delta_for_notional = yes_delta(
+                                action, side, int(quantity_cc)
+                            )
+                            exposure_price_side, _ = from_signed_yes_exposure(
+                                _fill_yes_delta_for_notional
+                            )
+                            if exposure_price_side != (side or "").lower():
+                                _held_leg_price_cents = (
+                                    fill_no_price_cents
+                                    if exposure_price_side == "no"
+                                    else fill_yes_price_cents
+                                )
+                                if _held_leg_price_cents is not None:
+                                    exposure_price_cents = _held_leg_price_cents
+                                else:
+                                    self.require_rest_reconciliation(
+                                        market_id,
+                                        reason=(
+                                            f"missing_entry_exposure_price:execution={side},"
+                                            f"required={exposure_price_side}"
+                                        ),
+                                    )
+                                    logger.critical(
+                                        "[POSITION-CACHE-EXPOSURE-PRICE-MISSING-LEG-QUARANTINED] market=%s fill_id=%s "
+                                        "execution_side=%s held_side=%s - held-leg price missing; refusing execution-price fallback",
+                                        market_id, fill_id, side, exposure_price_side,
+                                    )
+                                    return
+                        except Exception:
+                            exposure_price_side = (side or "").lower()
+                    order_notional_usd = Decimal(quantity_cc) * Decimal(str(exposure_price_cents)) / Decimal("10000")
+                    if fill_record is not None and exposure_price_side in ("yes", "no"):
+                        try:
+                            exact_leg_price = _fill_position_side_price_dollars(fill_record, exposure_price_side)
                             if (
                                 exact_leg_price is not None
                                 and Decimal("0") < Decimal(str(exact_leg_price)) < Decimal("1")
@@ -3726,11 +3882,19 @@ class KalshiPositionCache:
                         elif fill_yes_price_cents is not None and fill_no_price_cents is not None:
                             position_side_price = fill_no_price_cents if position_side == "no" else fill_yes_price_cents
                         else:
-                            logger.warning(
-                                "[POSITION-CACHE-PRICE-MISSING-LEG] market=%s execution_side=%s position_side=%s "
-                                "yes=%s no=%s - cannot convert fill price for new position; using raw price",
+                            self.require_rest_reconciliation(
+                                market_id,
+                                reason=(
+                                    f"missing_entry_position_side_price:execution={side},"
+                                    f"required={position_side}"
+                                ),
+                            )
+                            logger.critical(
+                                "[POSITION-CACHE-PRICE-MISSING-LEG-QUARANTINED] market=%s execution_side=%s position_side=%s "
+                                "yes=%s no=%s - cannot convert fill price for new position; refusing raw-price fallback",
                                 market_id, side, position_side, fill_yes_price_cents, fill_no_price_cents,
                             )
+                            return
                     # The canonical exposure side is ``position_side``; keep the
                     # original execution side/action for ``apply_fill`` so its
                     # signed-YES delta is correct.  The position's thesis_side
@@ -4317,18 +4481,19 @@ class KalshiPositionCache:
 
                         # CRITICAL FIX (2026-08-01): If edge is 0, compute fallback from fill price
                         # This ensures hedging always has a valid edge value (should never be 0)
-                        if edge_pct == 0.0 and price_cents > 0:
-                            # Compute edge as distance from mid (50c)
-                            # YES: edge = price - 50 (positive when above mid)
-                            # NO: edge = 50 - price (positive when below mid)
-                            if side.lower() == "yes":
-                                edge_pct = (price_cents - 50) / 100.0  # Convert cents to fraction
+                        if edge_pct == 0.0 and position_side_price > 0:
+                            # Compute edge as distance from mid (50c) in the
+                            # economically held outcome's price space.  The raw
+                            # execution leg can be the complement form (SELL_YES
+                            # opening long NO) and must not drive hedge direction.
+                            if thesis_side_from_intent.lower() == "yes":
+                                edge_pct = (position_side_price - 50) / 100.0  # Convert cents to fraction
                             else:
-                                edge_pct = (50 - price_cents) / 100.0  # Convert cents to fraction
+                                edge_pct = (50 - position_side_price) / 100.0  # Convert cents to fraction
                             logger.warning(
                                 "[POSITION-CACHE-EDGE-FALLBACK] fill_id=%s market=%s side=%s edge=0 - "
-                                "computed fallback edge=%.4f from price=%dc (distance from 50c mid)",
-                                fill_id, market_id, side, edge_pct, price_cents
+                                "computed fallback edge=%.4f from held-side price=%dc (distance from 50c mid)",
+                                fill_id, market_id, thesis_side_from_intent, edge_pct, position_side_price
                             )
 
                         # Trigger hedging check (fire and forget - don't block position update).
@@ -4337,11 +4502,16 @@ class KalshiPositionCache:
                         # the fill actually executed fractionally.
                         hedge_fill_count = quantity_cc / 100.0
                         asyncio.create_task(handle_fill_for_hedging(
-                            market_id, side, edge_pct, price_cents, hedge_fill_count, bankroll_usd
+                            market_id,
+                            thesis_side_from_intent,
+                            edge_pct,
+                            position_side_price,
+                            hedge_fill_count,
+                            bankroll_usd,
                         ))
                         logger.info(
-                            "[OFFSET-HEDGING] Hedging check triggered: ticker=%s side=%s edge=%.4f count=%.2f",
-                            market_id, side, edge_pct, quantity_cc / 100.0
+                            "[OFFSET-HEDGING] Hedging check triggered: ticker=%s held_side=%s execution_side=%s edge=%.4f count=%.2f",
+                            market_id, thesis_side_from_intent, side, edge_pct, quantity_cc / 100.0
                         )
                     except Exception as hedge_err:
                         logger.warning("[POSITION-CACHE] Failed to trigger hedging: %s", hedge_err)
@@ -4355,7 +4525,7 @@ class KalshiPositionCache:
                     fill_id=fill_id,
                     fill_source=fill_source,
                     is_exit=bool(is_exit),
-                    price_cents=price_cents,
+                    price_cents=position_side_price,
                 )
 
                 # Log entry timing for audit (correlate with [SCHEDULER-CHECK] for full timing metrics)
@@ -4363,23 +4533,24 @@ class KalshiPositionCache:
                 asset = market_id.split("-")[0].replace("KX", "") if "-" in market_id else "UNKNOWN"
 
                 # Get arrival price (mid price at fill time) for slippage calculation
-                arrival_price_cents = price_cents  # Default to fill price if state unavailable
+                # in the economically held side's price space.  Market-state
+                # mid_cents is YES-space; NO positions use its complement.
+                arrival_price_cents = position_side_price  # Default to fill price if state unavailable
                 try:
                     from merid.event_venues.kalshi.market_state import get_kalshi_market_state_store
                     state = get_kalshi_market_state_store().get_unified(market_id)
                     if state and state.mid_cents > 0:
-                        arrival_price_cents = state.mid_cents
+                        arrival_price_cents = (
+                            state.mid_cents
+                            if thesis_side_from_intent.lower() == "yes"
+                            else 100 - state.mid_cents
+                        )
                 except Exception as arrival_err:
                     logger.debug("[ENTRY-TIMING] Could not get arrival price from market state: %s", arrival_err)
 
-                # Calculate slippage cost (difference between fill and arrival price)
-                # For YES: positive slippage = paid more than mid (bad)
-                # For NO: positive slippage = received less than mid (bad)
-                slippage_cents = 0
-                if side.lower() == "yes":
-                    slippage_cents = price_cents - arrival_price_cents
-                else:
-                    slippage_cents = arrival_price_cents - price_cents
+                # Entry positions economically buy the held outcome in both YES
+                # and NO space.  Positive slippage means paying above that side's mid.
+                slippage_cents = position_side_price - arrival_price_cents
 
                 # Calculate early cost as multiple of risk (R)
                 # R is the stop-loss distance from entry
@@ -4387,7 +4558,7 @@ class KalshiPositionCache:
                 if sl_price > 0:
                     # CRITICAL FIX (2026-08-04): Long positions: SL below entry for both sides,
                     # so R = entry - SL (positive for a valid stop).
-                    r_distance = price_cents - sl_price
+                    r_distance = position_side_price - sl_price
                     early_cost_r = slippage_cents / r_distance if r_distance > 0 else 0.0
                 else:
                     early_cost_r = 0.0
@@ -4397,9 +4568,9 @@ class KalshiPositionCache:
                 best_price_after = arrival_price_cents
 
                 logger.info(
-                    "[ENTRY-TIMING] position_id=%s asset=%s ticker=%s side=%s size=%d entry_price=%dc "
+                    "[ENTRY-TIMING] position_id=%s asset=%s ticker=%s side=%s execution_side=%s size=%d entry_price=%dc "
                     "entry_timestamp=%s best_price_after=%dc early_cost_cents=%dc early_cost_r=%.3f",
-                    market_id, asset, market_id, side, contracts, price_cents,
+                    market_id, asset, market_id, thesis_side_from_intent, side, contracts, position_side_price,
                     datetime.utcnow().isoformat(),
                     best_price_after,
                     slippage_cents,
@@ -4410,7 +4581,7 @@ class KalshiPositionCache:
                     logger.info(
                         "[POSITION-CACHE-HEDGE] opened {side} position on {market}: {contracts} @ {price}¢ "
                         "source=hedge client_id={client_id}",
-                        side=side, market=market_id, contracts=contracts, price=price_cents,
+                        side=thesis_side_from_intent, market=market_id, contracts=contracts, price=position_side_price,
                         client_id=client_order_id
                     )
                 else:
@@ -4428,8 +4599,8 @@ class KalshiPositionCache:
                         # Side-space: a long position is long its own side.  Risk is the
                         # distance from entry toward the stop, profit is the distance from
                         # entry toward the take-profit, for both YES and NO.
-                        risk_distance = price_cents - sl_price
-                        profit_distance = tp_price - price_cents
+                        risk_distance = position_side_price - sl_price
+                        profit_distance = tp_price - position_side_price
 
                         if risk_distance > 0:
                             tp_r = profit_distance / risk_distance
@@ -4442,11 +4613,11 @@ class KalshiPositionCache:
                     confidence = new_position.confidence or "unknown"
 
                     logger.info(
-                        "[TP-SL-ARMED] market=%s side=%s entry=%dc tp=%dc sl=%dc r_multiple=%.2f vol_regime=%s confidence=%s",
-                        market_id, side, price_cents, tp_price, sl_price, tp_r, vol_regime, confidence
+                        "[TP-SL-ARMED] market=%s side=%s execution_side=%s entry=%dc tp=%dc sl=%dc r_multiple=%.2f vol_regime=%s confidence=%s",
+                        market_id, thesis_side_from_intent, side, position_side_price, tp_price, sl_price, tp_r, vol_regime, confidence
                     )
                     logger.debug(
-                        f"Position cache: opened {side} position on {market_id}: {contracts} @ {price_cents}¢ "
+                        f"Position cache: opened {thesis_side_from_intent} position on {market_id}: {contracts} @ {position_side_price}¢ "
                         f"TP={tp_targets.get('tp_price')}¢ ({tp_targets.get('tp_r')}R)"
                     )
 

@@ -373,11 +373,71 @@ class TestCanonicalBackfill:
         assert fixed.action == "buy"
         assert fixed.canonical_position_side == "yes"
         assert fixed.canonical_position_action == "buy"
-        assert fixed.canonical_leg_price_cents == 99
+        assert fixed.canonical_leg_price_cents == 98.5
         assert fixed.canonical_yes_delta_cc == 4
         # Signed cash proceeds for a 0.04 BUY_YES at 98.5c with 0.01c fee.
         assert fixed.proceeds_dollars == pytest.approx(Decimal("-0.0395"))
         assert fixed.canonicalization_version == CANONICALIZATION_VERSION
+
+    @pytest.mark.asyncio
+    async def test_backfill_positive_post_position_conflict_quarantines_stale_trusted_row(self, ledger):
+        """A stale trusted row cannot remain authoritative when reparse finds
+        positive venue-post-position contradiction evidence."""
+        fill_id = "venue-backfill-post-position-conflict"
+        order_id = "order-backfill-post-position-conflict"
+        raw_payload = {
+            "fill_id": fill_id,
+            "trade_id": fill_id,
+            "order_id": order_id,
+            "market_ticker": "KXBTC15M-TEST",
+            "side": "yes",
+            "action": "buy",
+            "count_fp": "1.00",
+            "yes_price_dollars": "0.5000",
+            "no_price_dollars": "0.5000",
+            "post_position_fp": "5.00",
+            "fee_cost": "0.000000",
+            "created_time": "2026-09-23T18:48:43.664107Z",
+        }
+        stale_fill = KalshiFill(
+            fill_id=fill_id,
+            trade_id=fill_id,
+            order_id=order_id,
+            market_ticker="KXBTC15M-TEST",
+            side="yes",
+            action="buy",
+            count_fp=Decimal("1.00"),
+            quantity_cc=100,
+            yes_price_dollars=Decimal("0.50"),
+            no_price_dollars=Decimal("0.50"),
+            fee_cost=Decimal("0"),
+            proceeds_dollars=Decimal("-0.50"),
+            execution_outcome_side="yes",
+            execution_action="buy",
+            execution_price_cents=50,
+            canonical_position_side="yes",
+            canonical_position_action="buy",
+            canonical_leg_price_cents=50,
+            canonical_yes_delta_cc=100,
+            canonicalization_state="TRUSTED_LIVE_V1",
+            canonicalization_version=1,
+            ledger_schema_version=3,
+            raw_payload=raw_payload,
+            ingestion_source="http_poller",
+            created_time=datetime.now(timezone.utc),
+        )
+        ledger._fills[fill_id] = stale_fill
+
+        changed = await ledger._backfill_canonical_from_raw()
+
+        assert changed == 1
+        fixed = ledger._fills[fill_id]
+        assert fixed.canonicalization_state == "UNTRUSTED_POST_POSITION"
+        assert fixed.unmatched is True
+        assert "canonical_backfill_post_position_mismatch" in (fixed.unmatched_reason or "")
+        assert fixed not in ledger.get_canonical_fills().authoritative
+        coverage = ledger.get_market_accounting_coverage("KXBTC15M-TEST")
+        assert coverage["coverage_status"] == "incomplete_coverage"
 
     @pytest.mark.asyncio
     async def test_backfill_skips_up_to_date_rows(self, ledger):
@@ -407,3 +467,189 @@ class TestCanonicalBackfill:
 
         changed = await ledger._backfill_canonical_from_raw()
         assert changed == 0
+
+
+@pytest.mark.asyncio
+async def test_promotion_does_not_synthesize_missing_opposite_leg(ledger):
+    """Missing exchange leg evidence must survive promotion as missing.
+
+    Position-cache cross-leg cost basis is explicitly evidence-based: a SELL_YES
+    execution that acquires NO must use the exchange-supplied NO leg or fail
+    closed.  Deriving the absent leg as ``1 - yes`` inside promotion would hide
+    the evidence gap and defeat that quarantine.
+    """
+    order_id = "order-missing-no-leg"
+    prov = _make_provisional(order_id, fill_id="live_router_missing_leg_0")
+    auth = _make_authoritative(order_id, fill_id="auth_missing_leg")
+    auth.canonical_position_side = "yes"
+    auth.canonical_position_action = "sell"
+    auth.canonical_yes_delta_cc = -54
+    prov.canonical_position_side = "yes"
+    prov.canonical_position_action = "sell"
+    prov.canonical_yes_delta_cc = -54
+    auth.yes_price_dollars = Decimal("0.3400")
+    auth.no_price_dollars = None
+
+    ledger._fills[prov.fill_id] = prov
+    ledger._live_router_fill_ids[order_id] = prov.fill_id
+
+    promoted = ledger._promote_live_router_fill(auth)
+    assert promoted == auth.fill_id
+    promoted_fill = ledger._fills[auth.fill_id]
+    assert promoted_fill.yes_price_dollars == Decimal("0.3400")
+    assert promoted_fill.no_price_dollars is None
+
+
+@pytest.mark.asyncio
+async def test_backfill_reparses_v4_v2_sell_form_inversion(ledger):
+    """The 2026-11-01 V2 direction fix requires a new canonicalization epoch.
+
+    Production rows canonicalized under version 4 still carry the old
+    ``outcome_side=no/action=sell -> SELL_NO`` interpretation.  That inversion
+    both flips signed exposure and prices the opening complement at the wrong
+    leg (YES@60 instead of NO@40 in the 2026-09-23 BTC incident).  Version 4
+    rows must therefore be replayed rather than treated as current.
+    """
+    fill_id = "0723f1fd-e6e9-8cb0-2d07-dd7fbdfdae4a"
+    raw_payload = {
+        "fill_id": fill_id,
+        "trade_id": fill_id,
+        "order_id": "01a0cf98-ed08-7cde-af5c-8ba24f2ad142",
+        "market_ticker": "KXBTC15M-26SEP231500-00",
+        "action": "sell",
+        "side": "no",
+        "outcome_side": "no",
+        "book_side": "ask",
+        "count_fp": "1.00",
+        "yes_price_dollars": "0.6000",
+        "no_price_dollars": "0.4000",
+        "fee_cost": "0.000000",
+        "created_time": "2026-09-23T18:48:43.664107Z",
+    }
+    stale = KalshiFill(
+        fill_id=fill_id,
+        trade_id=fill_id,
+        order_id=raw_payload["order_id"],
+        market_ticker=raw_payload["market_ticker"],
+        side="no",
+        action="sell",
+        count_fp=Decimal("1.00"),
+        quantity_cc=100,
+        yes_price_dollars=Decimal("0.60"),
+        no_price_dollars=Decimal("0.40"),
+        fee_cost=Decimal("0"),
+        proceeds_dollars=Decimal("-0.60"),
+        execution_outcome_side="no",
+        execution_action="sell",
+        execution_price_cents=40,
+        canonical_position_side="no",
+        canonical_position_action="sell",
+        canonical_leg_price_cents=40,
+        canonical_yes_delta_cc=100,
+        canonicalization_state="TRUSTED_LIVE_V1",
+        canonicalization_version=4,
+        ledger_schema_version=3,
+        raw_payload=raw_payload,
+        ingestion_source="http_poller",
+        created_time=datetime.now(timezone.utc),
+    )
+    ledger._fills[fill_id] = stale
+
+    changed = await ledger._backfill_canonical_from_raw()
+
+    assert changed == 1
+    fixed = ledger._fills[fill_id]
+    assert fixed.execution_outcome_side == "yes"
+    assert fixed.execution_action == "sell"
+    assert fixed.canonical_position_side == "yes"
+    assert fixed.canonical_position_action == "sell"
+    assert fixed.canonical_leg_price_cents == 60
+    assert fixed.canonical_yes_delta_cc == -100
+    # Flat SELL_YES@60 mints the complement NO at 40c: cash is a 40c debit,
+    # not a 60c debit.  The venue's realized PnL for this market was -40c
+    # after YES won, confirming the complement-cost interpretation.
+    assert fixed.proceeds_dollars == pytest.approx(Decimal("-0.40"))
+    assert fixed.canonicalization_version == CANONICALIZATION_VERSION
+
+
+@pytest.mark.asyncio
+async def test_backfill_persists_corrected_decimal_economics(ledger, tmp_path):
+    """The restart migration must durably persist corrected rows.
+
+    Regression: the backfill UPDATEs were never committed before the load
+    connection closed.  SQLite rolled them back, so only the in-memory copy
+    was repaired — the next restart reloaded the same inverted canonical
+    economics forever.
+    """
+    import aiosqlite
+    import sqlite3
+
+    fill_id = "0723f1fd-e6e9-8cb0-2d07-dd7fbdfdae4a"
+    raw_payload = {
+        "fill_id": fill_id,
+        "trade_id": fill_id,
+        "order_id": "01a0cf98-ed08-7cde-af5c-8ba24f2ad142",
+        "market_ticker": "KXBTC15M-26SEP231500-00",
+        "action": "sell",
+        "side": "no",
+        "outcome_side": "no",
+        "book_side": "ask",
+        "count_fp": "1.00",
+        "yes_price_dollars": "0.6000",
+        "no_price_dollars": "0.4000",
+        "fee_cost": "0.000000",
+        "created_time": "2026-09-23T18:48:43.664107Z",
+    }
+    stale = KalshiFill(
+        fill_id=fill_id,
+        trade_id=fill_id,
+        order_id=raw_payload["order_id"],
+        market_ticker=raw_payload["market_ticker"],
+        side="no",
+        action="sell",
+        count_fp=Decimal("1.00"),
+        quantity_cc=100,
+        yes_price_dollars=Decimal("0.60"),
+        no_price_dollars=Decimal("0.40"),
+        fee_cost=Decimal("0"),
+        proceeds_dollars=Decimal("-0.60"),
+        execution_outcome_side="no",
+        execution_action="sell",
+        execution_price_cents=40,
+        canonical_position_side="no",
+        canonical_position_action="sell",
+        canonical_leg_price_cents=40,
+        canonical_yes_delta_cc=100,
+        canonicalization_state="TRUSTED_LIVE_V1",
+        canonicalization_version=4,
+        ledger_schema_version=3,
+        raw_payload=raw_payload,
+        ingestion_source="http_poller",
+        created_time=datetime.now(timezone.utc),
+    )
+    ledger._fills[fill_id] = stale
+
+    db_path = tmp_path / "fills_backfill.db"
+    async with aiosqlite.connect(db_path) as db:
+        await db.execute(
+            "CREATE TABLE kalshi_fills ("
+            "fill_id TEXT PRIMARY KEY, side TEXT, action TEXT, "
+            "execution_outcome_side TEXT, execution_action TEXT, execution_price_cents REAL, "
+            "yes_price_dollars TEXT, no_price_dollars TEXT, fee_cost TEXT, proceeds_dollars TEXT, "
+            "canonical_position_side TEXT, canonical_position_action TEXT, "
+            "canonical_leg_price_cents REAL, canonical_yes_delta_cc INTEGER, "
+            "canonicalization_state TEXT, canonicalization_version INTEGER, ledger_schema_version INTEGER)"
+        )
+        await db.execute("INSERT INTO kalshi_fills (fill_id) VALUES (?)", (fill_id,))
+        await db.commit()
+        changed = await ledger._backfill_canonical_from_raw(db)
+        assert changed == 1
+        # No test-side commit: the migration contract is that the backfill
+        # itself leaves the correction durable before the load connection closes.
+
+    row = sqlite3.connect(db_path).execute(
+        "SELECT canonical_position_side, canonical_position_action, canonical_yes_delta_cc, "
+        "proceeds_dollars, canonicalization_version FROM kalshi_fills WHERE fill_id=?",
+        (fill_id,),
+    ).fetchone()
+    assert row == ("yes", "sell", -100, "-0.400000", CANONICALIZATION_VERSION)

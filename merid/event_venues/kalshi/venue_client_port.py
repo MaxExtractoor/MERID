@@ -24,6 +24,7 @@ from merid.event_venues.kalshi.port import (
     Fill,
     FillsResponse,
     HistoricalFillsResponse,
+    HistoricalOrdersResponse,
     HistoricalPositionsResponse,
     KalshiExecutionPort,
     MarketResult,
@@ -242,9 +243,12 @@ class KalshiVenueClientExecutionPort:
         order_id: Optional[str] = None,
         client_order_id: Optional[str] = None,
         market_id: Optional[str] = None,
+        min_ts: Optional[int] = None,
     ) -> Optional[Order]:
         if client_order_id:
-            result = await self._client.get_order_by_client_id_result(client_order_id, market_id=market_id)
+            result = await self._client.get_order_by_client_id_result(
+                client_order_id, market_id=market_id, min_ts=min_ts
+            )
         elif order_id:
             result = await self._client.get_order_result(order_id, market_id)
         else:
@@ -328,31 +332,52 @@ class KalshiVenueClientExecutionPort:
         cursor: Optional[str] = None,
         since_ts: Optional[int] = None,
         limit: int = 200,
+        market_id: Optional[str] = None,
+        order_id: Optional[str] = None,
     ) -> HistoricalFillsResponse:
-        # Kalshi fills are returned from /portfolio/history; the Kalshi client
-        # has `get_portfolio_history` which we map here.
-        result = await self._client.get_portfolio_history(limit=limit)
-        if not result.success or result.data is None:
-            return HistoricalFillsResponse(fills=[], cursor=None)
+        result = await self._client.get_historical_fills_result(
+            ticker=market_id,
+            order_id=order_id,
+            min_ts=since_ts,
+            limit=limit,
+        )
+        if not result.success:
+            raise RuntimeError(f"Kalshi historical fills lookup failed: {result.error}")
+        if result.data is None:
+            raise RuntimeError("Kalshi historical fills lookup returned no result")
+        raw_fills = _aggregate_v2_fills(result.data)
+        return HistoricalFillsResponse(
+            fills=[_venue_trade_to_fill(t) for t in raw_fills],
+            cursor=result.metadata.get("cursor"),
+        )
 
-        history = result.data.get("history", [])
-        fills: List[Fill] = []
-        for entry in history:
-            fills.append(Fill(
-                fill_id=entry.get("id", ""),
-                trade_id=entry.get("trade_id", ""),
-                order_id=entry.get("order_id", ""),
-                client_order_id=entry.get("client_order_id"),
-                ticker=entry.get("ticker", ""),
-                side=entry.get("side", ""),
-                outcome=entry.get("outcome", ""),
-                size=Decimal(str(entry.get("count", 0))),
-                price_cents=_decimal_cents_from_dollars(entry.get("price", 0)) or 0.0,
-                fee_usd=Decimal(str(entry.get("fees_paid", 0))) if entry.get("fees_paid") is not None else None,
-                timestamp=None,
-                raw_data=entry,
-            ))
-        return HistoricalFillsResponse(fills=fills, cursor=None)
+    async def get_historical_orders(
+        self,
+        cursor: Optional[str] = None,
+        since_ts: Optional[int] = None,
+        until_ts: Optional[int] = None,
+        limit: int = 200,
+        market_id: Optional[str] = None,
+    ) -> HistoricalOrdersResponse:
+        result = await self._client.get_historical_orders_result(
+            ticker=market_id,
+            min_ts=since_ts,
+            max_ts=until_ts,
+            limit=limit,
+        )
+        if not result.success:
+            raise RuntimeError(f"Kalshi historical orders lookup failed: {result.error}")
+        if result.data is None:
+            raise RuntimeError("Kalshi historical orders lookup returned no result")
+        orders: List[Order] = []
+        for raw in result.data:
+            placed = self._client._to_placed_order(raw)
+            if placed is not None:
+                orders.append(_placed_order_to_order(placed))
+        return HistoricalOrdersResponse(
+            orders=orders,
+            cursor=result.metadata.get("cursor"),
+        )
 
     # ------------------------------------------------------------------
     # Market

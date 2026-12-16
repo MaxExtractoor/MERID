@@ -44,6 +44,21 @@ def _pos(size=1.0, entry=67, side=PositionSide.NO, baseline=None):
 
 # ── residual-runner floor predicate ────────────────────────────────────────
 
+@pytest.fixture(autouse=True)
+def _floor_policy_enabled(monkeypatch):
+    """Pin the floor-policy env independent of the developer/production .env.
+
+    ``load_dotenv(override=False)`` at first merid import fills
+    ``MERID_RESIDUAL_RUNNER_FLOOR=0`` from the production ``.env`` (the floor
+    is deliberately disabled live under the loss-stop policy — it emits
+    LOSS_CAP, a suppressed trigger).  These tests measure the floor
+    *mechanism*, which remains operator-toggleable code, so they must arm it
+    explicitly instead of inheriting the deployment posture.
+    """
+    monkeypatch.setenv("MERID_RESIDUAL_RUNNER_FLOOR", "1")
+    monkeypatch.setenv("MERID_DISABLE_LOSS_STOPS", "0")
+
+
 class TestResidualRunnerFloor:
     def test_arms_only_after_partial(self):
         p = _pos()
@@ -195,6 +210,8 @@ class TestPartialResidualReconciled:
 
 
 class TestDeadAttemptRelease:
+    _complete_absence = {"historical_scanned": True, "historical_orders_scanned": 1}
+
     def test_dead_no_fill_releases(self):
         mon = _monitor()
         released = []
@@ -205,8 +222,27 @@ class TestDeadAttemptRelease:
             "merid.event_venues.kalshi.order_attempt_store.OrderAttemptStore",
             return_value=store,
         ):
-            assert mon._exit_attempt_dead_release("pos-resid-0001", "exit_abc") is True
+            assert mon._exit_attempt_dead_release(
+                "pos-resid-0001", "exit_abc",
+                venue_absence_evidence=self._complete_absence,
+            ) is True
         assert released == [("pos-resid-0001", "not_accepted_confirmed", "exit_abc")]
+
+    def test_unproven_absence_retained(self):
+        mon = _monitor()
+        mon._release_stale_exit_flags = MagicMock()
+        store = MagicMock()
+        store.get_exit_attempt_by_client_order_id.return_value = _Att(confirmed=0)
+        with patch(
+            "merid.event_venues.kalshi.order_attempt_store.OrderAttemptStore",
+            return_value=store,
+        ):
+            assert mon._exit_attempt_dead_release(
+                "pos-resid-0001", "exit_abc",
+                venue_absence_evidence={"historical_scanned": False},
+            ) is False
+            assert mon._exit_attempt_dead_release("pos-resid-0001", "exit_abc") is False
+        mon._release_stale_exit_flags.assert_not_called()
 
     def test_fresh_attempt_retained(self):
         mon = _monitor()
@@ -219,7 +255,10 @@ class TestDeadAttemptRelease:
             "merid.event_venues.kalshi.order_attempt_store.OrderAttemptStore",
             return_value=store,
         ):
-            assert mon._exit_attempt_dead_release("pos-resid-0001", "exit_abc") is False
+            assert mon._exit_attempt_dead_release(
+                "pos-resid-0001", "exit_abc",
+                venue_absence_evidence=self._complete_absence,
+            ) is False
         mon._release_stale_exit_flags.assert_not_called()
 
     def test_filled_attempt_retained(self):
@@ -231,7 +270,10 @@ class TestDeadAttemptRelease:
             "merid.event_venues.kalshi.order_attempt_store.OrderAttemptStore",
             return_value=store,
         ):
-            assert mon._exit_attempt_dead_release("pos-resid-0001", "exit_abc") is False
+            assert mon._exit_attempt_dead_release(
+                "pos-resid-0001", "exit_abc",
+                venue_absence_evidence=self._complete_absence,
+            ) is False
         mon._release_stale_exit_flags.assert_not_called()
 
 

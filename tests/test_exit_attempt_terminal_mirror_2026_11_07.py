@@ -272,3 +272,48 @@ def test_ordinal_rearm_coid_preserves_first_unresolved_retry(store):
         exit_reason="model_exit",
         base_client_order_id=base,
     ) == base
+
+
+def test_ordinal_rearm_force_fresh_never_reuses_terminal_identity_row(store):
+    """A consumed base coid must not map through a deterministic salt that is
+    itself already terminal.  The 2026-11/12 production wedge repeated that
+    collision and caused finalize_order_identity to mint orphan merid_* rows."""
+    from merid.loop_15m import _ordinal_rearm_exit_client_order_id
+
+    base = "exit_consumed_base"
+    _identity_row(store, base, status="REJECTED")
+
+    coid = _ordinal_rearm_exit_client_order_id(
+        store,
+        intent_id="intent_exit_consumed",
+        exit_parent_id="parent-fill",
+        exit_reason="model_exit",
+        base_client_order_id=base,
+        force_fresh=True,
+    )
+    assert coid != base
+    assert coid.startswith("exit_")
+    assert store.get_by_client_order_id(coid) is None
+
+
+def test_ordinal_rearm_skips_identity_bound_candidate(store):
+    """Ordinal derivation is deterministic, so the allocator must scan past a
+    candidate already present in order_attempts instead of handing a consumed
+    coid back to finalize_order_identity."""
+    from merid.loop_15m import _ordinal_rearm_exit_client_order_id
+
+    base = "exit_scan_base"
+    first = _exit_attempt(store, base, position_key="M|scan")
+    _terminal_supersede(store, first.attempt_id)
+    kwargs = dict(
+        intent_id="intent_exit_test",
+        exit_parent_id="parent-fill",
+        exit_reason="model_exit",
+        base_client_order_id=base,
+    )
+    first_candidate = _ordinal_rearm_exit_client_order_id(store, **kwargs)
+    _identity_row(store, first_candidate, status="CANCELED")
+
+    second_candidate = _ordinal_rearm_exit_client_order_id(store, **kwargs)
+    assert second_candidate not in (base, first_candidate)
+    assert store.get_by_client_order_id(second_candidate) is None

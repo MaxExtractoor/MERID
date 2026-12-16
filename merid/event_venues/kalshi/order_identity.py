@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import time
 import uuid
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Dict, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -95,6 +96,26 @@ def derive_exit_intent_id(entry_fill_id: str, exit_reason: str) -> str:
     return f"intent_exit_{digest}"
 
 
+def _canonical_price_cents_json(value: Any) -> Any:
+    """Return the canonical fingerprint representation of a cent price.
+
+    Integral prices remain JSON integers for backward compatibility with the
+    pre-fractional fingerprint rows.  Fractional prices are exact fixed-point
+    strings on the internal 0.0001c grid — never truncated toward zero and
+    never passed through binary-float rounding artifacts.
+    """
+    try:
+        price = Decimal(str(value if value is not None else 0))
+        if not price.is_finite():
+            price = Decimal("0")
+        price = price.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+    except (InvalidOperation, ValueError, TypeError):
+        price = Decimal("0").quantize(Decimal("0.0001"))
+    if price == price.to_integral_value():
+        return int(price)
+    return format(price, "f")
+
+
 def _compute_fingerprint(intent: "OrderIntent") -> str:
     """Compute a canonical, side-effect-free fingerprint of the order request.
 
@@ -114,7 +135,7 @@ def _compute_fingerprint(intent: "OrderIntent") -> str:
         "ticker": str(getattr(intent, "ticker", "")),
         "action": str(getattr(intent, "action", "")).lower(),
         "side": str(getattr(intent, "side", "")).lower(),
-        "price_cents": int(getattr(intent, "price_cents", 0)),
+        "price_cents": _canonical_price_cents_json(getattr(intent, "price_cents", 0)),
         "count_fp": f"{count_fp:.6f}",
         "tif": _resolve_tif(intent),
         "reduce_only": bool(getattr(intent, "reduce_only", False)),
@@ -174,7 +195,7 @@ def _build_record(
         "ticker": str(getattr(intent, "ticker", "") or ""),
         "action": str(getattr(intent, "action", "") or "").lower(),
         "side": str(getattr(intent, "side", "") or "").lower(),
-        "price_cents": int(getattr(intent, "price_cents", 0) or 0),
+        "price_cents": _canonical_price_cents_json(getattr(intent, "price_cents", 0) or 0),
         "count_fp": f"{_count_fp:.6f}",
         "tif": _resolve_tif(intent),
         "decision_lane": getattr(intent, "decision_lane", None),
@@ -297,7 +318,7 @@ def _build_record(
     )
 
 
-def finalize_order_identity(
+def _finalize_order_identity_unlocked(
     intent: "OrderIntent",
     store: Optional[OrderAttemptStore] = None,
 ) -> "OrderIntent":
@@ -481,6 +502,26 @@ def finalize_order_identity(
         fingerprint,
     )
     return intent
+
+
+_FINALIZE_ORDER_IDENTITY_LOCK = threading.RLock()
+
+
+def finalize_order_identity(
+    intent: "OrderIntent",
+    store: Optional[OrderAttemptStore] = None,
+) -> "OrderIntent":
+    """Serialize the read-check-insert identity transaction in-process.
+
+    The fingerprint recovery path is not naturally atomic: two concurrent
+    routing coroutines can both observe no unresolved attempt before either
+    inserts one, then mint two different client order ids for the same economic
+    order.  The router intentionally runs finalization on a small executor, so
+    this process-local mutex is part of the correctness contract, not merely a
+    performance choice.  Durable rows remain the cross-restart authority.
+    """
+    with _FINALIZE_ORDER_IDENTITY_LOCK:
+        return _finalize_order_identity_unlocked(intent, store=store)
 
 
 def create_replacement_attempt(

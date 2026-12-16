@@ -22,6 +22,7 @@ import pytest
 
 from merid.event_venues.kalshi.fills_ledger import (
     CANONICALIZATION_VERSION,
+    LEDGER_SCHEMA_VERSION,
     KalshiFill,
     KalshiFillsLedger,
     OrderIntent,
@@ -323,6 +324,77 @@ class TestLegacyMigration:
         assert summary["rows_excluded_from_live_replay"] == 1
 
     @pytest.mark.asyncio
+    async def test_persisted_economic_quarantine_survives_reload(self, fresh_ledger: KalshiFillsLedger, tmp_path) -> None:
+        """A persisted UNTRUSTED_POST_POSITION row must not be laundered into a
+        trusted backfill by schema migration or startup canonical rederivation."""
+        db_path = tmp_path / "kalshi_fills.db"
+        await fresh_ledger._init_sqlite()
+        now = datetime.now(timezone.utc).isoformat()
+        async with aiosqlite.connect(str(db_path)) as db:
+            await db.execute("""
+                INSERT INTO kalshi_fills (
+                    fill_id, trade_id, order_id, market_ticker, side, action,
+                    count_fp, quantity_cc, yes_price_dollars, no_price_dollars,
+                    fee_cost, proceeds_dollars, client_order_id,
+                    execution_outcome_side, execution_action, execution_price_cents,
+                    canonical_position_side, canonical_position_action,
+                    canonical_leg_price_cents, canonical_yes_delta_cc,
+                    ledger_schema_version, canonicalization_version, canonicalization_state,
+                    created_time, ingestion_source, ingested_at, agent_id, intent_id,
+                    reconciled, raw_payload, unmatched, unmatched_reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                "venue-quarantine-persist-1",
+                "trade-quarantine-persist-1",
+                "order-quarantine-persist-1",
+                "KXBTC15M-TEST",
+                "yes",
+                "buy",
+                "1.0",
+                100,
+                0.50,
+                0.50,
+                0.0,
+                -0.50,
+                "coid-quarantine-persist-1",
+                "yes",
+                "buy",
+                50,
+                None,
+                None,
+                None,
+                None,
+                LEDGER_SCHEMA_VERSION,
+                CANONICALIZATION_VERSION,
+                "UNTRUSTED_POST_POSITION",
+                now,
+                "http_poller",
+                now,
+                "test-agent",
+                "coid-quarantine-persist-1",
+                0,
+                None,
+                1,
+                "post_position_mismatch:ledger=100:venue=500",
+            ))
+            await db.commit()
+
+        # Re-run schema initialization during the load, as production startup does.
+        fresh_ledger._db_initialized = False
+        loaded = await fresh_ledger.load_from_db()
+        assert loaded == 1
+
+        fill = fresh_ledger.get_fill_by_id("venue-quarantine-persist-1")
+        assert fill is not None
+        assert fill.canonicalization_state == "UNTRUSTED_POST_POSITION"
+        assert fill.unmatched is True
+        assert fill.canonical_position_side is None
+        assert fill.canonical_position_action is None
+        assert fill.canonical_yes_delta_cc is None
+        coverage = fresh_ledger.get_market_accounting_coverage("KXBTC15M-TEST")
+        assert coverage["coverage_status"] == "incomplete_coverage"
+
+    @pytest.mark.asyncio
     async def test_untrusted_fill_does_not_apply_to_position_cache(self, fresh_ledger: KalshiFillsLedger) -> None:
         """A UNTRUSTED_LEGACY fill must not mutate the position cache."""
         cache = get_position_cache()
@@ -344,6 +416,32 @@ class TestLegacyMigration:
         )
         assert "KXETH15M-TEST" not in cache._positions
         assert "fill-untrusted-cache" not in cache._applied_fill_ids
+
+    @pytest.mark.asyncio
+    async def test_post_position_quarantine_does_not_apply_to_position_cache(self, fresh_ledger: KalshiFillsLedger) -> None:
+        """UNTRUSTED_POST_POSITION is an economic quarantine verdict and must
+        fail closed in the position-cache consumer as well as the ledger."""
+        cache = get_position_cache()
+        cache._positions = {}
+        cache._applied_fill_ids.clear()
+        cache._reconciliation_halted.clear()
+
+        await cache.on_fill(
+            market_id="KXETH15M-TEST",
+            contracts=1,
+            quantity_cc=100,
+            price_cents=50,
+            fee_cents=0,
+            side="yes",
+            client_order_id="coid-post-position-untrusted",
+            fill_id="fill-post-position-untrusted-cache",
+            action="buy",
+            canonicalization_state="UNTRUSTED_POST_POSITION",
+        )
+
+        assert "KXETH15M-TEST" not in cache._positions
+        assert "fill-post-position-untrusted-cache" not in cache._applied_fill_ids
+        assert cache._reconciliation_halted.get("KXETH15M-TEST") is True
 
     @pytest.mark.asyncio
     async def test_none_canonicalization_state_fails_closed(self, fresh_ledger: KalshiFillsLedger) -> None:

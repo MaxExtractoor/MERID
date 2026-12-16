@@ -154,7 +154,7 @@ async def test_http_counterparty_buy_no_promotes_router_buy_no(ledger):
         coid,
         side="yes",
         action="sell",
-        outcome_side="yes",
+        outcome_side="no",
         book_side="ask",
         yes_price_dollars="0.60",
         no_price_dollars="0.40",
@@ -213,7 +213,7 @@ async def test_http_counterparty_buy_yes_promotes_router_buy_no(ledger):
         coid,
         side="yes",
         action="sell",
-        outcome_side="yes",
+        outcome_side="no",
         book_side="ask",
     )
     new_count, new_ids = await ledger.ingest_http_fills([http_raw])

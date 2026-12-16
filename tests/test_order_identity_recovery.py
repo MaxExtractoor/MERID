@@ -118,7 +118,14 @@ class _GlobalAllocatorStub:
         self._pending_orders: dict = {}
         self._asset_positions: dict = {}
 
-    def record_order_submitted(self, asset: str, order_id: str, notional_usd: float) -> None:
+    def record_order_submitted(
+        self,
+        asset: str,
+        order_id: str,
+        notional_usd: float,
+        client_order_id: Optional[str] = None,
+        **kwargs: Any,
+    ) -> None:
         self._pending_orders[asset] = (order_id, notional_usd)
 
     def record_order_filled(self, asset: str, order_id: str, fill_notional_usd: float) -> None:
@@ -160,6 +167,25 @@ class _GlobalSlotAllocatorStub:
 
     def release_slot(self, slot_id: str, exit_price_cents: Optional[int] = None) -> bool:
         return self._slots.pop(slot_id, None) is not None
+
+    def update_slot_reservation(
+        self,
+        slot_id: str,
+        entry_price_cents: float,
+        count: float,
+    ) -> tuple:
+        slot = self._slots.get(slot_id)
+        if slot is None:
+            return False, "slot not found"
+        slot.entry_price_cents = entry_price_cents
+        slot.count = count
+        return True, ""
+
+    def get_summary(self) -> Dict[str, Any]:
+        return {
+            "total_exposure_usd": self.get_total_exposure(),
+            "slot_count": len(self._slots),
+        }
 
     def get_slots_by_asset(self, asset: str) -> List[Any]:
         return [s for s in self._slots.values() if getattr(s, "asset", None) == asset]
@@ -224,9 +250,13 @@ def _isolate_gate_and_lease(monkeypatch, tmp_path):
     from merid.risk.global_slot_allocator import get_global_slot_allocator
     real = get_global_slot_allocator()
     real.reset_all()
+    # The router resolves the allocator at several lifecycle points (allocate,
+    # revalidate, release, sizing).  Returning a fresh stub per lookup loses
+    # the reservation between those calls; use one stable per-test double.
+    _gsa = _GlobalSlotAllocatorStub()
     monkeypatch.setattr(
         "merid.risk.global_slot_allocator.get_global_slot_allocator",
-        lambda: _GlobalSlotAllocatorStub(),
+        lambda: _gsa,
     )
     monkeypatch.setattr(
         "merid.risk.global_slot_allocator.AllocationRequest",
@@ -308,6 +338,23 @@ def client(monkeypatch, attempt_store) -> DeterministicKalshiClient:
     )
     import merid.settings as _settings
     monkeypatch.setattr(_settings.settings, "MERID_EXECUTION_MODE", "normal")
+
+    # Order sizing reads process-wide bankroll/shard caches.  Pin both to the
+    # deterministic client's solvent test account; otherwise whichever test
+    # ran first can silently resize these identity orders to one centi-contract.
+    class _BankrollServiceStub:
+        def get_equity_for_risk_calc_sync_cached(self):
+            return 10000.0
+
+    monkeypatch.setattr(
+        "merid.event_venues.kalshi.bankroll_service_v2._BANKROLL_SERVICE_V2",
+        _BankrollServiceStub(),
+    )
+    import merid.event_venues.kalshi.shard_funding as _shard_funding
+    monkeypatch.setattr(_shard_funding, "_last_result", None)
+    monkeypatch.setattr(_shard_funding, "_last_check_ts", 0.0)
+    monkeypatch.setattr(_shard_funding, "_bal_cache", {})
+    monkeypatch.setattr(_shard_funding, "_bal_cache_ts", 0.0)
 
     # Disable the WS-vs-REST divergence guard; the DeterministicKalshiClient does
     # not implement get_orderbook, and the state store is not populated in tests.
@@ -1089,6 +1136,7 @@ class _FillBeforeAckPort:
         order_id: Optional[str] = None,
         client_order_id: Optional[str] = None,
         market_id: Optional[str] = None,
+        min_ts: Optional[int] = None,
     ) -> Optional[Order]:
         if client_order_id == self.coid:
             size = self._size or self.fill_size
@@ -1301,6 +1349,7 @@ class _CancelFillRacePort:
         order_id: Optional[str] = None,
         client_order_id: Optional[str] = None,
         market_id: Optional[str] = None,
+        min_ts: Optional[int] = None,
     ) -> Optional[Order]:
         return self._order
 
@@ -1558,3 +1607,74 @@ async def test_fractional_quantity_wire_and_exposure(
     record = attempt_store.get_by_client_order_id(coid)
     assert record is not None
     assert record.fingerprint == expected_fingerprint
+
+
+def test_concurrent_finalize_same_fingerprint_reuses_single_attempt(attempt_store):
+    """The durable fingerprint check must be atomic in-process.
+
+    Without serialization, two routing coroutines can both observe no
+    unresolved attempt, mint distinct ``merid_*`` ids, and double-submit the
+    same economic order despite the durable dedupe layer.
+    """
+    barrier = threading.Barrier(2)
+    results = []
+    errors = []
+
+    def _worker():
+        try:
+            intent = _base_intent(ticker="KXBTC15M-CONCURRENT", price_cents=55)
+            barrier.wait(timeout=5)
+            finalize_order_identity(intent, store=attempt_store)
+            results.append(intent)
+        except Exception as exc:  # pragma: no cover - asserted below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert not errors
+    assert len(results) == 2
+    assert results[0].client_order_id == results[1].client_order_id
+    assert results[0].order_attempt_id == results[1].order_attempt_id
+    fingerprint = _compute_fingerprint(results[0])
+    assert len(attempt_store.get_by_fingerprint(fingerprint)) == 1
+
+
+def test_fractional_price_fingerprints_are_distinct_and_restart_stable(attempt_store):
+    """95.3c and 95.4c are different executable orders on the deci-cent grid."""
+    first = _base_intent(ticker="KXBTC15M-FRAC-FP", price_cents=95.3)
+    adjacent = _base_intent(ticker="KXBTC15M-FRAC-FP", price_cents=95.4)
+    retry = _base_intent(ticker="KXBTC15M-FRAC-FP", price_cents=95.3)
+
+    fp_first = _compute_fingerprint(first)
+    assert fp_first != _compute_fingerprint(adjacent)
+    assert fp_first == _compute_fingerprint(retry)
+
+    finalize_order_identity(first, store=attempt_store)
+    finalize_order_identity(retry, store=attempt_store)
+    assert retry.client_order_id == first.client_order_id
+    assert retry.order_attempt_id == first.order_attempt_id
+    assert len(attempt_store.get_by_fingerprint(fp_first)) == 1
+
+
+def test_integral_price_fingerprint_representation_remains_legacy_compatible():
+    """Whole-cent orders keep the exact pre-fractional fingerprint bytes."""
+    import hashlib
+
+    intent = _base_intent(ticker="KXBTC15M-INT-FP", price_cents=55)
+    legacy_payload = {
+        "ticker": "KXBTC15M-INT-FP",
+        "action": "buy",
+        "side": "buy_yes",
+        "price_cents": 55,
+        "count_fp": "1.000000",
+        "tif": "gtc",
+        "reduce_only": False,
+    }
+    legacy = hashlib.sha256(
+        json.dumps(legacy_payload, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+    assert _compute_fingerprint(intent) == legacy

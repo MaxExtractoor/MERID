@@ -197,10 +197,13 @@ class ExitProposal:
 class ReconcileEvidence:
     """What the exchange actually reported about an attempt's order.
 
-    ``order_found=False`` is never proof of death: the lookup may have
-    failed or the order may never have transmitted.  ``source`` records
-    how the order was located: ``order_id`` / ``client_order_id`` /
-    ``local_no_transmit`` (attempt never had a coid — provably not sent).
+    ``order_found=False`` is ordinarily not proof of death: the lookup may
+    have failed or the order may never have transmitted.  The exception is
+    ``source='live_historical_absent'``, which means the scoped live views
+    plus the complete historical archive were searched and the wire identity
+    was absent.  ``source`` records how the order was located:
+    ``order_id`` / ``client_order_id`` / ``local_no_transmit`` (attempt never
+    had a coid — provably not sent).
     """
 
     order_found: bool
@@ -929,13 +932,14 @@ class ExitArbiter:
         - found, terminal, filled>=qty → FLAT (after ledger/position recon)
         - found, terminal, 0<filled<qty → fills applied → RETRY_ELIGIBLE
         - found, terminal, filled==0 → confirmed dead → RETRY_ELIGIBLE
-        - ``local_no_transmit`` (attempt never had a coid) → RETRY_ELIGIBLE
+        - ``local_no_transmit`` (attempt never had a coid) or a complete
+          live+historical absence proof → RETRY_ELIGIBLE
         """
         a = self._attempts.get_active(position_key)
         if a is None or a.state not in _UNRESOLVED_STATES:
             return a
         if not evidence.order_found:
-            if evidence.source == "local_no_transmit" or (
+            if evidence.source in ("local_no_transmit", "live_historical_absent") or (
                 a.client_order_id is None and a.order_id is None
             ):
                 a.transition(

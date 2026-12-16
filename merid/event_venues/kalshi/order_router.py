@@ -46,7 +46,7 @@ from enum import Enum
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP, ROUND_CEILING, ROUND_FLOOR
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from merid.data.ingress_replay import replay_seed_for_intent
 from merid.intent_types import ExposureChange
@@ -4830,6 +4830,120 @@ def _price_complement_cents(value: Any) -> Optional[float]:
     return float((Decimal("100") - price).quantize(Decimal("0.0001")))
 
 
+def _market_state_book_data_age_ms(state: Optional[Any]) -> Optional[float]:
+    """Return the age of the book data currently being served by ``state``.
+
+    This is deliberately different from apply recency.  A lagged-but-contiguous
+    WS delta updates ``last_update_ts`` when applied, while the honest data age
+    remains in ``last_book_update_ts`` / ``last_book_update_wall_ts``.  When the
+    verified REST owner is serving the effective quote, freshness belongs to
+    ``last_rest_quote_update_ts`` instead.  Returns ``None`` when no trustworthy
+    data timestamp exists.
+    """
+    if state is None:
+        return None
+    quote_owner = getattr(state, "quote_owner", "") or ""
+    if quote_owner == "REST_VERIFIED_DEGRADED":
+        rest_ts = getattr(state, "last_rest_quote_update_ts", 0.0) or 0.0
+        if rest_ts > 0.0:
+            return max(0.0, (_time.monotonic() - float(rest_ts)) * 1000.0)
+        return None
+
+    wall_ts = getattr(state, "last_book_update_wall_ts", 0.0) or 0.0
+    if wall_ts > 0.0:
+        return max(0.0, (replay_time() - float(wall_ts)) * 1000.0)
+    mono_ts = getattr(state, "last_book_update_ts", 0.0) or 0.0
+    if mono_ts > 0.0:
+        return max(0.0, (_time.monotonic() - float(mono_ts)) * 1000.0)
+    age_ms = getattr(state, "age_ms", None)
+    if age_ms is not None:
+        try:
+            return max(0.0, float(age_ms))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _canonical_bbo_from_ladders(
+    *,
+    yes_bids: Sequence[Any],
+    no_bids: Sequence[Any],
+    yes_bid: Optional[Any] = None,
+    yes_ask: Optional[Any] = None,
+    no_bid: Optional[Any] = None,
+    no_ask: Optional[Any] = None,
+    yes_bid_size: int = 0,
+    yes_ask_size: int = 0,
+) -> Dict[str, Any]:
+    """Build a coherent YES/NO BBO and size map from bid ladders.
+
+    Kalshi's unified binary book carries YES bids and NO bids.  The opposite
+    asks are complements of those bids, and each ask inherits the size of the
+    bid ladder that creates it.  Non-empty ladder levels are authoritative over
+    scalar BBO fields because level deletion can leave a stale/empty scalar or
+    top level behind.  Keeping this derivation in one place prevents the
+    repricer and validators from mixing prices from one copy of the book with
+    sizes or complements from another.
+    """
+    yes_bid = _as_price_cents(yes_bid)
+    yes_ask = _as_price_cents(yes_ask)
+    no_bid = _as_price_cents(no_bid)
+    no_ask = _as_price_cents(no_ask)
+    if no_bid is None and yes_ask is not None:
+        no_bid = _price_complement_cents(yes_ask)
+    if no_ask is None and yes_bid is not None:
+        no_ask = _price_complement_cents(yes_bid)
+
+    def _first_non_empty(levels):
+        for price, size in levels:
+            if size and size > 0:
+                return _as_price_cents(price), int(size)
+        return None, 0
+
+    ladder_yes_bid, ladder_yes_bid_size = _first_non_empty(yes_bids)
+    ladder_no_bid, ladder_no_bid_size = _first_non_empty(no_bids)
+
+    yes_bid_size = int(yes_bid_size or 0)
+    yes_ask_size = int(yes_ask_size or 0)
+    # In the unified binary book the NO bid shares the YES-ask ladder and
+    # the NO ask shares the YES-bid ladder.
+    no_bid_size = yes_ask_size
+    no_ask_size = yes_bid_size
+
+    if ladder_yes_bid is not None:
+        yes_bid = ladder_yes_bid
+        yes_bid_size = ladder_yes_bid_size
+        no_ask = _price_complement_cents(ladder_yes_bid)
+        no_ask_size = ladder_yes_bid_size
+    if ladder_no_bid is not None:
+        no_bid = ladder_no_bid
+        no_bid_size = ladder_no_bid_size
+        yes_ask = _price_complement_cents(ladder_no_bid)
+        yes_ask_size = ladder_no_bid_size
+
+    yes_crossed = yes_bid is not None and yes_ask is not None and yes_bid > yes_ask
+    no_crossed = no_bid is not None and no_ask is not None and no_bid > no_ask
+    if yes_crossed:
+        yes_bid = None
+        yes_ask = None
+    if no_crossed:
+        no_bid = None
+        no_ask = None
+
+    return {
+        "yes_bid": yes_bid,
+        "yes_ask": yes_ask,
+        "no_bid": no_bid,
+        "no_ask": no_ask,
+        "yes_bid_size": yes_bid_size,
+        "yes_ask_size": yes_ask_size,
+        "no_bid_size": no_bid_size,
+        "no_ask_size": no_ask_size,
+        "yes_crossed": yes_crossed,
+        "no_crossed": no_crossed,
+    }
+
+
 def _snapshot_book(state: Optional[Any]) -> Optional[Any]:
     """Capture an immutable point-in-time book snapshot from a mutable state.
 
@@ -4841,77 +4955,72 @@ def _snapshot_book(state: Optional[Any]) -> Optional[Any]:
         return None
     try:
         _now = replay_time()
+        _mono_now = _time.monotonic()
+        quote_owner = getattr(state, "quote_owner", "") or ""
         _wall_ts = getattr(state, 'last_book_update_wall_ts', None)
+        if quote_owner == "REST_VERIFIED_DEGRADED":
+            # REST quote timestamps are monotonic.  Convert the effective
+            # quote time into wall time for snapshot metadata rather than
+            # using the stale WS book clock that caused REST ownership.
+            _rest_mono_ts = getattr(state, "last_rest_quote_update_ts", None)
+            if _rest_mono_ts is not None and _rest_mono_ts > 0.0:
+                _wall_ts = float(_rest_mono_ts) + (_now - _mono_now)
         if _wall_ts is None or _wall_ts <= 0.0:
-            _wall_ts = getattr(state, 'last_book_update_ts', None)
+            # ``last_book_update_ts`` is monotonic, not wall time.  Convert it
+            # through the current clock offset instead of subtracting a
+            # monotonic value directly from epoch time.
+            _mono_ts = getattr(state, 'last_book_update_ts', None)
+            if _mono_ts is not None and _mono_ts > 0.0:
+                _wall_ts = float(_mono_ts) + (_now - _mono_now)
         if _wall_ts is None or _wall_ts <= 0.0:
-            _wall_ts = _now
-        _age_ms = getattr(state, 'age_ms', None)
+            # Missing freshness evidence is not evidence of freshness.  Keep
+            # the timestamp unknown rather than stamping the snapshot with the
+            # local observation time and making an unproven book look live.
+            _wall_ts = 0.0
+        _age_ms = _market_state_book_data_age_ms(state)
         if _age_ms is None and _wall_ts and _wall_ts > 0.0:
             _age_ms = int((_now - _wall_ts) * 1000)
 
         yes_bids = list(getattr(state, 'yes_bids', None) or [])
         no_bids = list(getattr(state, 'no_bids', None) or [])
 
-        # Derive NO BBO from YES duality if explicit NO fields are missing.
-        yes_bid = _as_price_cents(getattr(state, 'best_bid_cents', None))
-        yes_ask = _as_price_cents(getattr(state, 'best_ask_cents', None))
-        no_bid = _as_price_cents(getattr(state, 'best_no_bid_cents', None))
-        no_ask = _as_price_cents(getattr(state, 'best_no_ask_cents', None))
-        if no_bid is None and yes_ask is not None:
-            no_bid = _price_complement_cents(yes_ask)
-        if no_ask is None and yes_bid is not None:
-            no_ask = _price_complement_cents(yes_bid)
+        bbo = _canonical_bbo_from_ladders(
+            yes_bids=yes_bids,
+            no_bids=no_bids,
+            yes_bid=getattr(state, 'best_bid_cents', None),
+            yes_ask=getattr(state, 'best_ask_cents', None),
+            no_bid=getattr(state, 'best_no_bid_cents', None),
+            no_ask=getattr(state, 'best_no_ask_cents', None),
+            yes_bid_size=int(getattr(state, 'best_bid_size', 0) or 0),
+            yes_ask_size=int(getattr(state, 'best_ask_size', 0) or 0),
+        )
 
-        # Executable top-of-book: scan the ladder for the first non-empty level.
-        def _first_non_empty(levels):
-            for price, size in levels:
-                if size and size > 0:
-                    return _as_price_cents(price), int(size)
-            return None, 0
-
-        _yes_bid_price, _yes_bid_size = _first_non_empty(yes_bids)
-        _no_bid_price, _no_bid_size = _first_non_empty(no_bids)
-
-        if _yes_bid_price is not None:
-            yes_bid = _yes_bid_price
-        if _no_bid_price is not None:
-            # NO ask is the cheapest NO you can buy = 100 - best YES bid.
-            no_ask = _price_complement_cents(_no_bid_price)
-            no_ask_size = _no_bid_size
+        scalar_mid_cents = _as_price_cents(getattr(state, 'mid_cents', None))
+        if bbo["yes_bid"] is not None and bbo["yes_ask"] is not None:
+            # The ladder-derived YES BBO is the same evidence the executable
+            # prices came from.  A mutable scalar mid can describe an emptied or
+            # replaced top level; never let it override the canonical snapshot.
+            mid_cents = _as_price_cents((bbo["yes_bid"] + bbo["yes_ask"]) / 2.0)
         else:
-            no_ask_size = int(getattr(state, 'best_bid_size', 0) or 0)
-        yes_bid_size = int(getattr(state, 'best_bid_size', 0) or 0) if _yes_bid_price is None else _yes_bid_size
-        yes_ask_size = int(getattr(state, 'best_ask_size', 0) or 0)
-        no_bid_size = int(getattr(state, 'best_ask_size', 0) or 0)
-
-        if yes_bid is not None and yes_ask is not None and yes_bid > yes_ask:
-            # Crossed book: treat as unavailable.
-            yes_bid = None
-            yes_ask = None
-        if no_bid is not None and no_ask is not None and no_bid > no_ask:
-            no_bid = None
-            no_ask = None
-
-        mid_cents = _as_price_cents(getattr(state, 'mid_cents', None))
-        if mid_cents is None and yes_bid is not None and yes_ask is not None:
-            mid_cents = _as_price_cents((yes_bid + yes_ask) / 2.0)
+            mid_cents = scalar_mid_cents
 
         return SimpleNamespace(
-            best_bid_cents=yes_bid,
-            best_ask_cents=yes_ask,
-            best_no_bid_cents=no_bid,
-            best_no_ask_cents=no_ask,
-            best_bid_size=yes_bid_size,
-            best_ask_size=yes_ask_size,
-            best_no_bid_size=no_bid_size,
-            best_no_ask_size=no_ask_size,
+            best_bid_cents=bbo["yes_bid"],
+            best_ask_cents=bbo["yes_ask"],
+            best_no_bid_cents=bbo["no_bid"],
+            best_no_ask_cents=bbo["no_ask"],
+            best_bid_size=bbo["yes_bid_size"],
+            best_ask_size=bbo["yes_ask_size"],
+            best_no_bid_size=bbo["no_bid_size"],
+            best_no_ask_size=bbo["no_ask_size"],
+            yes_crossed=bool(bbo.get("yes_crossed")),
+            no_crossed=bool(bbo.get("no_crossed")),
             yes_bids=yes_bids,
             no_bids=no_bids,
             mid_cents=mid_cents,
             sequence=int(getattr(state, 'sequence', 0) or 0),
             last_book_update_wall_ts=float(_wall_ts),
-            age_ms=int(_age_ms or 0),
+            age_ms=int(_age_ms) if _age_ms is not None else 2_147_483_647,
             book_initialized=bool(getattr(state, 'book_initialized', False)),
             observed_at=datetime.now(timezone.utc),
         )
@@ -5032,9 +5141,28 @@ def _live_book_from_store(ticker: str) -> Optional[Dict[str, Any]]:
         return None
     if st is None or not getattr(st, "executable", False):
         return None
-    bid = getattr(st, "best_bid_cents", None)
-    ask = getattr(st, "best_ask_cents", None)
-    upd = getattr(st, "last_update_ts", 0.0) or 0.0
+    _bbo = _canonical_bbo_from_ladders(
+        yes_bids=list(getattr(st, "yes_bids", None) or []),
+        no_bids=list(getattr(st, "no_bids", None) or []),
+        yes_bid=getattr(st, "best_bid_cents", None),
+        yes_ask=getattr(st, "best_ask_cents", None),
+        no_bid=getattr(st, "best_no_bid_cents", None),
+        no_ask=getattr(st, "best_no_ask_cents", None),
+        yes_bid_size=int(getattr(st, "best_bid_size", 0) or 0),
+        yes_ask_size=int(getattr(st, "best_ask_size", 0) or 0),
+    )
+    bid = _bbo["yes_bid"]
+    ask = _bbo["yes_ask"]
+    # ``last_update_ts`` is apply recency: lagged-but-contiguous deltas update
+    # it to now even when ``last_book_update_ts`` has been honestly backdated
+    # by the measured event age.  Freshness must use the served data's age.
+    # When REST owns the effective quote, use the REST quote clock instead —
+    # those polls are fetched in real time and have no separate venue ts.
+    quote_owner = getattr(st, "quote_owner", "") or ""
+    if quote_owner == "REST_VERIFIED_DEGRADED":
+        upd = getattr(st, "last_rest_quote_update_ts", 0.0) or 0.0
+    else:
+        upd = getattr(st, "last_book_update_ts", 0.0) or 0.0
     if bid is None or ask is None or upd <= 0:
         return None
     if not (0.0 < float(bid) < float(ask) < 100.0):
@@ -5592,6 +5720,7 @@ async def reconcile_submission_unknown_client_order_id(
         client_tag=client_order_id,
         intent_id=client_order_id,
     )
+    _attempt_created_ts: Optional[float] = None
     try:
         from merid.event_venues.kalshi.order_attempt_store import OrderAttemptStore
 
@@ -5599,12 +5728,17 @@ async def reconcile_submission_unknown_client_order_id(
         if _attempt is not None:
             intent.order_attempt_id = _attempt.order_attempt_id
             intent.intent_id = _attempt.intent_id or client_order_id
+            _attempt_created_ts = float(_attempt.created_at or 0) or None
             if _attempt.replaces_order_attempt_id:
                 intent.client_tag = _attempt.client_tag or client_order_id
     except Exception:
         pass
 
     _since_ts = int((replay_time() - 300.0) * 1000)
+    _order_min_ts = max(
+        0,
+        int((_attempt_created_ts or replay_time()) - 120.0),
+    )
 
     _RECONCILE_QUERY_TIMEOUT = float(
         os.environ.get("MERID_SUBMISSION_UNKNOWN_RECONCILE_TIMEOUT_SECONDS", "8.0")
@@ -5614,12 +5748,18 @@ async def reconcile_submission_unknown_client_order_id(
     _fills_resp: Optional[Any] = None
 
     try:
-        # CRITICAL FIX (2026-09-01): Search by client_order_id across all markets.
-        # A filled/cancelled IOC may not appear under the ticker filter, so the
-        # unbounded client_order_id lookup is the safer first query.
+        # Scope the primary lookup to the durable attempt's ticker/time
+        # provenance.  Besides the live resting/executed/canceled views, the
+        # client uses that scope to scan the bounded historical order archive;
+        # terminal orders age out of the live tier and are invisible to an
+        # unscoped /portfolio/orders query.
         _order_data, _fills_resp = await asyncio.wait_for(
             asyncio.gather(
-                client.get_order(client_order_id=client_order_id, market_id=None),
+                client.get_order(
+                    client_order_id=client_order_id,
+                    market_id=ticker,
+                    min_ts=_order_min_ts,
+                ),
                 client.get_fills(since_ts=_since_ts, limit=50, market_id=ticker),
                 return_exceptions=True,
             ),
@@ -5645,6 +5785,19 @@ async def reconcile_submission_unknown_client_order_id(
         logger.debug("[SUBMISSION-RECONCILE-FULL] get_fills error: %s", _fills_resp)
         _fills_resp = None
 
+    if _order_data is None:
+        try:
+            _order_data = await asyncio.wait_for(
+                client.get_order(client_order_id=client_order_id, market_id=None),
+                timeout=2.0,
+            )
+        except Exception as _cross_market_err:
+            logger.debug(
+                "[SUBMISSION-RECONCILE-FULL] cross-market live lookup failed for %s: %s",
+                client_order_id,
+                _cross_market_err,
+            )
+
     if _order_data is not None and not _matches_client_identity(
         _order_data, client_order_id, client_order_id
     ):
@@ -5653,7 +5806,39 @@ async def reconcile_submission_unknown_client_order_id(
 
     _recent_fills: List[Any] = []
     if _fills_resp is not None:
-        _recent_fills = getattr(_fills_resp, "fills", []) or []
+        _recent_fills = list(getattr(_fills_resp, "fills", []) or [])
+
+    # /portfolio/fills is only the recent tier.  For an old submission-unknown
+    # attempt, union the bounded historical ticker scan so archived fills can
+    # still prove the order.  Overlap is deduplicated by immutable fill id.
+    try:
+        _hist_resp = await asyncio.wait_for(
+            client.get_historical_fills(
+                since_ts=_order_min_ts,
+                limit=1000,
+                market_id=ticker,
+            ),
+            timeout=4.0,
+        )
+        _historical_fills = list(getattr(_hist_resp, "fills", []) or [])
+        if _historical_fills:
+            _seen_fill_ids = {
+                getattr(f, "fill_id", None) or getattr(f, "trade_id", None)
+                for f in _recent_fills
+            }
+            for _hf in _historical_fills:
+                _hf_id = getattr(_hf, "fill_id", None) or getattr(_hf, "trade_id", None)
+                if _hf_id and _hf_id in _seen_fill_ids:
+                    continue
+                if _hf_id:
+                    _seen_fill_ids.add(_hf_id)
+                _recent_fills.append(_hf)
+    except Exception as _hist_fill_err:
+        logger.debug(
+            "[SUBMISSION-RECONCILE-FULL] historical fills lookup failed for %s: %s",
+            client_order_id,
+            _hist_fill_err,
+        )
 
     # CRITICAL FIX (2026-09-01): Same recovery as the in-route fast path.  Fills
     # without client_order_id are common; the order_id in the fill lets us query
@@ -5704,6 +5889,45 @@ async def reconcile_submission_unknown_client_order_id(
 
     _latency = (_time.monotonic() - t0) * 1000
     if _resolved_order is not None:
+        # Positively identified fills are authoritative exchange evidence.
+        # Ingest the ones belonging to this recovered order before applying the
+        # order snapshot; otherwise an archived fill can update the gate while
+        # never reaching the position/P&L ledger.  HTTP ingestion is
+        # fill_id-idempotent, so overlap with the regular poller is safe.
+        try:
+            from merid.event_venues.kalshi.port_ledger_adapter import (
+                port_fill_to_ledger_dict,
+                PortLedgerAdapterError,
+            )
+            from merid.event_venues.kalshi.fills_ledger import get_fills_ledger
+
+            _resolved_order_id = getattr(_resolved_order, "order_id", None)
+            _ledger_rows: List[Dict[str, Any]] = []
+            for _fill in _recent_fills:
+                if not (
+                    _matches_client_identity(_fill, client_order_id, client_order_id)
+                    or (
+                        _resolved_order_id
+                        and getattr(_fill, "order_id", None) == _resolved_order_id
+                    )
+                ):
+                    continue
+                try:
+                    _ledger_rows.append(port_fill_to_ledger_dict(_fill))
+                except PortLedgerAdapterError as _adapter_err:
+                    logger.warning(
+                        "[SUBMISSION-RECONCILE-FULL] skipping malformed recovered fill %s: %s",
+                        getattr(_fill, "fill_id", None),
+                        _adapter_err,
+                    )
+            if _ledger_rows:
+                await get_fills_ledger().ingest_http_fills(_ledger_rows, agent_map=None)
+        except Exception as _ingest_err:
+            logger.warning(
+                "[SUBMISSION-RECONCILE-FULL] recovered fill ingestion failed for %s: %s",
+                client_order_id,
+                _ingest_err,
+            )
         return _apply_reconciled_order(_resolved_order, intent, mode, _latency)
 
     logger.warning(
@@ -6846,6 +7070,12 @@ def _is_ws_authoritative(state: KalshiMarketState) -> bool:
     }
     if getattr(state, "data_source", "UNKNOWN") in REST_DERIVED_SOURCES:
         return False
+    # Quote ownership is the authoritative effective-book verdict.  A divergent
+    # or lagged WS frame may be the most recent writer (data_source=WS_*) while
+    # REST owns the executable quote in degraded mode; that state must not be
+    # treated as WS-authoritative merely because the WS leg is sequence-live.
+    if not str(getattr(state, "quote_owner", "") or "").startswith("WS"):
+        return False
     if not getattr(state, "snapshot_complete", False):
         return False
     if not getattr(state, "live_sequence_confirmed", False):
@@ -7098,7 +7328,38 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
         market_state_store = get_kalshi_market_state_store()
         ws_state = market_state_store.get(intent.ticker) if market_state_store else None
 
-        if not (ws_state and ws_state.best_bid_cents is not None and ws_state.best_ask_cents is not None):
+        # CRITICAL: Snapshot WS state into locals before any await.  The
+        # market_state_store.get() returns a shared mutable state; a WS callback
+        # may update it while we are awaiting the REST book, producing an
+        # inconsistent guard decision and misleading telemetry.  Use the same
+        # ladder-aware canonical BBO as the repricer: raw scalar best fields can
+        # point at emptied top levels even when the executable ladder is valid.
+        ws_state_snapshot = _snapshot_book(ws_state) if ws_state is not None else None
+        ws_bid = _as_price_cents(getattr(ws_state_snapshot, "best_bid_cents", None)) if ws_state_snapshot else None
+        ws_ask = _as_price_cents(getattr(ws_state_snapshot, "best_ask_cents", None)) if ws_state_snapshot else None
+        if ws_state_snapshot is not None and (
+            bool(getattr(ws_state_snapshot, "yes_crossed", False))
+            or bool(getattr(ws_state_snapshot, "no_crossed", False))
+        ):
+            logger.critical(
+                "EXECUTION-QUOTE-MODE ticker=%s mode=WS_INCONSISTENT decision=BLOCKED "
+                "reason=ws_book_crossed_canonical yes_crossed=%s no_crossed=%s",
+                intent.ticker,
+                getattr(ws_state_snapshot, "yes_crossed", False),
+                getattr(ws_state_snapshot, "no_crossed", False),
+            )
+            if market_state_store is not None:
+                market_state_store._set_snapshot_complete(intent.ticker, False, "ws_book_crossed_canonical")
+                market_state_store._set_book_health(intent.ticker, BookHealth.RESYNC_REQUESTED, "ws_book_crossed_canonical")
+            if _is_exit_order(intent):
+                return None
+            return OrderResult(
+                status="rejected",
+                mode=mode,
+                reason="book_invariant_violation:ws_book_inconsistent",
+                latency_ms=round((_time.monotonic() - t0) * 1000, 2),
+            )
+        if ws_state is None or ws_state_snapshot is None or ws_bid is None or ws_ask is None:
             setattr(intent, "_submit_quote_source", "ws_only")
             logger.info(
                 "EXECUTION-QUOTE-MODE ticker=%s mode=WS_ONLY_NO_CROSSFEED decision=ALLOW "
@@ -7106,17 +7367,6 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
                 intent.ticker,
                 "missing" if ws_state is None else "incomplete",
             )
-            return None
-
-        # CRITICAL: Snapshot WS state into locals before any await.  The
-        # market_state_store.get() returns a shared mutable state; a WS callback
-        # may update it while we are awaiting the REST book, producing an
-        # inconsistent guard decision and misleading telemetry.  All WS values
-        # used after this point come from the snapshot.
-        ws_bid = _as_price_cents(ws_state.best_bid_cents)
-        ws_ask = _as_price_cents(ws_state.best_ask_cents)
-        if ws_bid is None or ws_ask is None:
-            setattr(intent, "_submit_quote_source", "ws_only")
             return None
         ws_snapshot = SimpleNamespace(
             best_bid_cents=ws_bid,
@@ -7134,8 +7384,8 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
             {
                 "yes_bid_cents": ws_bid,
                 "yes_ask_cents": ws_ask,
-                "no_bid_cents": _price_complement_cents(ws_ask),
-                "no_ask_cents": _price_complement_cents(ws_bid),
+                "no_bid_cents": getattr(ws_state_snapshot, "best_no_bid_cents", None) or _price_complement_cents(ws_ask),
+                "no_ask_cents": getattr(ws_state_snapshot, "best_no_ask_cents", None) or _price_complement_cents(ws_bid),
             },
             intent.side,
         )
@@ -7334,15 +7584,17 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
         ws_bbo_post: Optional[tuple] = None
         try:
             _ws2 = market_state_store.get(intent.ticker) if market_state_store else None
-            if (
-                _ws2 is not None
-                and getattr(_ws2, "best_bid_cents", None) is not None
-                and getattr(_ws2, "best_ask_cents", None) is not None
-            ):
-                ws_bbo_post = (
-                    _as_price_cents(_ws2.best_bid_cents),
-                    _as_price_cents(_ws2.best_ask_cents),
-                )
+            if _ws2 is not None:
+                _ws2_snapshot = _snapshot_book(_ws2)
+                if (
+                    _ws2_snapshot is not None
+                    and getattr(_ws2_snapshot, "best_bid_cents", None) is not None
+                    and getattr(_ws2_snapshot, "best_ask_cents", None) is not None
+                ):
+                    ws_bbo_post = (
+                        _as_price_cents(_ws2_snapshot.best_bid_cents),
+                        _as_price_cents(_ws2_snapshot.best_ask_cents),
+                    )
         except Exception:
             ws_bbo_post = None
 
@@ -7972,17 +8224,26 @@ def _book_diverged(
     """
     if snapshot is None or state is None:
         return True
+    # Canonicalize the current mutable state through the same ladder-aware
+    # path as the original snapshot.  Comparing the ladder-derived snapshot
+    # with raw scalar NO fields mixes two different book representations:
+    # those scalars can still point at emptied top levels even when the first
+    # executable ladder level is coherent, producing perpetual false
+    # divergence/repricing loops.
+    current_snapshot = _snapshot_book(state)
+    if current_snapshot is None:
+        return True
     price_space = _intent_price_side(intent)
     if price_space == "no":
         snap_bid = getattr(snapshot, 'best_no_bid_cents', None)
         snap_ask = getattr(snapshot, 'best_no_ask_cents', None)
-        cur_bid = getattr(state, 'best_no_bid_cents', None)
-        cur_ask = getattr(state, 'best_no_ask_cents', None)
+        cur_bid = getattr(current_snapshot, 'best_no_bid_cents', None)
+        cur_ask = getattr(current_snapshot, 'best_no_ask_cents', None)
     elif price_space == "yes":
         snap_bid = getattr(snapshot, 'best_bid_cents', None)
         snap_ask = getattr(snapshot, 'best_ask_cents', None)
-        cur_bid = getattr(state, 'best_bid_cents', None)
-        cur_ask = getattr(state, 'best_ask_cents', None)
+        cur_bid = getattr(current_snapshot, 'best_bid_cents', None)
+        cur_ask = getattr(current_snapshot, 'best_ask_cents', None)
     else:
         return True
 
@@ -12132,18 +12393,21 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
     # wall timestamp available: explicit intent age, then intent.snapshot_ts,
     # then the state book update timestamp, then the state age_ms.
     if _snapshot_age_ms is None or _snapshot_age_ms <= 0:
-        _now = replay_time()
-        _state_age_ms = getattr(state, 'age_ms', None)
-        _state_wall_ts = getattr(state, 'last_book_update_wall_ts', None) or 0.0
-        _intent_snapshot_ts = getattr(intent, 'snapshot_ts', None) or 0.0
-        _intent_wall_ts = _intent_snapshot_ts if _intent_snapshot_ts else 0.0
-
-        # The book is fresh if either the state or the intent has a recent update.
-        _newest_wall_ts = max(_state_wall_ts, _intent_wall_ts)
-        if _newest_wall_ts and _newest_wall_ts > 0:
-            _snapshot_age_ms = int((_now - _newest_wall_ts) * 1000)
-        elif _state_age_ms is not None and _state_age_ms >= 0:
-            _snapshot_age_ms = int(_state_age_ms)
+        _state_data_age_ms = _market_state_book_data_age_ms(state)
+        if _state_data_age_ms is not None:
+            # Price is being chosen from the state's ladders, so freshness must
+            # be the age of that data.  In particular, a REST-owned degraded
+            # quote is fresh on the REST poll clock even when the WS delta that
+            # caused degradation is old.  An intent timestamp may only fill the
+            # gap when the state has no trustworthy timestamp at all; it must
+            # not rejuvenate stale state data merely because the decision was
+            # created recently.
+            _snapshot_age_ms = int(_state_data_age_ms)
+        else:
+            _now = replay_time()
+            _intent_snapshot_ts = getattr(intent, 'snapshot_ts', None) or 0.0
+            if _intent_snapshot_ts:
+                _snapshot_age_ms = int((_now - _intent_snapshot_ts) * 1000)
 
     if not _book_initialized:
         raise RepriceWouldCross(
@@ -13009,44 +13273,53 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
     # Build a single, immutable snapshot that the repricer and all downstream
     # validators will share.  This closes the book race where the repricer and
     # validator read the mutable state at different wall-clock times.
-    if is_no_side:
-        no_bid = side_bid
-        no_ask = side_ask
-        yes_bid = best_bid_cents
-        yes_ask = best_ask_cents
-        yes_bid_size = displayed_ask_size if (yes_bid is not None and best_bid_cents is not None and best_bid_cents == yes_bid) else int(_snapshot_best_bid_size)
-        yes_ask_size = displayed_bid_size if (yes_ask is not None and best_ask_cents is not None and best_ask_cents == yes_ask) else int(_snapshot_best_ask_size)
-    else:
-        yes_bid = side_bid
-        yes_ask = side_ask
-        no_bid = _price_complement_cents(yes_ask) if yes_ask is not None else _as_price_cents(getattr(state, 'best_no_bid_cents', None))
-        no_ask = _price_complement_cents(yes_bid) if yes_bid is not None else _as_price_cents(getattr(state, 'best_no_ask_cents', None))
-        yes_bid_size = displayed_bid_size
-        yes_ask_size = displayed_ask_size
-
-    # If explicit NO BBO fields are on the state and more current than the
-    # duality-derived values, prefer them.
-    _state_no_bid = _as_price_cents(getattr(state, 'best_no_bid_cents', None))
-    _state_no_ask = _as_price_cents(getattr(state, 'best_no_ask_cents', None))
-    if _state_no_bid is not None:
-        no_bid = _state_no_bid
-    if _state_no_ask is not None:
-        no_ask = _state_no_ask
-
-    snapshot = SimpleNamespace(
-        best_bid_cents=_as_price_cents(yes_bid),
-        best_ask_cents=_as_price_cents(yes_ask),
-        best_no_bid_cents=_as_price_cents(no_bid),
-        best_no_ask_cents=_as_price_cents(no_ask),
-        best_bid_size=int(yes_bid_size or 0),
-        best_ask_size=int(yes_ask_size or 0),
-        best_no_bid_size=int(displayed_bid_size if is_no_side else (yes_ask_size or 0)),
-        best_no_ask_size=int(displayed_ask_size if is_no_side else (yes_bid_size or 0)),
+    # Rebuild the canonical YES/NO BBO from the same immutable ladder/scalar
+    # copies used by the repricer.  Do not overlay fresh-looking scalar NO
+    # fields after the scan: that mixes prices and sizes from different book
+    # versions and can make final validation disagree with the executable
+    # ladder that priced the order.
+    _snapshot_bbo = _canonical_bbo_from_ladders(
         yes_bids=_snapshot_yes_bids,
         no_bids=_snapshot_no_bids,
-        mid_cents=_as_price_cents(mid_cents),
+        yes_bid=best_bid_cents,
+        yes_ask=best_ask_cents,
+        no_bid=_snapshot_best_no_bid,
+        no_ask=_snapshot_best_no_ask,
+        yes_bid_size=int(_snapshot_best_bid_size),
+        yes_ask_size=int(_snapshot_best_ask_size),
+    )
+
+    # ``mid_cents`` has been converted into the order side's price space for
+    # repricing (NO orders use 100 - YES mid).  Snapshot metadata keeps the
+    # canonical market-state convention: mid_cents is always YES-space.
+    _snapshot_yes_mid = (
+        _price_complement_cents(mid_cents)
+        if is_no_side and mid_cents is not None
+        else mid_cents
+    )
+    # Derive the wall timestamp from the same data-age evidence used for the
+    # freshness decision.  REST-owned degraded quotes are fresh on the REST
+    # poll clock even when the stale WS book timestamp remains on state.
+    _snapshot_wall_ts = (
+        replay_time() - (float(_snapshot_age_ms) / 1000.0)
+        if _snapshot_age_ms is not None
+        else float(getattr(state, 'last_book_update_wall_ts', 0.0) or 0.0)
+    )
+
+    snapshot = SimpleNamespace(
+        best_bid_cents=_snapshot_bbo["yes_bid"],
+        best_ask_cents=_snapshot_bbo["yes_ask"],
+        best_no_bid_cents=_snapshot_bbo["no_bid"],
+        best_no_ask_cents=_snapshot_bbo["no_ask"],
+        best_bid_size=int(_snapshot_bbo["yes_bid_size"] or 0),
+        best_ask_size=int(_snapshot_bbo["yes_ask_size"] or 0),
+        best_no_bid_size=int(_snapshot_bbo["no_bid_size"] or 0),
+        best_no_ask_size=int(_snapshot_bbo["no_ask_size"] or 0),
+        yes_bids=_snapshot_yes_bids,
+        no_bids=_snapshot_no_bids,
+        mid_cents=_as_price_cents(_snapshot_yes_mid),
         sequence=int(getattr(state, 'sequence', 0) or 0),
-        last_book_update_wall_ts=float(getattr(state, 'last_book_update_wall_ts', 0.0) or 0.0),
+        last_book_update_wall_ts=float(_snapshot_wall_ts or 0.0),
         age_ms=int(_snapshot_age_ms if _snapshot_age_ms is not None else 0),
         book_initialized=_book_initialized,
     )
@@ -13392,10 +13665,20 @@ def _validate_price_against_orderbook(intent: OrderIntent, state: Optional[Any],
     if state is None:
         return None
     
-    # Get current market data
-    best_bid_cents = getattr(state, 'best_bid_cents', None)
-    best_ask_cents = getattr(state, 'best_ask_cents', None)
-    mid_cents = getattr(state, 'mid_cents', None)
+    # Get current market data from the same immutable, ladder-canonicalized
+    # snapshot used by the repricer/payload-consistency gate.  Reading mutable
+    # scalar fields here can mix an emptied top level with a coherent executable
+    # ladder and reject (or worse, approve) a different book than the one that
+    # priced the order.
+    _book_source = getattr(intent, "_book_snapshot", None) or _snapshot_book(state)
+    if _book_source is not None:
+        best_bid_cents = getattr(_book_source, 'best_bid_cents', None)
+        best_ask_cents = getattr(_book_source, 'best_ask_cents', None)
+        mid_cents = getattr(_book_source, 'mid_cents', None)
+    else:
+        best_bid_cents = getattr(state, 'best_bid_cents', None)
+        best_ask_cents = getattr(state, 'best_ask_cents', None)
+        mid_cents = getattr(state, 'mid_cents', None)
     
     # If no market data available, skip validation
     if mid_cents is None:
@@ -13451,12 +13734,14 @@ def _validate_price_against_orderbook(intent: OrderIntent, state: Optional[Any],
     validation_ask_cents = best_ask_cents
     validation_bid_cents = best_bid_cents
     if outcome_side == "no":
-        if best_bid_cents is not None and 0 < float(best_bid_cents) < 100:
+        validation_ask_cents = getattr(_book_source, 'best_no_ask_cents', None) if _book_source is not None else None
+        validation_bid_cents = getattr(_book_source, 'best_no_bid_cents', None) if _book_source is not None else None
+        if validation_ask_cents is None and best_bid_cents is not None and 0 < float(best_bid_cents) < 100:
             validation_ask_cents = _price_complement_cents(best_bid_cents)  # NO ask = 100 - YES bid
-        if best_ask_cents is not None and 0 < float(best_ask_cents) < 100:
+        if validation_bid_cents is None and best_ask_cents is not None and 0 < float(best_ask_cents) < 100:
             validation_bid_cents = _price_complement_cents(best_ask_cents)  # NO bid = 100 - YES ask
         logger.info(
-            "[PRICE-VALIDATION-NO-SPACE] ticker=%s YES_ask=%dc YES_bid=%dc -> NO_ask=%dc NO_bid=%dc",
+            "[PRICE-VALIDATION-NO-SPACE] ticker=%s YES_ask=%s YES_bid=%s -> NO_ask=%s NO_bid=%s",
             intent.ticker, best_ask_cents, best_bid_cents, validation_ask_cents, validation_bid_cents
         )
     
@@ -13474,9 +13759,7 @@ def _validate_price_against_orderbook(intent: OrderIntent, state: Optional[Any],
     snapshot_age_ms = getattr(intent, "snapshot_age_ms", None)
     book_age_ms = None
     if state is not None:
-        last_update = getattr(state, "last_book_update_wall_ts", None)
-        if last_update:
-            book_age_ms = int((replay_time() - last_update) * 1000)
+        book_age_ms = _market_state_book_data_age_ms(state)
 
     logger.info(
         "[PRICE-VALIDATION-MODE] ticker=%s mode=%s tif=%s price=%dc outcome=%s "
@@ -15021,14 +15304,15 @@ def _compute_fill_quality(
         if state is None:
             return None
 
-        yes_bid = getattr(state, "best_bid_cents", None)
-        yes_ask = getattr(state, "best_ask_cents", None)
+        _fq_snapshot = _snapshot_book(state)
+        yes_bid = getattr(_fq_snapshot, "best_bid_cents", None) if _fq_snapshot is not None else None
+        yes_ask = getattr(_fq_snapshot, "best_ask_cents", None) if _fq_snapshot is not None else None
         if yes_bid is None or yes_ask is None or yes_bid <= 0 or yes_ask <= 0:
             return None
 
-        # Derive NO book from YES duality.
-        no_bid = _price_complement_cents(yes_ask)
-        no_ask = _price_complement_cents(yes_bid)
+        # Use the same canonical ladder-derived NO book as pricing/validation.
+        no_bid = getattr(_fq_snapshot, "best_no_bid_cents", None) or _price_complement_cents(yes_ask)
+        no_ask = getattr(_fq_snapshot, "best_no_ask_cents", None) or _price_complement_cents(yes_bid)
 
         is_yes = "yes" in side
         bid_cents = yes_bid if is_yes else no_bid
@@ -16412,31 +16696,33 @@ def _prepare_order_for_gate(
     # last_book_update_wall_ts is the canonical timestamp set when the exchange
     # orderbook was actually last processed.
     STALENESS_SLO_MS = float(os.getenv("MERID_STALENESS_SLO_MS", "5000.0"))
-    book_age_ms = 0.0
+    book_age_ms = None
     if state is not None:
-        wall_ts = getattr(state, "last_book_update_wall_ts", 0.0) or 0.0
-        mono_ts = getattr(state, "last_book_update_ts", 0.0) or 0.0
-        if wall_ts:
-            book_age_ms = (replay_time() - wall_ts) * 1000.0
-        elif mono_ts:
-            book_age_ms = (_time.monotonic() - mono_ts) * 1000.0
-        elif hasattr(state, "age_ms") and state.age_ms is not None:
-            book_age_ms = float(state.age_ms)
-    if book_age_ms <= 0.0 and intent.snapshot_ts:
+        _data_age_ms = _market_state_book_data_age_ms(state)
+        if _data_age_ms is not None:
+            book_age_ms = float(_data_age_ms)
+    if book_age_ms is None and intent.snapshot_ts:
         book_age_ms = (replay_time() - intent.snapshot_ts) * 1000.0
 
-    if book_age_ms > STALENESS_SLO_MS and not _is_exit:
+    if not _is_exit and (book_age_ms is None or book_age_ms > STALENESS_SLO_MS):
         latency = (_time.monotonic() - t0) * 1000
+        _age_text = "unknown" if book_age_ms is None else f"{book_age_ms:.0f}"
         logger.error(
-            f"[STALENESS-SLO] Rejected order: book snapshot too old | ticker={intent.ticker} | "
-            f"book_age_ms={book_age_ms:.0f}ms | SLO={STALENESS_SLO_MS}ms"
+            f"[STALENESS-SLO] Rejected order: book freshness unavailable/too old | ticker={intent.ticker} | "
+            f"book_age_ms={_age_text}ms | SLO={STALENESS_SLO_MS}ms"
         )
         return OrderResult(
             status="rejected",
             mode=mode,
-            reason=f"ws_event_age_exceeded:book_age_{book_age_ms:.0f}ms_exceeds_slo_{STALENESS_SLO_MS}ms",
+            reason=(
+                "ws_event_age_unknown"
+                if book_age_ms is None
+                else f"ws_event_age_exceeded:book_age_{book_age_ms:.0f}ms_exceeds_slo_{STALENESS_SLO_MS}ms"
+            ),
             latency_ms=round(latency, 2),
         ), None
+    if book_age_ms is None:
+        book_age_ms = 0.0
 
     intent.snapshot_age_ms = book_age_ms
 
@@ -16814,28 +17100,35 @@ async def _route_live_impl(
             # monotonic clock domain as the execution-readiness gate.  It measures
             # time since the last orderbook update, not the intent snapshot time.
             STALENESS_SLO_MS = float(os.getenv("MERID_STALENESS_SLO_MS", "5000.0"))
-            book_age_ms = 0.0
+            book_age_ms = None
             if state is not None:
-                # Use the book timestamp only.  REST catalog metadata is not a quote.
-                last_update = getattr(state, "last_book_update_ts", 0.0) or 0.0
-                if last_update > 0.0:
-                    book_age_ms = (_time.monotonic() - last_update) * 1000.0
+                # Use the timestamp of the data actually serving the book:
+                # honest WS event age, or the REST quote clock while REST owns
+                # the verified degraded quote.  Apply recency is not freshness.
+                _data_age_ms = _market_state_book_data_age_ms(state)
+                if _data_age_ms is not None:
+                    book_age_ms = float(_data_age_ms)
 
-            if book_age_ms > STALENESS_SLO_MS and not _is_exit_order(intent):
+            if not _is_exit_order(intent) and (book_age_ms is None or book_age_ms > STALENESS_SLO_MS):
                 latency = (_time.monotonic() - t0) * 1000
+                _age_text = "unknown" if book_age_ms is None else f"{book_age_ms:.0f}"
                 logger.error(
-                    f"[STALENESS-SLO] Rejected order: book snapshot too old | ticker={intent.ticker} | "
-                    f"book_age_ms={book_age_ms:.0f}ms | SLO={STALENESS_SLO_MS}ms"
+                    f"[STALENESS-SLO] Rejected order: book freshness unavailable/too old | ticker={intent.ticker} | "
+                    f"book_age_ms={_age_text}ms | SLO={STALENESS_SLO_MS}ms"
                 )
                 return OrderResult(
                     status="rejected",
                     mode=mode,
-                    reason=f"ws_event_age_exceeded:book_age_{book_age_ms:.0f}ms_exceeds_slo_{STALENESS_SLO_MS}ms",
+                    reason=(
+                        "ws_event_age_unknown"
+                        if book_age_ms is None
+                        else f"ws_event_age_exceeded:book_age_{book_age_ms:.0f}ms_exceeds_slo_{STALENESS_SLO_MS}ms"
+                    ),
                     latency_ms=round(latency, 2),
                 )
 
             # Record the book age for audit and downstream freshness logging.
-            intent.snapshot_age_ms = book_age_ms
+            intent.snapshot_age_ms = book_age_ms if book_age_ms is not None else 0.0
             
             # CRITICAL FIX (2026-07-19): Recompute maker/taker classification at submission time
             # This catches cases where AUTO resolved to maker/taker based on stale data
@@ -17004,11 +17297,14 @@ async def _route_live_impl(
         # timestamp (``last_book_update_ts``), which is set by both WS and REST
         # orderbook snapshots/deltas.  Catalog metadata (``last_rest_update_ts``)
         # is not a quote refresh and must not keep a stale book alive.
-        now = _time.monotonic()
-        last_update = 0.0
+        market_data_age = float('inf')
         if state is not None:
-            last_update = getattr(state, "last_book_update_ts", 0.0) or 0.0
-        market_data_age = now - last_update if last_update > 0 else float('inf')
+            # Use the age of the data actually serving the quote.  REST-owned
+            # degraded books must be fresh on the REST poll clock; WS books use
+            # the honest event-data timestamp rather than local apply recency.
+            _market_data_age_ms = _market_state_book_data_age_ms(state)
+            if _market_data_age_ms is not None:
+                market_data_age = float(_market_data_age_ms) / 1000.0
 
         # CRITICAL FIX (2026-07-22): Exit orders bypass the stale-market-data gate.
         # stale_data exits fire BECAUSE data is stale - rejecting them here is circular.
@@ -17481,9 +17777,21 @@ async def _route_live_impl(
     # CRITICAL FIX: Use cached bankroll to avoid blocking order submission
     # get_equity_for_risk_calc_sync() uses run_coroutine_threadsafe with 45s timeout which blocks orders
     current_bankroll = None
-    if _BANKROLL_SERVICE_V2 and _BANKROLL_SERVICE_V2._current and _BANKROLL_SERVICE_V2._current.equity_usd:
-        current_bankroll = _BANKROLL_SERVICE_V2._current.equity_usd
-        logger.debug("[order-router] Using cached bankroll for unified risk calibration: %s", current_bankroll)
+    if _BANKROLL_SERVICE_V2:
+        # Use the same freshness-bounded equity contract as order sizing.
+        # Reading ``_current`` directly ignores ERROR/stale state and can
+        # calibrate risk caps from a bankroll the system has already declared
+        # untrustworthy.
+        _cached_equity_fn = getattr(
+            _BANKROLL_SERVICE_V2, "get_equity_for_risk_calc_sync_cached", None
+        )
+        if callable(_cached_equity_fn):
+            try:
+                current_bankroll = _cached_equity_fn()
+            except Exception as exc:
+                logger.debug("[order-router] cached bankroll calibration read failed: %s", exc)
+        if current_bankroll is not None:
+            logger.debug("[order-router] Using cached bankroll for unified risk calibration: %s", current_bankroll)
     
     if current_bankroll is not None and current_bankroll > 0:
         # Preserve sub-cent equity when calibrating risk: round to the nearest
@@ -18235,16 +18543,21 @@ async def _route_live_impl(
             # "crossing" when the real NO ask was ~81 -> passive).
             best_bid_cents = None
             best_ask_cents = None
+            best_no_bid_cents = None
+            best_no_ask_cents = None
             try:
                 from merid.event_venues.kalshi.market_state import get_kalshi_market_state_store
                 market_state_store = get_kalshi_market_state_store()
                 base_state = market_state_store.get(intent.ticker) if market_state_store else None
                 if base_state:
-                    _yb = getattr(base_state, 'best_bid_cents', None)
-                    _ya = getattr(base_state, 'best_ask_cents', None)
+                    _po_snapshot = getattr(intent, "_book_snapshot", None) or _snapshot_book(base_state)
+                    _yb = getattr(_po_snapshot, 'best_bid_cents', None) if _po_snapshot is not None else None
+                    _ya = getattr(_po_snapshot, 'best_ask_cents', None) if _po_snapshot is not None else None
                     if _yb is not None and _ya is not None:
                         best_bid_cents = _as_price_cents(_yb)
                         best_ask_cents = _as_price_cents(_ya)
+                        best_no_bid_cents = getattr(_po_snapshot, 'best_no_bid_cents', None)
+                        best_no_ask_cents = getattr(_po_snapshot, 'best_no_ask_cents', None)
             except Exception as _state_err:
                 logger.debug("[ASSERTION] Failed to fetch market state for post_only validation: %s", _state_err)
 
@@ -18252,8 +18565,8 @@ async def _route_live_impl(
                 _yes_book = {
                     "yes_bid_cents": best_bid_cents,
                     "yes_ask_cents": best_ask_cents,
-                    "no_bid_cents": _price_complement_cents(best_ask_cents),
-                    "no_ask_cents": _price_complement_cents(best_bid_cents),
+                    "no_bid_cents": best_no_bid_cents or _price_complement_cents(best_ask_cents),
+                    "no_ask_cents": best_no_ask_cents or _price_complement_cents(best_bid_cents),
                 }
                 try:
                     _side_book = _side_aware_book_for_intent(_yes_book, getattr(intent, "side", None))
@@ -18611,29 +18924,25 @@ async def _route_live_impl(
                 getattr(intent, "order_attempt_id", "")
             )
             if record and record.status in ("SUBMITTING", "SUBMITTED"):
-                age_s = _time.monotonic() - record.created_at
-                if age_s < 60.0:
-                    logger.warning(
-                        "[ORDER-ATTEMPT-DEDUP] order_attempt_id=%s client_order_id=%s already %s (age=%.1fs) - returning duplicate",
-                        record.order_attempt_id,
-                        record.client_order_id,
-                        record.status,
-                        age_s,
-                    )
-                    return OrderResult(
-                        status="duplicate",
-                        mode=mode,
-                        fill=None,
-                        reason="duplicate:attempt_already_in_flight",
-                        latency_ms=round((_time.monotonic() - t0) * 1000, 2),
-                    )
-                else:
-                    logger.warning(
-                        "[ORDER-ATTEMPT-DEDUP] Stale %s attempt order_attempt_id=%s age=%.1fs; allowing resubmit",
-                        record.status,
-                        record.order_attempt_id,
-                        age_s,
-                    )
+                # Never treat age alone as proof that a wire request died.
+                # ``created_at`` is wall-clock time while older revisions
+                # compared it with monotonic time, but even a correctly
+                # computed age would be insufficient non-existence evidence.
+                # The submission-unknown/persisted reconciliation lane owns
+                # terminalization; this route remains fail-closed.
+                logger.warning(
+                    "[ORDER-ATTEMPT-DEDUP] order_attempt_id=%s client_order_id=%s already %s - returning duplicate; reconciliation required",
+                    record.order_attempt_id,
+                    record.client_order_id,
+                    record.status,
+                )
+                return OrderResult(
+                    status="duplicate",
+                    mode=mode,
+                    fill=None,
+                    reason="duplicate:attempt_already_in_flight",
+                    latency_ms=round((_time.monotonic() - t0) * 1000, 2),
+                )
         except Exception as dedup_err:
             logger.warning("[ORDER-ATTEMPT-DEDUP-ERROR] Durable dedup check failed (non-fatal): %s", dedup_err)
         
@@ -19349,15 +19658,16 @@ async def _route_live_impl(
             except Exception:
                 _lane_min_edge_cents = None
             if CENTS_EDGE_GATE_ENABLED:
-                yes_bid = getattr(state, 'best_bid_cents', None)
-                yes_ask = getattr(state, 'best_ask_cents', None)
+                _edge_book_snapshot = getattr(intent, "_book_snapshot", None) or _snapshot_book(state)
+                yes_bid = getattr(_edge_book_snapshot, 'best_bid_cents', None) if _edge_book_snapshot is not None else None
+                yes_ask = getattr(_edge_book_snapshot, 'best_ask_cents', None) if _edge_book_snapshot is not None else None
                 if yes_bid is not None and yes_ask is not None:
                     side_book = _side_aware_book_for_intent(
                         {
                             "yes_bid_cents": yes_bid,
                             "yes_ask_cents": yes_ask,
-                            "no_bid_cents": _price_complement_cents(yes_ask),
-                            "no_ask_cents": _price_complement_cents(yes_bid),
+                            "no_bid_cents": getattr(_edge_book_snapshot, 'best_no_bid_cents', None) or _price_complement_cents(yes_ask),
+                            "no_ask_cents": getattr(_edge_book_snapshot, 'best_no_ask_cents', None) or _price_complement_cents(yes_bid),
                         },
                         "yes" if is_yes_side else "no",
                     )

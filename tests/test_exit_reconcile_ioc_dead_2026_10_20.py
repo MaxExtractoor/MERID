@@ -115,11 +115,12 @@ def _result(status, **kw):
 
 
 class _Ok:
-    def __init__(self, data):
+    def __init__(self, data, metadata=None):
         self.success = True
         self.data = data
         self.latency_ms = 0.0
         self.retries = 0
+        self.metadata = metadata or {}
 
     def unwrap_or(self, default):
         return self.data
@@ -247,6 +248,27 @@ class TestIocTerminalInference:
         order = SimpleNamespace(status="canceled", filled_size=0)
         out = asyncio.run(reconcile_attempt(
             PKEY, _FakeClient(order=order), arbiter=arb))
+        assert out == AttemptState.RETRY_ELIGIBLE.value
+
+    def test_complete_live_historical_absence_is_confirmed_dead(self, tmp_path):
+        """A live-only miss is inconclusive, but a miss after the complete
+        scoped live+historical search is positive non-existence evidence."""
+        arb = _mint(tmp_path)
+        attempt = arb.attempt_store.get_active(PKEY)
+        attempt.order_id = None
+        arb.attempt_store.save_active(attempt)
+        arb.begin_reconcile(PKEY)
+
+        class HistoricalAbsenceClient(_FakeClient):
+            async def get_order_by_client_id_result(
+                    self, client_order_id, market_id=None, min_ts=None):
+                return _Ok(None, metadata={
+                    "historical_scanned": True,
+                    "historical_orders_scanned": 3,
+                })
+
+        out = asyncio.run(reconcile_attempt(
+            PKEY, HistoricalAbsenceClient(), arbiter=arb))
         assert out == AttemptState.RETRY_ELIGIBLE.value
 
 

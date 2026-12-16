@@ -56,6 +56,9 @@ class _StubLedger:
     def get_market_fee_total_dollars(self, ticker, asof_ts=None):
         return self._fee
 
+    def get_market_accounting_coverage(self, ticker):
+        return {"coverage_status": "verified_complete"}
+
 
 _poller = KalshiSettlementPoller.__new__(KalshiSettlementPoller)
 

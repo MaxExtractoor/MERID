@@ -1593,3 +1593,55 @@ async def test_sqlite_round_trip_preserves_fractional_execution_and_canonical_pr
     assert row[1] == pytest.approx(95.3)
     assert row[2] == pytest.approx(0.953)
     assert row[3] == pytest.approx(0.047)
+
+
+@pytest.mark.asyncio
+async def test_zero_proceeds_survive_database_reload(ledger: KalshiFillsLedger) -> None:
+    """Numeric zero is real cash evidence, not missing data.
+
+    Losing settlement legs and dust-neutralizing fills can legitimately move
+    $0.00.  The loader previously used the numeric value as a truthiness test
+    and reloaded those rows as NULL, losing the distinction between a verified
+    zero-cash event and an unpriced row.
+    """
+    from merid.event_venues.kalshi.fills_ledger import KalshiFill
+
+    fill = KalshiFill(
+        fill_id="settlement:KXBTC15M-26SEP220000-00:no",
+        order_id=None,
+        market_ticker="KXBTC15M-26SEP220000-00",
+        side="no",
+        action="sell",
+        count_fp=Decimal("1.00"),
+        quantity_cc=100,
+        yes_price_dollars=None,
+        no_price_dollars=Decimal("0.0"),
+        fee_cost=Decimal("0"),
+        proceeds_dollars=Decimal("0"),
+        canonical_position_side="no",
+        canonical_position_action="sell",
+        canonical_yes_delta_cc=100,
+        canonicalization_state="TRUSTED_LIVE_V1",
+        liquidity_role="settlement",
+        ingestion_source="settlement_rest",
+        fill_source="settlement",
+        is_exit=True,
+        reduce_only=True,
+        entry_or_exit="exit",
+        created_time=datetime.now(timezone.utc),
+    )
+    ledger.on_fill(fill)
+    await ledger._flush_to_db()
+
+    KalshiFillsLedger._initialized = False
+    KalshiFillsLedger._instance = None
+    ledger2 = KalshiFillsLedger()
+    try:
+        assert await ledger2.load_from_db() == 1
+        reloaded = ledger2._fills[fill.fill_id]
+        assert reloaded.proceeds_dollars is not None
+        assert reloaded.proceeds_dollars == Decimal("0")
+    finally:
+        await ledger2.shutdown()
+        KalshiFillsLedger._initialized = False
+        KalshiFillsLedger._instance = None

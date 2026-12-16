@@ -688,3 +688,135 @@ def test_expired_market_sweep_entry_coverage_paths(tmp_path, monkeypatch):
     rec = store.get_by_order_attempt_id("oa_partial")
     assert "reconciliation_evidence" in rec.payload_json
     assert "confirmed_quantity_cc" in rec.payload_json
+
+
+def test_exit_terminal_mirror_does_not_presume_tag_linked_prewire_attempt_dead(tmp_path):
+    """A still-PERSISTED tag-linked retry is uncertain, not provably pre-wire:
+    the submit-state write may have been lost after bytes reached Kalshi.  The
+    original exit coid's terminal verdict must not erase that independent
+    wire identity.  It requires exchange reconciliation instead.
+    """
+    store = OrderAttemptStore(str(tmp_path / "tag_mirror.db"))
+    intent = "intent_exit_tag_mirror"
+    _entry_attempt_record(
+        store,
+        "oa_retry_prewire",
+        "merid_retry01",
+        "PERSISTED",
+        tag="exit_logical01",
+        intent=intent,
+    )
+    attempt = store.create_exit_attempt(
+        exit_intent_id=intent,
+        position_key="pos-tag-mirror",
+        ticker="KXBTC15M-TAG",
+        reason="test",
+        client_order_id="exit_logical01",
+        requested_quantity=100,
+        attempt_id="exit-attempt-tag-mirror",
+    )
+    assert store.transition_exit_attempt(
+        attempt.attempt_id,
+        ExitOrderAttemptState.SUBMITTING.value,
+        actor="test",
+        reason="submit",
+    ) is not None
+    assert store.transition_exit_attempt(
+        attempt.attempt_id,
+        ExitOrderAttemptState.FILLED.value,
+        actor="test",
+        reason="authoritative_fill",
+    ) is not None
+
+    mirrored = store.get_by_order_attempt_id("oa_retry_prewire")
+    assert mirrored is not None
+    assert mirrored.status == "PERSISTED"
+    assert "exit_attempt_fsm" not in mirrored.payload_json
+
+
+def test_exit_terminal_mirror_does_not_claim_uncertain_tagged_wire_attempt(tmp_path):
+    """The client_tag fallback is only safe for PERSISTED rows.  An ACKNOWLEDGED
+    or SUBMISSION_UNKNOWN retry may already be on the wire under its own
+    merid_* coid; the original exit coid's terminal verdict must not erase that
+    independent uncertainty.
+    """
+    store = OrderAttemptStore(str(tmp_path / "tag_mirror_uncertain.db"))
+    intent = "intent_exit_tag_uncertain"
+    _entry_attempt_record(
+        store,
+        "oa_retry_ack",
+        "merid_retry_ack01",
+        "ACKNOWLEDGED",
+        tag="exit_logical_uncertain01",
+        intent=intent,
+    )
+    attempt = store.create_exit_attempt(
+        exit_intent_id=intent,
+        position_key="pos-tag-uncertain",
+        ticker="KXBTC15M-TAGU",
+        reason="test",
+        client_order_id="exit_logical_uncertain01",
+        requested_quantity=100,
+        attempt_id="exit-attempt-tag-uncertain",
+    )
+    assert store.transition_exit_attempt(
+        attempt.attempt_id,
+        ExitOrderAttemptState.SUBMITTING.value,
+        actor="test",
+        reason="submit",
+    ) is not None
+    assert store.transition_exit_attempt(
+        attempt.attempt_id,
+        ExitOrderAttemptState.TERMINAL_UNFILLED.value,
+        actor="test",
+        reason="never_accepted",
+    ) is not None
+
+    mirrored = store.get_by_order_attempt_id("oa_retry_ack")
+    assert mirrored is not None
+    assert mirrored.status == "ACKNOWLEDGED"
+
+
+def test_exit_terminal_mirror_does_not_presume_same_intent_rotated_coid_dead(tmp_path):
+    """A retry can rotate both the wire coid and the logical exit coid.
+
+    Shared intent lineage is not exchange evidence that the rotated coid was
+    never transmitted.  A still-PERSISTED row remains unresolved until the
+    venue lookup/historical scan proves its outcome.
+    """
+    store = OrderAttemptStore(str(tmp_path / "intent_mirror.db"))
+    intent = "intent_exit_rotated_coid"
+    _entry_attempt_record(
+        store,
+        "oa_retry_rotated",
+        "merid_rotated01",
+        "PERSISTED",
+        tag="exit_original_logical01",
+        intent=intent,
+    )
+    attempt = store.create_exit_attempt(
+        exit_intent_id=intent,
+        position_key="pos-rotated-coid",
+        ticker="KXBTC15M-ROT",
+        reason="test",
+        client_order_id="exit_retry_logical02",
+        requested_quantity=100,
+        attempt_id="exit-attempt-rotated-coid",
+    )
+    assert store.transition_exit_attempt(
+        attempt.attempt_id,
+        ExitOrderAttemptState.SUBMITTING.value,
+        actor="test",
+        reason="submit",
+    ) is not None
+    assert store.transition_exit_attempt(
+        attempt.attempt_id,
+        ExitOrderAttemptState.TERMINAL_UNFILLED.value,
+        actor="test",
+        reason="expired_unfilled",
+    ) is not None
+
+    mirrored = store.get_by_order_attempt_id("oa_retry_rotated")
+    assert mirrored is not None
+    assert mirrored.status == "PERSISTED"
+    assert "exit_attempt_fsm" not in mirrored.payload_json

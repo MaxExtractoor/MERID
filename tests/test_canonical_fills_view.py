@@ -140,6 +140,18 @@ class TestCanonicalView:
         assert f.unmatched is True
         assert "post_position_mismatch" in (f.unmatched_reason or "")
         assert f.canonicalization_state == "UNTRUSTED_POST_POSITION"
+        view = ledger.get_canonical_fills()
+        assert f not in view.authoritative
+        assert f in view.excluded
+        totals = ledger._market_fill_totals("KXETH15M-TEST")
+        assert totals is None  # no verified execution rows remain
+        coverage = ledger.get_market_accounting_coverage("KXETH15M-TEST")
+        assert coverage["coverage_status"] == "incomplete_coverage"
+        # Recovering the intent correlation must not launder an economic
+        # post-position mismatch back into authoritative accounting.
+        assert ledger._maybe_reclassify_unmatched(f) is False
+        assert f.unmatched is True
+        assert f.canonicalization_state == "UNTRUSTED_POST_POSITION"
 
     def test_post_position_match_passes(self, ledger):
         _record_intent(ledger, "coid-ok")
@@ -147,6 +159,69 @@ class TestCanonicalView:
             "fill-ok", "coid-ok", count="1", post_position_fp="1.00"))
         assert f.unmatched is False
         assert f.canonical_yes_delta_cc == 100
+
+    def test_duplicate_trade_id_counts_once_in_totals_and_positions(self, ledger):
+        """Canonical dedup must govern every reconstruction, not only the view."""
+        _record_intent(ledger, "coid-dup-total")
+        ws = _venue_fill(ledger, _fill_dict(
+            "ws-copy-total", "coid-dup-total", order_id="ord-dup-total",
+            trade_id="tid-dup-total", count="1", post_position_fp="1.00"))
+        ws.ingestion_source = "websocket"
+        ws.confirmed_by_rest = False
+        rest = _venue_fill(ledger, _fill_dict(
+            "rest-copy-total", "coid-dup-total", order_id="ord-dup-total",
+            trade_id="tid-dup-total", count="1", post_position_fp="1.00"))
+        rest.confirmed_by_rest = True
+
+        view = ledger.get_canonical_fills()
+        assert [f.fill_id for f in view.authoritative] == ["rest-copy-total"]
+
+        totals = ledger._market_fill_totals("KXETH15M-TEST")
+        assert totals is not None
+        proceeds, residual_cc = totals
+        assert residual_cc == 100
+        assert proceeds == rest.proceeds_dollars
+
+        computed = ledger.compute_position_from_fills("KXETH15M-TEST")
+        assert computed is not None
+        assert computed["quantity_cc"] == 100
+
+        replayed = ledger._replay_market_position("KXETH15M-TEST")
+        assert replayed is not None
+        assert int(replayed.get("signed_yes_cc") or 0) == 100
+        assert replayed.get("fills") == ["rest-copy-total"]
+
+
+@pytest.mark.asyncio
+async def test_ingestion_merges_rest_ws_copies_by_trade_id(ledger):
+    """The fill bus must never see a second row for one venue execution.
+
+    WS rows often use ``trade_id`` as their local fill id while the later REST
+    row carries a distinct fill id.  Ingestion must merge that pair by the
+    venue execution identity; canonical-view dedup is the backstop for legacy
+    rows, not the primary live-path defense.
+    """
+    _record_intent(ledger, "coid-merge")
+    ws = _venue_fill(ledger, _fill_dict(
+        "tid-merge", "coid-merge", order_id="ord-merge",
+        trade_id="tid-merge", count="1", post_position_fp="1.00"))
+    ws.ingestion_source = "websocket"
+
+    rest_raw = _fill_dict(
+        "rest-fill-merge", "coid-merge", order_id="ord-merge",
+        trade_id="tid-merge", count="1", post_position_fp="1.00")
+    new_count, new_ids = await ledger.ingest_http_fills([rest_raw])
+    assert new_count == 0
+    assert new_ids == []
+    assert "rest-fill-merge" not in ledger._fills
+    assert ledger._fills["tid-merge"].confirmed_by_rest is True
+
+    # The reverse arrival order is a plain duplicate, not a new position event.
+    ws_dup = _fill_dict(
+        "tid-merge", "coid-merge", order_id="ord-merge",
+        trade_id="tid-merge", count="1", post_position_fp="1.00")
+    assert await ledger.ingest_ws_fill(ws_dup) is False
+    assert list(ledger._fills) == ["tid-merge"]
 
 
 class TestUnresolvedBlocksEntries:
@@ -203,3 +278,34 @@ class TestUnresolvedBlocksEntries:
             time_to_expiry_seconds=600.0,
         ), exchange_position_cc=0)
         validate_canonical_intent(open_intent, exchange_position_cc=0)  # no raise
+
+
+def test_opposite_authoritative_siblings_are_quarantined(ledger):
+    """Venue rows—not router mirrors—are the direction-conflict trust domain.
+
+    A single Kalshi order cannot fill both directions.  If two authoritative
+    rows on one order nevertheless carry opposite signed YES exposure, both
+    are accounting-unsafe and must stay out of the canonical view.
+    """
+    _record_intent(ledger, "coid-conflict")
+    a = _venue_fill(ledger, _fill_dict(
+        "fill-conflict-a", "coid-conflict", order_id="ord-conflict",
+        trade_id="tid-conflict-a", action="buy"))
+    b = _venue_fill(ledger, _fill_dict(
+        "fill-conflict-b", "coid-conflict", order_id="ord-conflict",
+        trade_id="tid-conflict-b", action="sell"))
+    # The parser correctly quarantines this impossible second intent-shaped
+    # row.  Restore trusted opposite-signed fields to model the lower-level
+    # corruption the order-conflict guard exists to contain.
+    b.canonicalization_state = "TRUSTED_LIVE_V1"
+    b.canonical_position_side = "yes"
+    b.canonical_position_action = "sell"
+    b.canonical_yes_delta_cc = -100
+
+    assert ledger._order_rows_conflict(a)
+    assert ledger._order_rows_conflict(b)
+    view = ledger.get_canonical_fills()
+    assert a not in view.authoritative
+    assert b not in view.authoritative
+    assert a in view.excluded
+    assert b in view.excluded

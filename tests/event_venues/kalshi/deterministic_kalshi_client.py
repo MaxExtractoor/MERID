@@ -375,6 +375,7 @@ class DeterministicKalshiClient:
         order_id: Optional[str] = None,
         market_id: Optional[str] = None,
         client_order_id: Optional[str] = None,
+        min_ts: Optional[int] = None,
     ) -> Optional[Order]:
         if client_order_id:
             result = await self.get_order_by_client_id_result(client_order_id)

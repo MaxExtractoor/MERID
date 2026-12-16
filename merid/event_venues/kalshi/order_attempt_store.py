@@ -1052,8 +1052,11 @@ class OrderAttemptStore:
         later) never reached a terminal status there, so the firewall kept
         rejecting every later exit on the ticker as ``in_flight_exit`` —
         observed live 2026-11-07 on the XRP-1145/0745 ratchet runners.  The
-        exit FSM is authoritative; mirror its terminal verdict so the
-        identity ledger stops reporting a dead order as in-flight.
+        exit FSM is authoritative for the same wire client_order_id; mirror
+        its terminal verdict so the identity ledger stops reporting that dead
+        order as in-flight.  Do not extend this mirror by client_tag or intent:
+        a separate PERSISTED retry is not proof of non-transmission and must be
+        resolved against the exchange instead of presumed pre-wire.
         """
         try:
             attempt = self.get_by_client_order_id(client_order_id)

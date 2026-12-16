@@ -177,3 +177,21 @@ def test_unified_orderbook_complements_fractional_tail_prices_exactly():
     )
     assert book.best_no_ask == pytest.approx(4.7)
     assert book.best_yes_ask == pytest.approx(95.3)
+
+
+def test_local_orderbook_unit_contract_at_exact_one_boundary():
+    """Integer cents and wire dollar fractions remain distinct at 1.
+
+    ``1`` is a local 1c level; wire ``1.0``/``"1.0000"`` is 100c and must
+    never be downgraded into a 1c level by a magnitude heuristic.
+    """
+    from merid.event_venues.kalshi.orderbook import LocalOrderbook
+
+    wire = LocalOrderbook("KXBTC15M-BOUNDARY-WIRE")
+    wire.apply_snapshot({"ticker": "KXBTC15M-BOUNDARY-WIRE", "yes": [[1.0, 1.0]], "no": []})
+    assert 1.0 not in wire.yes_levels
+
+    local = LocalOrderbook("KXBTC15M-BOUNDARY-LOCAL")
+    local.apply_snapshot({"ticker": "KXBTC15M-BOUNDARY-LOCAL", "yes": [[1, 1.0]], "no": []})
+    assert wire.yes_levels == {}
+    assert local.yes_levels[1.0] == 1.0

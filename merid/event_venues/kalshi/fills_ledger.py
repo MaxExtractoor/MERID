@@ -422,7 +422,7 @@ def _record_entry_fill_in_audit_ledger(fill: "KalshiFill") -> None:
         # stored for reconciliation only.
         if getattr(fill, "unmatched", False):
             return
-        if getattr(fill, "canonicalization_state", None) in UNTRUSTED_CANONICALIZATION_STATES:
+        if getattr(fill, "canonicalization_state", None) not in TRUSTED_CANONICALIZATION_STATES:
             return
         from merid.execution.decision_audit_ledger import (
             get_decision_audit_ledger,
@@ -511,10 +511,16 @@ def validate_fee_vs_estimate(
 # held complement position now CREDIT the opposite leg price instead of always
 # debiting the execution leg price (2026-09-23 audit — sell-NO exits reported
 # by Kalshi in buy-YES complement form were booked as ~-$1/contract debits).
+# CANONICALIZATION_VERSION 5 = coherent V2 direction table: ``outcome_side``
+# is the outcome the user is positioned for, so ``outcome_side=no/action=sell``
+# is SELL_YES (long-NO exposure), not SELL_NO.  Version-4 rows retained the
+# pre-2026-11-01 inversion and must be replayed from their venue raw payloads.
 LEDGER_SCHEMA_VERSION: int = 3
-CANONICALIZATION_VERSION: int = 4
+CANONICALIZATION_VERSION: int = 5
 TRUSTED_CANONICALIZATION_STATES: frozenset = frozenset({"TRUSTED_LIVE_V1", "TRUSTED_BACKFILLED_V1", "TRUSTED_PAPER_V1"})
-UNTRUSTED_CANONICALIZATION_STATES: frozenset = frozenset({"UNTRUSTED_LEGACY", "UNTRUSTED_RAW", "UNTRUSTED_SIDE_CONFLICT"})
+UNTRUSTED_CANONICALIZATION_STATES: frozenset = frozenset({"UNTRUSTED_LEGACY", "UNTRUSTED_RAW", "UNTRUSTED_SIDE_CONFLICT", "UNTRUSTED_POST_POSITION"})
+
+
 try:
     from merid.event_venues.kalshi.canonical_fill_view import CANONICAL_CONTRACT_VERSION as _CANONICAL_CONTRACT_VERSION
 except Exception:
@@ -1584,6 +1590,12 @@ class KalshiFillsLedger:
 
         # Index by order_id for quick lookup
         self._fills_by_order: Dict[str, List[str]] = {}  # order_id -> [fill_id, ...]
+        # Canonical execution dedupe key -> primary fill_id.  Kalshi's unique
+        # execution identifier is trade_id; WS rows often use that trade_id as
+        # their local fill_id while the later REST row carries a distinct
+        # fill_id.  Without this index the REST/WS pair became two rows and the
+        # fill bus could apply one economic execution twice to the position cache.
+        self._fills_by_trade: Dict[str, str] = {}
 
         # 2026-08-27: Track provisional live-router fills by exchange order_id so
         # the authoritative HTTP/WS fill can promote them without double-applying
@@ -2162,6 +2174,7 @@ class KalshiFillsLedger:
                 async with mutex:
                     self._fills.clear()
                     self._fills_by_order.clear()
+                    self._fills_by_trade.clear()
                     self._fills_by_market.clear()
                     self._intents.clear()
                     logger.info(f"Cleared all fills from in-memory cache")
@@ -2186,6 +2199,7 @@ class KalshiFillsLedger:
         new_count = 0
         new_fill_ids: List[str] = []
         merged_duplicate = False
+        promoted_live_router = False
 
         # Sort chronologically so exit fills are processed after their entry fills.
         # Kalshi returns newest first and backfills can deliver out-of-order batches.
@@ -2253,6 +2267,7 @@ class KalshiFillsLedger:
                 # promote the existing record and skip creating a duplicate ledger row.
                 promoted_id = self._promote_live_router_fill(fill)
                 if promoted_id:
+                    promoted_live_router = True
                     logger.debug(
                         "[FILLS-LEDGER-HTTP] Promoted provisional live-router fill %s for order_id=%s; skipping duplicate row",
                         promoted_id, fill.order_id,
@@ -2263,7 +2278,7 @@ class KalshiFillsLedger:
                 # 2026-08-16: Quarantined fills (side conflict, unknown, untrusted) are
                 # stored for audit and reconciliation, but they must not be applied to
                 # positions.  Keep them out of the position-applicable validation below.
-                _quarantined = fill.unmatched or fill.canonicalization_state in UNTRUSTED_CANONICALIZATION_STATES
+                _quarantined = fill.unmatched or fill.canonicalization_state not in TRUSTED_CANONICALIZATION_STATES
 
                 # CRITICAL FIX: Validate fill data before ingesting (same as on_fill)
                 # This prevents corrupted fill data from entering the ledger via HTTP
@@ -2305,9 +2320,19 @@ class KalshiFillsLedger:
                 except Exception as inv_err:
                     logger.debug("[FILLS-LEDGER] Could not check fill_id uniqueness: %s", inv_err)
 
-                if fill.fill_id in self._fills:
-                    # HTTP upsert over prior WS row: enrich without zeroing good data.
-                    existing = self._fills[fill.fill_id]
+                existing_for_upsert = self._fills.get(fill.fill_id)
+                _http_trade_key = str(fill.trade_id or "")
+                if existing_for_upsert is None and _http_trade_key:
+                    _trade_primary_id = self._fills_by_trade.get(_http_trade_key)
+                    if _trade_primary_id:
+                        existing_for_upsert = self._fills.get(_trade_primary_id)
+
+                if existing_for_upsert is not None:
+                    # HTTP upsert over a prior WS row: enrich without zeroing
+                    # good data.  The lookup is by canonical execution identity
+                    # (trade_id), not only local fill_id, because WS rows often
+                    # use trade_id as fill_id while REST carries a distinct id.
+                    existing = existing_for_upsert
                     # 2026-08-12: HTTP is authoritative for canonical position effect.
                     # Update the raw execution fields and the canonical fields.
                     if fill.canonical_position_action in ("buy", "sell"):
@@ -2323,6 +2348,10 @@ class KalshiFillsLedger:
                         existing.confirmed_by_rest = True
                         logger.debug("Fill %s confirmed by REST API", fill.fill_id)
                     # 2026-08-26: HTTP authoritative for audit provenance.
+                    if fill.trade_id and not existing.trade_id:
+                        existing.trade_id = fill.trade_id
+                    if existing.trade_id:
+                        self._fills_by_trade[str(existing.trade_id)] = existing.fill_id
                     if fill.decision_trace_id and not existing.decision_trace_id:
                         existing.decision_trace_id = fill.decision_trace_id
                     if fill.agent_id and not existing.agent_id:
@@ -2572,7 +2601,7 @@ class KalshiFillsLedger:
             self._flush_deferred_proceeds_repairs()
             self._http_ingested += new_count
 
-        if new_count > 0 or merged_duplicate:
+        if new_count > 0 or merged_duplicate or promoted_live_router:
             if new_count > 0:
                 logger.info(f"Ingested {new_count} new fills from HTTP (total: {len(self._fills)})")
             await self._persist()
@@ -2678,6 +2707,17 @@ class KalshiFillsLedger:
                 logger.debug("[FILLS-LEDGER] WS duplicate of existing fill: %s", _pre_fill_id)
                 return False
 
+            _pre_trade_id = str(raw.get("trade_id") or "")
+            if _pre_trade_id:
+                _trade_primary_id = self._fills_by_trade.get(_pre_trade_id)
+                if _trade_primary_id and _trade_primary_id in self._fills:
+                    self._duplicates_dropped += 1
+                    logger.debug(
+                        "[FILLS-LEDGER] WS duplicate of existing execution trade_id=%s primary_fill=%s",
+                        _pre_trade_id, _trade_primary_id,
+                    )
+                    return False
+
             fill = self._parse_fill(raw, "websocket")
 
             if fill.unmatched:
@@ -2694,7 +2734,7 @@ class KalshiFillsLedger:
             # 2026-08-16: Quarantined fills (side conflict, unknown, untrusted) are
             # stored for audit and reconciliation, but they must not be applied to
             # positions.  Keep them out of the position-applicable validation below.
-            _quarantined = fill.unmatched or fill.canonicalization_state in UNTRUSTED_CANONICALIZATION_STATES
+            _quarantined = fill.unmatched or fill.canonicalization_state not in TRUSTED_CANONICALIZATION_STATES
 
             # CRITICAL FIX: Validate fill data before ingesting (same as on_fill)
             # This prevents corrupted fill data from entering the ledger via WebSocket
@@ -3407,17 +3447,18 @@ class KalshiFillsLedger:
         return idx
 
     def _order_rows_conflict(self, fill: KalshiFill, order_index: Any = None) -> bool:
-        """True when a mirror row's signed delta opposes the venue aggregate
-        on the same order — direction contested; all rows on the order are
-        quarantined from authoritative calculation pending order-ack/position
-        evidence.  See ``canonical_fill_view`` contract (side_conflict).
+        """True when authoritative venue rows on one order disagree in direction.
+
+        Router mirrors are locally synthesized intent/ack evidence, not venue
+        executions; older mirrors may also be in counterparty form.  They must
+        never erase an otherwise authoritative exchange fill from canonical
+        accounting.  A genuine conflict is instead limited to incompatible
+        venue rows on the same single-sided order (for example two authoritative
+        siblings with opposite signed YES deltas), which cannot both be true.
         """
         oid = getattr(fill, "order_id", None)
         if not oid:
             return False
-        mirror_d = 0
-        venue_d = 0
-        has_mirror = has_venue = False
         siblings = (
             order_index.get(oid, ())
             if order_index is not None
@@ -3425,37 +3466,81 @@ class KalshiFillsLedger:
                 self._superseded_mirror_fills.values()
             )
         )
+        positive = False
+        negative = False
         for other in siblings:
             if getattr(other, "order_id", None) != oid:
                 continue
             fid2 = str(getattr(other, "fill_id", "") or "")
             src2 = (getattr(other, "ingestion_source", "") or "").lower()
-            d = getattr(other, "canonical_yes_delta_cc", 0) or 0
             if fid2.startswith("live_router_") or src2 == "order_router":
-                mirror_d += d
-                has_mirror = True
-            else:
-                venue_d += d
-                has_venue = True
-        return (
-            has_mirror and has_venue
-            and mirror_d != 0 and venue_d != 0
-            and (mirror_d > 0) != (venue_d > 0)
-        )
+                continue
+            d = getattr(other, "canonical_yes_delta_cc", 0) or 0
+            if d > 0:
+                positive = True
+            elif d < 0:
+                negative = True
+        return positive and negative
 
-    def _canonical_fill_class(self, fill: KalshiFill, order_index: Any = None) -> str:
+    def _canonical_fill_class(
+        self,
+        fill: KalshiFill,
+        order_index: Any = None,
+        duplicate_loser_ids: Optional[set] = None,
+    ) -> str:
         fid = str(getattr(fill, "fill_id", "") or "")
         lr = (getattr(fill, "liquidity_role", "") or "").lower()
         if lr == "settlement" or fid.startswith("settlement:"):
             return "non_execution"
+        if duplicate_loser_ids and fid in duplicate_loser_ids:
+            return "excluded"
         src = (getattr(fill, "ingestion_source", "") or "").lower()
         if self._order_rows_conflict(fill, order_index):
+            return "excluded"
+        # Direction/correlation-untrusted rows are forensic evidence, not
+        # executable accounting.  They must not contribute proceeds or signed
+        # exposure to canonical totals merely because they arrived over REST;
+        # reclassification/backfill is the only path back to authoritative.
+        state = getattr(fill, "canonicalization_state", None)
+        if state not in TRUSTED_CANONICALIZATION_STATES:
             return "excluded"
         if self._is_superseded_live_router_fill(fill, order_index):
             return "excluded"
         if fid.startswith("live_router_") or src == "order_router":
             return "provisional"
         return "authoritative"
+
+    def _canonical_duplicate_loser_ids(
+        self,
+        fills: Optional[List[KalshiFill]] = None,
+        order_index: Any = None,
+    ) -> set:
+        """Return duplicate ``trade_id`` rows that must not count economically.
+
+        This uses the same winner ordering as ``get_canonical_fills``: a
+        REST-confirmed copy wins over a WS/derived copy, then fill time and
+        insertion order break ties.  The loser remains in the raw ledger as
+        evidence but is excluded from every cash/exposure reconstruction.
+        """
+        candidates = []
+        for row in list(fills if fills is not None else self._fills.values()):
+            if self._canonical_fill_class(row, order_index=order_index) == "authoritative":
+                candidates.append(row)
+        candidates.sort(key=lambda f: (0 if f.confirmed_by_rest else 1, f.created_time))
+        seen: Dict[str, KalshiFill] = {}
+        losers = set()
+        for row in candidates:
+            key = str(getattr(row, "trade_id", None) or getattr(row, "fill_id", "") or "")
+            if key and key in seen:
+                losers.add(str(getattr(row, "fill_id", "") or ""))
+                continue
+            if key:
+                seen[key] = row
+        return losers
+
+    def _canonical_indexes(self, fills: Optional[List[KalshiFill]] = None) -> Tuple[Any, set]:
+        order_index = self._build_order_rows_index()
+        return order_index, self._canonical_duplicate_loser_ids(fills=fills, order_index=order_index)
 
     def get_canonical_fills(
         self,
@@ -3466,7 +3551,7 @@ class KalshiFillsLedger:
     ) -> "CanonicalFillsView":
         """Authoritative execution view; see class contract above."""
         auth, prov, excl = [], [], []
-        _gcf_order_idx = self._build_order_rows_index()
+        _gcf_order_idx, _gcf_dup_losers = self._canonical_indexes()
         for f in list(self._fills.values()):
             if since is not None:
                 try:
@@ -3480,7 +3565,11 @@ class KalshiFillsLedger:
                 continue
             if asset and f.asset != asset:
                 continue
-            cls = self._canonical_fill_class(f, order_index=_gcf_order_idx)
+            cls = self._canonical_fill_class(
+                f,
+                order_index=_gcf_order_idx,
+                duplicate_loser_ids=_gcf_dup_losers,
+            )
             (auth if cls == "authoritative" else
              prov if cls == "provisional" else excl).append(f)
 
@@ -3602,6 +3691,22 @@ class KalshiFillsLedger:
         responsibility (HTTP ingest calls ``_persist()`` at the end of the batch).
         """
         if not fill.unmatched:
+            return False
+        # Identity reclassification is only valid for a fill whose economics
+        # were already trusted and whose sole defect was correlation.  Side
+        # conflicts, proceeds/count inconsistencies, and venue post-position
+        # divergence are economic evidence problems: resolving the intent id
+        # does not resolve them, and clearing the quarantine here would launder
+        # them into positions/PnL.  Those rows require explicit canonical
+        # repair/reconciliation instead.
+        if fill.canonicalization_state not in TRUSTED_CANONICALIZATION_STATES:
+            logger.warning(
+                "[FILLS-LEDGER-RECLASSIFY-REFUSED] fill_id=%s state=%s reason=%s - "
+                "identity resolution cannot clear economic quarantine",
+                fill.fill_id,
+                fill.canonicalization_state,
+                fill.unmatched_reason,
+            )
             return False
         resolved_intent_id = self._resolve_intent_id_for_fill(fill)
         if not resolved_intent_id:
@@ -4240,17 +4345,23 @@ class KalshiFillsLedger:
         # emergency authorization to this, so it must survive the replay —
         # discarding it made every ledger-sourced snapshot generationless.
         episode_opener_fill_id: Optional[str] = None
+        duplicate_loser_ids = self._canonical_duplicate_loser_ids(
+            fills=[self._fills[fid] for fid in fill_ids if fid in self._fills]
+        )
 
         for fill_id in fill_ids:
             fill = self._fills.get(fill_id)
             if not fill:
+                continue
+            if str(fill.fill_id or "") in duplicate_loser_ids:
+                excluded_from_live_replay += 1
                 continue
 
             # 2026-08-13: Untrusted legacy/raw fills and any fill with a missing
             # canonicalization_state are retained for audit but are not allowed to
             # construct, alter, close, or reverse a live position.  `None` is treated
             # as `UNTRUSTED_RAW`.
-            if fill.canonicalization_state is None or fill.canonicalization_state in UNTRUSTED_CANONICALIZATION_STATES:
+            if fill.canonicalization_state not in TRUSTED_CANONICALIZATION_STATES:
                 excluded_from_live_replay += 1
                 logger.warning(
                     "[FILLS-LEDGER-COMPUTE] Excluding untrusted fill from live replay: "
@@ -4860,7 +4971,7 @@ class KalshiFillsLedger:
         provisional_fill_count = 0
         non_execution_fill_count = 0
         provisional_fees = Decimal("0")
-        _order_idx = self._build_order_rows_index()
+        _order_idx, _dup_loser_ids = self._canonical_indexes()
 
         for fill in fills_snapshot:
             # CANONICAL-VIEW: superseded mirrors and conflict-quarantined
@@ -4869,7 +4980,11 @@ class KalshiFillsLedger:
             # Settlement pseudo-fills are non-executions: their proceeds
             # (real settlement payouts) still count as cash, tracked under
             # their own count.
-            _cls = self._canonical_fill_class(fill, order_index=_order_idx)
+            _cls = self._canonical_fill_class(
+                fill,
+                order_index=_order_idx,
+                duplicate_loser_ids=_dup_loser_ids,
+            )
             if _cls == "non_execution":
                 non_execution_fill_count += 1
             elif _cls == "excluded":
@@ -5424,12 +5539,26 @@ class KalshiFillsLedger:
                 return True
         return False
 
-    def _fill_position_effective(self, fill: KalshiFill) -> bool:
-        """True when a ledger fill is allowed to mutate signed-YES exposure."""
-        if getattr(fill, "unmatched", False):
+    def _fill_position_effective(
+        self,
+        fill: KalshiFill,
+        duplicate_loser_ids: Optional[set] = None,
+    ) -> bool:
+        """True when a ledger fill is allowed to mutate signed-YES exposure.
+
+        ``unmatched`` is intent/lifecycle provenance, not evidence that the
+        venue execution did not occur.  A trusted unmatched fill still moves
+        account cash and contracts and must count here; directionally unsafe
+        rows are already excluded by their untrusted canonicalization state or
+        null delta.  Duplicate REST/WS copies of one venue ``trade_id`` count
+        once, never twice.
+        """
+        if duplicate_loser_ids is None:
+            duplicate_loser_ids = self._canonical_duplicate_loser_ids()
+        if str(getattr(fill, "fill_id", "") or "") in duplicate_loser_ids:
             return False
         state = getattr(fill, "canonicalization_state", None)
-        if state is None or state in UNTRUSTED_CANONICALIZATION_STATES:
+        if state not in TRUSTED_CANONICALIZATION_STATES:
             return False
         if self._is_superseded_live_router_fill(fill):
             return False
@@ -5441,6 +5570,7 @@ class KalshiFillsLedger:
         before_time: Optional[datetime] = None,
         exclude_fill_id: Optional[str] = None,
         exclude_order_id: Optional[str] = None,
+        exclude_trade_id: Optional[str] = None,
     ) -> int:
         """Signed YES exposure for a market from fills already in the ledger.
 
@@ -5460,17 +5590,44 @@ class KalshiFillsLedger:
         # pair-mint leg instead of the netting credit — a $1/contract inversion.
         exclude_seen = False
         _order_idx = self._build_order_rows_index()
+        _market_rows = [
+            row for row in self._fills.values()
+            if row.market_ticker == market_ticker
+        ]
+        _dup_loser_ids = self._canonical_duplicate_loser_ids(
+            fills=_market_rows,
+            order_index=_order_idx,
+        )
         for f in self._fills.values():
             if f.market_ticker != market_ticker:
                 continue
+            if exclude_trade_id:
+                # REST/WS copies of one venue execution can carry different
+                # local fill_ids but the same trade_id.  They are not prior
+                # exposure for each other; counting one as prior makes the
+                # second copy fail the venue post-position check and can invert
+                # its signed cash reconstruction.
+                existing_trade_key = str(getattr(f, "trade_id", None) or getattr(f, "fill_id", "") or "")
+                if existing_trade_key == str(exclude_trade_id):
+                    continue
             if exclude_fill_id and f.fill_id == exclude_fill_id:
                 exclude_seen = True
                 continue
             if exclude_order_id and f.order_id == exclude_order_id:
-                continue
+                # ``exclude_order_id`` exists so a live-router mirror cannot be
+                # counted as prior exposure for its own authoritative fill.
+                # It must not erase earlier authoritative partial executions of
+                # the same order: those are real, sequential position deltas
+                # (production XRP-1345 dust-flip regression).  Mirror rows are
+                # additionally excluded by the superseded check below once the
+                # authoritative row is present.
+                _fid = str(getattr(f, "fill_id", "") or "")
+                _src = str(getattr(f, "ingestion_source", "") or "").lower()
+                if _fid.startswith("live_router_") or _src == "order_router":
+                    continue
             if self._is_superseded_live_router_fill(f, order_index=_order_idx):
                 continue
-            if not self._fill_position_effective(f):
+            if not self._fill_position_effective(f, duplicate_loser_ids=_dup_loser_ids):
                 continue
             if before_time is not None:
                 try:
@@ -5498,6 +5655,7 @@ class KalshiFillsLedger:
         before_time: Optional[datetime] = None,
         exclude_fill_id: Optional[str] = None,
         exclude_order_id: Optional[str] = None,
+        exclude_trade_id: Optional[str] = None,
         fee: Decimal = Decimal("0"),
     ) -> Decimal:
         """Signed cash the exchange booked for a fill, net of fee.
@@ -5527,6 +5685,7 @@ class KalshiFillsLedger:
             before_time=before_time,
             exclude_fill_id=exclude_fill_id,
             exclude_order_id=exclude_order_id,
+            exclude_trade_id=exclude_trade_id,
         )
         held_side = "yes" if prior_cc > 0 else ("no" if prior_cc < 0 else None)
         opposite_side = "no" if proceeds_side == "yes" else "yes"
@@ -5582,7 +5741,17 @@ class KalshiFillsLedger:
         for f in list(self._fills.values()):
             if f.market_ticker != market_ticker:
                 continue
-            if getattr(f, "unmatched", False):
+            # Settlement pseudo-fills are cash events, not executions.  Their
+            # proceeds are the venue's settlement revenue and must not be
+            # recomputed with signed trade math; multi-leg settlement rows also
+            # share one timestamp, so treating one as prior exposure can reprice
+            # the other back to gross-count cash (observed in production).
+            if (
+                str(getattr(f, "fill_id", "") or "").startswith("settlement:")
+                or str(getattr(f, "ingestion_source", "") or "").lower() == "settlement_rest"
+                or getattr(f, "fill_source", None) == "settlement"
+                or str(getattr(f, "liquidity_role", "") or "").lower() == "settlement"
+            ):
                 continue
             if getattr(f, "canonicalization_state", None) not in TRUSTED_CANONICALIZATION_STATES:
                 continue
@@ -5612,6 +5781,7 @@ class KalshiFillsLedger:
                     before_time=getattr(f, "created_time", None),
                     exclude_fill_id=getattr(f, "fill_id", None),
                     exclude_order_id=getattr(f, "order_id", None),
+                    exclude_trade_id=getattr(f, "trade_id", None),
                     fee=Decimal(str(getattr(f, "fee_cost", None) or 0)),
                 )
             except Exception:
@@ -5759,6 +5929,372 @@ class KalshiFillsLedger:
                 pass
             return 0
 
+    async def _repair_settlement_rows_after_canonicalization(
+        self,
+        market_tickers: Set[str],
+    ) -> int:
+        """Repair legacy settlement pseudo-rows after execution re-canonicalization.
+
+        Pre-V5 settlement rows were synthesized from inverted ledger exposure.
+        This pass reconstructs residual signed YES exposure from authoritative
+        execution fills only, voids incorrect synthetic legs (while retaining
+        the original row/payload as forensic evidence), and inserts the missing
+        correct leg.  Conflicting outcome/revenue evidence skips the market
+        rather than fabricating settlement cash.
+        """
+        if os.environ.get("MERID_SETTLEMENT_V5_REPAIR", "1") in ("0", "false", "no"):
+            return 0
+        changed = 0
+        order_index = self._build_order_rows_index()
+        duplicate_loser_ids = self._canonical_duplicate_loser_ids(order_index=order_index)
+
+        def _payload(fill: KalshiFill) -> Dict[str, Any]:
+            raw = getattr(fill, "raw_payload", None)
+            if isinstance(raw, str):
+                try:
+                    raw = json.loads(raw)
+                except Exception:
+                    raw = {}
+            return dict(raw) if isinstance(raw, dict) else {}
+
+        def _dec(value: Any) -> Optional[Decimal]:
+            if value is None:
+                return None
+            try:
+                return Decimal(str(value))
+            except Exception:
+                return None
+
+        for market_ticker in sorted(t for t in market_tickers if t):
+            settlement_rows = sorted(
+                (
+                    f for f in self._fills.values()
+                    if f.market_ticker == market_ticker
+                    and (
+                        str(f.fill_id).startswith("settlement:")
+                        or str(getattr(f, "fill_source", "") or "").lower() == "settlement"
+                        or str(getattr(f, "liquidity_role", "") or "").lower() == "settlement"
+                    )
+                ),
+                key=lambda f: (getattr(f, "created_time", None) or datetime.min.replace(tzinfo=timezone.utc), f.fill_id),
+            )
+            if not settlement_rows:
+                continue
+
+            # Residual reconstruction is only valid over a verified execution
+            # population.  If any untrusted/provisional/conflicting execution
+            # evidence exists, rewriting settlement cash from the subset that
+            # survived canonicalization would convert partial truth into a
+            # false authoritative residual (including voiding a real payout
+            # merely because its entry fill was quarantined).
+            try:
+                _coverage_status = (
+                    self.get_market_accounting_coverage(market_ticker) or {}
+                ).get("coverage_status")
+            except Exception as _cov_exc:
+                _coverage_status = f"coverage_unavailable:{type(_cov_exc).__name__}"
+            if _coverage_status not in ("verified_complete", "verified_with_excluded_mirrors"):
+                logger.warning(
+                    "[SETTLEMENT-V5-REPAIR-SKIP] ticker=%s coverage_status=%s - "
+                    "not rewriting settlement rows from incomplete execution evidence",
+                    market_ticker,
+                    _coverage_status,
+                )
+                continue
+
+            payloads = {f.fill_id: _payload(f) for f in settlement_rows}
+            outcomes = {
+                str(rp.get("outcome") or "").strip().lower()
+                for rp in payloads.values()
+                if str(rp.get("outcome") or "").strip().lower()
+            }
+            if len(outcomes) != 1 or next(iter(outcomes), "") not in ("yes", "no"):
+                logger.warning("[SETTLEMENT-V5-REPAIR-SKIP] ticker=%s missing/conflicting outcome evidence", market_ticker)
+                continue
+            outcome = next(iter(outcomes))
+
+            revenue_values = {
+                str(rp.get("exchange_revenue_dollars"))
+                for rp in payloads.values()
+                if rp.get("exchange_revenue_dollars") is not None
+            }
+            if len(revenue_values) > 1:
+                logger.warning(
+                    "[SETTLEMENT-V5-REPAIR-SKIP] ticker=%s conflicting exchange revenue evidence=%s",
+                    market_ticker,
+                    sorted(revenue_values),
+                )
+                continue
+            revenue = _dec(next(iter(revenue_values))) if revenue_values else None
+
+            cutoff = min(
+                (f.created_time for f in settlement_rows if getattr(f, "created_time", None) is not None),
+                default=None,
+            )
+            if cutoff is None:
+                continue
+
+            residual_cc = 0
+            for fill in self._fills.values():
+                if fill.market_ticker != market_ticker:
+                    continue
+                if str(fill.fill_id).startswith("settlement:"):
+                    continue
+                if str(getattr(fill, "fill_source", "") or "").lower() == "settlement":
+                    continue
+                if str(getattr(fill, "liquidity_role", "") or "").lower() == "settlement":
+                    continue
+                if self._canonical_fill_class(
+                    fill,
+                    order_index=order_index,
+                    duplicate_loser_ids=duplicate_loser_ids,
+                ) != "authoritative":
+                    continue
+                state = getattr(fill, "canonicalization_state", None)
+                if state not in TRUSTED_CANONICALIZATION_STATES:
+                    continue
+                ct = getattr(fill, "created_time", None)
+                if ct is None or ct >= cutoff:
+                    continue
+                residual_cc += int(self._fill_signed_yes_delta_cc(fill) or 0)
+
+            desired: Dict[str, Dict[str, Any]] = {}
+            if residual_cc != 0:
+                held_side = "yes" if residual_cc > 0 else "no"
+                qty_cc = abs(residual_cc)
+                if revenue is not None:
+                    if held_side == outcome and revenue <= 0:
+                        logger.warning(
+                            "[SETTLEMENT-V5-REPAIR-SKIP] ticker=%s winner residual=%s contradicts revenue=%s",
+                            market_ticker,
+                            residual_cc,
+                            revenue,
+                        )
+                        continue
+                    if held_side != outcome and revenue > 0:
+                        logger.warning(
+                            "[SETTLEMENT-V5-REPAIR-SKIP] ticker=%s loser residual=%s contradicts positive revenue=%s (local fills may be incomplete)",
+                            market_ticker,
+                            residual_cc,
+                            revenue,
+                        )
+                        continue
+                    payout = revenue if held_side == outcome else Decimal("0")
+                else:
+                    payout = (Decimal(qty_cc) / Decimal(100)) if held_side == outcome else Decimal("0")
+                desired[held_side] = {
+                    "qty_cc": qty_cc,
+                    "delta_cc": -residual_cc,
+                    "payout": payout,
+                    "basis": "ledger_residual",
+                }
+            elif revenue is not None and revenue > 0:
+                qty_cc = int((revenue * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+                desired[outcome] = {
+                    "qty_cc": qty_cc,
+                    "delta_cc": 0,
+                    "payout": revenue,
+                    "basis": "exchange_revenue_implied",
+                }
+
+            settlement_time = None
+            for rp in payloads.values():
+                if rp.get("settlement_time"):
+                    settlement_time = str(rp.get("settlement_time"))
+                    break
+            if settlement_time is None:
+                settlement_time = (cutoff - timedelta(seconds=1)).isoformat()
+
+            def _target_prices(side: str) -> Tuple[Optional[Decimal], Optional[Decimal], int]:
+                won = side == outcome
+                price_c = 100 if won else 0
+                yes_px = (Decimal("1.0") if won else Decimal("0.0")) if side == "yes" else None
+                no_px = (Decimal("1.0") if won else Decimal("0.0")) if side == "no" else None
+                return yes_px, no_px, price_c
+
+            existing_by_side: Dict[str, KalshiFill] = {}
+            for row in settlement_rows:
+                side = str(row.fill_id).rsplit(":", 1)[-1].lower()
+                if side not in ("yes", "no"):
+                    side = str(row.side or "").lower()
+                if side in ("yes", "no"):
+                    existing_by_side[side] = row
+
+            def _pre_repair_payload(rp: Dict[str, Any], row: KalshiFill) -> Dict[str, Any]:
+                if "pre_v5_settlement_repair" not in rp:
+                    rp["pre_v5_settlement_repair"] = {
+                        "count_fp": str(getattr(row, "count_fp", "")),
+                        "quantity_cc": getattr(row, "quantity_cc", None),
+                        "canonical_yes_delta_cc": getattr(row, "canonical_yes_delta_cc", None),
+                        "proceeds_dollars": str(getattr(row, "proceeds_dollars", "")),
+                        "held_side": rp.get("held_side"),
+                        "held_contracts": rp.get("held_contracts"),
+                        "payout_dollars": rp.get("payout_dollars"),
+                    }
+                return rp
+
+            for side, row in sorted(existing_by_side.items()):
+                rp = dict(payloads.get(row.fill_id) or _payload(row))
+                target = desired.get(side)
+                if target is None:
+                    already_void = (
+                        int(getattr(row, "quantity_cc", 0) or 0) == 0
+                        and int(getattr(row, "canonical_yes_delta_cc", 0) or 0) == 0
+                        and Decimal(str(getattr(row, "proceeds_dollars", None) or 0)) == 0
+                    )
+                    if already_void and rp.get("settlement_repair_reason") == "v5_residual_reconstruction":
+                        continue
+                    rp = _pre_repair_payload(rp, row)
+                    rp.update({
+                        "kind": "settlement",
+                        "market_ticker": market_ticker,
+                        "outcome": outcome,
+                        "settlement_time": settlement_time,
+                        "held_side": side,
+                        "held_contracts": 0.0,
+                        "payout_dollars": 0.0,
+                        "held_basis": "voided_incorrect_leg",
+                        "settlement_repair_reason": "v5_residual_reconstruction",
+                        "settlement_repair_version": 1,
+                        "residual_yes_cc": residual_cc,
+                    })
+                    row.count_fp = Decimal("0")
+                    row.quantity_cc = 0
+                    row.proceeds_dollars = Decimal("0")
+                    row.canonical_yes_delta_cc = 0
+                    row.canonical_leg_price_cents = 0
+                    row.canonicalization_version = CANONICALIZATION_VERSION
+                    row.canonicalization_state = row.canonicalization_state or "TRUSTED_BACKFILLED_V1"
+                    row.raw_payload = rp
+                    changed += 1
+                    continue
+
+                qty_cc = int(target["qty_cc"])
+                payout = Decimal(str(target["payout"]))
+                delta_cc = int(target["delta_cc"])
+                yes_px, no_px, price_c = _target_prices(side)
+                matches = (
+                    int(getattr(row, "quantity_cc", 0) or 0) == qty_cc
+                    and int(getattr(row, "canonical_yes_delta_cc", 0) or 0) == delta_cc
+                    and getattr(row, "proceeds_dollars", None) is not None
+                    and abs(Decimal(str(row.proceeds_dollars)) - payout) <= Decimal("0.000001")
+                )
+                if matches and rp.get("settlement_repair_reason") == "v5_residual_reconstruction":
+                    continue
+                rp = _pre_repair_payload(rp, row)
+                rp.update({
+                    "kind": "settlement",
+                    "market_ticker": market_ticker,
+                    "outcome": outcome,
+                    "settlement_time": settlement_time,
+                    "held_side": side,
+                    "held_contracts": float(Decimal(qty_cc) / Decimal(100)),
+                    "payout_dollars": float(payout),
+                    "exchange_revenue_dollars": float(revenue) if revenue is not None else rp.get("exchange_revenue_dollars"),
+                    "held_basis": target["basis"],
+                    "settlement_repair_reason": "v5_residual_reconstruction",
+                    "settlement_repair_version": 1,
+                    "residual_yes_cc": residual_cc,
+                })
+                row.side = side
+                row.action = "sell"
+                row.count_fp = Decimal(qty_cc) / Decimal(100)
+                row.quantity_cc = qty_cc
+                row.yes_price_dollars = yes_px
+                row.no_price_dollars = no_px
+                row.fee_cost = Decimal("0")
+                row.proceeds_dollars = payout
+                row.execution_outcome_side = side
+                row.execution_action = "sell"
+                row.execution_price_cents = price_c
+                row.canonical_position_side = side
+                row.canonical_position_action = "sell"
+                row.canonical_leg_price_cents = price_c
+                row.canonical_yes_delta_cc = delta_cc
+                row.canonicalization_version = CANONICALIZATION_VERSION
+                row.canonicalization_state = row.canonicalization_state or "TRUSTED_BACKFILLED_V1"
+                row.raw_payload = rp
+                changed += 1
+
+            for side, target in sorted(desired.items()):
+                if side in existing_by_side:
+                    continue
+                qty_cc = int(target["qty_cc"])
+                payout = Decimal(str(target["payout"]))
+                delta_cc = int(target["delta_cc"])
+                yes_px, no_px, price_c = _target_prices(side)
+                fill_id = f"settlement:{market_ticker}:{side}"
+                rp = {
+                    "kind": "settlement",
+                    "market_ticker": market_ticker,
+                    "outcome": outcome,
+                    "settlement_time": settlement_time,
+                    "held_side": side,
+                    "held_contracts": float(Decimal(qty_cc) / Decimal(100)),
+                    "payout_dollars": float(payout),
+                    "exchange_revenue_dollars": float(revenue) if revenue is not None else None,
+                    "held_basis": target["basis"],
+                    "settlement_repair_reason": "v5_residual_reconstruction",
+                    "settlement_repair_version": 1,
+                    "residual_yes_cc": residual_cc,
+                }
+                row = KalshiFill(
+                    fill_id=fill_id,
+                    trade_id=None,
+                    order_id=None,
+                    market_ticker=market_ticker,
+                    side=side,
+                    action="sell",
+                    count_fp=Decimal(qty_cc) / Decimal(100),
+                    quantity_cc=qty_cc,
+                    yes_price_dollars=yes_px,
+                    no_price_dollars=no_px,
+                    fee_cost=Decimal("0"),
+                    proceeds_dollars=payout,
+                    execution_outcome_side=side,
+                    execution_action="sell",
+                    execution_price_cents=price_c,
+                    canonical_position_side=side,
+                    canonical_position_action="sell",
+                    canonical_leg_price_cents=price_c,
+                    canonical_yes_delta_cc=delta_cc,
+                    ledger_schema_version=LEDGER_SCHEMA_VERSION,
+                    canonicalization_version=CANONICALIZATION_VERSION,
+                    canonicalization_state="TRUSTED_BACKFILLED_V1",
+                    liquidity_role="settlement",
+                    created_time=cutoff,
+                    ingested_at=datetime.now(timezone.utc),
+                    ingestion_source="settlement_rest",
+                    reconciled=True,
+                    raw_payload=rp,
+                    fill_source="settlement",
+                    is_exit=True,
+                    reduce_only=True,
+                    entry_or_exit="exit",
+                )
+                self._fills[fill_id] = row
+                try:
+                    self._index_fill(row)
+                except Exception:
+                    pass
+                changed += 1
+
+            logger.warning(
+                "[SETTLEMENT-V5-REPAIR] ticker=%s residual_yes_cc=%s outcome=%s desired=%s rows=%s",
+                market_ticker,
+                residual_cc,
+                outcome,
+                sorted(desired),
+                len(settlement_rows),
+            )
+
+        if changed:
+            logger.warning(
+                "[SETTLEMENT-V5-REPAIR] corrected/inserted %d settlement pseudo-fill row(s) after canonicalization",
+                changed,
+            )
+        return changed
+
     def _replay_market_position(self, market_ticker: str) -> Optional[Dict[str, Any]]:
         """Rebuild the open-position record for a market by replaying its fills.
 
@@ -5776,9 +6312,13 @@ class KalshiFillsLedger:
                 ts = 0.0
             return (ts, f.fill_id or "")
 
+        duplicate_loser_ids = self._canonical_duplicate_loser_ids(
+            fills=[row for row in self._fills.values() if row.market_ticker == market_ticker]
+        )
         fills = [
             f for f in self._fills.values()
-            if f.market_ticker == market_ticker and self._fill_position_effective(f)
+            if f.market_ticker == market_ticker
+            and self._fill_position_effective(f, duplicate_loser_ids=duplicate_loser_ids)
         ]
         fills.sort(key=_fill_order_key)
 
@@ -5979,9 +6519,13 @@ class KalshiFillsLedger:
         tail is returned separately so callers can distinguish realized from
         in-flight economics.
         """
+        duplicate_loser_ids = self._canonical_duplicate_loser_ids(
+            fills=[row for row in self._fills.values() if row.market_ticker == market_ticker]
+        )
         fills = [
             f for f in self._fills.values()
-            if f.market_ticker == market_ticker and self._fill_position_effective(f)
+            if f.market_ticker == market_ticker
+            and self._fill_position_effective(f, duplicate_loser_ids=duplicate_loser_ids)
         ]
         def _fill_order_key(f: KalshiFill):
             ct = getattr(f, "created_time", None)
@@ -6012,9 +6556,13 @@ class KalshiFillsLedger:
         most recent fill.  Unlike ``_compute_realized_pnl(position)`` this
         sees the closing fill itself and is robust to stale position records.
         """
+        duplicate_loser_ids = self._canonical_duplicate_loser_ids(
+            fills=[row for row in self._fills.values() if row.market_ticker == market_ticker]
+        )
         fills = [
             f for f in self._fills.values()
-            if f.market_ticker == market_ticker and self._fill_position_effective(f)
+            if f.market_ticker == market_ticker
+            and self._fill_position_effective(f, duplicate_loser_ids=duplicate_loser_ids)
         ]
         def _fill_order_key(f: KalshiFill):
             ct = getattr(f, "created_time", None)
@@ -6044,8 +6592,9 @@ class KalshiFillsLedger:
         except Exception:
             session_start_dt = None
         markets = set()
+        duplicate_loser_ids = self._canonical_duplicate_loser_ids()
         for f in self._fills.values():
-            if not self._fill_position_effective(f):
+            if not self._fill_position_effective(f, duplicate_loser_ids=duplicate_loser_ids):
                 continue
             if session_start_dt is not None:
                 ct = getattr(f, "created_time", None)
@@ -6197,6 +6746,15 @@ class KalshiFillsLedger:
         if old_id in self._fills:
             self._fills[new_id] = self._fills.pop(old_id)
 
+        # trade_id -> primary fill_id (the key itself normally survives the
+        # rekey; only the primary row id changes)
+        for trade_key, primary_id in list(self._fills_by_trade.items()):
+            if primary_id == old_id:
+                self._fills_by_trade[trade_key] = new_id
+        current_trade_key = str(getattr(fill, "trade_id", None) or "")
+        if current_trade_key:
+            self._fills_by_trade[current_trade_key] = new_id
+
         # order_id -> [fill_id, ...]
         order_id = fill.order_id
         if order_id and order_id in self._fills_by_order:
@@ -6240,8 +6798,23 @@ class KalshiFillsLedger:
         changed = 0
         _version_bumped_ids: List[str] = []
         _changed_rows: List[KalshiFill] = []
+        _changed_markets: Set[str] = set()
         for original in list(self._fills.values()):
             if original.canonicalization_version >= CANONICALIZATION_VERSION:
+                continue
+            _is_settlement_row = (
+                str(original.fill_id).startswith("settlement:")
+                or str(getattr(original, "fill_source", "") or "").lower() == "settlement"
+                or str(getattr(original, "liquidity_role", "") or "").lower() == "settlement"
+            )
+            if _is_settlement_row:
+                # Settlement rows are locally synthesized cash/position-close
+                # records, not exchange execution payloads.  Generic reparse
+                # cannot canonicalize them and only emits a restart-long
+                # warning storm; residual-aware repair is handled separately.
+                original.canonicalization_version = CANONICALIZATION_VERSION
+                original.ledger_schema_version = LEDGER_SCHEMA_VERSION
+                _version_bumped_ids.append(original.fill_id)
                 continue
             if not original.raw_payload:
                 continue
@@ -6270,16 +6843,50 @@ class KalshiFillsLedger:
                 logger.warning("[FILLS-LEDGER-BACKFILL] parse failed %s: %s", original.fill_id, e)
                 continue
             if reparsed.canonicalization_state not in TRUSTED_CANONICALIZATION_STATES:
-                logger.info(
-                    "[FILLS-LEDGER-BACKFILL] %s reparse untrusted (%s); leaving original",
-                    original.fill_id, reparsed.canonicalization_state,
+                _reparse_reason = str(getattr(reparsed, "unmatched_reason", "") or "")
+                _positive_conflict = (
+                    reparsed.canonicalization_state in ("UNTRUSTED_SIDE_CONFLICT", "UNTRUSTED_POST_POSITION")
+                    or "proceeds_price_count_mismatch" in _reparse_reason
                 )
+                _quarantined_now = (
+                    _positive_conflict
+                    and original.canonicalization_state in TRUSTED_CANONICALIZATION_STATES
+                )
+                if _quarantined_now:
+                    # A trusted stale row cannot remain authoritative after the
+                    # current canonicalizer finds positive contradictory economic
+                    # evidence (side/proceeds/venue-post-position conflict).  Keep
+                    # the original economic fields for forensics, but flip the
+                    # durable state that every canonical consumer uses as its
+                    # fail-closed gate.
+                    original.canonicalization_state = reparsed.canonicalization_state
+                    original.unmatched = True
+                    original.unmatched_reason = (
+                        f"canonical_backfill_{_reparse_reason or reparsed.canonicalization_state}"
+                    )
+                    changed += 1
+                    _changed_rows.append(original)
+                    if original.market_ticker:
+                        _changed_markets.add(original.market_ticker)
+                    logger.warning(
+                        "[FILLS-LEDGER-BACKFILL-QUARANTINE] %s reparse found %s (%s); "
+                        "row excluded from authoritative accounting",
+                        original.fill_id,
+                        reparsed.canonicalization_state,
+                        _reparse_reason,
+                    )
+                else:
+                    logger.info(
+                        "[FILLS-LEDGER-BACKFILL] %s reparse untrusted (%s); leaving original",
+                        original.fill_id, reparsed.canonicalization_state,
+                    )
                 # Still stamp the row with the current version: the reparse
                 # outcome is deterministic for this canonicalizer, so without the
                 # bump the same warnings re-emit on every restart forever.
                 original.canonicalization_version = CANONICALIZATION_VERSION
                 original.ledger_schema_version = LEDGER_SCHEMA_VERSION
-                _version_bumped_ids.append(original.fill_id)
+                if not _quarantined_now:
+                    _version_bumped_ids.append(original.fill_id)
                 continue
 
             # Only update the canonical economics.  Preserve identity, intent
@@ -6318,6 +6925,8 @@ class KalshiFillsLedger:
                 original.canonicalization_state = reparsed.canonicalization_state
                 changed += 1
                 _changed_rows.append(original)
+                if original.market_ticker:
+                    _changed_markets.add(original.market_ticker)
                 logger.info(
                     "[FILLS-LEDGER-BACKFILL] %s re-canonicalized to side=%s action=%s "
                     "canon=%s/%s leg=%s proceeds=%s",
@@ -6373,7 +6982,17 @@ class KalshiFillsLedger:
                     )
                 except Exception as e:
                     logger.debug("[FILLS-LEDGER-BACKFILL] persist failed %s: %s", original.fill_id, e)
+            # aiosqlite/sqlite3 does not commit the UPDATE transaction when the
+            # load connection merely leaves its context manager.  Without this
+            # commit the in-memory repair is rolled back on close and every
+            # restart reloads the same stale canonical economics.
+            try:
+                await db.commit()
+            except Exception as e:
+                logger.warning("[FILLS-LEDGER-BACKFILL] commit failed; migration is not durable: %s", e)
+                raise
 
+        self._last_canonical_backfill_changed_markets = set(_changed_markets)
         return changed
 
     async def _delete_stale_live_router_rows(self, db) -> int:
@@ -6623,17 +7242,8 @@ class KalshiFillsLedger:
         # Authoritative price legs always overlay the provisional record.  The
         # exchange's yes/no market prices are the source of truth; the ledger then
         # derives the user's own outcome-side price from the preserved canonical side.
-        if fill.yes_price_dollars is not None:
-            existing.yes_price_dollars = fill.yes_price_dollars
-        if fill.no_price_dollars is not None:
-            existing.no_price_dollars = fill.no_price_dollars
-
-        # Backfill a missing opposite leg using the binary complement, but only
-        # when one authoritative leg is already present.
-        if existing.yes_price_dollars is not None and existing.no_price_dollars is None:
-            existing.no_price_dollars = Decimal("1") - existing.yes_price_dollars
-        if existing.no_price_dollars is not None and existing.yes_price_dollars is None:
-            existing.yes_price_dollars = Decimal("1") - existing.no_price_dollars
+        existing.yes_price_dollars = fill.yes_price_dollars
+        existing.no_price_dollars = fill.no_price_dollars
 
         # Authoritative fee overwrites the provisional estimate.
         if fill.fee_cost is not None:
@@ -7071,7 +7681,7 @@ class KalshiFillsLedger:
         # 2026-08-13: Fills without an explicit trusted canonicalization state are
         # quarantined.  A `None` state means an unpatched producer, partial
         # deployment, or stale persisted data and must not mutate live positions.
-        if fill.canonicalization_state is None or fill.canonicalization_state in UNTRUSTED_CANONICALIZATION_STATES:
+        if fill.canonicalization_state not in TRUSTED_CANONICALIZATION_STATES:
             logger.warning(
                 "[FILLS-LEDGER-QUARANTINE] fill_id=%s ticker=%s canonicalization_state=%s - "
                 "skipping position/PnL/risk application; retain for audit and reconcile via REST.",
@@ -7768,7 +8378,11 @@ class KalshiFillsLedger:
         total = Decimal("0")
         residual_yes_cc = 0
         found = False
-        _order_idx = self._build_order_rows_index()
+        _market_rows = [
+            row for row in self._fills.values()
+            if row.market_ticker == market_ticker
+        ]
+        _order_idx, _dup_loser_ids = self._canonical_indexes(fills=_market_rows)
         for fill in list(self._fills.values()):
             if fill.market_ticker != market_ticker:
                 continue
@@ -7778,7 +8392,11 @@ class KalshiFillsLedger:
             # residual exposure; their presence is surfaced separately via
             # get_market_accounting_coverage so a zero residual is never
             # silently read as "verified flat".
-            if self._canonical_fill_class(fill, order_index=_order_idx) != "authoritative":
+            if self._canonical_fill_class(
+                fill,
+                order_index=_order_idx,
+                duplicate_loser_ids=_dup_loser_ids,
+            ) != "authoritative":
                 continue
             if asof_ts is not None:
                 ct = getattr(fill, "created_time", None)
@@ -7812,13 +8430,22 @@ class KalshiFillsLedger:
         reasons: List[str] = []
         verified = 0
         conflict = False
-        _order_idx = self._build_order_rows_index()
+        untrusted = False
+        _market_rows = [
+            row for row in self._fills.values()
+            if row.market_ticker == market_ticker
+        ]
+        _order_idx, _dup_loser_ids = self._canonical_indexes(fills=_market_rows)
         for fill in tuple(self._fills.values()) + tuple(
             self._superseded_mirror_fills.values()
         ):
             if getattr(fill, "market_ticker", None) != market_ticker:
                 continue
-            cls = self._canonical_fill_class(fill, order_index=_order_idx)
+            cls = self._canonical_fill_class(
+                fill,
+                order_index=_order_idx,
+                duplicate_loser_ids=_dup_loser_ids,
+            )
             if cls == "authoritative":
                 verified += 1
             elif cls == "non_execution":
@@ -7828,8 +8455,13 @@ class KalshiFillsLedger:
                 reasons.append(f"{getattr(fill, 'fill_id', '')}:{cls}")
                 if self._order_rows_conflict(fill, order_index=_order_idx):
                     conflict = True
+                state = getattr(fill, "canonicalization_state", None)
+                if state not in TRUSTED_CANONICALIZATION_STATES:
+                    untrusted = True
         if conflict:
             status = "conflict_quarantined"
+        elif untrusted:
+            status = "incomplete_coverage"
         elif counts.get("provisional"):
             status = "provisional_unverified"
         elif counts.get("excluded"):
@@ -9187,6 +9819,8 @@ class KalshiFillsLedger:
 
         # Parse price - handle both cents and dollars
         # NEW API FORMAT: yes_price_dollars, no_price_dollars (strings) - these are in dollars already
+        yes_dollars_explicit = raw.get("yes_price_dollars") is not None
+        no_dollars_explicit = raw.get("no_price_dollars") is not None
         yes_price = raw.get("yes_price_dollars") or raw.get("yes_price")
         no_price = raw.get("no_price_dollars") or raw.get("no_price")
         price = raw.get("price")
@@ -9222,11 +9856,18 @@ class KalshiFillsLedger:
         yes_price_dollars = normalize_price(yes_price) if yes_price else None
         no_price_dollars = normalize_price(no_price) if no_price else None
 
-        # 2026-09-02: Do NOT derive a missing leg via 1 - other_side.  The
-        # held-side cost basis must come from an explicit exchange field.  The
-        # ledger canonicalization will quarantine fills whose held-side price is
-        # absent, so downstream position math never falls back to a synthetic or
-        # raw execution price.
+        if (
+            yes_price_dollars is not None
+            and no_price_dollars is None
+            and yes_dollars_explicit
+        ):
+            no_price_dollars = Decimal("1") - yes_price_dollars
+        elif (
+            no_price_dollars is not None
+            and yes_price_dollars is None
+            and no_dollars_explicit
+        ):
+            yes_price_dollars = Decimal("1") - no_price_dollars
 
         # CRITICAL FIX (2026-09-01): Kalshi's ``outcome_side`` is the market/book
         # side of the matched order, not the user's held side.  The user's held
@@ -9842,6 +10483,7 @@ class KalshiFillsLedger:
                 before_time=created_time,
                 exclude_fill_id=str(fill_id),
                 exclude_order_id=order_id,
+                exclude_trade_id=raw.get("trade_id"),
                 fee=fee_decimal,
             )
 
@@ -9902,6 +10544,7 @@ class KalshiFillsLedger:
                     before_time=created_time,
                     exclude_fill_id=str(fill_id),
                     exclude_order_id=order_id,
+                    exclude_trade_id=raw.get("trade_id"),
                 )
                 _expected_post_cc = _prior_cc + _canonical_yes_delta_cc
                 if _expected_post_cc != _post_position_cc:
@@ -10171,6 +10814,13 @@ class KalshiFillsLedger:
 
     def _index_fill(self, fill: KalshiFill) -> None:
         """Add fill to secondary indexes (idempotent: no duplicate entries)."""
+        # Index by canonical execution identity.  trade_id is the venue's
+        # unique fill identifier; fill_id is only the fallback for rows where
+        # the wire omitted trade_id.
+        trade_key = str(getattr(fill, "trade_id", None) or getattr(fill, "fill_id", "") or "")
+        if trade_key and trade_key not in self._fills_by_trade:
+            self._fills_by_trade[trade_key] = fill.fill_id
+
         # Index by order_id
         if fill.order_id:
             _oids = self._fills_by_order.setdefault(fill.order_id, [])
@@ -10230,286 +10880,6 @@ class KalshiFillsLedger:
                 len(dirty), repaired,
             )
         return repaired
-
-    async def _init_db(self) -> None:
-        """Initialize SQLite with WAL mode and proper settings.
-
-        CRITICAL: This method ALWAYS runs schema migrations, even if _db_initialized
-        is True. This ensures that existing databases get new columns added.
-        """
-        import aiosqlite
-        import os
-
-        # TEST-ISOLATION GUARD (2026-10-09): under MERID_ENV=testing the fills
-        # DB must resolve OUTSIDE the repo data/ directory.  A test writing to
-        # the production DB contaminates restore state, and an unmatched test
-        # fill can trip the real circuit-breaker halt file which survives
-        # process exit and gates live trading on the next boot.
-        if os.environ.get("MERID_ENV") == "testing":
-            _repo_data = (
-                Path(__file__).resolve().parents[3] / "data"
-            ).resolve()
-            _resolved = Path(self._db_path).resolve()
-            if _resolved == _repo_data / "kalshi_fills.db" or _repo_data in _resolved.parents:
-                raise RuntimeError(
-                    "MERID_ENV=testing but MERID_FILLS_DB_PATH resolves to the "
-                    f"production data dir: {_resolved}. Set MERID_FILLS_DB_PATH "
-                    "to a per-test temp path."
-                )
-
-        os.makedirs(os.path.dirname(self._db_path), exist_ok=True)
-
-        async with aiosqlite.connect(self._db_path) as db:
-            # WAL mode for better concurrency
-            await db.execute("PRAGMA journal_mode=WAL;")
-            await db.execute("PRAGMA synchronous=FULL;")
-            await db.execute(f"PRAGMA busy_timeout={_FILLS_DB_BUSY_TIMEOUT_MS};")  # From environment
-            await db.execute("PRAGMA temp_store=MEMORY;")
-            await db.execute("PRAGMA mmap_size=268435456;")  # 256MB mmap
-
-            # Get current columns BEFORE creating table (to detect if table exists)
-            async with db.execute("PRAGMA table_info(kalshi_fills)") as cur:
-                existing_cols = {r[1] for r in await cur.fetchall()}
-
-            # Create tables (if not exists)
-            await db.execute("""
-                CREATE TABLE IF NOT EXISTS kalshi_fills (
-                    fill_id TEXT PRIMARY KEY,
-                    trade_id TEXT,
-                    order_id TEXT,
-                    market_ticker TEXT NOT NULL,
-                    side TEXT,
-                    action TEXT,
-                    count_fp TEXT,
-                    quantity_cc INTEGER DEFAULT 0,
-                    yes_price_dollars REAL,
-                    no_price_dollars REAL,
-                    fee_cost REAL,
-                    proceeds_dollars REAL,
-                    client_order_id TEXT,
-                    client_tag TEXT,
-                    liquidity_role TEXT,
-                    subaccount_number INTEGER,
-                    created_time TEXT,
-                    ingestion_source TEXT,
-                    ingested_at TEXT,
-                    agent_id TEXT,
-                    intent_id TEXT,
-                    reconciled INTEGER DEFAULT 0,
-                    # 2026-08-12: Execution vs canonical audit fields.  `side`/`action`
-                    # are the raw exchange report; these carry the MERID canonical
-                    # position effect derived from the originating intent.
-                    execution_outcome_side TEXT,
-                    execution_action TEXT,
-                    execution_price_cents REAL,
-                    canonical_position_side TEXT,
-                    canonical_position_action TEXT,
-                    canonical_leg_price_cents REAL,
-                    canonical_yes_delta_cc INTEGER,
-                    raw_payload TEXT,
-                    decision_trace_id TEXT,
-                    fill_source TEXT,
-                    hedge_reason TEXT,
-                    hedge_pnl_cents INTEGER DEFAULT 0,
-                    related_alpha_fill_id TEXT
-                )
-            """)
-            await db.execute("""
-                CREATE INDEX IF NOT EXISTS idx_fills_market ON kalshi_fills(market_ticker)
-            """)
-            await db.execute("""
-                CREATE INDEX IF NOT EXISTS idx_fills_order ON kalshi_fills(order_id)
-            """)
-            await db.execute("""
-                CREATE INDEX IF NOT EXISTS idx_fills_time ON kalshi_fills(created_time)
-            """)
-
-            # NOTE: Indexes referencing fill_source, hedge_reason, related_alpha_fill_id
-            # are created AFTER the migrations below to ensure those columns exist on
-            # legacy databases. Creating them here would fail with "no such column" on
-            # pre-existing tables and abort the entire schema init before migrations run.
-
-            # NOTE: idx_fills_proceeds is created AFTER the proceeds_dollars migration below
-
-            # CRITICAL: ALWAYS run migrations, regardless of _db_initialized
-            # Get updated column list after table creation
-            async with db.execute("PRAGMA table_info(kalshi_fills)") as cur:
-                _cols = {r[1] for r in await cur.fetchall()}
-
-            # Migrate: decision_trace_id for audit (nullable)
-            if "decision_trace_id" not in _cols:
-                try:
-                    logger.info("Migrating kalshi_fills: adding decision_trace_id column")
-                    await db.execute("ALTER TABLE kalshi_fills ADD COLUMN decision_trace_id TEXT")
-                    await db.commit()
-                    logger.info("Migration complete: decision_trace_id column added")
-                except Exception as migrate_exc:
-                    logger.error(f"Failed to add decision_trace_id column: {migrate_exc}")
-
-            # Settlement attribution looks up fills by decision id and newest
-            # first. Keep that background query off the table-scan path.
-            await db.execute("""
-                CREATE INDEX IF NOT EXISTS idx_fills_decision_trace
-                ON kalshi_fills(decision_trace_id)
-            """)
-
-            # SCHEMA-FIX-001: Migrate proceeds_dollars column (fixes production incident)
-            if "proceeds_dollars" not in _cols:
-                try:
-                    logger.info("Migrating kalshi_fills: adding proceeds_dollars column")
-                    await db.execute("ALTER TABLE kalshi_fills ADD COLUMN proceeds_dollars REAL")
-                    await db.commit()
-                    logger.info("Migration complete: proceeds_dollars column added")
-                except Exception as migrate_exc:
-                    logger.error(f"Failed to add proceeds_dollars column: {migrate_exc}")
-                    # Continue anyway - fills will go to DLQ if writes fail
-
-            # Create index on proceeds_dollars AFTER migration ensures column exists
-            try:
-                await db.execute("""
-                    CREATE INDEX IF NOT EXISTS idx_fills_proceeds ON kalshi_fills(proceeds_dollars)
-                """)
-            except Exception as idx_exc:
-                logger.warning(f"Could not create idx_fills_proceeds (column may not exist): {idx_exc}")
-
-            # SCHEMA-FIX-002: Migrate fill_source column (fixes production incident)
-            if "fill_source" not in _cols:
-                try:
-                    logger.info("Migrating kalshi_fills: adding fill_source column")
-                    await db.execute("ALTER TABLE kalshi_fills ADD COLUMN fill_source TEXT")
-                    await db.commit()
-                    logger.info("Migration complete: fill_source column added")
-                except Exception as migrate_exc:
-                    logger.error(f"Failed to add fill_source column: {migrate_exc}")
-
-            # SCHEMA-FIX-003: Migrate hedge_reason column
-            if "hedge_reason" not in _cols:
-                try:
-                    logger.info("Migrating kalshi_fills: adding hedge_reason column")
-                    await db.execute("ALTER TABLE kalshi_fills ADD COLUMN hedge_reason TEXT")
-                    await db.commit()
-                    logger.info("Migration complete: hedge_reason column added")
-                except Exception as migrate_exc:
-                    logger.error(f"Failed to add hedge_reason column: {migrate_exc}")
-
-            # SCHEMA-FIX-004: Migrate hedge_pnl_cents column
-            if "hedge_pnl_cents" not in _cols:
-                try:
-                    logger.info("Migrating kalshi_fills: adding hedge_pnl_cents column")
-                    await db.execute("ALTER TABLE kalshi_fills ADD COLUMN hedge_pnl_cents INTEGER DEFAULT 0")
-                    await db.commit()
-                    logger.info("Migration complete: hedge_pnl_cents column added")
-                except Exception as migrate_exc:
-                    logger.error(f"Failed to add hedge_pnl_cents column: {migrate_exc}")
-
-            # SCHEMA-FIX-005: Migrate related_alpha_fill_id column
-            if "related_alpha_fill_id" not in _cols:
-                try:
-                    logger.info("Migrating kalshi_fills: adding related_alpha_fill_id column")
-                    await db.execute("ALTER TABLE kalshi_fills ADD COLUMN related_alpha_fill_id TEXT")
-                    await db.commit()
-                    logger.info("Migration complete: related_alpha_fill_id column added")
-                except Exception as migrate_exc:
-                    logger.error(f"Failed to add related_alpha_fill_id column: {migrate_exc}")
-
-            # SCHEMA-FIX-010: Migrate count_fp to TEXT and add canonical quantity_cc (CRITICAL 2026-08-09)
-            if "quantity_cc" not in _cols:
-                try:
-                    logger.info("Migrating kalshi_fills: adding quantity_cc column")
-                    await db.execute("ALTER TABLE kalshi_fills ADD COLUMN quantity_cc INTEGER DEFAULT 0")
-                    await db.commit()
-                    # Backfill quantity_cc from count_fp for legacy whole-contract rows.
-                    try:
-                        await db.execute("UPDATE kalshi_fills SET quantity_cc = CAST(CAST(count_fp AS REAL) * 100 AS INTEGER) WHERE quantity_cc = 0 OR quantity_cc IS NULL")
-                        await db.commit()
-                    except Exception as backfill_exc:
-                        logger.warning(f"Could not backfill quantity_cc from count_fp: {backfill_exc}")
-                    logger.info("Migration complete: quantity_cc column added")
-                except Exception as migrate_exc:
-                    logger.error(f"Failed to add quantity_cc column: {migrate_exc}")
-            else:
-                # Ensure legacy rows have quantity_cc backfilled.
-                try:
-                    await db.execute("UPDATE kalshi_fills SET quantity_cc = CAST(CAST(count_fp AS REAL) * 100 AS INTEGER) WHERE quantity_cc = 0 OR quantity_cc IS NULL")
-                    await db.commit()
-                except Exception as backfill_exc:
-                    logger.debug(f"Could not backfill quantity_cc: {backfill_exc}")
-
-            # 2026-08-12: Add canonical/execution audit columns.  Existing rows are
-            # backfilled from the old side/action/price columns (which were canonical
-            # in the pre-execution-split schema).
-            for _can_col, _can_type in [
-                ("execution_outcome_side", "TEXT"),
-                ("execution_action", "TEXT"),
-                ("execution_price_cents", "REAL"),
-                ("canonical_position_side", "TEXT"),
-                ("canonical_position_action", "TEXT"),
-                ("canonical_leg_price_cents", "REAL"),
-                ("canonical_yes_delta_cc", "INTEGER"),
-            ]:
-                if _can_col not in _cols:
-                    try:
-                        logger.info("Migrating kalshi_fills: adding %s column", _can_col)
-                        await db.execute(f"ALTER TABLE kalshi_fills ADD COLUMN {_can_col} {_can_type}")
-                        await db.commit()
-                        logger.info("Migration complete: %s column added", _can_col)
-                    except Exception as migrate_exc:
-                        logger.error(f"Failed to add {_can_col} column: {migrate_exc}")
-
-            try:
-                await db.execute("""
-                    UPDATE kalshi_fills
-                    SET canonical_position_side = side,
-                        canonical_position_action = action,
-                        canonical_leg_price_cents = COALESCE(
-                            CASE WHEN side = 'yes' THEN yes_price_dollars * 100 ELSE no_price_dollars * 100 END,
-                            0
-                        ),
-                        canonical_yes_delta_cc = quantity_cc * (
-                            CASE WHEN action = 'buy' AND side = 'yes' THEN 1
-                                 WHEN action = 'buy' AND side = 'no' THEN -1
-                                 WHEN action = 'sell' AND side = 'yes' THEN -1
-                                 WHEN action = 'sell' AND side = 'no' THEN 1
-                                 ELSE 0
-                            END
-                        )
-                    WHERE canonical_position_side IS NULL AND side IS NOT NULL AND action IS NOT NULL
-                """)
-                await db.commit()
-            except Exception as backfill_exc:
-                logger.warning("Could not backfill canonical fields: %s", backfill_exc)
-
-            # SCHEMA-FIX-006: Migrate client_tag and liquidity_role columns for
-            # fee/role audit and idempotency recovery on replay.
-            for _fill_col, _fill_type in (
-                ("client_tag", "TEXT"),
-                ("liquidity_role", "TEXT"),
-            ):
-                if _fill_col not in _cols:
-                    try:
-                        logger.info("Migrating kalshi_fills: adding %s column", _fill_col)
-                        await db.execute(f"ALTER TABLE kalshi_fills ADD COLUMN {_fill_col} {_fill_type}")
-                        await db.commit()
-                        logger.info("Migration complete: %s column added", _fill_col)
-                    except Exception as migrate_exc:
-                        logger.error(f"Failed to add {_fill_col} column: {migrate_exc}")
-
-            # Now that all columns exist, create indexes that reference them.
-            # Each is wrapped individually so a failure on one does not block others.
-            for _idx_sql in (
-                "CREATE INDEX IF NOT EXISTS idx_fills_source ON kalshi_fills(fill_source) WHERE fill_source IS NOT NULL",
-                "CREATE INDEX IF NOT EXISTS idx_fills_hedge_reason ON kalshi_fills(hedge_reason, fill_source) WHERE fill_source = 'hedge'",
-                "CREATE INDEX IF NOT EXISTS idx_fills_related_alpha ON kalshi_fills(related_alpha_fill_id) WHERE related_alpha_fill_id IS NOT NULL",
-            ):
-                try:
-                    await db.execute(_idx_sql)
-                except Exception as idx_exc:
-                    logger.warning(f"Could not create index (post-migration): {idx_exc} | sql={_idx_sql}")
-
-            await db.commit()
-
-        self._db_initialized = True
-        logger.info("SQLite DB initialized with WAL mode and schema migrations complete")
 
     async def _ensure_postgres_pool(self) -> asyncpg.Pool:
         """Ensure PostgreSQL connection pool is initialized.
@@ -10683,7 +11053,9 @@ class KalshiFillsLedger:
                             ledger_schema_version = 2,
                             canonicalization_version = 1,
                             canonicalization_state = 'TRUSTED_BACKFILLED_V1'
-                        WHERE canonical_position_side IS NULL AND side IS NOT NULL AND action IS NOT NULL
+                        WHERE canonical_position_side IS NULL
+                          AND canonicalization_state IS NULL
+                          AND side IS NOT NULL AND action IS NOT NULL
                     """)
                 except Exception as backfill_exc:
                     logger.warning("Could not backfill canonical fields in PostgreSQL: %s", backfill_exc)
@@ -10734,10 +11106,10 @@ class KalshiFillsLedger:
                 liquidity_role TEXT,
                 execution_outcome_side TEXT,
                 execution_action TEXT,
-                execution_price_cents INTEGER,
+                execution_price_cents REAL,
                 canonical_position_side TEXT,
                 canonical_position_action TEXT,
-                canonical_leg_price_cents INTEGER,
+                canonical_leg_price_cents REAL,
                 canonical_yes_delta_cc INTEGER,
                 ledger_schema_version INTEGER DEFAULT 0,
                 canonicalization_version INTEGER DEFAULT 0,
@@ -10779,10 +11151,10 @@ class KalshiFillsLedger:
         for col, type_ in [
             ("execution_outcome_side", "TEXT"),
             ("execution_action", "TEXT"),
-            ("execution_price_cents", "INTEGER"),
+            ("execution_price_cents", "REAL"),
             ("canonical_position_side", "TEXT"),
             ("canonical_position_action", "TEXT"),
-            ("canonical_leg_price_cents", "INTEGER"),
+            ("canonical_leg_price_cents", "REAL"),
             ("canonical_yes_delta_cc", "INTEGER"),
             ("ledger_schema_version", "INTEGER DEFAULT 0"),
             ("canonicalization_version", "INTEGER DEFAULT 0"),
@@ -10834,7 +11206,9 @@ class KalshiFillsLedger:
                     ledger_schema_version = 2,
                     canonicalization_version = 1,
                     canonicalization_state = 'TRUSTED_BACKFILLED_V1'
-                WHERE canonical_position_side IS NULL AND side IS NOT NULL AND action IS NOT NULL
+                WHERE canonical_position_side IS NULL
+                  AND canonicalization_state IS NULL
+                  AND side IS NOT NULL AND action IS NOT NULL
             """)
             await db.commit()
         except Exception as backfill_exc:
@@ -11576,7 +11950,7 @@ class KalshiFillsLedger:
                         dtid = (raw_payload or {}).get("decision_trace_id")
                     # SCHEMA-FIX-002: Handle optional proceeds_dollars for backward compatibility
                     pd_raw = row["proceeds_dollars"] if "proceeds_dollars" in row.keys() else None
-                    proceeds_dollars = Decimal(str(pd_raw)) if pd_raw else None
+                    proceeds_dollars = Decimal(str(pd_raw)) if pd_raw is not None else None
 
                     # SCHEMA-FIX-009: Load new entry/exit metadata columns with safe defaults
                     is_exit_raw = row["is_exit"] if "is_exit" in row.keys() else None
@@ -11616,17 +11990,27 @@ class KalshiFillsLedger:
                     _raw_side = row["side"]
                     _raw_action = row["action"]
 
-                    # If the stored canonical fields are missing or explicitly
-                    # untrusted, attempt to derive them from the raw execution facts.
-                    # A TRUSTED_BACKFILLED_V1 row from schema version 2 is already
-                    # deterministic and does not need to be re-derived.
+                    # If stored canonical fields are absent on a row that has not
+                    # already been through canonicalization, derive them from the
+                    # raw execution facts.  An explicit UNTRUSTED_* state is a
+                    # durable quarantine verdict, not merely missing data: those
+                    # rows intentionally have canonical fields cleared, and the
+                    # raw side/action pair alone cannot repair proceeds, side-
+                    # conflict, or venue-post-position evidence.  Only the
+                    # evidence-aware canonical backfill/repair path may heal them.
                     _orig_schema_version = _row_ledger_schema_version
                     _orig_canonicalization_state = _row_canonicalization_state
+                    _explicitly_quarantined = (
+                        _orig_canonicalization_state is not None
+                        and _orig_canonicalization_state not in TRUSTED_CANONICALIZATION_STATES
+                    )
                     _needs_derive = (
-                        _row_canonicalization_state is None
-                        or _row_canonicalization_state in ("UNTRUSTED_LEGACY", "UNTRUSTED_RAW")
-                        or _row_canonical_side is None
-                        or _row_canonical_action is None
+                        not _explicitly_quarantined
+                        and (
+                            _row_canonicalization_state is None
+                            or _row_canonical_side is None
+                            or _row_canonical_action is None
+                        )
                     )
                     if _needs_derive and _raw_side in ("yes", "no") and _raw_action in ("buy", "sell"):
                         _yes_cents = _safe_price_to_cents(row["yes_price_dollars"]) if row["yes_price_dollars"] is not None else None
@@ -11809,9 +12193,35 @@ class KalshiFillsLedger:
                 if _quarantined:
                     logger.info("[FILLS-LEDGER-BACKFILL] quarantined %d stale live-router rows (DB rows retained)", _quarantined)
 
-                # Drain deferred proceeds repairs once per dirty market now that
-                # the full fill set (post-backfill, post-deletion) is stable.
+                # Drain deferred execution-proceeds repairs before the one-shot
+                # settlement flush below so the durable snapshot contains both
+                # execution and settlement corrections.
                 self._flush_deferred_proceeds_repairs()
+
+                # Repair settlement pseudo-rows whose quantities/payouts were
+                # synthesized from the inverted pre-V5 exposure model.  This is
+                # residual-aware and runs only for markets whose execution
+                # economics actually changed in the canonical backfill.
+                _settlement_repaired = 0
+                _settlement_markets = set(getattr(self, "_last_canonical_backfill_changed_markets", set()) or set())
+                if _settlement_markets:
+                    _settlement_repaired = await self._repair_settlement_rows_after_canonicalization(_settlement_markets)
+                    if _settlement_repaired:
+                        logger.info(
+                            "[FILLS-LEDGER-BACKFILL] repaired %d settlement pseudo-fill rows",
+                            _settlement_repaired,
+                        )
+                        try:
+                            # The ordinary writer is not yet running during
+                            # startup.  Flush once so inserted/voided settlement
+                            # economics are durable even if the process dies
+                            # before the first periodic writer pass.
+                            await self._flush_to_db()
+                        except Exception as flush_exc:
+                            logger.warning(
+                                "[FILLS-LEDGER-BACKFILL] settlement repair flush failed; writer will retry: %s",
+                                flush_exc,
+                            )
 
                 self._last_migration_summary = {
                     "legacy_rows_total": legacy_rows_total,

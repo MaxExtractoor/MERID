@@ -116,3 +116,100 @@ def test_fixed_point_counts_preferred_over_legacy_ints():
     assert (mo, hs, pr) == ("yes", "yes", "WIN")
     # Same side, different quantity -> warning, not a silent match.
     assert recon == "quantity_mismatch"
+
+
+def test_from_api_prefers_exact_revenue_dollars_over_rounded_legacy_cents():
+    """Kalshi's modern settlement payload carries exact fixed-point dollars.
+
+    Legacy ``revenue`` is whole cents rounded down.  Using it when
+    ``revenue_dollars`` is present under-records fractional-cent settlement
+    payouts; the exact field must win while the legacy field remains the
+    fallback for older payloads/mocks.
+    """
+    from merid.event_venues.kalshi.settlement_poller import KalshiSettlement
+
+    item = {
+        "ticker": "KXBTC15M-26DEC150700-00",
+        "market_result": "yes",
+        "yes_count_fp": "1.23",
+        "no_count_fp": "0.00",
+        "yes_total_cost_dollars": "0.5000",
+        "no_total_cost_dollars": "0.0000",
+        "revenue": 123,
+        "revenue_dollars": "1.2345",
+        "settled_time": "2026-12-15T07:15:00Z",
+        "fee_cost": "0.0000",
+        "value": 100,
+        "value_dollars": "1.0000",
+    }
+
+    settlement = KalshiSettlement.from_api(item)
+
+    assert settlement.exchange_revenue_cents == Decimal("123.45")
+    assert settlement.settlement_value == 123.45
+
+
+def test_from_api_falls_back_to_legacy_revenue_cents():
+    from merid.event_venues.kalshi.settlement_poller import KalshiSettlement
+
+    settlement = KalshiSettlement.from_api({
+        "ticker": "KXBTC15M-LEGACY",
+        "market_result": "yes",
+        "yes_count_fp": "1.00",
+        "no_count_fp": "0.00",
+        "revenue": 100,
+        "settled_time": "2026-12-15T07:15:00Z",
+        "fee_cost": "0.0000",
+        "value": 100,
+    })
+
+    assert settlement.exchange_revenue_cents == Decimal("100")
+    assert settlement.settlement_value == 100.0
+
+
+def test_pnl_hydration_coverage_unavailable_fails_closed(monkeypatch):
+    """A coverage-lookup error is not evidence of verified-flat accounting.
+
+    The settlement reconciler must treat unknown/unavailable coverage exactly
+    like incomplete coverage; otherwise a transient ledger exception converts a
+    partial residual reconstruction into a trusted zero-residual settlement.
+    """
+    import merid.event_venues.kalshi.fills_ledger as fills_ledger_mod
+    from merid.event_venues.kalshi.settlement_poller import (
+        KalshiSettlement,
+        KalshiSettlementPoller,
+    )
+
+    class _Ledger:
+        def get_market_residual_yes_cc(self, ticker, asof_ts=None):
+            return 0
+
+        def get_market_round_trip_pnl_dollars(self, ticker, outcome):
+            return Decimal("0")
+
+        def get_settlement_pnl_dollars(self, ticker, outcome):
+            return Decimal("0")
+
+        def get_market_fee_total_dollars(self, ticker, asof_ts=None):
+            return Decimal("0")
+
+        def get_market_accounting_coverage(self, ticker):
+            raise RuntimeError("coverage index unavailable")
+
+    monkeypatch.setattr(fills_ledger_mod, "get_fills_ledger", lambda: _Ledger())
+    settlement = KalshiSettlement.from_api({
+        "ticker": "KXBTC15M-COVERAGE-ERR",
+        "market_result": "yes",
+        "yes_count_fp": "0.00",
+        "no_count_fp": "0.00",
+        "revenue": 0,
+        "settled_time": "2026-12-15T07:15:00Z",
+        "fee_cost": "0.0000",
+        "value": 100,
+    })
+    poller = KalshiSettlementPoller.__new__(KalshiSettlementPoller)
+
+    hydrated = poller._hydrate_pnl_from_ledger(settlement)
+
+    assert hydrated.local_history_complete is False
+    assert hydrated.cash_reconciliation == "not_applicable"

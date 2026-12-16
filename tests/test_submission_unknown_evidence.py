@@ -126,3 +126,65 @@ async def test_fill_order_with_empty_identity_does_not_match(monkeypatch):
     )
     assert result is None
     apply.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_full_lookup_uses_attempt_time_and_ticker_scope(attempt_store):
+    get_order = AsyncMock(return_value=None)
+    client = SimpleNamespace(
+        get_order=get_order,
+        get_fills=AsyncMock(return_value=SimpleNamespace(fills=[])),
+    )
+    await router.reconcile_submission_unknown_client_order_id(
+        client, "co-1", "KXBTC15M-TEST",
+    )
+    first_kwargs = get_order.call_args_list[0].kwargs
+    assert first_kwargs["client_order_id"] == "co-1"
+    assert first_kwargs["market_id"] == "KXBTC15M-TEST"
+    assert first_kwargs["min_ts"] <= int(attempt_store.get_by_client_order_id("co-1").created_at)
+
+
+@pytest.mark.asyncio
+async def test_archived_fill_is_ingested_when_order_is_recovered(attempt_store, monkeypatch):
+    from datetime import datetime, timezone
+    from merid.event_venues.kalshi.port import Fill
+    import merid.event_venues.kalshi.fills_ledger as fills_ledger_module
+
+    order = SimpleNamespace(client_order_id="co-1", order_id="order-1")
+    archived_fill = Fill(
+        fill_id="archived-fill-1",
+        order_id="order-1",
+        ticker="KXBTC15M-TEST",
+        side="buy",
+        outcome="yes",
+        size=Decimal("1.00"),
+        price_cents=50.0,
+        timestamp=datetime.now(timezone.utc),
+        raw_data={
+            "yes_price_dollars": "0.5000",
+            "no_price_dollars": "0.5000",
+            "fee_cost": "0.000000",
+        },
+    )
+    client = SimpleNamespace(
+        get_order=AsyncMock(return_value=order),
+        get_fills=AsyncMock(return_value=SimpleNamespace(fills=[])),
+        get_historical_fills=AsyncMock(return_value=SimpleNamespace(fills=[archived_fill])),
+    )
+    ingest = AsyncMock(return_value=(1, ["archived-fill-1"]))
+    monkeypatch.setattr(
+        fills_ledger_module,
+        "get_fills_ledger",
+        lambda: SimpleNamespace(ingest_http_fills=ingest),
+    )
+    apply = Mock(return_value="recovered")
+    monkeypatch.setattr(router, "_apply_reconciled_order", apply)
+
+    assert await router.reconcile_submission_unknown_client_order_id(
+        client, "co-1", "KXBTC15M-TEST",
+    ) == "recovered"
+    assert ingest.await_count == 1
+    rows = ingest.await_args.args[0]
+    assert len(rows) == 1
+    assert rows[0]["fill_id"] == "archived-fill-1"
+    assert rows[0]["order_id"] == "order-1"

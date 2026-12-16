@@ -284,6 +284,8 @@ async def place_hedge_order(
         # bid or crosses catastrophically depending on which side filled.  This
         # complement is only a fallback approximation because this dormant
         # producer does not currently receive book state.
+        from merid.event_venues.kalshi.binary_price_space import yes_to_no_price as _y2n_place_hedge
+        _hedge_px_exact = _y2n_place_hedge(fill_price_cents)
         hedge_price_cents = (
             int(_hedge_px_exact)
             if Decimal(str(_hedge_px_exact)) == Decimal(str(_hedge_px_exact)).to_integral_value()

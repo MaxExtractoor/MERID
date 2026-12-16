@@ -1389,6 +1389,7 @@ class KalshiVenueClient(EventVenueClient):
         json_data: Optional[Dict[str, Any]] = None,
         operation_name: str = "request",
         headers: Optional[Dict[str, str]] = None,
+        retry_write_on_server_error: bool = True,
     ) -> OperationResult[Dict[str, Any]]:
         """
         Execute HTTP request with circuit breaker and retry logic.
@@ -1402,6 +1403,12 @@ class KalshiVenueClient(EventVenueClient):
             json_data: JSON body for POST/PUT
             operation_name: Human-readable name for logging
             headers: Optional additional headers (e.g., Idempotency-Key)
+            retry_write_on_server_error: Whether a write that receives a 5xx
+                response may be replayed automatically.  Order creation must
+                pass False: a 5xx after venue acceptance is ambiguous, and a
+                blind replay can open a second live order because
+                client_order_id duplicate protection is only guaranteed while
+                the original order is open.
             
         Returns:
             OperationResult with parsed JSON data or error
@@ -1415,8 +1422,18 @@ class KalshiVenueClient(EventVenueClient):
         # Hoisted out of the loop: exception handlers below need it even when an
         # early failure skipped the per-attempt computation.
         is_write = method.upper() in ("POST", "PUT", "DELETE", "PATCH")
+        # In no-blind-replay write mode (order creation), every uncertain
+        # post-write outcome returns immediately.  The only retried transport
+        # failures are therefore provably pre-send connect/acquire failures or
+        # local pre-invocation lifecycle failures.  Track that distinction so
+        # order submission does not wedge forever as UNKNOWN when the venue
+        # demonstrably never saw the client_order_id.
+        submission_safety_mode = bool(is_write and not retry_write_on_server_error)
+        write_uncertainty_seen = False
+        last_error_definitely_pre_submit = False
 
         for attempt in range(KALSHI_MAX_RETRIES + 1):
+            write_call_invoked = False
             try:
                 # CRITICAL FIX: Check if event loop is still running before scheduling work
                 # This prevents "cannot schedule new futures after shutdown" errors during shutdown
@@ -1430,6 +1447,9 @@ class KalshiVenueClient(EventVenueClient):
                             retries=attempt,
                             operation=operation_name,
                             status_code=None,
+                            submission_definitely_not_sent=bool(
+                                submission_safety_mode and not write_uncertainty_seen
+                            ),
                         )
                 except RuntimeError:
                     # No running loop - skip the call
@@ -1440,6 +1460,9 @@ class KalshiVenueClient(EventVenueClient):
                         retries=attempt,
                         operation=operation_name,
                         status_code=None,
+                        submission_definitely_not_sent=bool(
+                            submission_safety_mode and not write_uncertainty_seen
+                        ),
                     )
                 
                 # Initialize network resources FIRST - they may have been cleared by
@@ -1481,6 +1504,8 @@ class KalshiVenueClient(EventVenueClient):
                             )
                             response = build_httpx_response(record, request)
                         else:
+                            if is_write:
+                                write_call_invoked = True
                             response = await client.request(
                                 method=method,
                                 url=url,
@@ -1488,6 +1513,13 @@ class KalshiVenueClient(EventVenueClient):
                                 json=json_data,
                                 headers=merged_headers if merged_headers else None,
                             )
+                            if is_write:
+                                # Any HTTP response means the request reached
+                                # the venue edge.  Even when a particular status
+                                # is normally pre-processing, later local failures
+                                # must not rewrite this submission into a proven
+                                # pre-send event after retries.
+                                write_uncertainty_seen = True
                             # Capture raw response bytes at the boundary for replay.
                             record_ingress(
                                 SOURCE_KALSHI_REST,
@@ -1504,6 +1536,46 @@ class KalshiVenueClient(EventVenueClient):
                     
                     # Check for retryable status codes
                     if response.status_code in KALSHI_RETRY_STATUSES:
+                        # A 5xx response to an exposure-increasing write is not
+                        # proof of non-acceptance: the venue may have accepted
+                        # the order and then failed while producing the
+                        # response.  Replaying that request can create a second
+                        # live order when the first one filled immediately (the
+                        # client_order_id is no longer duplicate-protected once
+                        # the original is closed).  Surface the ambiguity for
+                        # client_order_id readback instead.  429 remains safe
+                        # to retry because it is a pre-processing rate-limit
+                        # rejection.
+                        if (
+                            is_write
+                            and not retry_write_on_server_error
+                            and response.status_code != 429
+                        ):
+                            error = httpx.HTTPStatusError(
+                                f"Ambiguous write server response: {response.status_code}",
+                                request=response.request,
+                                response=response,
+                            )
+                            logger.warning(
+                                f"[kalshi] {operation_name} ambiguous write response "
+                                f"{response.status_code} — NOT retrying; outcome must be reconciled"
+                            )
+                            emit_api_metrics(
+                                endpoint=path,
+                                method=method,
+                                duration_seconds=latency_ms / 1000,
+                                status_code=response.status_code,
+                                success=False,
+                            )
+                            return OperationResult.fail(
+                                error,
+                                latency_ms=latency_ms,
+                                retries=attempt,
+                                operation=operation_name,
+                                status_code=response.status_code,
+                                ambiguous_write_response=True,
+                            )
+
                         if attempt < KALSHI_MAX_RETRIES:
                             # Check total retry duration to prevent indefinite retries
                             total_retry_duration = replay_time() - total_retry_start_time
@@ -1759,10 +1831,36 @@ class KalshiVenueClient(EventVenueClient):
                     retries=attempt,
                     operation=operation_name,
                     circuit_open=True,
+                    submission_definitely_not_sent=bool(
+                        submission_safety_mode and not write_uncertainty_seen
+                    ),
                 )
                 
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as e:
+                # Connection/acquire failure: the request provably never
+                # reached Kalshi, so retrying is safe for reads AND writes.
+                # Keep this ahead of the generic TimeoutException handler —
+                # Read/Write timeouts are ambiguous for writes, but connect and
+                # pool timeouts happen before any request bytes are sent.
+                last_error = e
+                last_error_definitely_pre_submit = submission_safety_mode
+                if attempt < KALSHI_MAX_RETRIES:
+                    try:
+                        await self._reset_http_client_after_loop_error()
+                    except Exception:
+                        pass
+                    # Jittered exponential backoff
+                    wait_time = (KALSHI_BACKOFF_BASE ** attempt) * (1.0 + replay_random())
+                    logger.warning(
+                        f"[kalshi] {operation_name} connection error, HTTP pool reset, retrying in {wait_time:.2f}s "
+                        f"(attempt {attempt + 1}): {e}"
+                    )
+                    await asyncio.sleep(wait_time)
+                    continue
+
             except httpx.TimeoutException as e:
                 last_error = e
+                last_error_definitely_pre_submit = False
                 if is_write:
                     # A timed-out write may have been accepted server-side —
                     # ambiguous outcome. Surface it for client_order_id
@@ -1796,24 +1894,6 @@ class KalshiVenueClient(EventVenueClient):
                     await asyncio.sleep(wait_time)
                     continue
 
-            except httpx.ConnectError as e:
-                # Connection could not be established: the request provably never
-                # reached Kalshi, so retrying is safe for reads AND writes.
-                last_error = e
-                if attempt < KALSHI_MAX_RETRIES:
-                    try:
-                        await self._reset_http_client_after_loop_error()
-                    except Exception:
-                        pass
-                    # Jittered exponential backoff
-                    wait_time = (KALSHI_BACKOFF_BASE ** attempt) * (1.0 + replay_random())
-                    logger.warning(
-                        f"[kalshi] {operation_name} connection error, HTTP pool reset, retrying in {wait_time:.2f}s "
-                        f"(attempt {attempt + 1}): {e}"
-                    )
-                    await asyncio.sleep(wait_time)
-                    continue
-
             except (httpx.ReadError, httpx.RemoteProtocolError) as e:
                 # RemoteProtocolError/ReadError is the dead-keep-alive signature:
                 # the peer dropped the socket without sending a response.  For
@@ -1823,6 +1903,7 @@ class KalshiVenueClient(EventVenueClient):
                 # surface the failure and let the router reconcile by
                 # client_order_id / exchange order lookup instead.
                 last_error = e
+                last_error_definitely_pre_submit = False
                 if is_write:
                     latency_ms = (replay_time() - start_time) * 1000
                     logger.warning(
@@ -1850,6 +1931,13 @@ class KalshiVenueClient(EventVenueClient):
 
             except RuntimeError as e:
                 msg = str(e).lower()
+                runtime_pre_submit = bool(
+                    submission_safety_mode
+                    and not write_call_invoked
+                    and not write_uncertainty_seen
+                )
+                last_error = e
+                last_error_definitely_pre_submit = runtime_pre_submit
                 # Treat any event-loop/executor lifecycle error as a client lifecycle
                 # issue.  On Windows/ProactorEventLoop, closed/reused loops raise
                 # "cannot schedule new futures after shutdown" or "interpreter shutdown".
@@ -1857,7 +1945,22 @@ class KalshiVenueClient(EventVenueClient):
                     "different event loop" in msg or
                     "client has been closed" in msg or
                     "cannot schedule new futures" in msg):
-                    last_error = e
+                    if submission_safety_mode and write_call_invoked:
+                        # Once httpx has been invoked, the same local runtime
+                        # failure is no longer proof that bytes never left the
+                        # host.  It is rare, but correctness demands UNKNOWN.
+                        latency_ms = (replay_time() - start_time) * 1000
+                        logger.warning(
+                            f"[kalshi] {operation_name} ambiguous write runtime error "
+                            f"({e}) — NOT retrying; outcome must be reconciled"
+                        )
+                        return OperationResult.fail(
+                            e,
+                            latency_ms=latency_ms,
+                            retries=attempt,
+                            operation=operation_name,
+                            ambiguous_write_transport=True,
+                        )
                     if attempt < KALSHI_MAX_RETRIES:
                         await self._reset_http_client_after_loop_error()
                         logger.warning(
@@ -1876,12 +1979,31 @@ class KalshiVenueClient(EventVenueClient):
                     latency_ms=latency_ms,
                     retries=attempt,
                     operation=operation_name,
+                    submission_definitely_not_sent=runtime_pre_submit,
                 )
 
             except (OSError, ConnectionResetError, asyncio.InvalidStateError) as e:
                 # Windows I/O error recovery (WinError 995, 10038, 10054, etc.)
                 # These errors can occur under high load and are often recoverable
                 last_error = e
+                last_error_definitely_pre_submit = False
+                if is_write:
+                    # These raw socket errors do not prove whether the request
+                    # bytes reached Kalshi.  Replaying a write can duplicate a
+                    # create or over-apply a mutation; surface the ambiguous
+                    # outcome for deliberate order/fill reconciliation instead.
+                    latency_ms = (replay_time() - start_time) * 1000
+                    logger.warning(
+                        f"[kalshi] {operation_name} ambiguous write transport error "
+                        f"({type(e).__name__}) — NOT retrying; outcome must be reconciled"
+                    )
+                    return OperationResult.fail(
+                        e,
+                        latency_ms=latency_ms,
+                        retries=attempt,
+                        operation=operation_name,
+                        ambiguous_write_transport=True,
+                    )
                 exc_str = str(e)
                 is_recoverable = False
 
@@ -1975,6 +2097,11 @@ class KalshiVenueClient(EventVenueClient):
             latency_ms=latency_ms,
             retries=KALSHI_MAX_RETRIES,
             operation=operation_name,
+            submission_definitely_not_sent=bool(
+                submission_safety_mode
+                and last_error_definitely_pre_submit
+                and not write_uncertainty_seen
+            ),
         )
     
     @property
@@ -3160,7 +3287,8 @@ class KalshiVenueClient(EventVenueClient):
             pass
 
         result = await self._request_with_resilience(
-            "POST", "/portfolio/events/orders", json_data=kalshi_order, operation_name="place_order", headers=headers
+            "POST", "/portfolio/events/orders", json_data=kalshi_order, operation_name="place_order", headers=headers,
+            retry_write_on_server_error=False,
         )
 
         try:
@@ -3196,11 +3324,14 @@ class KalshiVenueClient(EventVenueClient):
             pass
 
         if not result.success:
+            failure_metadata = dict(result.metadata)
+            if not failure_metadata.get("submission_definitely_not_sent"):
+                failure_metadata["submission_may_have_been_sent"] = True
             return OperationResult.fail(
                 result.error,
                 latency_ms=result.latency_ms,
                 retries=result.retries,
-                **{**result.metadata, "submission_may_have_been_sent": True},
+                **failure_metadata,
             )
 
         # Kalshi's create-order response omits action/book_side, which sends
@@ -3970,13 +4101,18 @@ class KalshiVenueClient(EventVenueClient):
             "/portfolio/events/orders/batched",
             json_data=payload,
             operation_name=f"batch_place_orders({len(order_specs)})",
+            retry_write_on_server_error=False,
         )
 
         if not result.success:
+            failure_metadata = dict(result.metadata)
+            if not failure_metadata.get("submission_definitely_not_sent"):
+                failure_metadata["submission_may_have_been_sent"] = True
             return OperationResult.fail(
                 result.error,
                 latency_ms=result.latency_ms,
                 retries=result.retries,
+                **failure_metadata,
             )
 
         data = result.data or {}
@@ -4923,75 +5059,346 @@ class KalshiVenueClient(EventVenueClient):
         Used for idempotency: when we receive a duplicate error, we can look up
         the order to confirm it was accepted and get its current state.
 
-        Query shape: ``GET /portfolio/orders?client_order_id=<id>&ticker=<market>&limit=10``.
-        ``client_order_id`` is the Kalshi idempotency key.  If the server ignores
-        the parameter or returns a broader list, we filter locally by matching
-        ``client_order_id`` in the response.
+        Query shape: ``GET /portfolio/orders?client_order_id=<id>&ticker=<market>&limit=1000``.
+        ``client_order_id`` is the Kalshi idempotency key.  It is not part of
+        Kalshi's documented GetOrders query schema, so the scan never relies on
+        server-side filtering: every live status page is locally filtered by
+        ``client_order_id`` and pagination must be complete before absence is
+        meaningful.  The previous limit-10/first-page-only lookup could miss an
+        order merely because unrelated newer orders filled the first page.
 
-        2026-10-20: the default (no ``status``) query only returns *resting*
-        orders.  A terminal IOC — filled or canceled within ~1s of submit —
-        is therefore invisible to reconcile, which wedged attempts in
-        RECONCILING forever and suppressed every later protective exit
-        (KXBTC15M-26OCT200015 rode −53c to settlement while a dead IOC's
-        attempt stayed ``inconclusive_lookup_still_unresolved`` ×7).
-        On a resting-list miss we retry with ``status=executed`` and
-        ``status=canceled`` so terminal orders become observable.
+        Kalshi's documented live order statuses are exactly ``resting``,
+        ``executed``, and ``canceled``.  A terminal IOC — filled or canceled
+        within ~1s of submit — is invisible if only resting orders are scanned,
+        which wedged attempts in RECONCILING forever and suppressed every later
+        protective exit (KXBTC15M-26OCT200015 rode −53c to settlement while a
+        dead IOC's attempt stayed ``inconclusive_lookup_still_unresolved`` ×7).
+        All three explicit status views are therefore scanned.  A transport or
+        pagination failure in any one of them makes the whole lookup unresolved;
+        it is never treated as evidence of absence.
         """
-        params: Dict[str, Any] = {"client_order_id": client_order_id, "limit": 10}
+        params: Dict[str, Any] = {"client_order_id": client_order_id, "limit": 1000}
         if market_id:
             params["ticker"] = market_id
         if min_ts is not None:
-            params["min_ts"] = int(min_ts)
-
-        queries = [dict(params)]
-        for _st in ("executed", "canceled"):
-            queries.append({**params, "status": _st})
+            ts = int(min_ts)
+            params["min_ts"] = ts // 1000 if ts >= 100_000_000_000 else ts
 
         total_latency = 0.0
         total_retries = 0
-        for idx, q in enumerate(queries):
-            result = await self._request_with_resilience(
-                "GET", "/portfolio/orders",
-                params=q,
-                operation_name=f"get_order_by_client_id({client_order_id[:16]}...)"
-            )
-            total_latency += result.latency_ms or 0
-            total_retries += result.retries or 0
+        live_orders_scanned = 0
+        live_pages_fetched = 0
+        live_max_pages = 20
 
-            if not result.success:
-                if idx == 0:
-                    # Base lookup failed outright — report the failure;
-                    # terminal-status retries can't rescue a dead transport.
-                    return OperationResult.fail(
-                        result.error,
+        async def _scan_live_status(status: str) -> Optional[Dict[str, Any]]:
+            """Scan one complete live-status tier, locally matching the coid."""
+            nonlocal total_latency, total_retries, live_orders_scanned, live_pages_fetched
+            cursor: Optional[str] = None
+            seen_cursors: Set[str] = set()
+            for page in range(live_max_pages):
+                q = dict(params)
+                q["status"] = status
+                if cursor:
+                    q["cursor"] = cursor
+                result = await self._request_with_resilience(
+                    "GET", "/portfolio/orders",
+                    params=q,
+                    operation_name=f"get_order_by_client_id({client_order_id[:16]}...)"
+                )
+                total_latency += result.latency_ms or 0
+                total_retries += result.retries or 0
+                if not result.success:
+                    raise RuntimeError(
+                        f"live {status} order lookup failed: {result.error or result.error_message or result}"
+                    )
+                data = result.data
+                if not isinstance(data, dict) or not isinstance(data.get("orders"), list):
+                    raise RuntimeError(f"live {status} order response missing orders list")
+                live_pages_fetched += 1
+                orders = data["orders"]
+                live_orders_scanned += len(orders)
+                match = next(
+                    (
+                        o for o in orders
+                        if o.get("client_order_id") == client_order_id
+                    ),
+                    None,
+                )
+                if match is not None:
+                    return match
+                cursor = data.get("cursor")
+                if not cursor:
+                    return None
+                if cursor in seen_cursors:
+                    raise PaginationIncomplete(f"REPEATED_CURSOR live {status}")
+                seen_cursors.add(cursor)
+            raise PaginationIncomplete(f"MAX_PAGES_EXCEEDED live {status}")
+
+        try:
+            for _status in ("resting", "executed", "canceled"):
+                match = await _scan_live_status(_status)
+                if match is not None:
+                    return OperationResult.ok(
+                        self._to_placed_order(match),
                         latency_ms=total_latency,
                         retries=total_retries,
+                        live_lookup=True,
+                        live_order_status=_status,
+                        live_orders_scanned=live_orders_scanned,
+                        live_pages_fetched=live_pages_fetched,
                     )
-                continue
-
-            orders = result.data.get("orders", [])
-            match = next(
-                (
-                    o for o in orders
-                    if o.get("client_order_id") == client_order_id
-                ),
-                None,
+        except Exception as _live_exc:
+            return OperationResult.fail(
+                _live_exc,
+                latency_ms=total_latency,
+                retries=total_retries,
+                live_orders_scanned=live_orders_scanned,
+                live_pages_fetched=live_pages_fetched,
             )
-            if match is not None:
-                return OperationResult.ok(
-                    self._to_placed_order(match),
-                    latency_ms=total_latency,
-                    retries=total_retries,
-                )
 
-        # Order not found in resting/executed/canceled views — return None
-        # but success (caller decides whether absence is meaningful).
+        # Terminal orders eventually leave the live tier.  When the caller
+        # supplies the attempt's ticker/time provenance, scan the bounded
+        # historical ticker window before treating absence as evidence.  The
+        # historical endpoint has no client_order_id filter, so filter locally.
+        historical_scanned = False
+        historical_count = 0
+        historical_error = None
+        if market_id and min_ts is not None:
+            scan_min_ts = int(min_ts)
+            if scan_min_ts >= 100_000_000_000:
+                scan_min_ts //= 1000
+            hist = await self.get_historical_orders_result(
+                ticker=market_id,
+                min_ts=max(0, scan_min_ts - 120),
+                limit=1000,
+            )
+            total_latency += hist.latency_ms or 0
+            total_retries += hist.retries or 0
+            if hist.success and hist.data is not None:
+                historical_scanned = True
+                historical_count = len(hist.data)
+                match = next(
+                    (
+                        o for o in hist.data
+                        if o.get("client_order_id") == client_order_id
+                    ),
+                    None,
+                )
+                if match is not None:
+                    return OperationResult.ok(
+                        self._to_placed_order(match),
+                        latency_ms=total_latency,
+                        retries=total_retries,
+                        historical_lookup=True,
+                        historical_orders_scanned=historical_count,
+                    )
+            else:
+                historical_error = str(hist.error or hist.error_message or "historical lookup failed")
+
+        if historical_error is not None:
+            return OperationResult.fail(
+                RuntimeError(f"historical order lookup incomplete: {historical_error}"),
+                latency_ms=total_latency,
+                retries=total_retries,
+                historical_scanned=False,
+                historical_orders_scanned=historical_count,
+            )
+
+        # Order not found in the live resting/executed/canceled views (and the
+        # bounded historical scan, when its required provenance was available).
+        # Return None but success; callers decide whether absence is meaningful.
         return OperationResult.ok(
             None,
             latency_ms=total_latency,
             retries=total_retries,
+            historical_scanned=historical_scanned,
+            historical_orders_scanned=historical_count,
+            historical_error=historical_error,
         )
-    
+
+    async def get_historical_orders_result(
+        self,
+        *,
+        ticker: Optional[str] = None,
+        min_ts: Optional[int] = None,
+        max_ts: Optional[int] = None,
+        limit: int = 1000,
+        max_pages: int = 20,
+    ) -> OperationResult[List[Dict[str, Any]]]:
+        """Fetch archived orders from ``GET /historical/orders``.
+
+        Kalshi moves terminal orders from the live tier to this archive at the
+        published ``orders_updated_ts`` cutoff.  There is no server-side
+        ``client_order_id`` filter; callers must bound the scan by ticker/time
+        and match client IDs locally.  Any incomplete page sequence is a
+        failure, never a successful partial absence proof.
+        """
+        all_orders: List[Dict[str, Any]] = []
+        cursor: Optional[str] = None
+        seen_cursors: Set[str] = set()
+        total_latency = 0.0
+        total_retries = 0
+
+        for page in range(max_pages):
+            params: Dict[str, Any] = {"limit": min(max(int(limit), 1), 1000)}
+            if ticker:
+                params["ticker"] = ticker
+            if min_ts is not None:
+                ts = int(min_ts)
+                params["min_ts"] = ts // 1000 if ts >= 100_000_000_000 else ts
+            if max_ts is not None:
+                ts = int(max_ts)
+                params["max_ts"] = ts // 1000 if ts >= 100_000_000_000 else ts
+            if cursor:
+                params["cursor"] = cursor
+
+            result = await self._request_with_resilience(
+                "GET", "/historical/orders", params=params,
+                operation_name="get_historical_orders",
+            )
+            total_latency += result.latency_ms or 0
+            total_retries += result.retries or 0
+            if not result.success:
+                return OperationResult.fail(
+                    result.error or RuntimeError("historical orders request failed"),
+                    latency_ms=total_latency,
+                    retries=total_retries,
+                    pages_fetched=page,
+                    records_fetched=len(all_orders),
+                )
+            data = result.data
+            if not isinstance(data, dict) or not isinstance(data.get("orders"), list):
+                return OperationResult.fail(
+                    ValueError("historical orders response missing orders list"),
+                    latency_ms=total_latency,
+                    retries=total_retries,
+                    pages_fetched=page,
+                    records_fetched=len(all_orders),
+                )
+            all_orders.extend(data["orders"])
+            cursor = data.get("cursor")
+            if not cursor:
+                return OperationResult.ok(
+                    all_orders,
+                    latency_ms=total_latency,
+                    retries=total_retries,
+                    pages_fetched=page + 1,
+                    records_fetched=len(all_orders),
+                    complete=True,
+                )
+            if cursor in seen_cursors:
+                return OperationResult.fail(
+                    PaginationIncomplete("REPEATED_CURSOR"),
+                    latency_ms=total_latency,
+                    retries=total_retries,
+                    pages_fetched=page + 1,
+                    records_fetched=len(all_orders),
+                )
+            seen_cursors.add(cursor)
+
+        return OperationResult.fail(
+            PaginationIncomplete("MAX_PAGES_EXCEEDED"),
+            latency_ms=total_latency,
+            retries=total_retries,
+            pages_fetched=max_pages,
+            records_fetched=len(all_orders),
+        )
+
+    async def get_historical_fills_result(
+        self,
+        *,
+        ticker: Optional[str] = None,
+        order_id: Optional[str] = None,
+        min_ts: Optional[int] = None,
+        max_ts: Optional[int] = None,
+        limit: int = 1000,
+        max_pages: int = 20,
+    ) -> OperationResult[List[Dict[str, Any]]]:
+        """Fetch archived user fills from ``GET /historical/fills``.
+
+        Live ``/portfolio/fills`` stops returning rows older than the
+        ``trades_created_ts`` cutoff.  As with historical orders, incomplete
+        pagination is a failure rather than a partial absence proof.
+        """
+        all_fills: List[Dict[str, Any]] = []
+        cursor: Optional[str] = None
+        seen_cursors: Set[str] = set()
+        total_latency = 0.0
+        total_retries = 0
+
+        for page in range(max_pages):
+            params: Dict[str, Any] = {"limit": min(max(int(limit), 1), 1000)}
+            if ticker:
+                params["ticker"] = ticker
+            if order_id:
+                params["order_id"] = order_id
+            if min_ts is not None:
+                ts = int(min_ts)
+                params["min_ts"] = ts // 1000 if ts >= 100_000_000_000 else ts
+            if max_ts is not None:
+                ts = int(max_ts)
+                params["max_ts"] = ts // 1000 if ts >= 100_000_000_000 else ts
+            if cursor:
+                params["cursor"] = cursor
+
+            result = await self._request_with_resilience(
+                "GET", "/historical/fills", params=params,
+                operation_name="get_historical_fills",
+            )
+            total_latency += result.latency_ms or 0
+            total_retries += result.retries or 0
+            if not result.success:
+                return OperationResult.fail(
+                    result.error or RuntimeError("historical fills request failed"),
+                    latency_ms=total_latency,
+                    retries=total_retries,
+                    pages_fetched=page,
+                    records_fetched=len(all_fills),
+                )
+            data = result.data
+            if not isinstance(data, dict) or not isinstance(data.get("fills"), list):
+                return OperationResult.fail(
+                    ValueError("historical fills response missing fills list"),
+                    latency_ms=total_latency,
+                    retries=total_retries,
+                    pages_fetched=page,
+                    records_fetched=len(all_fills),
+                )
+            all_fills.extend(data["fills"])
+            cursor = data.get("cursor")
+            if not cursor:
+                return OperationResult.ok(
+                    all_fills,
+                    latency_ms=total_latency,
+                    retries=total_retries,
+                    pages_fetched=page + 1,
+                    records_fetched=len(all_fills),
+                    complete=True,
+                )
+            if cursor in seen_cursors:
+                return OperationResult.fail(
+                    PaginationIncomplete("REPEATED_CURSOR"),
+                    latency_ms=total_latency,
+                    retries=total_retries,
+                    pages_fetched=page + 1,
+                    records_fetched=len(all_fills),
+                )
+            seen_cursors.add(cursor)
+
+        return OperationResult.fail(
+            PaginationIncomplete("MAX_PAGES_EXCEEDED"),
+            latency_ms=total_latency,
+            retries=total_retries,
+            pages_fetched=max_pages,
+            records_fetched=len(all_fills),
+        )
+
+    async def get_historical_cutoff_result(self) -> OperationResult[Dict[str, Any]]:
+        """Fetch the live/historical partition cutoffs."""
+        return await self._request_with_resilience(
+            "GET", "/historical/cutoff", operation_name="get_historical_cutoff"
+        )
+
     async def get_open_orders(self, market_id: Optional[str] = None) -> List[PlacedOrder]:
         """Get open orders. Returns empty list on failure."""
         result = await self.get_open_orders_result(market_id)

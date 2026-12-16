@@ -91,7 +91,9 @@ class TestPositionCacheSideValidation:
         cache = PositionCache()
         cache._last_sync = None
         cache._last_rest_sync_timestamp = 0.0
-        cache.require_rest_reconciliation = mocker.MagicMock()
+        # patch.object auto-restores: PositionCache is a process-wide singleton,
+        # so a bare assignment would leak the mock into every later test.
+        mocker.patch.object(cache, "require_rest_reconciliation", mocker.MagicMock())
 
         # Patch internal lock and other helpers so we can exercise the loop.
         import merid.event_venues.kalshi.position_cache as pc

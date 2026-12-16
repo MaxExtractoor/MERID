@@ -1,10 +1,10 @@
 """Stale PERSISTED order-attempt reconciliation (fills_poller).
 
-``PERSISTED`` means the durable row was written but ``claim_for_submission``
-never ran — the atomic claim gates the exchange request, so these orders were
-almost certainly never transmitted.  The reconcile pass must verify venue
-absence before terminalizing, route venue hits through the full reconcile,
-and never resubmit.
+``PERSISTED`` means the durable row was written but the submission state
+never advanced.  That can be pre-wire, but it can also be a lost state
+transition after bytes reached the venue.  The reconcile pass must therefore
+prove venue absence across live plus historical tiers before terminalizing,
+route venue hits through the full reconcile, and never resubmit.
 """
 
 import json
@@ -84,7 +84,12 @@ def _port_with_raw(raw) -> SimpleNamespace:
 
 
 def _ok(data):
-    return SimpleNamespace(success=True, data=data, error=None)
+    return SimpleNamespace(
+        success=True,
+        data=data,
+        error=None,
+        metadata={"historical_scanned": True, "historical_orders_scanned": 0},
+    )
 
 
 def _fail(msg="boom"):
@@ -182,7 +187,15 @@ async def test_port_fallback_none_is_ambiguous(store):
 
 
 @pytest.mark.asyncio
-async def test_exit_owned_attempt_is_skipped(store):
+async def test_exit_owned_attempt_terminalizes_on_complete_venue_absence(store):
+    """Exit FSMs own the economic obligation, but not this wire identity row.
+
+    A PERSISTED exit attempt can be a pre-dispatch orphan.  Once the scoped
+    live+historical venue search proves its client_order_id absent, the
+    identity row must terminalize instead of wedging firewall/observability
+    state forever.  This does not mirror another attempt's FSM outcome; the
+    evidence is specific to this wire client_order_id.
+    """
     _seed(
         store,
         coid="merid_coid_exit1",
@@ -194,9 +207,13 @@ async def test_exit_owned_attempt_is_skipped(store):
 
     await poller._reconcile_persisted_attempts(_port_with_raw(raw))
 
-    assert raw.calls == []
+    assert raw.calls == [("merid_coid_exit1", "KXXRP15M-26NOV182130-30")]
     after = store.get_by_client_order_id("merid_coid_exit1")
-    assert after is not None and after.status == "PERSISTED"
+    assert after is not None and after.status == "REJECTED"
+    payload = json.loads(after.payload_json)
+    assert payload["reconciliation_evidence"]["terminal_reason"] == (
+        "persisted_venue_absent_after_reconciliation"
+    )
 
 
 @pytest.mark.asyncio
@@ -417,7 +434,12 @@ async def test_unresolved_head_cannot_starve_later_rows(store):
             self.calls.append(coid)
             if coid == "merid_coid_head":
                 return SimpleNamespace(success=False, data=None, error="down")
-            return SimpleNamespace(success=True, data=None, error=None)
+            return SimpleNamespace(
+                success=True,
+                data=None,
+                error=None,
+                metadata={"historical_scanned": True, "historical_orders_scanned": 0},
+            )
 
     raw = _HeadRaw()
     poller = FillsPoller()
@@ -485,3 +507,103 @@ async def test_venue_present_recheck_is_bounded(store, monkeypatch):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.asyncio
+async def test_live_only_absence_is_not_terminal_proof(store):
+    _seed(store, coid="merid_coid_liveonly")
+    incomplete = SimpleNamespace(
+        success=True,
+        data=None,
+        error=None,
+        metadata={"historical_scanned": False},
+    )
+    raw = _RawClient(incomplete)
+    poller = FillsPoller()
+
+    await poller._reconcile_persisted_attempts(_port_with_raw(raw))
+
+    after = store.get_by_client_order_id("merid_coid_liveonly")
+    assert after is not None and after.status == "PERSISTED"
+
+
+@pytest.mark.asyncio
+async def test_exact_exit_fsm_is_terminalized_on_complete_wire_absence(store):
+    """The same wire coid's nonterminal exit FSM is economic lineage, not a
+    cross-tag inference.  Complete venue absence closes both it and the
+    canonical identity row; tag/sibling/FSM outcomes remain irrelevant."""
+    coid = "exit_exactwire123456789"
+    _seed(
+        store,
+        coid=coid,
+        decision_id="exit-guard-test",
+        client_tag=coid,
+        payload={
+            "entry_or_exit": "exit",
+            "reduce_only": True,
+            "order": {"ticker": "KXXRP15M-26NOV182130-30"},
+        },
+    )
+    exit_attempt = store.create_exit_attempt(
+        exit_intent_id="intent_exit_exactwire",
+        position_key="pos_exactwire",
+        ticker="KXXRP15M-26NOV182130-30",
+        reason="model_exit",
+        client_order_id=coid,
+        requested_quantity=100,
+        requested_limit_cents=66,
+    )
+    store.transition_exit_attempt(exit_attempt.attempt_id, "SUBMITTING", "test", reason="submit")
+    store.transition_exit_attempt(exit_attempt.attempt_id, "SUBMISSION_UNKNOWN", "test", reason="lost_ack")
+    store.transition_exit_attempt(exit_attempt.attempt_id, "RESOLVING_ON_EXCHANGE", "test", reason="resolve")
+
+    raw = _RawClient(_ok(None))
+    poller = FillsPoller()
+    await poller._reconcile_persisted_attempts(_port_with_raw(raw))
+
+    after_attempt = store.get_exit_attempt_by_client_order_id(coid)
+    assert after_attempt is not None
+    assert after_attempt.state == "NOT_ACCEPTED_CONFIRMED"
+    after_identity = store.get_by_client_order_id(coid)
+    assert after_identity is not None and after_identity.status == "REJECTED"
+
+
+@pytest.mark.asyncio
+async def test_exact_exit_fsm_with_conflicting_fill_evidence_blocks_terminalization(store):
+    """Complete order-archive absence cannot override fill/exchange-order
+    evidence already attached to the exact exit attempt; reconcile must stay
+    unresolved rather than rewrite execution truth."""
+    coid = "exit_conflicting123456"
+    _seed(
+        store,
+        coid=coid,
+        decision_id="exit-guard-test",
+        client_tag=coid,
+        payload={
+            "entry_or_exit": "exit",
+            "reduce_only": True,
+            "order": {"ticker": "KXXRP15M-26NOV182130-30"},
+        },
+    )
+    exit_attempt = store.create_exit_attempt(
+        exit_intent_id="intent_exit_conflicting",
+        position_key="pos_conflicting",
+        ticker="KXXRP15M-26NOV182130-30",
+        reason="model_exit",
+        client_order_id=coid,
+        requested_quantity=100,
+        requested_limit_cents=66,
+        exchange_order_id="exchange_order_exists",
+    )
+    store.transition_exit_attempt(exit_attempt.attempt_id, "SUBMITTING", "test", reason="submit")
+    store.transition_exit_attempt(exit_attempt.attempt_id, "SUBMISSION_UNKNOWN", "test", reason="lost_ack")
+
+    raw = _RawClient(_ok(None))
+    poller = FillsPoller()
+    await poller._reconcile_persisted_attempts(_port_with_raw(raw))
+
+    after_attempt = store.get_exit_attempt_by_client_order_id(coid)
+    assert after_attempt is not None
+    assert after_attempt.state == "SUBMISSION_UNKNOWN"
+    after_identity = store.get_by_client_order_id(coid)
+    assert after_identity is not None and after_identity.status == "PERSISTED"

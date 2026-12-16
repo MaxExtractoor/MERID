@@ -4014,6 +4014,10 @@ class PositionMonitor:
         # would otherwise mask the INTENT_PERSISTED state it checks.
         wire_client_order_id = client_order_id
         unresolved_replacement = False
+        order_absence_evidence: Optional[Dict[str, Any]] = None
+        _exit_rec = None
+        _canon = None
+        _wire_attempt = None
         if client_order_id:
             try:
                 from merid.event_venues.kalshi.order_attempt_store import (
@@ -4122,10 +4126,32 @@ class PositionMonitor:
                 try:
                     from merid.event_venues.kalshi.client import get_kalshi_client
                     client = get_kalshi_client()
+                    _created_bounds = []
+                    for _rec in (_wire_attempt, _canon, _exit_rec):
+                        _created = getattr(_rec, "created_at", None)
+                        if _created is not None:
+                            try:
+                                _created_bounds.append(float(_created))
+                            except (TypeError, ValueError):
+                                pass
+                    _lookup_min_ts = (
+                        max(0, int(min(_created_bounds)) - 120)
+                        if _created_bounds
+                        else None
+                    )
                     lookup = await client.get_order_by_client_id_result(
-                        wire_client_order_id, market_id=position.market_id
+                        wire_client_order_id,
+                        market_id=position.market_id,
+                        min_ts=_lookup_min_ts,
                     )
                     order = getattr(lookup, "data", None) if lookup and getattr(lookup, "success", False) else None
+                    if lookup and getattr(lookup, "success", False) and order is None:
+                        order_absence_evidence = dict(getattr(lookup, "metadata", {}) or {})
+                        order_absence_evidence.update({
+                            "client_order_id": wire_client_order_id,
+                            "ticker": position.market_id,
+                            "min_ts": _lookup_min_ts,
+                        })
                     if order:
                         raw = getattr(order, "raw_data", None)
                         raw = raw if isinstance(raw, dict) else {}
@@ -4319,7 +4345,9 @@ class PositionMonitor:
             # attempt can never resolve, so retaining the lock would wedge
             # every later exit on a live residual.
             if not unresolved_replacement and self._exit_attempt_dead_release(
-                position_id, client_order_id
+                position_id,
+                client_order_id,
+                venue_absence_evidence=order_absence_evidence,
             ):
                 return
             # Fallback: leave in SUBMISSION_UNKNOWN and alert; a later fill callback should reconcile.
@@ -4606,18 +4634,24 @@ class PositionMonitor:
         self,
         position_id: str,
         client_order_id: Optional[str],
+        venue_absence_evidence: Optional[Dict[str, Any]] = None,
     ) -> bool:
         """Terminalize a durable exit attempt whose wire is provably dead.
 
-        Reached only after the exchange order lookup found no order (or was
-        inconclusive) AND inventory could not be confirmed flat.  An order
-        that does not exist on the exchange and has produced no confirmed
-        fills after ``MERID_EXIT_IOC_DEAD_AFTER_S`` cannot hurt us — the
-        fills ledger is the authoritative execution source.  Retaining the
-        lock here wedged every later exit (the 091030 EDGE_DECAY attempt
-        sat RESOLVING_ON_EXCHANGE through the whole 99c window).
+        Reached only after inventory could not be confirmed flat.  The dead
+        verdict requires positive non-existence evidence: a successful scoped
+        live-tier scan whose bounded historical archive scan also completed
+        (``historical_scanned=True``).  A transport failure, an exception, or
+        a live-only miss is inconclusive and must retain the lock.  With that
+        proof, an IOC that has produced no confirmed fills after
+        ``MERID_EXIT_IOC_DEAD_AFTER_S`` cannot hurt us — the fills ledger is
+        the authoritative execution source.
         """
         if not client_order_id:
+            return False
+        if not isinstance(venue_absence_evidence, dict) or (
+            venue_absence_evidence.get("historical_scanned") is not True
+        ):
             return False
         try:
             from merid.event_venues.kalshi.order_attempt_store import (

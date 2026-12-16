@@ -355,6 +355,9 @@ collect_ignore = [
     "analytics/test_roi_integration.py",
     "integration/test_web3_integration.py",
     "test_agent_wiring.py",
+    # Orphan: targets web/api/websocket_health.py, a module deleted with the
+    # legacy stack — collection errors out on the missing file.
+    "web/test_websocket_health.py",
     # Removed non-existent files: test_consensus_loop2.py, test_consensus_loop3.py, test_consensus_loop4.py
     "legacy/test_dev_swarm.py",
     # test_forecasters.py - Fixed and now passes (21 passed, 3 skipped for legacy consensus modules)

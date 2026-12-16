@@ -2613,6 +2613,7 @@ def _ordinal_rearm_exit_client_order_id(
     exit_parent_id: str,
     exit_reason: str,
     base_client_order_id: str,
+    force_fresh: bool = False,
 ) -> str:
     """Fresh client order id for a re-armed exit obligation.
 
@@ -2621,18 +2622,38 @@ def _ordinal_rearm_exit_client_order_id(
     id — especially a superseded attempt whose tombstone renamed the original
     client_order_id — reusing the base id lets ``finalize_order_identity``
     mint a different wire id and wedges the durable attempt in
-    ``exit_router_identity_mismatch``.  Bind the id to the attempt ordinal.
+    ``exit_router_identity_mismatch``.  Bind the id to the attempt ordinal and
+    skip any candidate already bound in either durable identity table.
     """
     try:
         prior_attempts = int(store.count_exit_attempts_for_intent(intent_id) or 0)
     except Exception:
         prior_attempts = 0
-    if prior_attempts <= 0:
+    if prior_attempts <= 0 and not force_fresh:
         return base_client_order_id
-    salt = hashlib.sha256(
-        f"client_order_id:{exit_parent_id}:{exit_reason}:{intent_id}:{prior_attempts}".encode()
-    ).hexdigest()[:20]
-    return f"exit_{salt}"
+
+    start_ordinal = max(1, prior_attempts)
+    for ordinal in range(start_ordinal, start_ordinal + 1024):
+        salt = hashlib.sha256(
+            f"client_order_id:{exit_parent_id}:{exit_reason}:{intent_id}:{ordinal}".encode()
+        ).hexdigest()[:20]
+        candidate = f"exit_{salt}"
+        if candidate == base_client_order_id:
+            continue
+        try:
+            if store.get_by_client_order_id(candidate) is not None:
+                continue
+        except Exception:
+            continue
+        try:
+            if store.get_exit_attempt_by_wire_client_order_id(candidate) is not None:
+                continue
+        except Exception:
+            continue
+        return candidate
+    raise ValueError(
+        f"no unused ordinal exit client_order_id for intent={intent_id} after 1024 candidates"
+    )
 
 
 def _run_exit_price_guard(
@@ -4592,16 +4613,20 @@ async def _execute_exit_order(
                 "FILLED", "REJECTED", "CANCELED",
             ):
                 _consumed_coid = client_order_id
-                _salt = hashlib.sha256(
-                    f"client_order_id:{exit_parent_id}:{exit_reason_str}:{_consumed_coid}".encode()
-                ).hexdigest()[:20]
-                client_order_id = f"exit_{_salt}"
+                client_order_id = _ordinal_rearm_exit_client_order_id(
+                    store,
+                    intent_id=intent.intent_id,
+                    exit_parent_id=exit_parent_id,
+                    exit_reason=exit_reason_str,
+                    base_client_order_id=client_order_id,
+                    force_fresh=True,
+                )
                 intent.client_order_id = client_order_id
                 intent.client_tag = client_order_id
                 intent.order_attempt_id = None
                 logger.warning(
                     "[EXIT-ORDER-IDENTITY] client_order_id=%s consumed by terminal "
-                    "attempt (status=%s); minting fresh %s for position=%s",
+                    "attempt (status=%s); minting fresh ordinal %s for position=%s",
                     _consumed_coid[:12], _identity_row.status,
                     client_order_id[:12], position.position_id[:8],
                 )
