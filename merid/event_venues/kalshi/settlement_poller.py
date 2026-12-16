@@ -813,7 +813,13 @@ class KalshiSettlementPoller:
         self._running = False
         self._task: Optional[asyncio.Task] = None
         self._position_reconcile_task: Optional[asyncio.Task] = None
-        self._position_backfill_last_attempt = 0.0
+        # -inf so the first scan is eligible immediately after process start.
+        # Initializing to 0.0 compared against time.monotonic() made eligibility
+        # depend on *machine uptime*: on a freshly booted host (uptime below
+        # MERID_SETTLEMENT_POSITION_BACKFILL_INTERVAL_S) the scan was silently
+        # suppressed for hours — exactly the post-reboot window when
+        # reconciliation matters most.
+        self._position_backfill_last_attempt = float("-inf")
         # EVENT-LOOP-FIX: Lazy-initialize to avoid binding to wrong event loop
         self._lock: Optional[asyncio.Lock] = None
         

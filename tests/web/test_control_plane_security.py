@@ -81,3 +81,23 @@ def test_open_registration_only_loopback_unless_explicitly_enabled(monkeypatch):
     assert _registration_open_to_network() is False
     monkeypatch.setenv("MERID_AUTH_OPEN_REGISTRATION", "1")
     assert _registration_open_to_network() is True
+
+
+def test_trusted_host_admits_testserver_only_under_pytest():
+    """The lean app admits the TestClient's synthetic 'testserver' host so the
+    test corpus need not patch every client, but only because pytest is in
+    sys.modules here.  Unknown hosts must still fail closed — the
+    DNS-rebinding defense is not weakened for real traffic."""
+    from web.main_15m_lean import _configured_allowed_hosts
+
+    assert "testserver" in _configured_allowed_hosts()
+
+    import sys
+    assert "pytest" in sys.modules  # the admission is conditional on this
+
+    from web.main_15m_lean import app
+    client = TestClient(app)
+    ok = client.get("/api/v1/health")
+    assert ok.status_code == 200
+    bogus = client.get("/api/v1/health", headers={"host": "attacker-controlled.example.com"})
+    assert bogus.status_code == 400
