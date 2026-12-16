@@ -43,9 +43,12 @@ Write-Host ""
 # ═══════════════════════════════════════════════════════════════════════════
 # CAPITAL SOURCE
 # ═══════════════════════════════════════════════════════════════════════════
-$env:MERID_TOTAL_CAPITAL_USD = "-1"
+# Settings capital is informational only in the Kalshi 15m stack.  Live equity
+# is fetched asynchronously by BankrollServiceV2 during startup; Settings must
+# never perform venue network I/O merely because a module imported it.
+$env:MERID_TOTAL_CAPITAL_USD = "0"
 
-Write-Host "[✓] Capital Source: Auto-fetch from Kalshi API" -ForegroundColor Green
+Write-Host "[✓] Capital Source: BankrollServiceV2 live Kalshi equity" -ForegroundColor Green
 Write-Host ""
 
 # ═══════════════════════════════════════════════════════════════════════════

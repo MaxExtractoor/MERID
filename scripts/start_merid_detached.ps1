@@ -73,6 +73,9 @@ $env:MERID_ENV = "production"
 $env:MERID_LOG_LEVEL = $LogLevel
 $env:PYTHONIOENCODING = "utf-8"
 $env:PYTHONUNBUFFERED = "1"
+# Truthful bind host for the control-plane auth layer: this script
+# binds 0.0.0.0, so open registration must stay closed.
+$env:MERID_SERVER_HOST = "0.0.0.0"
 if ($ValidationMode) { $env:MERID_VALIDATION_MODE = "1" } else { $env:MERID_VALIDATION_MODE = "0" }
 if ($FreshStart)     { $env:MERID_FRESH_START = "1" }     else { $env:MERID_FRESH_START = "0" }
 

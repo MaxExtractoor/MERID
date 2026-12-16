@@ -1131,57 +1131,28 @@ class Settings(BaseSettings):
             self.MERID_CRYPTO_MM_CONSENSUS_MODE = "full"
         
         # ═══════════════════════════════════════════════════════════════════════════
-        # CAPITAL RESOLUTION: try Kalshi API, fall back gracefully
+        # CAPITAL RESOLUTION: configuration object must not perform network I/O
         # ═══════════════════════════════════════════════════════════════════════════
-        # Settings.__init__ runs at import time (synchronously) before the async
-        # event loop and Kalshi auth are ready.  If the balance fetch fails (401,
-        # network, etc.) we MUST NOT crash — that kills every router that imports
-        # `settings`.  FAIL CLOSED with 0 - bankroll_service_v2 will provide live data.
-        # NO hardcoded fallbacks permitted - bankroll must come from live Kalshi API.
+        # Settings is imported by web routers, analysis jobs, migration tools, and
+        # tests.  A synchronous venue balance fetch here can block any unrelated
+        # process for multiple retry/timeout cycles before user code runs (observed
+        # in the settlement outcome exporter).  BankrollServiceV2 owns live equity
+        # after startup; MERID_TOTAL_CAPITAL_USD is explicit configuration or zero.
         if self.MERID_TOTAL_CAPITAL_USD <= 0:
-            # In replay, balance is pinned by the tape config snapshot; do not
-            # re-fetch from the network at settings import time.
-            # Avoid importing merid.data.ingress_replay here; it imports
-            # merid.settings and causes a circular import during module load.
+            self.MERID_TOTAL_CAPITAL_USD = 0.0
             if self.MERID_REPLAY_TAPE:
                 logger.info(
-                    "[RISK-CONFIG] Replay mode: skipping live Kalshi balance fetch; "
-                    "balance must be provided by the tape config snapshot or settings."
+                    "[RISK-CONFIG] Replay mode: capital must be provided by the "
+                    "tape config snapshot or explicit settings."
                 )
-                kalshi_balance = 0.0
             elif self.MERID_ENV.lower() in ("testing", "test"):
-                # Tests must never hit the live Kalshi API or consume real
-                # credentials at import time.
                 logger.info(
-                    "[RISK-CONFIG] Test environment: skipping live Kalshi "
-                    "balance fetch; bankroll fixtures provide capital."
-                )
-                kalshi_balance = 0.0
-            else:
-                try:
-                    kalshi_balance = self._fetch_kalshi_balance()
-                except Exception as exc:
-                    # Network/auth not ready at import time — FAIL CLOSED with 0
-                    # bankroll_service_v2 will provide live data when async loop is ready
-                    kalshi_balance = 0.0
-                    logger.warning(
-                        "[RISK_CONFIG] Kalshi balance fetch failed at startup: %s. "
-                        "Using 0 as placeholder — BankrollService will provide live data at runtime.",
-                        exc,
-                    )
-            if kalshi_balance > 0:
-                self.MERID_TOTAL_CAPITAL_USD = kalshi_balance
-                logger.info(
-                    "[RISK_CONFIG] MERID_TOTAL_CAPITAL_USD auto-fetched from Kalshi balance: $%.2f",
-                    self.MERID_TOTAL_CAPITAL_USD
+                    "[RISK-CONFIG] Test environment: bankroll fixtures provide capital."
                 )
             else:
-                # Fetch returned 0 — API reachable but balance empty or auth failed
-                # FAIL CLOSED: Use 0 - bankroll_service_v2 will provide live data at runtime
-                self.MERID_TOTAL_CAPITAL_USD = 0.0
-                logger.warning(
-                    "[RISK_CONFIG] Kalshi balance fetch returned $0. "
-                    "Using 0 as placeholder — BankrollService will provide live data at runtime."
+                logger.info(
+                    "[RISK-CONFIG] Skipping import-time Kalshi balance fetch; "
+                    "BankrollServiceV2 is the live-equity source after startup."
                 )
         
         # Settings-derived bankroll is DEPRECATED for Kalshi 15m.

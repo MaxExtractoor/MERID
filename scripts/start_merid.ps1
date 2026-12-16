@@ -123,6 +123,9 @@ if ($FreshStart) {
 # Set Windows-specific optimizations
 $env:PYTHONIOENCODING = "utf-8"
 $env:PYTHONUNBUFFERED = "1"
+# Truthful bind host for the control-plane auth layer: this script
+# binds 0.0.0.0, so open registration must stay closed.
+$env:MERID_SERVER_HOST = "0.0.0.0"
 
 # Change to project root
 $projectRoot = "C:\Dev\MERID"

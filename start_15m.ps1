@@ -37,6 +37,7 @@ if ($existingOwner) {
 # 0.0b Export the resolved port so the in-process single-instance guard probes
 # the same port uvicorn will bind (uvicorn's --port is not visible to the app).
 $env:MERID_HTTP_PORT = "$Port"
+$env:MERID_SERVER_HOST = "$ServerHost"
 
 # 0.0c Crash forensics: dump interpreter tracebacks on fatal signals
 # (SIGSEGV/SIGABRT/...) so a silent server exit cannot vanish without evidence
