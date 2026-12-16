@@ -531,7 +531,11 @@ class TestRestBboDivergenceGuard:
             )
         state = _wait_state(
             store, self.TICKER,
-            lambda s: s.book_initialized and s.best_bid_cents == 48,
+            lambda s: (
+                s.book_initialized
+                and s.best_bid_cents == 48
+                and s.quote_owner == "WS_FRESH_VERIFIED"
+            ),
         )
         assert state is not None
         assert state.book_initialized is True
@@ -583,6 +587,13 @@ class TestRestBboDivergenceGuard:
         """Fresh divergent REST BBO overrides the lagging delta-derived book."""
         store = self._store_with_book()
         state = store._get_or_create(self.TICKER)
+        # REST ownership requires the separated REST representation, not just
+        # legacy BBO markers.  Mirror what the rest_polling apply maintains in
+        # production: yes bid 36c and NO bid 63c => YES ask 37c.
+        store._rest_ob.apply_snapshot(
+            self.TICKER,
+            {"ticker": self.TICKER, "yes": [[0.36, 5]], "no": [[0.63, 4]]},
+        )
         state.last_rest_bid_cents = 36
         state.last_rest_ask_cents = 37
         state.last_rest_quote_update_ts = time.monotonic()
@@ -664,3 +675,89 @@ class TestRestBboDivergenceGuard:
             store._apply_delta_internal(self.TICKER, self._ws_delta())
         state = store.get(self.TICKER)
         assert state.data_source == "WS_ORDERBOOK_DELTA_LIVE"
+    def test_rest_snapshot_preserves_ws_sequence_replay_baseline(self):
+        """A REST snapshot must not erase the WS sequence watermark.
+
+        REST polls share the same LocalOrderbook as sequenced WS deltas but are
+        not part of that sequence stream.  If the REST write resets the book to
+        seq 0/None, already-applied WS deltas behind it in the batch queue can
+        replay into the fresh REST book.  The preserved watermark makes those
+        frames stale while still allowing the next newer WS frame through.
+        """
+        store = self._store_with_book(seq=100)
+        with patch.object(store, '_notify_subscribers'):
+            store.apply_orderbook_message(
+                {
+                    "type": "orderbook_snapshot",
+                    "ticker": self.TICKER,
+                    "yes": [[0.36, 5]],
+                    "no": [[0.63, 4]],
+                    "seq": 0,
+                },
+                via="rest_polling",
+            )
+        state = _wait_state(
+            store, self.TICKER, lambda s: s.last_rest_bid_cents == 36,
+        )
+        assert state is not None
+        book = store._ob.get_book(self.TICKER)
+        assert book.last_seq == 100
+
+        stale = self._ws_delta(seq=100)
+        stale["sid"] = 1
+        stale["price"] = 35
+        with patch.object(store, '_notify_subscribers'):
+            store._apply_delta_internal(self.TICKER, stale)
+        assert 35 not in book.yes_levels
+
+        newer = self._ws_delta(seq=101)
+        newer["sid"] = 1
+        with patch.object(store, '_notify_subscribers'):
+            store._apply_delta_internal(self.TICKER, newer)
+        assert book.yes_levels[49] == 3
+        assert book.last_seq == 101
+
+
+class TestSharedSidSequenceGapSemantics:
+    """Kalshi scopes orderbook seq to the subscription, not the ticker."""
+
+    @staticmethod
+    def _valid_state(store, ticker):
+        state = store._get_or_create(ticker)
+        state.data_quality = "GOOD"
+        state.transition = "VALID"
+        state.executable = True
+        return state
+
+    def test_unexplained_gap_invalidates_every_book_on_sid(self):
+        store = KalshiMarketStateStore()
+        a = self._valid_state(store, "KXBTC15M-A")
+        b = self._valid_state(store, "KXETH15M-B")
+        with patch.object(store, "_maybe_trigger_book_recovery", lambda *a, **k: None):
+            assert store._check_sid_delta_sequence(7, 1, a.ticker) == 0
+            assert store._check_sid_delta_sequence(7, 2, b.ticker) == 0
+            gap = store._check_sid_delta_sequence(7, 4, b.ticker)
+            assert gap == 1
+            store._handle_sid_sequence_gap(7, 4, gap, b.ticker)
+
+        assert a.data_quality == "INVALID"
+        assert a.transition == "RESYNC_REQUIRED"
+        assert b.data_quality == "INVALID"
+        assert b.transition == "RESYNC_REQUIRED"
+
+    def test_fully_attributed_local_drop_invalidates_only_the_dropped_ticker(self):
+        store = KalshiMarketStateStore()
+        a = self._valid_state(store, "KXBTC15M-A")
+        b = self._valid_state(store, "KXETH15M-B")
+        with patch.object(store, "_maybe_trigger_book_recovery", lambda *a, **k: None):
+            assert store._check_sid_delta_sequence(7, 1, a.ticker) == 0
+            assert store._check_sid_delta_sequence(7, 2, b.ticker) == 0
+            store.record_sid_frame_drop(7, 3, a.ticker)
+            gap = store._check_sid_delta_sequence(7, 4, b.ticker)
+            assert gap == 1
+            store._handle_sid_sequence_gap(7, 4, gap, b.ticker)
+
+        assert a.data_quality == "INVALID"
+        assert a.transition == "RESYNC_REQUIRED"
+        assert b.data_quality == "GOOD"
+        assert b.transition == "VALID"

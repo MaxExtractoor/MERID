@@ -834,7 +834,15 @@ class KalshiMarketStateStore:
         self._states: Dict[str, KalshiMarketState] = {}
         self._unified: Dict[str, UnifiedMarketState] = {}
         logger.debug("[BOOT-TRACE] KalshiMarketStateStore.__init__: about to create MultiMarketOrderbook")
+        # ``_ob`` is the sequenced WebSocket orderbook.  It must be mutated
+        # only by subscription-sequenced WS snapshots/deltas (or tests that
+        # explicitly simulate them).  REST orderbook snapshots are complete
+        # but unsequenced exchange observations; merging them into ``_ob``
+        # reintroduces deleted levels and destroys the baseline later WS
+        # deltas are applied against.  Keep the REST reference book separate
+        # and let the owner latch choose which representation is effective.
         self._ob: MultiMarketOrderbook = MultiMarketOrderbook()
+        self._rest_ob: MultiMarketOrderbook = MultiMarketOrderbook()
         logger.debug("[BOOT-TRACE] KalshiMarketStateStore.__init__: MultiMarketOrderbook created")
         # EVENT-STORM-FIX: Throttling to prevent event loop deadlock from orderbook_delta flood
         # DISABLED: Throttle was causing MD staleness (18-30s) by skipping frequent delta updates
@@ -1195,6 +1203,27 @@ class KalshiMarketStateStore:
                 self._delta_queue_locks[ticker] = threading.Lock()
             return self._delta_queue_locks[ticker]
 
+    @staticmethod
+    def _is_rest_orderbook_via(via: str) -> bool:
+        """Whether *via* carries an unsequenced REST orderbook snapshot.
+
+        Several legacy producers used WS-sounding labels for what is, in
+        reality, a REST ``GET /orderbook`` result.  Provenance must describe
+        the data's ordering guarantees, not the subsystem that fetched it.
+        """
+        return bool(
+            via
+            and (
+                via.startswith("rest")
+                or via in (
+                    "ws_fallback",
+                    "subscribe_fallback",
+                    "ws_subscribe_bootstrap",
+                    "ws_resync",
+                )
+            )
+        )
+
     def _resolve_book_source(self, via: str, channel: str) -> str:
         """Map transport provenance to a canonical data-source label.
 
@@ -1203,7 +1232,7 @@ class KalshiMarketStateStore:
         to set ``LIVE_SEQUENCE_CONFIRMED`` for new-entry gating.
         Contiguous deltas are the only source that confirms live sequence.
         """
-        if via in ("rest_bootstrap", "ws_fallback", "subscribe_fallback", "rest_polling", "ws_subscribe_bootstrap", "ws_resync"):
+        if self._is_rest_orderbook_via(via):
             return "REST_FULL_ORDERBOOK"
         if via == "bridge_queue":
             if channel == "orderbook_snapshot":
@@ -1614,6 +1643,7 @@ class KalshiMarketStateStore:
                 return
 
             batch_count = 0
+            last_delta_finalize: Optional[Dict[str, Any]] = None
             try:
                 batch_start = time.monotonic()
                 # Coalesce contiguous same-(side, price) delta_fp messages
@@ -1623,24 +1653,68 @@ class KalshiMarketStateStore:
                 coalesced = self._coalesce_deltas(ticker, batch)
                 applied_batch = coalesced if coalesced is not None else batch
                 for msg in applied_batch:
+                    pre_state = self._states.get(ticker)
+                    pre_quality = getattr(pre_state, "data_quality", "UNKNOWN") if pre_state is not None else "UNKNOWN"
+                    pre_transition = getattr(pre_state, "transition", "VALID") if pre_state is not None else "VALID"
+                    pre_apply_ns = getattr(pre_state, "ws_last_apply_mono_ns", 0) if pre_state is not None else 0
+                    pre_invalid = (
+                        pre_quality == "INVALID" or pre_transition == "CIRCUIT_BREAKER"
+                    )
+                    is_snapshot = isinstance(msg, dict) and bool(msg.get("_queued_ws_snapshot"))
                     try:
-                        if isinstance(msg, dict) and msg.get("_queued_ws_snapshot"):
+                        if is_snapshot:
                             self._apply_orderbook_snapshot_locked(
                                 ticker, msg,
                                 msg.get("_queued_via", "bridge_queue"),
                                 "orderbook_snapshot",
                             )
+                            # A snapshot performs its own complete field sync and
+                            # recovery attestation.  Delta finalization evidence
+                            # from before the snapshot belongs to a superseded book.
+                            last_delta_finalize = None
                         else:
                             self._apply_delta_internal(
                                 ticker, msg,
                                 defer_unified_sync=True,
                                 defer_field_sync=True,
+                                defer_finalize=True,
                             )
                         batch_count += 1
                     except Exception as e:
                         logger.error("[BATCH-WORKER] Failed to apply delta for %s: %s", ticker, e, exc_info=True)
 
-                if batch_count > 0:
+                    post_state = self._states.get(ticker)
+                    if post_state is None:
+                        continue
+                    post_invalid = (
+                        getattr(post_state, "data_quality", None) == "INVALID"
+                        or getattr(post_state, "transition", None) == "CIRCUIT_BREAKER"
+                    )
+                    if post_invalid and not pre_invalid:
+                        # A sequence/integrity invalidation must survive the
+                        # post-batch sync.  Drop delta-finalization evidence
+                        # collected before the invalidating frame; a later
+                        # snapshot in the same FIFO can still recover the book.
+                        last_delta_finalize = None
+                        continue
+                    if not is_snapshot:
+                        post_apply_ns = getattr(post_state, "ws_last_apply_mono_ns", 0)
+                        if post_apply_ns != pre_apply_ns:
+                            last_delta_finalize = {
+                                "prior_quality": pre_quality,
+                                "prior_transition": pre_transition,
+                                "event_age_ms": msg.get("_last_measured_event_age_ms"),
+                            }
+
+                final_state = self._states.get(ticker)
+                final_invalid = (
+                    final_state is not None
+                    and (
+                        getattr(final_state, "data_quality", None) == "INVALID"
+                        or getattr(final_state, "transition", None) == "CIRCUIT_BREAKER"
+                    )
+                )
+                if batch_count > 0 and last_delta_finalize is not None and not final_invalid:
                     # 2026-11-04: unified-book mirror + recompute_derived ran once
                     # PER DELTA (level-tuple rebuild both sides + unconditional
                     # INFO log) — the dominant per-delta CPU sink at ~2000/s.
@@ -1649,6 +1723,8 @@ class KalshiMarketStateStore:
                     # + duality + ~20 field writes per delta): run it once on
                     # the post-batch book, which is also the semantically
                     # correct duality check point (no mid-batch flapping).
+                    # The semantic finalizer then runs after that post-sync,
+                    # exactly as it does in the non-batched delta path.
                     _batch_state = self._states.get(ticker)
                     _batch_ob = self._ob.get_book(ticker)
                     if _batch_state is not None and _batch_ob is not None:
@@ -1657,6 +1733,7 @@ class KalshiMarketStateStore:
                                 _batch_state, _batch_ob, ticker,
                                 via="bridge_queue",
                                 channel="orderbook_delta",
+                                applied_event_age_ms=last_delta_finalize["event_age_ms"],
                             )
                         except Exception as _fs_exc:
                             logger.debug("[BATCH-WORKER] field sync failed for %s: %s", ticker, _fs_exc)
@@ -1665,6 +1742,16 @@ class KalshiMarketStateStore:
                             self._sync_unified_book(ticker, _batch_state)
                         except Exception as _us_exc:
                             logger.debug("[BATCH-WORKER] unified sync failed for %s: %s", ticker, _us_exc)
+                        try:
+                            self._finalize_applied_ws_delta(
+                                ticker,
+                                _batch_state,
+                                event_age_ms=last_delta_finalize["event_age_ms"],
+                                prior_quality=last_delta_finalize["prior_quality"],
+                                prior_transition=last_delta_finalize["prior_transition"],
+                            )
+                        except Exception as _fin_exc:
+                            logger.debug("[BATCH-WORKER] delta finalization failed for %s: %s", ticker, _fin_exc)
                     batch_duration_ms = (time.monotonic() - batch_start) * 1000
                     with self._ticker_locks_lock:
                         self._last_batch_duration_ms[ticker] = batch_duration_ms
@@ -1945,6 +2032,7 @@ class KalshiMarketStateStore:
         if not (
             getattr(state, "quote_owner", "") == "REST_VERIFIED_DEGRADED"
             and state.data_quality == "GOOD"
+            and self._rest_ob.get_book(ticker).initialized
             and rest_age_s <= rest_ttl_s
         ):
             return False
@@ -2708,6 +2796,71 @@ class KalshiMarketStateStore:
         except Exception:
             pass
 
+    def _finalize_applied_ws_delta(
+        self,
+        ticker: str,
+        state: KalshiMarketState,
+        *,
+        event_age_ms: Optional[float],
+        prior_quality: Optional[str],
+        prior_transition: Optional[str],
+    ) -> None:
+        """Finish one applied WS delta after its book fields have been synced.
+
+        The batch drain intentionally defers the expensive field/unified syncs
+        to the end of a batch, but recovery attestation, live-sequence
+        confirmation, quote ownership, and transition telemetry are semantic
+        finalization - not optional bookkeeping.  They must run against the
+        post-sync book quality exactly as they do in the per-delta path.
+        """
+        # Stale-mark recovery (2026-11-03): a book marked stale at the enqueue
+        # freshness gates re-attests here, as soon as an applied delta's
+        # measured event age is back inside budget - no snapshot required.
+        # Books INVALID for genuine integrity loss never reach this line (the
+        # FULL_SNAPSHOT apply gate or seq-gap invalidation keeps them out).
+        if (
+            event_age_ms is not None
+            and event_age_ms <= _BOOK_MAX_EVENT_AGE_MS
+            and state.data_quality != "INVALID"
+            and ticker in self._untrusted_since
+        ):
+            self._untrusted_since.pop(ticker, None)
+            self._maybe_recover_session_book_untrusted()
+
+        # A contiguous live delta can attest recovery from INVALID/CIRCUIT_BREAKER.
+        # _sync_book_fields has already provisionally set GOOD/SUSPECT/INVALID for
+        # this delta; we now apply the recovery-source gate.
+        if state.data_quality not in ("SUSPECT", "INVALID"):
+            self._attest_state_recovery(
+                state,
+                "WS_ORDERBOOK_DELTA_LIVE",
+                prior_quality=prior_quality,
+                prior_transition=prior_transition,
+            )
+            if state.live_sequence_confirmed:
+                self._set_book_health(ticker, BookHealth.LIVE, "contiguous_delta_confirmed")
+            else:
+                self._set_book_health(ticker, BookHealth.SNAPSHOT_RECEIVED, "delta_without_live_sequence")
+        else:
+            # Duality or crossed-market invariant failed for this delta.
+            self._set_book_health(ticker, BookHealth.INVALID, f"data_quality={state.data_quality} transition={state.transition}")
+            # 2026-08-24: A delta that invalidates the book means the last trusted
+            # snapshot no longer represents the current book; require a fresh one.
+            self._set_snapshot_complete(ticker, False, f"delta_invalidated_book data_quality={state.data_quality}")
+
+        # Re-derive effective-quote ownership now that attestation has had the
+        # chance to confirm the live sequence - the verdict inside
+        # _sync_book_fields ran before live_sequence_confirmed/snapshot_complete
+        # were settled for this delta.  A REST-owned effective quote (set by the
+        # REST-preferred block on divergence) is preserved.
+        if state.quote_owner != "REST_VERIFIED_DEGRADED":
+            state.quote_owner = self._derive_ws_quote_owner(state)
+        if state.quote_owner == "REST_VERIFIED_DEGRADED":
+            state.data_source = "REST_FULL_ORDERBOOK"
+        elif str(state.quote_owner or "").startswith("WS"):
+            state.data_source = "WS_ORDERBOOK_DELTA_LIVE"
+        self._note_book_state(ticker, state, "ws_delta_apply")
+
     def _apply_delta_internal(
         self,
         ticker: str,
@@ -2715,6 +2868,7 @@ class KalshiMarketStateStore:
         *,
         defer_unified_sync: bool = False,
         defer_field_sync: bool = False,
+        defer_finalize: bool = False,
     ) -> None:
         """Internal method to apply a delta message (called by batch worker).
 
@@ -2943,6 +3097,7 @@ class KalshiMarketStateStore:
             except Exception:
                 pass
         _ev_age_ms, _uw_ms, _hops = self._book_event_timing(msg)
+        msg["_last_measured_event_age_ms"] = _ev_age_ms
         if _ev_age_ms is not None:
             # An event age cannot be negative: small sub-zero values are
             # clock-calibration jitter meaning "at or ahead of local now",
@@ -2972,51 +3127,16 @@ class KalshiMarketStateStore:
         if not defer_unified_sync:
             self._sync_unified_book(ticker, state)
 
-        # Stale-mark recovery (2026-11-03): a book marked stale at the enqueue
-        # freshness gates re-attests here, as soon as an applied delta's
-        # measured event age is back inside budget — no snapshot required.
-        # Books INVALID for genuine integrity loss never reach this line (the
-        # FULL_SNAPSHOT apply gate or seq-gap invalidation keeps them out).
-        if (
-            _ev_age_ms is not None
-            and _ev_age_ms <= _BOOK_MAX_EVENT_AGE_MS
-            and state.data_quality != "INVALID"
-            and ticker in self._untrusted_since
-        ):
-            self._untrusted_since.pop(ticker, None)
-            self._maybe_recover_session_book_untrusted()
+        if defer_finalize:
+            return
 
-        state.data_source = "WS_ORDERBOOK_DELTA_LIVE"
-
-        # A contiguous live delta can attest recovery from INVALID/CIRCUIT_BREAKER.
-        # _sync_book_fields has already provisionally set GOOD/SUSPECT/INVALID for
-        # this delta; we now apply the recovery-source gate.
-        if state.data_quality not in ("SUSPECT", "INVALID"):
-            self._attest_state_recovery(
-                state,
-                "WS_ORDERBOOK_DELTA_LIVE",
-                prior_quality=prior_quality,
-                prior_transition=prior_transition,
-            )
-            if state.live_sequence_confirmed:
-                self._set_book_health(ticker, BookHealth.LIVE, "contiguous_delta_confirmed")
-            else:
-                self._set_book_health(ticker, BookHealth.SNAPSHOT_RECEIVED, "delta_without_live_sequence")
-        else:
-            # Duality or crossed-market invariant failed for this delta.
-            self._set_book_health(ticker, BookHealth.INVALID, f"data_quality={state.data_quality} transition={state.transition}")
-            # 2026-08-24: A delta that invalidates the book means the last trusted
-            # snapshot no longer represents the current book; require a fresh one.
-            self._set_snapshot_complete(ticker, False, f"delta_invalidated_book data_quality={state.data_quality}")
-
-        # Re-derive effective-quote ownership now that attestation has had the
-        # chance to confirm the live sequence — the verdict inside
-        # _sync_book_fields ran before live_sequence_confirmed/snapshot_complete
-        # were settled for this delta.  A REST-owned effective quote (set by the
-        # REST-preferred block on divergence) is preserved.
-        if state.quote_owner != "REST_VERIFIED_DEGRADED":
-            state.quote_owner = self._derive_ws_quote_owner(state)
-        self._note_book_state(ticker, state, "ws_delta_apply")
+        self._finalize_applied_ws_delta(
+            ticker,
+            state,
+            event_age_ms=_ev_age_ms,
+            prior_quality=prior_quality,
+            prior_transition=prior_transition,
+        )
 
         # Log raw book after delta (rate-limited to avoid spam)
         # 2026-11-04: gate the whole O(levels) diagnostic block — the list()
@@ -4180,13 +4300,14 @@ class KalshiMarketStateStore:
                         logger.debug("[PRODUCTION-SYNC] Discarding stale recovery for ticker=%s", ticker)
                         return
                     logger.info(f"[PRODUCTION-SYNC-SIDE-AWARE] Applying REST snapshot for {ticker}")
-                    self._ob.apply_snapshot(ticker, snapshot_msg)
+                    self._rest_ob.apply_snapshot(ticker, snapshot_msg)
 
-                    # Update state from fresh book
+                    # Update state from fresh REST reference book.  This must
+                    # not overwrite or resequence the WS ladder.
                     prior_quality = state.data_quality
                     prior_transition = state.transition
 
-                    book = self._ob.get_book(ticker)
+                    book = self._rest_ob.get_book(ticker)
                     if book and book.initialized:
                         self._sync_book_fields(
                             state, book, ticker, via="rest_bootstrap",
@@ -4320,8 +4441,26 @@ class KalshiMarketStateStore:
         # book on the shared subscription).  Account the seq BEFORE any
         # validation gate can return early.  Deltas are already accounted at
         # bridge enqueue; REST/manual vias carry no sid seq.
-        _snap_sid_seq_done = False
-        if via == "bridge_queue" and channel == "orderbook_snapshot":
+        _snap_sid_seq_done = bool(msg.get("_sid_checked"))
+        if _snap_sid_seq_done and msg.get("_sid_gap"):
+            # Enqueue-time gap handling is authoritative, but if it failed the
+            # bridge stamps the tuple so the apply side does not lose the
+            # invalidation evidence.  Unlike a delta, the snapshot frame still
+            # continues through validation/replacement after this fallback.
+            _sg = msg.get("_sid_gap")
+            try:
+                self._handle_sid_sequence_gap(
+                    _sg[0], _sg[1], _sg[2], ticker,
+                    dropped=msg.get("_dropped_delta_frames"),
+                )
+                msg.pop("_sid_gap", None)
+            except Exception:
+                pass
+        if (
+            via == "bridge_queue"
+            and channel == "orderbook_snapshot"
+            and not _snap_sid_seq_done
+        ):
             _early_sid = msg.get("sid")
             _early_seq = msg.get("seq") if msg.get("seq") is not None else msg.get("sequence")
             try:
@@ -4492,7 +4631,9 @@ class KalshiMarketStateStore:
             try:
                 normalized = dict(payload)
                 for side in ("yes", "no"):
-                    levels = payload[f"{side}_dollars_fp"]
+                    # Kalshi omits an empty side's ladder key.  Treat absence
+                    # as an explicit empty ladder rather than malformed data.
+                    levels = payload.get(f"{side}_dollars_fp", [])
                     if not isinstance(levels, list):
                         raise ValueError("snapshot levels must be lists")
                     converted = []
@@ -4530,12 +4671,10 @@ class KalshiMarketStateStore:
         has_yes = "yes" in payload or isinstance(payload.get("yes"), list)
         has_delta_fields = "delta_fp" in payload and "price_dollars" in payload and "side" in payload
 
-        if channel == "orderbook_snapshot" and not ((has_bids or has_asks) or (has_no or has_yes)):
-            logger.warning(
-                "[market-state] apply_orderbook_message REJECTED: snapshot missing bids/asks/no/yes, ticker=%s, msg keys=%s",
-                ticker, list(msg.keys()) if isinstance(msg, dict) else "N/A"
-            )
-            return None
+        # Empty orderbook snapshots are valid authoritative venue evidence
+        # (including market determination): the ladder keys may be absent or
+        # empty.  Shape validation below only rejects malformed non-empty
+        # levels, never the empty book itself.
 
         if channel == "orderbook_delta" and not (has_bids or has_asks or has_no or has_yes or has_delta_fields):
             logger.warning(
@@ -4736,6 +4875,8 @@ class KalshiMarketStateStore:
         if channel == "orderbook_snapshot":
             msg["_queued_ws_snapshot"] = True
             msg["_queued_via"] = via
+            if self._is_rest_orderbook_via(via):
+                msg.setdefault("_rest_received_mono", time.monotonic())
             self._enqueue_snapshot(ticker, msg)
             return None
         else:
@@ -4765,42 +4906,41 @@ class KalshiMarketStateStore:
         yes_count = len(yes_levels) if yes_levels else 0
         no_count = len(no_levels) if no_levels else 0
 
-        # A sequenced WS snapshot replaces the book even when empty.
-        # Legacy REST/bootstrap paths retain their existing empty policy.
-        ob = self._ob.get_book(ticker)
-        if yes_count == 0 and no_count == 0 and ob.initialized and via != "bridge_queue":
-            logger.warning(
-                "[EMPTY-BOOK-REJECTION] Ignoring empty snapshot for %s: existing book already initialized",
-                ticker,
-            )
-            return None
-
-        # Apply snapshot (empty snapshots are accepted for uninitialized books)
-        self._ob.apply_snapshot(ticker, payload)
-        if via == "bridge_queue":
+        # Route the snapshot to the representation that owns its ordering
+        # guarantees.  WS snapshots are sequenced replacement bases for later
+        # deltas; REST snapshots are unsequenced reference books used for
+        # degraded ownership and divergence adjudication.  Empty snapshots
+        # are valid replacement evidence in either representation and must
+        # clear that representation's prior levels.
+        is_rest_snapshot = self._is_rest_orderbook_via(via)
+        book_container = self._rest_ob if is_rest_snapshot else self._ob
+        book_container.apply_snapshot(ticker, payload)
+        if not is_rest_snapshot:
             with self._sid_seq_lock:
                 self._ws_book_requires_snapshot.discard(ticker)
 
         # Log book state after snapshot for validation
-        book = self._ob.get_book(ticker)
+        book = book_container.get_book(ticker)
         if book and yes_count == 0 and no_count == 0:
             logger.info(
                 "[EMPTY-BOOK-INIT] %s initialized with empty orderbook; expecting deltas to populate",
                 ticker,
             )
 
-        # CRITICAL FIX (2026-08-01): Clear pending deltas after snapshot application
-        # The snapshot is the source of truth - replaying pending deltas can apply stale data
-        # to fresh state, causing orderbook corruption. Deltas received after the snapshot
-        # will be processed normally through the batch worker.
-        with self._ticker_locks_lock:
-            pending_count = len(self._pending_deltas.get(ticker, []))
-            if pending_count > 0:
-                logger.info(
-                    "[SNAPSHOT-DELTA-CLEAR] ticker=%s cleared %d pending deltas after snapshot (preventing stale data application)",
-                    ticker, pending_count
-                )
-                self._pending_deltas.pop(ticker, None)
+        # CRITICAL FIX (2026-08-01): Clear pending deltas after a WS snapshot
+        # application.  The sequenced snapshot is the replacement source of
+        # truth — replaying pre-snapshot deltas can apply stale data to fresh
+        # state.  A REST snapshot is unsequenced reference data and must not
+        # discard the WS recovery evidence represented by pending deltas.
+        if not is_rest_snapshot:
+            with self._ticker_locks_lock:
+                pending_count = len(self._pending_deltas.get(ticker, []))
+                if pending_count > 0:
+                    logger.info(
+                        "[SNAPSHOT-DELTA-CLEAR] ticker=%s cleared %d pending deltas after snapshot (preventing stale data application)",
+                        ticker, pending_count
+                    )
+                    self._pending_deltas.pop(ticker, None)
 
         # Sync state and mark as recovered (only if the snapshot is clean).
         # A clean snapshot is authoritative: reset any previous SUSPECT/INVALID
@@ -4813,9 +4953,17 @@ class KalshiMarketStateStore:
         source = self._resolve_book_source(via, "orderbook_snapshot")
         state.data_source = source
 
+        _rest_queue_age_ms = None
+        if is_rest_snapshot:
+            _rest_received_mono = msg.get("_rest_received_mono")
+            if isinstance(_rest_received_mono, (int, float)):
+                _rest_queue_age_ms = max(
+                    0.0, (time.monotonic() - float(_rest_received_mono)) * 1000.0
+                )
         self._sync_book_fields(
-            state, self._ob.get_book(ticker), ticker, via,
+            state, book_container.get_book(ticker), ticker, via,
             channel="orderbook_snapshot",
+            applied_event_age_ms=_rest_queue_age_ms,
         )
         _ws_snapshot_one_sided = via == "bridge_queue" and (
             not book.yes_levels or not book.no_levels
@@ -4835,14 +4983,34 @@ class KalshiMarketStateStore:
             # window.  Preserve only the side backed by real levels; the
             # empty side stays None and REST references are still cleared
             # so a stale REST BBO cannot fake it.
-            _keep_bid = state.best_bid_cents if book.yes_levels else None
-            _keep_ask = state.best_ask_cents if book.no_levels else None
-            state.best_bid_cents = _keep_bid
-            state.best_ask_cents = _keep_ask
-            if not book.yes_levels:
-                state.yes_bids = []
-            if not book.no_levels:
-                state.no_bids = []
+            _ws_best_bid = book.get_best_bid()
+            _ws_best_ask = book.get_best_ask()
+            state.best_bid_cents = (
+                _ws_best_bid[0] if book.yes_levels and _ws_best_bid else None
+            )
+            state.best_ask_cents = (
+                _ws_best_ask[0] if book.no_levels and _ws_best_ask else None
+            )
+            state.yes_bids = (
+                book.get_book("yes", top_n=_TOP_N_BOOK_LEVELS) if book.yes_levels else []
+            )
+            state.no_bids = (
+                book.get_book("no", top_n=_TOP_N_BOOK_LEVELS) if book.no_levels else []
+            )
+            from merid.event_venues.kalshi.binary_price_space import yes_to_no_price as _y2n_os
+            state.best_no_bid_cents = _y2n_os(state.best_ask_cents) if state.best_ask_cents is not None else None
+            state.best_no_ask_cents = _y2n_os(state.best_bid_cents) if state.best_bid_cents is not None else None
+            state.mid_cents = None
+            state.spread_cents = None
+            state.top_of_book_size = (
+                (_ws_best_bid[1] if _ws_best_bid else 0)
+                + (_ws_best_ask[1] if _ws_best_ask else 0)
+            )
+            state.depth_10c = 0
+            state.depth_10c_yes = 0
+            state.depth_10c_no = 0
+            state.min_depth_yes = _ws_best_bid[1] if _ws_best_bid else 0
+            state.min_depth_no = _ws_best_ask[1] if _ws_best_ask else 0
             state.quote_owner = "NONE_UNTRUSTED"
             state.degraded_mode = False
             state.last_rest_bid_cents = None
@@ -4914,7 +5082,7 @@ class KalshiMarketStateStore:
         # This aligns with the data_source being WS-based
         if via == "bridge_queue":
             state.transport_mode = "ws"
-        elif via.startswith("rest"):
+        elif is_rest_snapshot:
             state.transport_mode = "rest"
 
         # CRITICAL FIX (2026-08-02): Update book freshness tracker from orderbook data
@@ -4957,7 +5125,7 @@ class KalshiMarketStateStore:
             logger.error("[BOOK-FRESHNESS] Failed to update freshness state for %s: %s", ticker, e)
 
         # Log raw book after snapshot
-        book = self._ob.get_book(ticker)
+        book = book_container.get_book(ticker)
         if book and book.initialized:
             try:
                 yes_levels = list(book.yes_levels) if book.yes_levels and not isinstance(book.yes_levels, slice) else []
@@ -4968,15 +5136,15 @@ class KalshiMarketStateStore:
             yes_raw = yes_levels[:5] if yes_levels else []
             no_raw = no_levels[:5] if no_levels else []
             logger.debug(
-                "[KALSHI-RAW-BOOK] ticker=%s yes_raw=%s no_raw=%s side=%s source=WS",
-                ticker, yes_raw, no_raw, channel
+                "[KALSHI-RAW-BOOK] ticker=%s yes_raw=%s no_raw=%s side=%s source=%s",
+                ticker, yes_raw, no_raw, channel, "REST" if is_rest_snapshot else "WS"
             )
 
         # Log parsed book after computing top prices
         if state.best_bid_cents is not None or state.best_ask_cents is not None:
             logger.debug(
-                "[KALSHI-PARSED-BOOK] ticker=%s yes_best=%s no_best=%s source=WS",
-                ticker, state.best_bid_cents, state.best_ask_cents
+                "[KALSHI-PARSED-BOOK] ticker=%s yes_best=%s no_best=%s owner=%s",
+                ticker, state.best_bid_cents, state.best_ask_cents, state.quote_owner
             )
 
         # CRITICAL FIX: Return the updated state after snapshot application
@@ -5526,6 +5694,8 @@ class KalshiMarketStateStore:
                 # forever (and _last_untrusted_log_ts grows unboundedly).
                 self._untrusted_since.pop(ticker, None)
                 self._last_untrusted_log_ts.pop(ticker, None)
+                self._ob.remove_book(ticker)
+                self._rest_ob.remove_book(ticker)
                 logger.info(f"[MARKET-STATE-CLEANUP] Removed stale state for ticker={ticker}")
 
             # Old sid membership otherwise recreates expired states on the
@@ -5628,6 +5798,8 @@ class KalshiMarketStateStore:
                 # halt ladder — a pruned book can never re-attest.
                 self._untrusted_since.pop(ticker, None)
                 self._last_untrusted_log_ts.pop(ticker, None)
+                self._ob.remove_book(ticker)
+                self._rest_ob.remove_book(ticker)
                 pruned_count += 1
                 logger.info(
                     f"[MARKET-STATE-PRUNE] Pruned expired ticker={ticker} age={age:.0f}s "
@@ -7416,6 +7588,17 @@ class KalshiMarketStateStore:
         sid, seq = event.get("sid"), event.get("seq")
         if sid is None or not isinstance(seq, int) or isinstance(seq, bool):
             return
+        if event.get("_sid_checked"):
+            # The bridge already accounted this frame in strict arrival order.
+            # Only the fallback tuple needs action here if enqueue-time gap
+            # handling itself failed.
+            _sg = event.get("_sid_gap")
+            if _sg:
+                self._handle_sid_sequence_gap(
+                    _sg[0], _sg[1], _sg[2], "",
+                    dropped=event.get("_dropped_delta_frames"),
+                )
+            return
         gap = self._check_sid_delta_sequence(sid, seq, "")
         if gap > 0:
             self._handle_sid_sequence_gap(sid, seq, gap, "")
@@ -7949,14 +8132,6 @@ class KalshiMarketStateStore:
         prior_quality = state.data_quality
         prior_transition = state.transition
 
-        # If the local orderbook has a fresh snapshot/delta, start from GOOD and
-        # let the invariant checks downgrade it.  A non-initialized book does not
-        # change the stored quality; callers (or apply_quote) attest recovery.
-        if ob.initialized:
-            state.data_quality = "GOOD"
-            state.book_consistency = "GOOD"
-            state.transition = "VALID"
-
         # CRITICAL FIX (2026-08-22): Use a single monotonic clock for in-process
         # staleness.  ``ob._snapshot_ts`` and any exchange ``ts`` are logged via
         # wall-clock fields but are not safe for ``time.monotonic()`` subtraction.
@@ -7966,6 +8141,8 @@ class KalshiMarketStateStore:
         # entry-readiness clock to apply-recency — ``is_market_execution_ready``
         # and the coherence gate must see the served data's true age so stale
         # books stay vetoed while the backlog drains.
+        _prior_book_update_ts = state.last_book_update_ts
+        _prior_book_update_wall_ts = state.last_book_update_wall_ts
         _data_age_s = max(0.0, (applied_event_age_ms or 0.0) / 1000.0)
         state.last_book_update_ts = time.monotonic() - _data_age_s
         state.last_book_update_wall_ts = time.time() - _data_age_s
@@ -7981,7 +8158,7 @@ class KalshiMarketStateStore:
         # P1 FIX: Set transport health fields based on via parameter
         if via == "bridge_queue":
             state.transport_mode = "ws"
-        elif via.startswith("rest"):
+        elif self._is_rest_orderbook_via(via):
             state.transport_mode = "rest"
         else:
             state.transport_mode = "unknown"
@@ -8006,83 +8183,6 @@ class KalshiMarketStateStore:
         best_ask = ob.get_best_ask()    # (yes_equivalent_cents, size) or None
         mid = ob.get_midpoint()
         spread = ob.get_spread()
-
-        # PRODUCTION INVARIANT: YES/NO duality check
-        # Kalshi binary markets have YES + NO = 100 cents invariant.
-        # The orderbook carries YES bids and NO bids (asks are derived as 100 - opposite bid),
-        # so the correct invariant is: YES_bid + NO_bid = 100 - spread, i.e.
-        #   0 <= 100 - (YES_bid + NO_bid) <= tolerance
-        # CRITICAL FIX (2026-07-26): The previous check compared abs(YES_bid - NO_bid),
-        # which is mathematically wrong (a healthy 32/66 book "diverged" while a corrupt
-        # 33/1 one-sided book could pass). Corrupt books were then accepted and fed into
-        # signal generation and execution pricing, producing synthetic 99c asks and
-        # non-marketable orders.
-        # CRITICAL FIX (2026-07-29): Separated book_initialized from executable.
-        # book_initialized=True once any snapshot is loaded (data availability).
-        # executable=False only when duality violations exceed threshold (data quality).
-        # This prevents BOOK_NOT_INITIALIZED rejections when book is loaded but has duality issues.
-        duality_violation = False
-        if best_bid is not None and best_ask is not None:
-            best_yes_bid = best_bid[0]
-            best_yes_ask = best_ask[0]
-
-            # Get actual NO bid from NO levels if available
-            if ob.no_levels:
-                actual_best_no_bid = max(ob.no_levels.keys())
-
-                # HARDENING-FIX: Read from threshold_config instead of hardcoded literal
-                duality_tolerance_cents = _threshold_config.get_duality_thresholds().duality_tolerance_cents
-                duality_gap = 100 - (best_yes_bid + actual_best_no_bid)
-                yes_no_sum = best_yes_bid + actual_best_no_bid
-
-                # CRITICAL FIX (2026-07-26): Use absolute gap for symmetric tolerance
-                # A gap of -1c (YES+NO=101c) is as acceptable as +1c (YES+NO=99c)
-                # Both represent 1c deviation from perfect duality
-                if abs(duality_gap) > duality_tolerance_cents:
-                    duality_violation = True
-                    logger.warning(
-                        "[DUALITY-RAW-OB-VIOLATION] ticker=%s "
-                        "yes_bid=%dc no_bid=%dc sum=%dc gap=%dc (tolerance=%dc) | "
-                        "yes_levels=%s no_levels=%s | "
-                        "Book violates YES+NO=100 duality - marking non-executable and "
-                        "triggering REST re-sync.",
-                        ticker,
-                        best_yes_bid, actual_best_no_bid, yes_no_sum, duality_gap, duality_tolerance_cents,
-                        sorted(ob.yes_levels.items())[-3:], sorted(ob.no_levels.items())[-3:]
-                    )
-                    # Track violation count and window before triggering resync
-                    self._track_duality_violation(ticker, duality_gap)
-                else:
-                    # Clear violation count on healthy book
-                    self._clear_duality_violation(ticker)
-            else:
-                # 2026-12-05 (research-backed): NO-ladder-empty is NOT corruption
-                # per se.  In the unified binary book an empty NO-bid ladder only
-                # means no YES offers exist — the BUY-NO direction (executing
-                # against YES bids) may be perfectly healthy.  Measured venue
-                # evidence: one-sided books are the normal consensus state near
-                # resolution (65.7% of final-minute snapshots), because makers
-                # withdraw from the losing side — settlement pressure, not data
-                # failure.  Marking the whole book non-executable blocks the
-                # direction that IS executable.  Only a BOTH-empty book is
-                # genuinely untradeable; keep the violation for that case and
-                # otherwise log + resync for verification without the marking.
-                if ob.yes_levels:
-                    logger.info(
-                        "[DUALITY-ONE-SIDED-OK] ticker=%s NO ladder empty but YES ladder "
-                        "has %d levels (yes_bid=%dc) - direction-aware executable: "
-                        "NO-side purchases remain valid; verifying via REST re-sync.",
-                        ticker, len(ob.yes_levels), best_yes_bid
-                    )
-                    self._clear_duality_violation(ticker)
-                else:
-                    duality_violation = True
-                    logger.warning(
-                        "[DUALITY-RAW-OB-VIOLATION] ticker=%s both ladders empty - "
-                        "book untradeable, marking non-executable and triggering REST re-sync.",
-                        ticker
-                    )
-                    self._track_duality_violation(ticker, None)
 
         # DIAGNOSTIC: Log computed best_bid/best_ask for debugging
         logger.debug(
@@ -8184,6 +8284,7 @@ class KalshiMarketStateStore:
                 rest_age_s <= rest_pref_max_age_s
                 and state.last_rest_bid_cents is not None
                 and state.last_rest_ask_cents is not None
+                and self._rest_ob.get_book(ticker).initialized
                 and (ws_divergent or not ws_two_sided)
             ):
                 # Rate-limit: this fires on every lagged delta during a fast
@@ -8219,6 +8320,7 @@ class KalshiMarketStateStore:
                 _owner_pre_delta == "REST_VERIFIED_DEGRADED"
                 and state.last_rest_bid_cents is not None
                 and state.last_rest_ask_cents is not None
+                and self._rest_ob.get_book(ticker).initialized
             ):
                 # 2026-10-04 (owner-latch hysteresis): REST held the quote.
                 # WS reclaims it only after _WS_PROMOTE_STREAK consecutive
@@ -8296,7 +8398,7 @@ class KalshiMarketStateStore:
                 if state.best_bid_cents is None or state.best_ask_cents is None:
                     # No usable effective quote from any trusted owner.
                     state.quote_owner = "NONE_UNTRUSTED"
-        elif via.startswith("rest") or via == "ws_fallback" or via == "subscribe_fallback" or via == "rest_polling" or via == "ws_subscribe_bootstrap":
+        elif self._is_rest_orderbook_via(via):
             state.last_rest_bid_cents = state.best_bid_cents
             state.last_rest_ask_cents = state.best_ask_cents
             # Stash the REST top-N ladders so the REST-preferred-BBO path can
@@ -8305,9 +8407,12 @@ class KalshiMarketStateStore:
             state.last_rest_no_bids = list(no_bids) if no_bids else None
             # Quote freshness is tracked separately from general REST metadata so
             # that catalog/apply_rest_market cannot overwrite the quote clock.
-            state.last_rest_quote_update_ts = now
+            # Backdate by any queueing delay before this REST snapshot applied:
+            # apply-recency must not masquerade as venue-data freshness.
+            _rest_data_age_s = max(0.0, (applied_event_age_ms or 0.0) / 1000.0)
+            state.last_rest_quote_update_ts = now - _rest_data_age_s
             # Keep the legacy REST freshness marker for transport/health consumers.
-            state.last_rest_update_ts = now
+            state.last_rest_update_ts = now - _rest_data_age_s
             # 2026-10-04 (owner-latch hysteresis): a REST apply is a freshness
             # monitor first.  It claims quote ownership only when the WS book is
             # unproven/stale or provably divergent vs this fresh REST quote —
@@ -8336,6 +8441,7 @@ class KalshiMarketStateStore:
             if _ws_verified_now and not _ws_divergent_now:
                 # WS book healthy and in parity — REST refreshed its markers
                 # but does not take the effective quote.
+                state.quote_owner = self._derive_ws_quote_owner(state)
                 state.degraded_mode = False
             else:
                 # REST owns the effective quote → degraded operating mode.
@@ -8343,6 +8449,154 @@ class KalshiMarketStateStore:
                 state.degraded_mode = True
                 self._ws_promote_streak[ticker] = 0
                 self._ws_parity_since.pop(ticker, None)
+
+        # Project the effective book from the representation selected by the
+        # owner latch.  REST and WS ladders are stored separately; merely
+        # deciding ownership is insufficient unless BBO, ladders, depth, and
+        # invariant checks all describe the same book.  In particular, a REST
+        # poll that loses ownership to a healthy WS book must not leave REST
+        # top-of-book fields behind simply because they were the input to this
+        # sync.
+        effective_ob = ob
+        if state.quote_owner == "REST_VERIFIED_DEGRADED":
+            _rest_candidate = self._rest_ob.get_book(ticker)
+            if _rest_candidate is not None and _rest_candidate.initialized:
+                effective_ob = _rest_candidate
+        elif not self._is_rest_orderbook_via(via):
+            effective_ob = ob
+        else:
+            _ws_candidate = self._ob.get_book(ticker)
+            if _ws_candidate is not None and _ws_candidate.initialized:
+                effective_ob = _ws_candidate
+
+        if effective_ob is not None and effective_ob.initialized:
+            yes_bids = effective_ob.get_book("yes", top_n=_TOP_N_BOOK_LEVELS)
+            no_bids = effective_ob.get_book("no", top_n=_TOP_N_BOOK_LEVELS)
+            best_bid = effective_ob.get_best_bid()
+            best_ask = effective_ob.get_best_ask()
+            mid = effective_ob.get_midpoint()
+            spread = effective_ob.get_spread()
+            state.yes_bids = yes_bids
+            state.no_bids = no_bids
+            state.best_bid_cents = best_bid[0] if best_bid else None
+            state.best_ask_cents = best_ask[0] if best_ask else None
+
+        state.book_initialized = bool(effective_ob is not None and effective_ob.initialized)
+
+        # ``data_source`` describes the effective book, not merely the last
+        # transport writer.  Downstream execution gates use it to distinguish
+        # WS-authoritative pricing from REST-degraded pricing; leaving a WS
+        # source in place while REST owns the quote would misclassify the book.
+        if state.quote_owner == "REST_VERIFIED_DEGRADED":
+            state.data_source = "REST_FULL_ORDERBOOK"
+        elif str(state.quote_owner or "").startswith("WS"):
+            state.data_source = "WS_ORDERBOOK_DELTA_LIVE"
+
+        # Quality/transition describe the effective owner-selected book.  Only
+        # the feed whose representation is effective may reset those fields to
+        # a clean baseline for invariant re-evaluation; a REST poll that loses
+        # ownership to WS (or a lagged WS frame that loses to REST) must not
+        # clear or corrupt the effective book's state merely by arriving.
+        if effective_ob is ob and ob.initialized:
+            state.data_quality = "GOOD"
+            state.book_consistency = "GOOD"
+            state.transition = "VALID"
+
+        # ``last_book_update_ts`` is the freshness of the *effective* quote,
+        # not merely the transport message most recently written.  A REST poll
+        # must not rejuvenate a WS-owned book, and a lagged WS delta must not
+        # rejuvenate a REST-owned degraded quote.  Each representation carries
+        # its own freshness marker; project the marker belonging to the owner.
+        if state.quote_owner == "REST_VERIFIED_DEGRADED":
+            _rest_effective_ts = state.last_rest_quote_update_ts
+            if _rest_effective_ts > 0:
+                state.last_book_update_ts = _rest_effective_ts
+                state.last_book_update_wall_ts = time.time() - max(
+                    0.0, time.monotonic() - _rest_effective_ts
+                )
+        elif (
+            str(state.quote_owner or "").startswith("WS_")
+            and self._is_rest_orderbook_via(via)
+        ):
+            state.last_book_update_ts = _prior_book_update_ts
+            state.last_book_update_wall_ts = _prior_book_update_wall_ts
+
+        # PRODUCTION INVARIANT: YES/NO duality check
+        # Kalshi binary markets have YES + NO = 100 cents invariant.
+        # The orderbook carries YES bids and NO bids (asks are derived as 100 - opposite bid),
+        # so the correct invariant is: YES_bid + NO_bid = 100 - spread, i.e.
+        #   0 <= 100 - (YES_bid + NO_bid) <= tolerance
+        # CRITICAL FIX (2026-07-26): The previous check compared abs(YES_bid - NO_bid),
+        # which is mathematically wrong (a healthy 32/66 book "diverged" while a corrupt
+        # 33/1 one-sided book could pass). Corrupt books were then accepted and fed into
+        # signal generation and execution pricing, producing synthetic 99c asks and
+        # non-marketable orders.
+        # CRITICAL FIX (2026-07-29): Separated book_initialized from executable.
+        # book_initialized=True once any snapshot is loaded (data availability).
+        # executable=False only when duality violations exceed threshold (data quality).
+        # This prevents BOOK_NOT_INITIALIZED rejections when book is loaded but has duality issues.
+        duality_violation = False
+        if best_bid is not None and best_ask is not None:
+            best_yes_bid = best_bid[0]
+            best_yes_ask = best_ask[0]
+
+            # Get actual NO bid from NO levels if available
+            if effective_ob.no_levels:
+                actual_best_no_bid = max(effective_ob.no_levels.keys())
+
+                # HARDENING-FIX: Read from threshold_config instead of hardcoded literal
+                duality_tolerance_cents = _threshold_config.get_duality_thresholds().duality_tolerance_cents
+                duality_gap = 100 - (best_yes_bid + actual_best_no_bid)
+                yes_no_sum = best_yes_bid + actual_best_no_bid
+
+                # CRITICAL FIX (2026-07-26): Use absolute gap for symmetric tolerance
+                # A gap of -1c (YES+NO=101c) is as acceptable as +1c (YES+NO=99c)
+                # Both represent 1c deviation from perfect duality
+                if abs(duality_gap) > duality_tolerance_cents:
+                    duality_violation = True
+                    logger.warning(
+                        "[DUALITY-RAW-OB-VIOLATION] ticker=%s "
+                        "yes_bid=%dc no_bid=%dc sum=%dc gap=%dc (tolerance=%dc) | "
+                        "yes_levels=%s no_levels=%s | "
+                        "Book violates YES+NO=100 duality - marking non-executable and "
+                        "triggering REST re-sync.",
+                        ticker,
+                        best_yes_bid, actual_best_no_bid, yes_no_sum, duality_gap, duality_tolerance_cents,
+                        sorted(effective_ob.yes_levels.items())[-3:], sorted(effective_ob.no_levels.items())[-3:]
+                    )
+                    # Track violation count and window before triggering resync
+                    self._track_duality_violation(ticker, duality_gap)
+                else:
+                    # Clear violation count on healthy book
+                    self._clear_duality_violation(ticker)
+            else:
+                # 2026-12-05 (research-backed): NO-ladder-empty is NOT corruption
+                # per se.  In the unified binary book an empty NO-bid ladder only
+                # means no YES offers exist — the BUY-NO direction (executing
+                # against YES bids) may be perfectly healthy.  Measured venue
+                # evidence: one-sided books are the normal consensus state near
+                # resolution (65.7% of final-minute snapshots), because makers
+                # withdraw from the losing side — settlement pressure, not data
+                # failure.  Marking the whole book non-executable blocks the
+                # direction that IS executable.  Only a BOTH-empty book is
+                # genuinely untradeable; keep the violation for that case and
+                # otherwise log + resync for verification without the marking.
+                if effective_ob.yes_levels:
+                    logger.info(
+                        "[DUALITY-ONE-SIDED-OK] ticker=%s NO ladder empty but YES ladder "
+                        "has %d levels (yes_bid=%dc) - direction-aware executable: "
+                        "NO-side purchases remain valid; verifying via REST re-sync.",
+                        ticker, len(effective_ob.yes_levels), best_yes_bid
+                    )
+                    self._clear_duality_violation(ticker)
+                else:
+                    duality_violation = True
+                    logger.warning(
+                        "[DUALITY-RAW-OB-VIOLATION] ticker=%s both ladders empty - "
+                        "book untradeable, marking non-executable and triggering REST re-sync.",
+                        ticker
+                    )
+                    self._track_duality_violation(ticker, None)
 
         # Ticker quote fallback: the orderbook_delta stream is one-sided, so the
         # local ladder can become crossed or one-sided if the opposite tape lags.
@@ -8576,14 +8830,14 @@ class KalshiMarketStateStore:
         if mid is not None:
             lo = float(mid) - _DEPTH_WINDOW_CENTS
             hi = float(mid) + _DEPTH_WINDOW_CENTS
-            yes_depth = sum(sz for p, sz in ob.yes_levels.items() if lo <= p <= hi)
+            yes_depth = sum(sz for p, sz in effective_ob.yes_levels.items() if lo <= p <= hi)
             # CRITICAL FIX: NO depth calculation - convert NO price range to YES-equivalent range
             # NO prices should be converted to YES-equivalent: yes_equiv = 100 - no_price
             # So for NO price range, we need: lo <= 100 - no_price <= hi
             # Which means: 100 - hi <= no_price <= 100 - lo
             no_lo = 100 - hi
             no_hi = 100 - lo
-            no_depth = sum(sz for p, sz in ob.no_levels.items() if no_lo <= p <= no_hi)
+            no_depth = sum(sz for p, sz in effective_ob.no_levels.items() if no_lo <= p <= no_hi)
             depth_10c = yes_depth + no_depth
 
         state.top_of_book_size = top_of_book_size
@@ -8603,13 +8857,13 @@ class KalshiMarketStateStore:
         # so these sizes are reused for the opposite-side executable accessors.
         # Use the quote-override price if present, otherwise the raw orderbook BBO.
         if state.best_bid_cents is not None:
-            new_depth_yes = ob.yes_levels.get(state.best_bid_cents, 0)
+            new_depth_yes = effective_ob.yes_levels.get(state.best_bid_cents, 0)
         else:
             new_depth_yes = best_bid[1] if best_bid else 0
         if state.best_ask_cents is not None:
             # YES ask = 100 - NO bid.  Look up the NO bid level that yields this ask.
             from merid.event_venues.kalshi.binary_price_space import yes_to_no_price
-            new_depth_no = ob.no_levels.get(yes_to_no_price(state.best_ask_cents), 0)
+            new_depth_no = effective_ob.no_levels.get(yes_to_no_price(state.best_ask_cents), 0)
         else:
             new_depth_no = best_ask[1] if best_ask else 0
 
@@ -8685,7 +8939,7 @@ class KalshiMarketStateStore:
         if state.data_source == "UNKNOWN" and ob.initialized:
             if via == "bridge_queue":
                 state.data_source = "WS_ORDERBOOK_DELTA_LIVE"
-            elif via in ("rest_bootstrap", "ws_fallback", "subscribe_fallback", "rest_polling", "ws_subscribe_bootstrap"):
+            elif self._is_rest_orderbook_via(via):
                 state.data_source = "REST_FULL_ORDERBOOK"
             elif via == "quote_fallback":
                 state.data_source = "WS_QUOTE"
@@ -8698,65 +8952,36 @@ class KalshiMarketStateStore:
                 ticker, via, state.data_source,
             )
 
-        # CRITICAL FIX (2026-08-23): An initialized but empty orderbook is a valid
-        # bootstrap for a newly opened contract, but it is not yet usable.  Keep it
-        # SUSPECT and non-executable until a contiguous delta populates at least one
-        # side.  Quote fallbacks must not make an empty book appear executable.
-        # REST-PREFERRED-BBO: a lagged delta stream can drain the local ladder to
-        # empty even while the venue book is healthy; when a fresh REST quote is
-        # available the effective book is the REST book, so do not wipe BBO,
-        # quality, or live-sequence confirmation for the empty local ladder.
-        if ob.initialized and not ob.yes_levels and not ob.no_levels:
-            rest_fresh_s = float(os.getenv("MERID_REST_BBO_MAX_AGE_S", "3.0"))
-            rest_quote_age = (
-                now - state.last_rest_quote_update_ts
-                if state.last_rest_quote_update_ts > 0
-                else float("inf")
-            )
-            if (
-                rest_quote_age <= rest_fresh_s
-                and state.last_rest_bid_cents is not None
-                and state.last_rest_ask_cents is not None
-            ):
-                state.best_bid_cents = state.last_rest_bid_cents
-                state.best_ask_cents = state.last_rest_ask_cents
-                from merid.event_venues.kalshi.binary_price_space import yes_to_no_price as _y2n_rp
-                state.best_no_bid_cents = _y2n_rp(state.last_rest_ask_cents)
-                state.best_no_ask_cents = _y2n_rp(state.last_rest_bid_cents)
-                if state.last_rest_yes_bids is not None:
-                    state.yes_bids = list(state.last_rest_yes_bids)
-                if state.last_rest_no_bids is not None:
-                    state.no_bids = list(state.last_rest_no_bids)
-                state.mid_cents = _exact_mid_cents(state.best_bid_cents, state.best_ask_cents)
-                state.spread_cents = _exact_cents_price(
-                    Decimal(str(state.best_ask_cents)) - Decimal(str(state.best_bid_cents))
-                )
-                state.has_bid = True
-                state.has_ask = True
-                state.has_no_bid = True
-                state.has_no_ask = True
-                state.executable = True
-                # REST owns the effective quote while the WS ladder is empty:
-                # explicit degraded ownership, not normal WS health.
-                state.quote_owner = "REST_VERIFIED_DEGRADED"
-            else:
-                state.executable = False
-                state.live_sequence_confirmed = False
-                if state.data_quality != "INVALID":
-                    state.data_quality = "SUSPECT"
-                    state.book_consistency = "SUSPECT"
-                    state.transition = "BOOTSTRAP_EMPTY"
-                state.best_bid_cents = None
-                state.best_ask_cents = None
-                state.best_no_bid_cents = None
-                state.best_no_ask_cents = None
-                state.mid_cents = None
-                state.spread_cents = None
-                state.has_bid = False
-                state.has_ask = False
-                state.has_no_bid = False
-                state.has_no_ask = False
-                state.liquidity_status = LiquidityStatus.MISSING
+        # CRITICAL FIX (2026-08-23): An initialized but empty orderbook is valid
+        # venue evidence (including a newly opened or determined market), but it
+        # is not executable liquidity.  The emptiness test applies to the
+        # *effective* owner-selected book, not whichever transport happened to
+        # sync last.  REST/WS separation makes the stale-REST substitution that
+        # formerly lived here unnecessary: if fresh REST owns the quote, the
+        # effective book already is the REST book; if it does not own the quote,
+        # copying its stale BBO here would fabricate liquidity.
+        if (
+            effective_ob is not None
+            and effective_ob.initialized
+            and not effective_ob.yes_levels
+            and not effective_ob.no_levels
+        ):
+            state.executable = False
+            if state.data_quality != "INVALID":
+                state.data_quality = "SUSPECT"
+                state.book_consistency = "SUSPECT"
+                state.transition = "BOOTSTRAP_EMPTY"
+            state.best_bid_cents = None
+            state.best_ask_cents = None
+            state.best_no_bid_cents = None
+            state.best_no_ask_cents = None
+            state.mid_cents = None
+            state.spread_cents = None
+            state.has_bid = False
+            state.has_ask = False
+            state.has_no_bid = False
+            state.has_no_ask = False
+            state.liquidity_status = LiquidityStatus.MISSING
 
         # AUDIT: Update per-ticker snapshot counters
         self._snapshots_applied_total[ticker] = self._snapshots_applied_total.get(ticker, 0) + 1

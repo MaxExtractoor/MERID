@@ -205,6 +205,57 @@ class TestSequenceIntegrity:
         assert store.get(TICKER).invalidation_cause == "INVALID_SEQUENCE_GAP"
 
 
+class TestBatchDrainFinalization:
+    """The batched apply path must preserve the same safety semantics as the
+    per-delta path while still syncing expensive derived fields only once."""
+
+    def test_batch_gap_invalidation_survives_post_batch_sync(self):
+        store = _store()
+        _book(store, seq=100)
+        store._delta_queues[TICKER] = deque([_delta(101), _delta(150)])
+
+        with patch.object(store, "_notify_subscribers"):
+            store._drain_ticker_delta_batch(TICKER)
+
+        state = store.get(TICKER)
+        assert state.data_quality == "INVALID"
+        assert state.transition == "INVALID_SEQUENCE_GAP"
+        assert state.executable is False
+        assert state.recovery_required_source == "FULL_SNAPSHOT"
+
+    def test_batch_sync_uses_last_applied_event_age_not_apply_recency(self, monkeypatch):
+        store = _store()
+        _book(store, seq=100)
+        monkeypatch.setattr(
+            store,
+            "_book_event_timing",
+            lambda msg: (3000.0, None, {}),
+        )
+        store._delta_queues[TICKER] = deque([_delta(101)])
+
+        with patch.object(store, "_notify_subscribers"):
+            store._drain_ticker_delta_batch(TICKER)
+
+        state = store.get(TICKER)
+        age_s = time.monotonic() - state.last_book_update_ts
+        assert age_s >= 2.5
+
+    def test_batch_contiguous_delta_finalizes_live_sequence_after_batch_sync(self):
+        store = _store()
+        state = _book(store, seq=100)
+        state.live_sequence_confirmed = False
+        store._delta_queues[TICKER] = deque([_delta(101), _delta(102)])
+
+        with patch.object(store, "_notify_subscribers"):
+            store._drain_ticker_delta_batch(TICKER)
+
+        state = store.get(TICKER)
+        assert state.data_quality == "GOOD"
+        assert state.live_sequence_confirmed is True
+        assert state.quote_owner == "WS_FRESH_VERIFIED"
+        assert state.book_health == BookHealth.LIVE.value
+
+
 # ── Quote ownership / parity ──────────────────────────────────────────────
 
 
@@ -297,9 +348,21 @@ class TestRestOwnedPreservation:
 
     def _rest_owned_state(self, store):
         state = _book(store)
+        # Mirror the production separation: REST ownership is only coherent
+        # when the separated REST book backing it is initialized — every
+        # ownership decision point in market_state requires
+        # ``_rest_ob.get_book(ticker).initialized``, and the preserve gate
+        # fails closed without it.  yes_bid=60 / no_bid=38 -> BBO 60/62,
+        # matching the REST reference fields below.
+        store._rest_ob.apply_snapshot(
+            TICKER,
+            {"ticker": TICKER, "yes": [[0.60, 5]], "no": [[0.38, 4]]},
+        )
         state.last_rest_bid_cents = 60
         state.last_rest_ask_cents = 62
         state.last_rest_quote_update_ts = time.monotonic()
+        state.last_rest_yes_bids = [[60, 5]]
+        state.last_rest_no_bids = [[38, 4]]
         state.last_ws_bid_cents = 40
         state.last_ws_ask_cents = 44
         state.last_ws_update_ts = time.monotonic() - 30.0

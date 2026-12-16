@@ -71,15 +71,17 @@ def validate_orderbook_snapshot(msg: Dict[str, Any]) -> None:
     if "ticker" not in msg and "market_ticker" not in msg:
         raise KalshiOrderbookShapeError("Missing required key: ticker or market_ticker")
     
-    # Check yes/no arrays are present and are lists
-    if "yes" not in msg or not isinstance(msg["yes"], list):
-        raise KalshiOrderbookShapeError("Missing or invalid key: yes (must be list)")
-    
-    if "no" not in msg or not isinstance(msg["no"], list):
-        raise KalshiOrderbookShapeError("Missing or invalid key: no (must be list)")
+    # Kalshi omits a side's ladder key when that side is empty.  Missing
+    # yes/no therefore means an empty ladder, not a malformed snapshot; when
+    # present the value must still be a list.
+    if "yes" in msg and not isinstance(msg["yes"], list):
+        raise KalshiOrderbookShapeError("Invalid key: yes (must be list)")
+
+    if "no" in msg and not isinstance(msg["no"], list):
+        raise KalshiOrderbookShapeError("Invalid key: no (must be list)")
     
     # Validate yes levels are [price, size] pairs
-    for i, level in enumerate(msg["yes"]):
+    for i, level in enumerate(msg.get("yes", [])):
         if not isinstance(level, (list, tuple)) or len(level) < 2:
             raise KalshiOrderbookShapeError(
                 f"Invalid yes level at index {i}: must be [price, size] pair"
@@ -95,7 +97,7 @@ def validate_orderbook_snapshot(msg: Dict[str, Any]) -> None:
             )
     
     # Validate no levels are [price, size] pairs
-    for i, level in enumerate(msg["no"]):
+    for i, level in enumerate(msg.get("no", [])):
         if not isinstance(level, (list, tuple)) or len(level) < 2:
             raise KalshiOrderbookShapeError(
                 f"Invalid no level at index {i}: must be [price, size] pair"
@@ -189,12 +191,6 @@ class LocalOrderbook:
         self.ticker = ticker
         self.yes_levels: Dict[float, float] = defaultdict(float)  # price_cents -> size (contracts)
         self.no_levels: Dict[float, float] = defaultdict(float)
-        # Per-level sequence numbers.  Kalshi orderbook_deltas are one-sided,
-        # so the side that was *not* updated can carry stale prices.  When a
-        # crossed/locked book is detected, we remove the price level with the
-        # older sequence number (the stale side).
-        self._yes_level_seq: Dict[int, int] = {}
-        self._no_level_seq: Dict[int, int] = {}
         self._initialized = False
         self._last_seq: Optional[int] = None
         self._snapshot_ts: Optional[float] = None
@@ -236,8 +232,6 @@ class LocalOrderbook:
         
         self.yes_levels.clear()
         self.no_levels.clear()
-        self._yes_level_seq.clear()
-        self._no_level_seq.clear()
 
         # Kalshi's use_yes_price flag controls whether NO-side prices in the
         # stream are YES-space.  Persist it across snapshots/deltas.
@@ -253,34 +247,55 @@ class LocalOrderbook:
         # integer inputs are used as-is.  This removes the previous heuristic
         # that mis-classified sub-penny cent values as dollars.
         def _to_cents(price, convert_from_yes_space: bool = False) -> float:
-            # Venue books are subpenny (e.g. 0.0010-dollar bids); keep the
-            # documented 0.01-cent grid rather than flooring to whole cents.
-            price_cents = round(float(price) * 100, 4)
+            # Type is the unit contract: integer inputs are local cent prices,
+            # while float/string/Decimal inputs are venue dollar fractions.
+            # A magnitude heuristic cannot represent the boundary correctly —
+            # integer ``1`` means 1c internally, but wire ``1.0``/``"1.0000"``
+            # means 100c.  Preserve the documented 0.01-cent grid rather than
+            # flooring subpenny books to whole cents.
+            if isinstance(price, int) and not isinstance(price, bool):
+                price_cents = round(float(price), 4)
+            else:
+                price_cents = round(float(price) * 100, 4)
             if convert_from_yes_space:
                 price_cents = float(yes_to_no_price(price_cents))
             return price_cents
 
-        snap_seq = snapshot.get("seq") or snapshot.get("sequence") or 0
+        # Accept both the internal ``yes``/``no`` shape and Kalshi's wire
+        # ``yes_dollars_fp``/``no_dollars_fp`` shape.  The market-state layer
+        # normalizes the wire shape before calling us, but keeping this class
+        # strict-to-one-shape here would make any bypass silently initialize an
+        # empty book — the worst possible failure mode for a replacement
+        # snapshot.  Empty lists remain valid; malformed non-empty levels are
+        # ignored exactly as before.
+        yes_levels = snapshot["yes"] if "yes" in snapshot else snapshot.get("yes_dollars_fp", [])
+        no_levels = snapshot["no"] if "no" in snapshot else snapshot.get("no_dollars_fp", [])
 
-        for level in snapshot.get("yes", []):
+        for level in yes_levels:
             if isinstance(level, (list, tuple)) and len(level) >= 2:
                 price, size = level[0], level[1]
-                if size > 0:
+                try:
+                    size_value = float(size)
+                except (TypeError, ValueError):
+                    continue
+                if size_value > 0:
                     price_cents = _to_cents(price)
                     if 0 < price_cents < 100:
-                        self.yes_levels[price_cents] = float(size)
-                        self._yes_level_seq[price_cents] = snap_seq
+                        self.yes_levels[price_cents] = size_value
 
         # Parse no side.  When use_yes_price is set, NO-side prices arrive as
         # YES-space (price of YES) and must be converted to NO-space.
-        for level in snapshot.get("no", []):
+        for level in no_levels:
             if isinstance(level, (list, tuple)) and len(level) >= 2:
                 price, size = level[0], level[1]
-                if size > 0:
+                try:
+                    size_value = float(size)
+                except (TypeError, ValueError):
+                    continue
+                if size_value > 0:
                     price_cents = _to_cents(price, convert_from_yes_space=self._use_yes_price)
                     if 0 < price_cents < 100:
-                        self.no_levels[price_cents] = float(size)
-                        self._no_level_seq[price_cents] = snap_seq
+                        self.no_levels[price_cents] = size_value
 
         self._initialized = True
         self._last_seq = snapshot.get("seq")
@@ -378,27 +393,11 @@ class LocalOrderbook:
         if seq is not None:
             self._last_seq = int(seq)
 
-        # Record the sequence number for the price level that was touched.
-        # This allows us to remove stale crossed levels from the side that
-        # was *not* updated when the two best levels disagree.
-        if side == "yes":
-            if price in self.yes_levels:
-                self._yes_level_seq[price] = self._last_seq or 0
-            else:
-                self._yes_level_seq.pop(price, None)
-        else:
-            if price in self.no_levels:
-                self._no_level_seq[price] = self._last_seq or 0
-            else:
-                self._no_level_seq.pop(price, None)
-
-        # Remove stale, crossed levels caused by one-sided delta streams.
-        # Kalshi orderbook_delta messages are per-side; a fresh NO bid lowers
-        # the YES ask, so stale YES bids above the new YES ask must be removed.
-        # Conversely, a fresh YES bid raises the NO ask, so stale NO bids above
-        # the new NO ask must be removed.  We use per-level sequence numbers to
-        # decide which side is stale when both sides have crossed levels.
-        self._sanitize_crossed_levels()
+        # Do not "repair" crossed levels locally.  Under a contiguous
+        # subscription sequence the delta stream is authoritative; with
+        # exchange-side conflation a transient locked/crossed public book is
+        # expected.  Deleting whichever level looks stale would fabricate a
+        # book the venue never sent and hide real integrity failures.
 
         # Crossed-market invariant: yes_ask + no_ask must be >= 100.
         # If yes_bid + no_bid > 100 or yes_ask + no_ask < 100, the book is
@@ -477,48 +476,6 @@ class LocalOrderbook:
                     )
                 except Exception as e:
                     logger.debug(f"Crossed book alert failed (ask): {e}")
-
-    def _sanitize_crossed_levels(self) -> None:
-        """Remove stale, crossed levels after a one-sided delta.
-
-        Kalshi's ``orderbook_delta`` stream sends per-side updates.  When a
-        fresh NO bid raises the best NO price, the YES ask drops.  Any YES
-        bid above the new YES ask is stale and would have been matched by the
-        exchange.  Symmetrically, a fresh YES bid drops the NO ask, so any NO
-        bid above the new NO ask is stale.
-
-        To decide which side is stale when both best levels cross, we compare
-        the per-level sequence numbers recorded when each level was last
-        touched.  The newer level wins; the older level is removed.
-        """
-        while self.yes_levels and self.no_levels:
-            yes_best = max(self.yes_levels.keys())
-            no_best = max(self.no_levels.keys())
-
-            # Locked markets (yes_bid + no_bid == 100) are allowed.  A strict
-            # cross (sum > 100) means one side is stale and must be removed.
-            if yes_best + no_best <= 100:
-                break
-
-            yes_seq = self._yes_level_seq.get(yes_best, -1)
-            no_seq = self._no_level_seq.get(no_best, -1)
-
-            if yes_seq < no_seq:
-                # YES best is older -> it is the stale side.
-                self.yes_levels.pop(yes_best, None)
-                self._yes_level_seq.pop(yes_best, None)
-                logger.debug(
-                    "[ORDERBOOK-SANITIZE] %s removed stale YES bid %d (seq=%d < no_seq=%d)",
-                    self.ticker, yes_best, yes_seq, no_seq,
-                )
-            else:
-                # NO best is older or tied -> remove NO best.
-                self.no_levels.pop(no_best, None)
-                self._no_level_seq.pop(no_best, None)
-                logger.debug(
-                    "[ORDERBOOK-SANITIZE] %s removed stale NO bid %d (seq=%d <= yes_seq=%d)",
-                    self.ticker, no_best, no_seq, yes_seq,
-                )
 
     def get_best_bid(self) -> Optional[Tuple[float, float]]:
         """Get best bid (highest yes price with size).
@@ -690,8 +647,6 @@ class LocalOrderbook:
         """Clear all orderbook state."""
         self.yes_levels.clear()
         self.no_levels.clear()
-        self._yes_level_seq.clear()
-        self._no_level_seq.clear()
         self._initialized = False
         self._last_seq = None
 

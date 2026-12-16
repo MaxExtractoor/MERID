@@ -1004,7 +1004,7 @@ class TestFullSnapshotPendingDeltaDrop:
         store = KalshiMarketStateStore()
         t = "KXBTC15M-T"
         state = _apply_snapshot(
-            store, _snapshot_msg_15m(t, [[0.60, 5]], [[0.40, 8]]), via="rest_polling"
+            store, _ws_snapshot_msg_15m(t, [[0.60, 5]], [[0.40, 8]]), via="bridge_queue"
         )
         state.data_quality = "INVALID"
         state.transition = "INVALID_INVERTED"
@@ -1012,7 +1012,7 @@ class TestFullSnapshotPendingDeltaDrop:
         state.executable = False
 
         store._apply_delta_internal(
-            t, {"side": "yes", "price_dollars": 0.30, "delta_fp": 5, "seq": 7}
+            t, {"side": "yes", "price_dollars": 0.30, "delta_fp": 5, "seq": 2}
         )
         ob = store._ob.get_book(t)
         assert ob.yes_levels.get(30) == 5

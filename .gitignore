@@ -535,3 +535,4 @@ web/react/playwright-report/
 web/react/test-results/
 web/react/build_out.txt
 web/react/tsc_out*.txt
+.audit_tmp/

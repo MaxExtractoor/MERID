@@ -151,12 +151,16 @@ async def test_rest_recovery_still_applies_for_current_state(monkeypatch):
     monkeypatch.setattr(
         "merid.event_venues.kalshi.port.get_kalshi_execution_port", lambda: port
     )
-    store._ob.apply_snapshot = MagicMock()
+    # REST recovery applies to the separate unsequenced REST reference book
+    # (``_rest_ob``) — never to the sequenced WS book (``_ob``).  Feed
+    # separation is the invariant under test: a REST recovery must not
+    # overwrite or resequence the WS ladder.
+    store._rest_ob.apply_snapshot = MagicMock()
 
     await store._sync_invariant_violation_with_rest(ticker)
 
     port.get_orderbook.assert_awaited_once_with(ticker)
-    store._ob.apply_snapshot.assert_called_once()
+    store._rest_ob.apply_snapshot.assert_called_once()
     assert store._states[ticker] is state
 
 

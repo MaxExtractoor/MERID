@@ -3613,8 +3613,10 @@ class KalshiWebSocketBridge:
                     no_levels.append([float(ask.price), float(ask.size)])
 
         if not yes_levels and not no_levels:
-            logger.warning("[WS-FALLBACK] REST-ORDERBOOK-EMPTY ticker=%s - no usable bid/ask data", ticker)
-            return False
+            logger.warning(
+                "[WS-FALLBACK] REST-ORDERBOOK-EMPTY ticker=%s - applying authoritative empty book",
+                ticker,
+            )
 
         from datetime import datetime, timezone
         msg = {
@@ -3709,10 +3711,14 @@ class KalshiWebSocketBridge:
                         ticker
                     )
 
-                # Check if orderbook is empty
+                # An empty REST orderbook is authoritative venue evidence (for
+                # example a determined market) and must replace the prior REST
+                # reference book.  Dropping it would preserve stale liquidity.
                 if not yes_levels and not no_levels:
-                    logger.warning("[WS-FALLBACK] REST-ORDERBOOK-EMPTY ticker=%s - no usable bid/ask data", ticker)
-                    return
+                    logger.warning(
+                        "[WS-FALLBACK] REST-ORDERBOOK-EMPTY ticker=%s - applying authoritative empty book",
+                        ticker,
+                    )
 
                 msg = {
                     "type": "orderbook_snapshot",
@@ -4069,8 +4075,8 @@ class KalshiWebSocketBridge:
             "count_fp": msg.get("count_fp") or raw.get("count_fp") or raw.get("count") or count,
             "yes_price": raw.get("yes_price") or msg.get("yes_price_dollars") or raw.get("yes_price_dollars"),
             "no_price": raw.get("no_price") or msg.get("no_price_dollars") or raw.get("no_price_dollars"),
-            "yes_price_dollars": msg.get("yes_price_dollars") or raw.get("yes_price_dollars") or raw.get("yes_price"),
-            "no_price_dollars": msg.get("no_price_dollars") or raw.get("no_price_dollars") or raw.get("no_price"),
+            "yes_price_dollars": msg.get("yes_price_dollars") or raw.get("yes_price_dollars"),
+            "no_price_dollars": msg.get("no_price_dollars") or raw.get("no_price_dollars"),
             "price": raw.get("price"),
             "fee": raw.get("fee_cost") or raw.get("fee"),
             "created_at": raw.get("created_time") or raw.get("created_at") or raw.get("ts"),
@@ -4415,7 +4421,9 @@ class KalshiWebSocketBridge:
                 or event.get("ticker") or event.get("market_ticker")
                 or event.get("series_ticker") or ""
             )
-            if event.get("type") == "orderbook_delta":
+            if event.get("type") in (
+                "orderbook_snapshot", "orderbook_delta", "orderbook_sequence_control"
+            ):
                 _bsid = event.get("sid")
                 _bseq = (_bm.get("seq") if isinstance(_bm, dict) else None)
                 if _bseq is None:
@@ -4442,8 +4450,35 @@ class KalshiWebSocketBridge:
                         self._events_dropped += 1
                         return
                     if _sc > 0:
-                        # Handled by the shard thread (same call, off the loop).
-                        event["_sid_gap"] = (_bsid, _bseq_int, _sc)
+                        # Handle the shared-sid gap at the arrival-order
+                        # sequence check, not downstream in the per-ticker
+                        # shard.  Deferring it loses the invalidation entirely
+                        # when this carrying frame is itself shed by queue
+                        # pressure.  The frame remains eligible for the normal
+                        # apply path: unexplained gaps invalidate every book on
+                        # the sid (so the apply-side snapshot gate suppresses
+                        # it), while a fully attributed local drop does not
+                        # manufacture a per-ticker hole in innocent sibling
+                        # books by discarding their contiguous frame.
+                        try:
+                            _store0._handle_sid_sequence_gap(
+                                _bsid,
+                                _bseq_int,
+                                _sc,
+                                _bt,
+                                dropped=event.get("_dropped_delta_frames"),
+                            )
+                            event["_sid_gap_handled"] = 1
+                        except Exception as _gap_exc:
+                            # Fall back to the legacy apply-side handler rather
+                            # than dropping the evidence of the gap.
+                            logger.warning(
+                                "[WS-SID-SEQUENCE-GAP] enqueue-time handling failed sid=%s seq=%s: %s",
+                                _bsid,
+                                _bseq_int,
+                                _gap_exc,
+                            )
+                            event["_sid_gap"] = (_bsid, _bseq_int, _sc)
             _book_q = self._book_queues[hash(_bt) % _BOOK_DRAIN_SHARDS]
 
         # Message deduplication check
@@ -4666,8 +4701,34 @@ class KalshiWebSocketBridge:
         if data.get("type") not in (
             "orderbook_snapshot", "orderbook_delta", "orderbook_sequence_control"
         ):
-            # Substring sniff mispredicted — let the legacy path handle it.
-            return False
+            # The io-loop substring sniff also matches subscription-control
+            # frames because their payload names the ``orderbook_delta``
+            # channel.  Once such a frame has entered this FIFO it cannot be
+            # returned to the legacy parse path without destroying arrival
+            # order (and dropping it would leak its sid seq).  Run the normal
+            # client parser here on the raw-router thread; it is serialized by
+            # the client's parse lock and converts orderbook subscription
+            # control into ``orderbook_sequence_control``.
+            _ws_client = getattr(self, "_ws", None)
+            _parse = getattr(_ws_client, "_parse_message", None)
+            parsed = None
+            if callable(_parse):
+                try:
+                    parsed = _parse(data)
+                except Exception as _parse_exc:
+                    logger.debug("[WS-RAW-ROUTER] control-frame parse failed: %s", _parse_exc)
+            if parsed is None:
+                # Non-orderbook noise matching the substring is intentionally
+                # dropped here only after parsing declined it.  Seq-bearing
+                # orderbook control is converted above, so this cannot leak a
+                # subscription sequence in the normal path.
+                return True
+            data = parsed if isinstance(parsed, dict) else parsed
+            if not isinstance(data, dict) or data.get("type") not in (
+                "orderbook_snapshot", "orderbook_delta", "orderbook_sequence_control"
+            ):
+                self._enqueue_event_sync(data)
+                return True
         data["_t_ws_recv_ns"] = recv_ns
         data["_t_ws_recv_wall_ms"] = recv_wall_ms
         # pq_wait measures raw-router queue residence for this path.
