@@ -30,7 +30,9 @@ export const isSessionScopedPath = (path: string): boolean =>
   path === '/api/v1/kalshi' ||
   path.startsWith('/api/v1/kalshi/') ||
   path === '/api/v1/live-runtime-state' ||
-  path.startsWith('/api/v1/live-runtime-state/');
+  path.startsWith('/api/v1/live-runtime-state/') ||
+  path === '/api/v1/loop' ||
+  path.startsWith('/api/v1/loop/');
 
 let memoryToken: string | null = null;
 

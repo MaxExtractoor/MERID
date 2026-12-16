@@ -6,7 +6,8 @@ against the live server's singletons, ensuring we always introspect the
 actual running instance rather than creating new ones.
 """
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
+from web.api.auth import get_current_session
 from datetime import datetime, timezone
 from typing import Dict, Any
 import json
@@ -21,7 +22,7 @@ from merid.diagnostics.active_vs_truly_live import check_active_vs_truly_live
 from merid.diagnostics.agent_grid_and_signals import check_agent_grid_and_signals
 from merid.diagnostics.end_to_end_signal_path import check_end_to_end_signal_path
 
-router = APIRouter(prefix="/diagnostics", tags=["diagnostics"])
+router = APIRouter(prefix="/diagnostics", tags=["diagnostics"], dependencies=[Depends(get_current_session)])
 
 
 @router.get("/")

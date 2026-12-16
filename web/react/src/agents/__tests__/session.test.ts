@@ -2,8 +2,8 @@
  * Regression tests for agents/session.ts + the auth path in agents/api.ts.
  *
  * Backend contract (verified web/api/kalshi_api.py:186 +
- * kalshi_agent_grid_api.py:38): only the /api/v1/kalshi router is wrapped in
- * Depends(get_current_session); /api/v1/kalshi-grid is unauthenticated.
+ * kalshi_agent_grid_api.py:38): /api/v1/kalshi plus the loop control
+ * surface are session-scoped; /api/v1/kalshi-grid is unauthenticated.
  */
 
 import { isSessionScopedPath, getSessionId, clearSession, ensureSession } from '../session';
@@ -45,6 +45,13 @@ describe('isSessionScopedPath', () => {
   it('does not scope /api/v1/kalshi-grid (different, unauthenticated router)', () => {
     expect(isSessionScopedPath('/api/v1/kalshi-grid/agents')).toBe(false);
     expect(isSessionScopedPath('/api/v1/kalshi-grid/decision-feed?limit=60')).toBe(false);
+  });
+
+  it('scopes loop control routes (kill/unkill require a session)', () => {
+    expect(isSessionScopedPath('/api/v1/loop/guard/kill')).toBe(true);
+    expect(isSessionScopedPath('/api/v1/loop/guard/unkill')).toBe(true);
+    expect(isSessionScopedPath('/api/v1/loop/guard/verdicts')).toBe(true);
+    expect(isSessionScopedPath('/api/v1/loopx/guard/kill')).toBe(false);
   });
 
   it('scopes live-runtime-state routes (halt/release/recover require a session)', () => {

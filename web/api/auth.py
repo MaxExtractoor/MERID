@@ -37,6 +37,30 @@ class EmailAuthRequest(BaseModel):
     password: str = Field(..., min_length=8)
 
 
+
+def _registration_open_to_network() -> bool:
+    """Whether unauthenticated self-registration is allowed on this deployment.
+
+    The local single-operator console intentionally uses username-only session
+    minting.  That is only defensible on a loopback bind with restrictive CORS;
+    on a non-loopback bind it is remote unauthenticated control-plane access.
+    Operators who front the service with a trusted reverse proxy can explicitly
+    opt back in with ``MERID_AUTH_OPEN_REGISTRATION=1`` after putting their own
+    authentication layer in place.
+
+    Fail-closed when ``MERID_SERVER_HOST`` is unset: the canonical launcher
+    (``start_15m.ps1``) always exports the real bind host, so an unset variable
+    means a non-canonical launch whose bind address cannot be proven loopback.
+    """
+    if os.getenv("MERID_AUTH_OPEN_REGISTRATION") == "1":
+        return True
+    raw_host = os.getenv("MERID_SERVER_HOST")
+    if not raw_host:
+        return False
+    host = raw_host.strip().lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
 class RegisterRequest(BaseModel):
     """User registration request."""
     username: str = Field(..., min_length=3, max_length=32)
@@ -188,6 +212,15 @@ async def register_user(request: RegisterRequest):
     
     Optional referral code for referral program.
     """
+    if not _registration_open_to_network():
+        logger.critical(
+            "SECURITY ALERT: blocked open registration on non-loopback bind host=%s",
+            os.getenv("MERID_SERVER_HOST"),
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="open registration is disabled on non-loopback deployments",
+        )
     try:
         user = user_manager.create_user(
             username=request.username,

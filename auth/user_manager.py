@@ -272,7 +272,9 @@ class UserManager:
         
         self._sessions[session_id] = session
         
-        logger.info("Session created for user %s: %s", user_id, session_id)
+        # Never log the full session token — log access must not mean session
+        # hijack.  The prefix is enough to correlate operator reports.
+        logger.info("Session created for user %s: %s…", user_id, session_id[:8])
         return session
     
     def validate_session(self, session_id: str) -> Optional[User]:

@@ -24,7 +24,9 @@ class TestKalshiReadiness:
     @pytest.fixture
     def client(self, mock_app):
         """Test client for FastAPI app"""
-        return TestClient(mock_app)
+        # TrustedHostMiddleware rejects the default 'testserver' host with 400
+        # before routing; present an allowed loopback host.
+        return TestClient(mock_app, base_url="http://127.0.0.1")
     
     def test_readiness_endpoint_exists(self, client):
         """Test that readiness endpoint is accessible"""
@@ -46,7 +48,9 @@ class TestHealthSnapshot:
     @pytest.fixture
     def client(self):
         from web.main_15m_lean import app
-        return TestClient(app)
+        # TrustedHostMiddleware rejects the default 'testserver' host with 400
+        # before routing; present an allowed loopback host.
+        return TestClient(app, base_url="http://127.0.0.1")
 
     def test_health_snapshot_includes_quarantine_path(self, client, monkeypatch):
         """The live 15m end-to-end probe checks quarantine_path in this response."""

@@ -8,7 +8,10 @@ from web.main_15m_lean import app
 
 @pytest.fixture
 def client():
-    return TestClient(app)
+    # The production app mounts TrustedHostMiddleware (DNS-rebinding
+    # defense); the default 'testserver' host is rejected with 400 before
+    # routing, so tests must present an allowed loopback host.
+    return TestClient(app, base_url="http://127.0.0.1")
 
 
 def test_kalshi_endpoints_require_auth(client, monkeypatch):

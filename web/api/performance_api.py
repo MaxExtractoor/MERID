@@ -16,7 +16,8 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Any
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
+from web.api.auth import get_current_session
 from pydantic import BaseModel, Field
 
 from utils.logger import get_logger
@@ -281,7 +282,7 @@ async def get_system_health():
 
 
 @performance_router.post("/reset")
-async def reset_performance_data():
+async def reset_performance_data(session: dict = Depends(get_current_session)):
     """
     Reset performance history.
     
@@ -300,7 +301,7 @@ async def reset_performance_data():
 
 
 @performance_router.post("/profiler/{action}")
-async def control_profiler(action: str):
+async def control_profiler(action: str, session: dict = Depends(get_current_session)):
     """
     Control the profiler state.
     

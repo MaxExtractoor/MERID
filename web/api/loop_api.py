@@ -20,8 +20,9 @@ import asyncio
 from typing import Any, Dict
 from pydantic import BaseModel, Field, field_validator
 
-from fastapi import APIRouter, Query, Request, HTTPException
+from fastapi import APIRouter, Depends, Query, Request, HTTPException
 from utils.logger import get_logger
+from web.api.auth import get_current_session
 
 
 async def _with_timeout(fn, timeout: float = 5.0, fallback=None):
@@ -464,7 +465,7 @@ class KillSwitchRequest(BaseModel):
 
 
 @loop_api_router.post("/guard/kill")
-def activate_kill_switch(req: KillSwitchRequest) -> Dict[str, Any]:
+def activate_kill_switch(req: KillSwitchRequest, session: dict = Depends(get_current_session)) -> Dict[str, Any]:
     """Activate the global kill switch — blocks ALL trade execution.
 
     ERROR HANDLING IMPROVEMENT: Specific exception handling with HTTPException.
@@ -488,7 +489,7 @@ def activate_kill_switch(req: KillSwitchRequest) -> Dict[str, Any]:
 
 
 @loop_api_router.post("/guard/unkill")
-def deactivate_kill_switch() -> Dict[str, Any]:
+def deactivate_kill_switch(session: dict = Depends(get_current_session)) -> Dict[str, Any]:
     """Deactivate the global kill switch — re-enables execution.
 
     ERROR HANDLING IMPROVEMENT: Specific exception handling with HTTPException.
@@ -543,7 +544,7 @@ class DomainKillRequest(BaseModel):
 
 
 @loop_api_router.post("/guard/domain-kill")
-def activate_domain_kill(req: DomainKillRequest) -> Dict[str, Any]:
+def activate_domain_kill(req: DomainKillRequest, session: dict = Depends(get_current_session)) -> Dict[str, Any]:
     """Activate kill switch for a single domain.
 
     ERROR HANDLING IMPROVEMENT: Specific exception handling with HTTPException.
@@ -586,7 +587,7 @@ class DomainUnkillRequest(BaseModel):
 
 
 @loop_api_router.post("/guard/domain-unkill")
-def deactivate_domain_kill(req: DomainUnkillRequest) -> Dict[str, Any]:
+def deactivate_domain_kill(req: DomainUnkillRequest, session: dict = Depends(get_current_session)) -> Dict[str, Any]:
     """Deactivate kill switch for a single domain.
 
     ERROR HANDLING IMPROVEMENT: Specific exception handling with HTTPException.

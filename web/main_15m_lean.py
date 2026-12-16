@@ -192,6 +192,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 logger.info("[MAIN-15M-LEAN] Before FastAPI import")
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 logger.info("[MAIN-15M-LEAN] After FastAPI import")
 
 from utils.logger import get_logger
@@ -1425,7 +1426,7 @@ def md_debug():
     return out
 
 @app.post("/api/v1/reset-startup")
-def reset_startup():
+def reset_startup(session: dict = Depends(get_current_session)):
     """Reset startup state to allow re-triggering (DEBUG ONLY)."""
     env = os.environ.get("MERID_ENV", "prod").lower()
     if env not in ("dev", "development", "test", "testing", "local"):
@@ -2888,7 +2889,7 @@ async def internal_market_state(ticker: str):
 
 
 @app.post("/api/internal/v1/kalshi/resolve-policies")
-async def internal_resolve_policies(request: dict):
+async def internal_resolve_policies(request: dict, session: dict = Depends(get_current_session)):
     """Internal endpoint to resolve trading policies.
     
     Takes asset, regime, edge_result, and strip_context to resolve:
@@ -5063,13 +5064,66 @@ async def _run_startup_phases_v20260530(app):
     
     
 
-# Add CORS middleware to handle OPTIONS requests
+# DNS-rebinding defense for the loopback operator console.  Restrictive CORS
+# alone is insufficient: a rebound attacker origin is same-origin to itself and
+# can reach 127.0.0.1 while sending the attacker's hostname in Host.  Accept only
+# explicit operator hostnames; non-loopback/reverse-proxy deployments must set
+# MERID_ALLOWED_HOSTS deliberately (comma-separated hostnames, without ports).
+def _configured_allowed_hosts() -> list[str]:
+    default = ["127.0.0.1", "localhost"]
+    raw = os.getenv("MERID_ALLOWED_HOSTS")
+    if not raw:
+        return default
+    hosts = [item.strip().split(":", 1)[0] for item in raw.split(",") if item.strip()]
+    if "*" in hosts and os.getenv("MERID_ALLOW_ANY_HOST") != "1":
+        logger.critical(
+            "[SECURITY] MERID_ALLOWED_HOSTS contains '*' without MERID_ALLOW_ANY_HOST=1; using loopback defaults instead"
+        )
+        return default
+    return hosts or default
+
+
+app.add_middleware(
+    TrustedHostMiddleware,
+    allowed_hosts=_configured_allowed_hosts(),
+    www_redirect=False,
+)
+
+
+# Add CORS middleware to handle OPTIONS requests.  The production console is
+# served same-origin by this app; cross-origin access is needed only for the
+# local Vite dev server or an explicitly configured operator origin.  A
+# wildcard here is not harmless merely because the server binds loopback:
+# `/auth/register` mints a session without a password, and permissive preflights
+# would let an unrelated browser page bootstrap that session and reach the
+# authenticated control plane (a localhost CSRF/DNS-rebinding attack).
+def _configured_cors_origins() -> list[str]:
+    default = [
+        "http://127.0.0.1:8011",
+        "http://localhost:8011",
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+    ]
+    raw = os.getenv("MERID_CORS_ORIGINS")
+    if not raw:
+        return default
+    origins = [item.strip() for item in raw.split(",") if item.strip()]
+    if "*" in origins and os.getenv("MERID_CORS_ALLOW_ANY") != "1":
+        logger.critical(
+            "[SECURITY] MERID_CORS_ORIGINS contains '*' without MERID_CORS_ALLOW_ANY=1; using loopback defaults instead"
+        )
+        return default
+    return origins or default
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_configured_cors_origins(),
+    # Sessions are bearer tokens in explicit headers, not cookies.  Credentialed
+    # CORS is unnecessary and would widen the browser attack surface.
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "X-Session-ID", "Content-Type", "Accept"],
 )
 
 
