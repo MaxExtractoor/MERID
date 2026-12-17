@@ -51,3 +51,74 @@ def durable_state_path(env_key: str, filename: str, *, prod_dir: str = "data") -
     if running_under_pytest():
         return pytest_state_dir() / filename
     return Path(prod_dir) / filename
+
+
+# ── Small durable JSON document cache ───────────────────────────────────────
+# Several lane budget files are read on every 15m decision evaluation but
+# written only when a lane emits.  On the production spindle that turns the
+# decision hot path into synchronous disk I/O.  Cache successful parses (and
+# parse failures) by (mtime_ns, size); a write always changes at least one key
+# component on supported filesystems, so the next read revalidates from disk.
+# Payloads are deep-copied both ways so callers cannot mutate the cache.
+
+import copy
+import json
+import threading
+from typing import Any, Dict, Tuple
+
+_JSON_DOC_CACHE: Dict[str, Tuple[Tuple[int, int], Any]] = {}
+_JSON_DOC_ERRORS: Dict[str, Tuple[Tuple[int, int], Exception]] = {}
+_JSON_DOC_CACHE_LOCK = threading.RLock()
+
+
+def load_json_doc_cached(path: str | Path) -> Any:
+    """Load a small JSON document, cached by file ``(mtime_ns, size)``.
+
+    Raises the same broad classes as direct ``open`` + ``json.load`` usage:
+    ``OSError`` for filesystem failures and ``json.JSONDecodeError`` for a
+    malformed document.  A malformed document is cached until the file changes
+    so fail-closed budget callers keep failing closed without paying disk I/O
+    on every evaluation.
+    """
+    p = Path(path)
+    st = p.stat()
+    key = (int(st.st_mtime_ns), int(st.st_size))
+    pkey = str(p)
+    with _JSON_DOC_CACHE_LOCK:
+        hit = _JSON_DOC_CACHE.get(pkey)
+        if hit is not None and hit[0] == key:
+            return copy.deepcopy(hit[1])
+        err = _JSON_DOC_ERRORS.get(pkey)
+        if err is not None and err[0] == key:
+            raise err[1]
+    try:
+        with open(p, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except json.JSONDecodeError as exc:
+        with _JSON_DOC_CACHE_LOCK:
+            _JSON_DOC_ERRORS[pkey] = (key, exc)
+            _JSON_DOC_CACHE.pop(pkey, None)
+        raise
+    with _JSON_DOC_CACHE_LOCK:
+        _JSON_DOC_CACHE[pkey] = (key, copy.deepcopy(doc))
+        _JSON_DOC_ERRORS.pop(pkey, None)
+    return doc
+
+
+def update_json_doc_cache(path: str | Path, doc: Any) -> None:
+    """Update the cache after a successful complete write of ``doc``."""
+    p = Path(path)
+    try:
+        st = p.stat()
+    except OSError:
+        return
+    key = (int(st.st_mtime_ns), int(st.st_size))
+    with _JSON_DOC_CACHE_LOCK:
+        _JSON_DOC_CACHE[str(p)] = (key, copy.deepcopy(doc))
+        _JSON_DOC_ERRORS.pop(str(p), None)
+
+
+def invalidate_json_doc_cache(path: str | Path) -> None:
+    with _JSON_DOC_CACHE_LOCK:
+        _JSON_DOC_CACHE.pop(str(Path(path)), None)
+        _JSON_DOC_ERRORS.pop(str(Path(path)), None)

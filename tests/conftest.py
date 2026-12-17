@@ -946,6 +946,28 @@ def _reset_replay_dispatcher_for_isolation(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _reset_order_attempt_store_for_isolation():
+    """Wipe durable order-attempt rows before/after every test.
+
+    The attempt store is intentionally durable in production so a re-routed
+    intent dedupes against in-flight attempts.  In tests the tmp-redirected
+    sqlite db is shared by every test in the worker, so a terminal row written
+    by one test (e.g. a FILLED taker) silently blocks the submission claim of
+    a later test whose deterministic client_order_id-derived attempt id
+    collides — an isolation leak impossible in production, where each test
+    would be a separate process lifetime.  xdist already shards tests across
+    processes, so no test can depend on another test's rows even today.
+    """
+    from merid.event_venues.kalshi.order_attempt_store import (
+        reset_order_attempt_store_for_testing,
+    )
+
+    reset_order_attempt_store_for_testing()
+    yield
+    reset_order_attempt_store_for_testing()
+
+
+@pytest.fixture(autouse=True)
 def _reset_merid_profile_for_non_15m_tests(request, monkeypatch):
     """Clear the .env-loaded MERID_PROFILE for tests outside 15m directories.
 

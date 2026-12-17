@@ -250,6 +250,9 @@ def compute_per_side_edges(
     # edge_yes = model_prob_yes - order_price_yes
     # In cents: edge_yes_cents = p_hat_yes_cents - order_price_cents
     yes_raw_edge = p_hat_yes_cents - yes_order_price
+    yes_price_is_explicit_order = bool(
+        order_price_cents is not None and is_yes_order
+    )
     
     # CRITICAL FIX 2026-07-28: Maker vs taker economics
     if use_maker_economics:
@@ -259,8 +262,14 @@ def compute_per_side_edges(
         yes_executable_edge = yes_raw_edge
         logger.info("[EDGE-CALC] YES side using MAKER economics: raw_edge=%.2fc, executable_edge=%.2fc (no spread cost, no fee)", yes_raw_edge, yes_executable_edge)
     else:
-        # Taker orders (market orders): cross spread, pay fee
-        yes_spread_cost = spread_metrics.yes_spread_cents  # Full spread for taker execution
+        # Taker orders (market orders): cross spread, pay fee.  When the
+        # caller supplied the actual executable limit/ask, the spread is
+        # already embedded in that price; subtracting the full spread again
+        # double-charges every marketable order.  Only generic side-selection
+        # calls priced at the bid need the spread bridge to the ask.
+        yes_spread_cost = (
+            0.0 if yes_price_is_explicit_order else spread_metrics.yes_spread_cents
+        )
         yes_taker_fee = float(compute_taker_fee_per_contract_cents(yes_order_price, contracts))
         yes_executable_edge = yes_raw_edge - yes_spread_cost - yes_taker_fee
         logger.info("[EDGE-CALC] YES side using TAKER economics: raw_edge=%.2fc, spread_cost=%.2fc, taker_fee=%.2fc, executable_edge=%.2fc", yes_raw_edge, yes_spread_cost, yes_taker_fee, yes_executable_edge)
@@ -295,6 +304,9 @@ def compute_per_side_edges(
     # CRITICAL FIX 2026-07-28: Use no_order_price from lines 195-200, NOT order_price_cents directly
     # The correct side-specific assignment was already done above based on order_side
     no_raw_edge = p_hat_no_cents - no_order_price
+    no_price_is_explicit_order = bool(
+        order_price_cents is not None and is_no_order
+    )
     
     # CRITICAL FIX 2026-07-28: Maker vs taker economics
     if use_maker_economics:
@@ -304,8 +316,12 @@ def compute_per_side_edges(
         no_executable_edge = no_raw_edge
         logger.info("[EDGE-CALC] NO side using MAKER economics: raw_edge=%.2fc, executable_edge=%.2fc (no spread cost, no fee)", no_raw_edge, no_executable_edge)
     else:
-        # Taker orders (market orders): cross spread, pay fee
-        no_spread_cost = spread_metrics.no_spread_cents  # Full spread for taker execution
+        # Taker orders (market orders): cross spread, pay fee.  See the
+        # YES-side note: an explicit executable limit already includes the
+        # spread, so only bid-referenced generic edge needs the spread bridge.
+        no_spread_cost = (
+            0.0 if no_price_is_explicit_order else spread_metrics.no_spread_cents
+        )
         no_taker_fee = float(compute_taker_fee_per_contract_cents(no_order_price, contracts))
         no_executable_edge = no_raw_edge - no_spread_cost - no_taker_fee
         logger.info("[EDGE-CALC] NO side using TAKER economics: raw_edge=%.2fc, spread_cost=%.2fc, taker_fee=%.2fc, executable_edge=%.2fc", no_raw_edge, no_spread_cost, no_taker_fee, no_executable_edge)

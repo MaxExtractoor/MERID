@@ -128,10 +128,9 @@ def test_md_health_fields_match_validator():
 def test_validate_market_state_for_entry_depth_validation():
     """Test that validate_market_state_for_entry correctly validates min_depth_yes/min_depth_no.
     
-    This test ensures the LIQUIDITY-REJECT logic works correctly:
-    - Rejects when depth_yes < min_depth_yes
-    - Rejects when depth_no < min_depth_no
-    - Passes when both depths meet thresholds
+    This test ensures the direction-aware LIQUIDITY-REJECT logic works:
+    - either executable acquisition direction may satisfy the gate
+    - rejects only when neither YES-entry nor NO-entry depth is sufficient
     """
     from merid.prediction.agent_grid_15m import validate_market_state_for_entry
     from merid.event_venues.kalshi.models import KalshiMarketState
@@ -198,7 +197,9 @@ def test_validate_market_state_for_entry_depth_validation():
     assert result_good.ok, f"Good state should pass validation, got reason: {result_good.reason}"
     assert result_good.reason == "OK"
     
-    # Low yes depth should reject with DEPTH-LOW
+    # Low direct YES-bid depth disables only NO entries; the sufficient NO
+    # ladder still backs an executable YES entry, so the direction-blind
+    # pre-decision gate must not veto the market.
     result_low_yes = validate_market_state_for_entry(
         asset="BTC",
         market_id="KXBTC15M-TEST",
@@ -208,10 +209,9 @@ def test_validate_market_state_for_entry_depth_validation():
         min_depth_no=min_depth_no_threshold,
         max_md_staleness_sec=max_staleness_sec,
     )
-    assert not result_low_yes.ok, "Low yes depth should fail validation"
-    assert result_low_yes.reason.startswith("DEPTH-LOW"), f"Expected DEPTH-LOW prefix, got {result_low_yes.reason}"
-    
-    # Low no depth should reject with DEPTH-LOW
+    assert result_low_yes.ok, f"One executable direction should pass, got {result_low_yes.reason}"
+
+    # Symmetrically, low direct NO-bid depth disables only YES entries.
     result_low_no = validate_market_state_for_entry(
         asset="BTC",
         market_id="KXBTC15M-TEST",
@@ -221,8 +221,30 @@ def test_validate_market_state_for_entry_depth_validation():
         min_depth_no=min_depth_no_threshold,
         max_md_staleness_sec=max_staleness_sec,
     )
-    assert not result_low_no.ok, "Low no depth should fail validation"
-    assert result_low_no.reason.startswith("DEPTH-LOW"), f"Expected DEPTH-LOW prefix, got {result_low_no.reason}"
+    assert result_low_no.ok, f"One executable direction should pass, got {result_low_no.reason}"
+
+    state_both_low = KalshiMarketState(
+        ticker="KXBTC15M-TEST",
+        book_initialized=True,
+        executable=True,
+        best_bid_cents=45,
+        best_ask_cents=55,
+        min_depth_yes=5,
+        min_depth_no=3,
+        last_update=datetime.now(timezone.utc),
+        last_update_ts=time.time(),
+    )
+    result_both_low = validate_market_state_for_entry(
+        asset="BTC",
+        market_id="KXBTC15M-TEST",
+        state=state_both_low,
+        minutes_to_expiry=minutes_to_expiry,
+        min_depth_yes=min_depth_yes_threshold,
+        min_depth_no=min_depth_no_threshold,
+        max_md_staleness_sec=max_staleness_sec,
+    )
+    assert not result_both_low.ok, "No executable direction should fail validation"
+    assert result_both_low.reason.startswith("DEPTH-LOW"), result_both_low.reason
 
 
 def test_validate_market_state_for_entry_md_staleness():
@@ -501,3 +523,55 @@ def test_strip_limit_behavior():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_validate_market_state_for_entry_accepts_directional_one_sided_books():
+    """A missing YES-space ask or bid is directional information, not corruption."""
+    from merid.prediction.agent_grid_15m import validate_market_state_for_entry
+    from merid.event_venues.kalshi.models import KalshiMarketState
+    from datetime import datetime, timezone
+    import time
+
+    kwargs = dict(
+        asset="BTC",
+        market_id="KXBTC15M-TEST",
+        minutes_to_expiry=10.0,
+        min_depth_yes=10,
+        min_depth_no=10,
+        max_md_staleness_sec=30.0,
+    )
+    common = dict(
+        ticker="KXBTC15M-TEST",
+        book_initialized=True,
+        executable=True,
+        last_update=datetime.now(timezone.utc),
+        last_update_ts=time.time(),
+    )
+    yes_ladder_only = KalshiMarketState(
+        **common,
+        best_bid_cents=99,
+        best_ask_cents=None,
+        min_depth_yes=100,  # backs the NO ask at 1c
+        min_depth_no=0,
+    )
+    no_ladder_only = KalshiMarketState(
+        **common,
+        best_bid_cents=None,
+        best_ask_cents=99,
+        min_depth_yes=0,
+        min_depth_no=100,  # backs the YES ask at 99c
+    )
+    assert validate_market_state_for_entry(state=yes_ladder_only, **kwargs).ok
+    assert validate_market_state_for_entry(state=no_ladder_only, **kwargs).ok
+
+
+def test_visible_ladder_depth_contracts_tolerates_level_shapes():
+    from merid.prediction.agent_grid_15m import _visible_ladder_depth_contracts
+
+    class Level:
+        def __init__(self, size):
+            self.size = size
+
+    rows = [(95.0, 2.0), [94.0, 3.0], Level(4), {"size": 5}]
+    assert _visible_ladder_depth_contracts(rows) == 14.0
+    assert _visible_ladder_depth_contracts([]) == 0.0

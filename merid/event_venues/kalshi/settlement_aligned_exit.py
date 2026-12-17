@@ -2141,9 +2141,8 @@ class ExitEvaluationRegistry:
         if self._persist_dir is None:
             return
         try:
-            self._persist_dir.mkdir(parents=True, exist_ok=True)
-            with open(self._persist_dir / filename, "a", encoding="utf-8") as f:
-                f.write(json.dumps(record, default=str) + "\n")
+            from utils.async_jsonl_writer import get_async_jsonl_writer
+            get_async_jsonl_writer(self._persist_dir / filename).append(record)
         except Exception as exc:
             logger.debug("[EV-EXIT] persist failed for %s: %s", filename, exc)
 

@@ -12728,6 +12728,8 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
         # Previous bug: defaulted to "yes"/"buy" -> BUY_YES, creating YES bias on incomplete data
         side_raw = candidate.get("side")
         action_raw = candidate.get("action")
+        if isinstance(action_raw, str):
+            action_raw = action_raw.strip().lower()
         
         if not side_raw or not action_raw:
             self._rejection_counters["other"] += 1

@@ -305,7 +305,7 @@ def test_model_revalidation_replays_epc_overlay(monkeypatch):
     # live-mode upward cell replacement or every EPC-applied candidate
     # dies on phantom probability decay.
     _epc_wire(monkeypatch, "live", 0.93)
-    intent = _intent(p_selected=0.93, probability_inputs=_pin(annualized_vol=1.5))
+    intent = _intent(p_selected=0.93, probability_inputs=_pin(annualized_vol=2.8))
     res = _run(intent)
     assert res is None
     assert intent._execution_revalidated is True
@@ -316,7 +316,30 @@ def test_model_revalidation_epc_shadow_mode_does_not_apply(monkeypatch):
     # Shadow mode logs but never replaces the probability — revalidation
     # must match: the model-only value stands and the intent vetoes.
     _epc_wire(monkeypatch, "shadow", 0.93)
-    intent = _intent(p_selected=0.93, probability_inputs=_pin(annualized_vol=1.5))
+    intent = _intent(p_selected=0.93, probability_inputs=_pin(annualized_vol=2.8))
     res = _run(intent)
     assert res is not None and res.status == "rejected"
     assert "stale_decision_model_edge_decayed" in res.reason
+
+
+def test_model_revalidation_supports_one_sided_terminal_book(monkeypatch):
+    """A missing YES ask is valid terminal book truth, not a revalidation crash.
+
+    For a NO buy the executable ask is backed by the YES-bid ladder
+    (NO ask = 100 - YES bid).  The full-model revalidation must skip the
+    two-sided market anchor and still recompute economics from that direction's
+    executable price.
+    """
+    lvl = SimpleNamespace(price_cents=48)
+    book = SimpleNamespace(
+        success=True,
+        yes_levels=[lvl],
+        no_levels=[],
+        timestamp=time.time(),
+    )
+    _wire(monkeypatch, book=book, rti=_rti(99.9))
+    intent = _intent()
+    res = _run(intent)
+    assert res is None
+    assert intent._execution_revalidated is True
+    assert intent.p_selected is not None

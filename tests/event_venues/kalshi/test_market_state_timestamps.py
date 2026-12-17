@@ -379,10 +379,17 @@ def _wait_unified(store, ticker, timeout_s=10.0):
     return u
 
 
-def test_one_sided_orderbook_yes_only_does_not_set_book():
-    """D-H2: a book with only YES bids and no NO bids must not produce an
-    OrderbookSnapshot on the UnifiedMarketState — downstream spread/mid/
-    implied_prob would all be None, confusing agents and the risk system."""
+def test_one_sided_orderbook_yes_only_sets_honest_book_shape():
+    """D-H2 superseded (2026-12 direction-aware rework): a book with only YES
+    bids is valid venue truth — the normal terminal consensus shape (65%+ of
+    final-minute snapshots in the archive evidence).  Kalshi's book is
+    bids-only; YES bids imply a NO ask by complement, so the executable
+    directions are well-defined (sell YES at the bid / buy NO at the
+    complement).  The unified state must represent the shape honestly:
+    populated side present, absent side empty, and NO fabricated consensus
+    mid (implied_prob stays None).  The old D-H2 contract — discarding
+    one-sided books entirely — blinded evaluation in exactly the
+    settlement-convergence windows where edge exists."""
     from merid.event_venues.kalshi.market_state import KalshiMarketStateStore
 
     store = KalshiMarketStateStore()
@@ -403,19 +410,31 @@ def test_one_sided_orderbook_yes_only_does_not_set_book():
 
     u = _wait_unified(store, ticker)
     assert u is not None, "UnifiedMarketState should exist after snapshot"
-    # A one-sided book must NOT produce a valid OrderbookSnapshot.
-    # Before the fix, u.book is set but u.book.no_bids == () and
-    # implied_prob is None — that is the bug.  After the fix u.book must
-    # be None so that recompute_derived() is not called with an invalid book.
-    assert u.book is None, (
-        "One-sided book (YES only) must not set u.book; "
-        f"got book={u.book!r}, implied_prob={u.implied_prob!r}"
-    )
+    # Honest one-sided shape: YES bid side populated, NO bid side empty.
+    assert u.book is not None, "one-sided book is valid venue truth"
+    assert len(u.book.yes_bids) == 2
+    assert u.book.no_bids == ()
+    # No consensus mid exists in a one-sided book — implied_prob must stay
+    # None rather than fabricate a midpoint from a single touch.
+    assert u.implied_prob is None
+
+    # Canonical state derives the complement legs correctly: YES bid 55c
+    # implies NO ask at 45c; the missing NO bid means no YES ask exists.
+    st = store.get(ticker)
+    assert st is not None
+    assert st.best_bid_cents == 55.0
+    assert st.best_ask_cents is None
+    assert st.best_no_bid_cents is None
+    assert st.best_no_ask_cents == 45.0
+    # Direction-aware executability: the book is initialized and executable —
+    # whether a given order can trade is decided per-direction downstream.
+    assert st.book_initialized is True
+    assert st.executable is True
 
 
-def test_one_sided_orderbook_no_only_does_not_set_book():
-    """D-H2: a book with only NO bids and no YES bids must not produce an
-    OrderbookSnapshot on the UnifiedMarketState."""
+def test_one_sided_orderbook_no_only_sets_honest_book_shape():
+    """D-H2 superseded (2026-12 direction-aware rework): mirror image of the
+    YES-only case — NO bids imply a YES ask by complement."""
     from merid.event_venues.kalshi.market_state import KalshiMarketStateStore
 
     store = KalshiMarketStateStore()
@@ -434,10 +453,20 @@ def test_one_sided_orderbook_no_only_does_not_set_book():
 
     u = _wait_unified(store, ticker)
     assert u is not None
-    assert u.book is None, (
-        "One-sided book (NO only) must not set u.book; "
-        f"got book={u.book!r}, implied_prob={u.implied_prob!r}"
-    )
+    assert u.book is not None, "one-sided book is valid venue truth"
+    assert u.book.yes_bids == ()
+    assert len(u.book.no_bids) == 2
+    assert u.implied_prob is None
+
+    # NO bid 45c implies YES ask at 55c; no YES bid exists.
+    st = store.get(ticker)
+    assert st is not None
+    assert st.best_bid_cents is None
+    assert st.best_ask_cents == 55.0
+    assert st.best_no_bid_cents == 45.0
+    assert st.best_no_ask_cents is None
+    assert st.book_initialized is True
+    assert st.executable is True
 
 
 def test_two_sided_orderbook_does_set_book():

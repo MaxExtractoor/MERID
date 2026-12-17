@@ -85,6 +85,10 @@ _cohorts: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
 # pending samples awaiting settlement: (gate, ticker, side) -> sample dict
 _pending: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
 _state_loaded = False
+_maintenance_inflight = False
+_settlement_outcomes_cache: Dict[str, int] = {}
+_settlement_outcomes_offset = 0
+_settlement_outcomes_identity: Optional[Tuple[int, int]] = None
 
 
 def gate_mode() -> str:
@@ -184,34 +188,37 @@ def _load_state() -> None:
             _pending = {}
 
 
-def _save_state() -> None:
-    """Persist state atomically.  Never raises."""
+def _state_payload() -> Dict[str, Any]:
+    """Snapshot the in-memory gate state for durable persistence."""
+    return {
+        "cohorts": {
+            f"{g}|{a}|{s}": {
+                "state": rec["state"],
+                "trailing": rec["trailing"][-_WINDOW:],
+                "last_settled_ts": rec.get("last_settled_ts", 0.0),
+            }
+            for (g, a, s), rec in _cohorts.items()
+        },
+        "pending": [
+            {
+                "gate": g,
+                "ticker": t,
+                "side": p["side"],
+                "asset": p["asset"],
+                "px": p["px"],
+                "ts": p["ts"],
+                "route": p.get("route"),
+                "win_cap_cents": p.get("win_cap_cents"),
+            }
+            for (g, t, _s), p in _pending.items()
+        ],
+        "last_refresh_ts": _last_refresh_ts,
+    }
+
+
+def _write_state_payload(payload: Dict[str, Any]) -> None:
     try:
         _STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "cohorts": {
-                f"{g}|{a}|{s}": {
-                    "state": rec["state"],
-                    "trailing": rec["trailing"][-_WINDOW:],
-                    "last_settled_ts": rec.get("last_settled_ts", 0.0),
-                }
-                for (g, a, s), rec in _cohorts.items()
-            },
-            "pending": [
-                {
-                    "gate": g,
-                    "ticker": t,
-                    "side": p["side"],
-                    "asset": p["asset"],
-                    "px": p["px"],
-                    "ts": p["ts"],
-                    "route": p.get("route"),
-                    "win_cap_cents": p.get("win_cap_cents"),
-                }
-                for (g, t, _s), p in _pending.items()
-            ],
-            "last_refresh_ts": _last_refresh_ts,
-        }
         tmp = _STATE_PATH.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload), encoding="utf-8")
         os.replace(tmp, _STATE_PATH)
@@ -219,11 +226,31 @@ def _save_state() -> None:
         logger.debug("[FADE-GATE] state save failed: %s", e)
 
 
+def _save_state() -> None:
+    """Persist state atomically.  Never raises."""
+    _write_state_payload(_state_payload())
+
+
 def _settlement_map() -> Dict[str, int]:
-    """ticker -> resolved_yes from the settlement outcome feed."""
-    out: Dict[str, int] = {}
+    """ticker -> resolved_yes from the append-only settlement outcome feed.
+
+    The feed is append-only, so each refresh scans only bytes appended since
+    the previous refresh.  A replacement/truncation resets the offset and
+    rebuilds the small in-memory map once.
+    """
+    global _settlement_outcomes_offset, _settlement_outcomes_identity
     try:
+        st = _SETTLEMENTS_PATH.stat()
+        identity = (int(getattr(st, "st_dev", 0)), int(getattr(st, "st_ino", 0)))
+        if (
+            identity != _settlement_outcomes_identity
+            or st.st_size < _settlement_outcomes_offset
+        ):
+            _settlement_outcomes_cache.clear()
+            _settlement_outcomes_offset = 0
+            _settlement_outcomes_identity = identity
         with open(_SETTLEMENTS_PATH, "r", encoding="utf-8", errors="replace") as fh:
+            fh.seek(_settlement_outcomes_offset)
             for line in fh:
                 if '"ticker"' not in line:
                     continue
@@ -234,10 +261,11 @@ def _settlement_map() -> Dict[str, int]:
                 t = r.get("ticker")
                 ry = r.get("resolved_yes")
                 if t and ry is not None:
-                    out[str(t)] = int(ry)
+                    _settlement_outcomes_cache[str(t)] = int(ry)
+            _settlement_outcomes_offset = fh.tell()
     except Exception as e:  # pragma: no cover
         logger.debug("[FADE-GATE] settlement feed read failed: %s", e)
-    return out
+    return dict(_settlement_outcomes_cache)
 
 
 def _refresh_if_due(now: float) -> None:
@@ -302,18 +330,20 @@ def _refresh_if_due(now: float) -> None:
                     gate, asset, side.upper(), n, ev,
                 )
         if changed:
-            _compact_samples_file()
-            _save_state()
+            _schedule_samples_maintenance()
     except Exception as e:  # pragma: no cover - fail-open
         logger.debug("[FADE-GATE] refresh failed (fail-open): %s", e)
 
 
-def _compact_samples_file() -> None:
+def _compact_samples_file(pending_keys=None) -> None:
     """Rewrite the samples file keeping only still-pending samples."""
     try:
         if not _SAMPLES_PATH.exists():
             return
-        pending_keys = set(_pending.keys())
+        if pending_keys is None:
+            pending_keys = set(_pending.keys())
+        else:
+            pending_keys = set(pending_keys)
         kept = []
         with open(_SAMPLES_PATH, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -334,6 +364,46 @@ def _compact_samples_file() -> None:
         os.replace(tmp, _SAMPLES_PATH)
     except Exception as e:  # pragma: no cover
         logger.debug("[FADE-GATE] samples compaction failed: %s", e)
+
+
+def _schedule_samples_maintenance() -> None:
+    """Run compaction/state persistence off the trading hot path.
+
+    ``_refresh_if_due`` is evaluated while the gate lock is held inside a
+    strategy decision.  Rewriting a potentially large JSONL samples file and
+    atomically replacing the state JSON can cost hundreds of milliseconds on
+    the production spindle, so production snapshots the small in-memory state
+    and delegates the file work to one bounded daemon worker.  Tests keep the
+    historical synchronous behavior so assertions remain deterministic.
+    """
+    global _maintenance_inflight
+    if os.environ.get("MERID_ENV", "").strip().lower() in ("testing", "test", "ci"):
+        _compact_samples_file()
+        _save_state()
+        return
+    if _maintenance_inflight:
+        return
+    payload = _state_payload()
+    pending_keys = set(_pending.keys())
+    _maintenance_inflight = True
+
+    def _worker() -> None:
+        global _maintenance_inflight
+        try:
+            _compact_samples_file(pending_keys)
+            _write_state_payload(payload)
+        finally:
+            _maintenance_inflight = False
+
+    try:
+        threading.Thread(
+            target=_worker,
+            name="fade-gate-samples-maintenance",
+            daemon=True,
+        ).start()
+    except Exception:
+        _maintenance_inflight = False
+        # Telemetry maintenance must never break trading.
 
 
 def _record_sample(
@@ -365,9 +435,12 @@ def _record_sample(
             ),
         }
         _pending[key] = sample
-        _SAMPLES_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with open(_SAMPLES_PATH, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(sample) + "\n")
+        try:
+            from utils.async_jsonl_writer import get_async_jsonl_writer
+            get_async_jsonl_writer(_SAMPLES_PATH).append(sample)
+        except Exception:
+            # Telemetry must never block or break the trading decision path.
+            pass
     except Exception as e:  # pragma: no cover - telemetry must never break trading
         logger.debug("[FADE-GATE] sample record failed: %s", e)
 

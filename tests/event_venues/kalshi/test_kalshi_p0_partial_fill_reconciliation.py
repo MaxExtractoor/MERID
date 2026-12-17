@@ -49,6 +49,10 @@ from merid.event_venues.kalshi.kalshi_risk import (
 from tests.event_venues.kalshi.deterministic_kalshi_client import (
     DeterministicKalshiClient,
 )
+from tests.event_venues.kalshi.router_test_harness import (
+    ENTRY_REVALIDATION_ECONOMICS,
+    install_ws_state_mirror,
+)
 
 TICKER = "KXBTC15M-TEST-50000"
 
@@ -173,6 +177,11 @@ def client(monkeypatch) -> DeterministicKalshiClient:
     risk._limits.per_asset_enabled = False
     risk.calibrate_from_balance(100_000_000)
 
+    # Entries must survive the divergence guard and fail-closed submit
+    # revalidation: model the production shape — a live sequence-confirmed
+    # WS book coherent with the seeded REST pull.
+    install_ws_state_mirror(monkeypatch, c)
+
     yield c
 
 
@@ -204,6 +213,9 @@ def _entry_intent(
         snapshot_ts=time.time(),
         edge_pct=5.0,
         confidence=0.7,
+        # Submit-time revalidation is fail-closed: production intents carry
+        # the selected-side probability estimate, so the harness must too.
+        **ENTRY_REVALIDATION_ECONOMICS,
         exit_policy_id="test",
         window_resolution_id="test_window",
         risk_tier="A",
@@ -387,9 +399,14 @@ async def test_ioc_zero_fill_records_zero_exposure(
     )
 
     # Use a taker IOC priced at the displayed ask.  The displayed ask has zero
-    # size, so the order does not fill and is cancelled by the venue, exercising
-    # the zero-fill path.  post_only=True combined with an IOC is invalid and is
-    # coerced to GTC by the execution-mode resolver, so we keep post_only=False.
+    # size — there is no acquisition liquidity at any price.  Through the
+    # post-remediation router the fail-closed submit revalidation walks the
+    # acquisition ladder, finds no fillable levels, and rejects before
+    # anything reaches the venue; the venue-level zero-fill IOC outcome is
+    # only reachable via an in-flight race (book emptied between the guard
+    # check and exchange receipt), which a static harness cannot reproduce.
+    # The invariant this test pins is unchanged either way: zero filled
+    # notional, zero pending exposure, nothing left on the book.
     intent = _entry_intent(
         price_cents=55,
         count=1,
@@ -402,7 +419,8 @@ async def test_ioc_zero_fill_records_zero_exposure(
 
     result = await _route_entry(intent)
 
-    assert result.status == "unfilled_ioc", (result.status, result.reason)
+    assert result.status == "rejected", (result.status, result.reason)
+    assert result.reason.startswith("submit_revalidation:submit_book_invalid"), result.reason
     assert result.executed_count == 0
     assert result.remaining_count == 0
     assert not result.has_execution

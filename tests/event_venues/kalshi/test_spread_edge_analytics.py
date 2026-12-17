@@ -351,3 +351,42 @@ def test_taker_edge_uses_exact_fractional_fee_not_whole_cent_bound():
 
     assert yes_edge.taker_fee_cents == pytest.approx(0.63, abs=1e-6)
     assert yes_edge.taker_fee_cents < 1.0
+
+
+def test_taker_explicit_executable_price_does_not_double_count_spread():
+    """A taker limit at the ask already contains the spread in its price.
+
+    YES bid 89 / YES ask 91 with a 91c taker limit: raw edge is p-91 and
+    must not also subtract the 2c bid/ask spread.  The spread bridge is only
+    for generic bid-referenced side-selection economics.
+    """
+    spread_metrics = compute_canonical_spreads(yes_bid_cents=89, no_bid_cents=9)
+    yes_edge, _ = compute_per_side_edges(
+        p_hat_yes_cents=95.0,
+        spread_metrics=spread_metrics,
+        order_price_cents=91,
+        contracts=1,
+        order_side="yes",
+        use_maker_economics=False,
+    )
+    assert yes_edge.raw_edge_cents == pytest.approx(4.0)
+    assert yes_edge.spread_cost_cents == pytest.approx(0.0)
+    assert yes_edge.executable_edge_cents == pytest.approx(
+        4.0 - yes_edge.taker_fee_cents
+    )
+
+
+def test_taker_generic_bid_reference_still_charges_spread_bridge():
+    """Without an explicit executable order price, bid-referenced taker edge
+    must still pay the full spread to reach the ask."""
+    spread_metrics = compute_canonical_spreads(yes_bid_cents=89, no_bid_cents=9)
+    yes_edge, _ = compute_per_side_edges(
+        p_hat_yes_cents=95.0,
+        spread_metrics=spread_metrics,
+        order_side=None,
+        use_maker_economics=False,
+    )
+    assert yes_edge.spread_cost_cents == pytest.approx(2.0)
+    assert yes_edge.executable_edge_cents == pytest.approx(
+        yes_edge.raw_edge_cents - 2.0 - yes_edge.taker_fee_cents
+    )

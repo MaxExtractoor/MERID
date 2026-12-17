@@ -26,7 +26,6 @@ It is appended to the signal-rejection path only.
 """
 from __future__ import annotations
 
-import json
 import os
 import time
 from pathlib import Path
@@ -144,7 +143,7 @@ def build_record(
 
 
 def write_record(record: Dict[str, Any]) -> None:
-    path = _log_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, default=str) + "\n")
+    # Research telemetry only: serialization and spindle I/O belong on the
+    # shared async writer, never in the per-asset decision evaluation.
+    from utils.async_jsonl_writer import get_async_jsonl_writer
+    get_async_jsonl_writer(_log_path()).append(record)

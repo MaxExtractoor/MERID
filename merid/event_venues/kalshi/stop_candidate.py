@@ -913,8 +913,8 @@ class StopCandidateLedger:
             log_dir = Path(__file__).resolve().parents[3] / "logs"
             log_dir.mkdir(parents=True, exist_ok=True)
             log_file = log_dir / "stop_candidates.jsonl"
-            with open(log_file, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, default=str) + "\n")
+            from utils.async_jsonl_writer import get_async_jsonl_writer
+            get_async_jsonl_writer(log_file).append(entry)
         except Exception as exc:
             logger.debug("[STOP-CANDIDATE] failed to persist residual decision: %s", exc)
 
@@ -928,8 +928,8 @@ class StopCandidateLedger:
         log_file = log_dir / "stop_candidates.jsonl"
         record = candidate.to_dict()
         record["_recorded_at"] = time.time()
-        with open(log_file, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, default=str) + "\n")
+        from utils.async_jsonl_writer import get_async_jsonl_writer
+        get_async_jsonl_writer(log_file).append(record)
 
 
 _ledger = StopCandidateLedger()
@@ -1042,8 +1042,8 @@ def record_signal_disposition(
         log_dir = Path(__file__).resolve().parents[3] / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         log_file = log_dir / "stop_candidates.jsonl"
-        with open(log_file, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, default=str) + "\n")
+        from utils.async_jsonl_writer import get_async_jsonl_writer
+        get_async_jsonl_writer(log_file).append(record)
     except Exception as _disp_exc:
         # Best-effort contract: a recording failure must never replace or mask
         # the execution result, but it is visible — counter + warning, not a

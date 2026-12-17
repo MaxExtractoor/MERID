@@ -217,10 +217,8 @@ def log_observation(
             ),
             "applied": applied,
         }
-        path = _obs_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with _obs_lock, open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec) + "\n")
+        from utils.async_jsonl_writer import get_async_jsonl_writer
+        get_async_jsonl_writer(_obs_path()).append(rec)
     except Exception as exc:  # telemetry must never break trading
         logger.debug("[EMPIRICAL-CAL] observation log failed: %s", exc)
 

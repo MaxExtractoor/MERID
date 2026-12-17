@@ -145,18 +145,84 @@ def test_stale_book_rejected_with_freshness_gate():
     assert q.reason == QuoteUnavailableReason.QUOTE_STALE
 
 
-def test_unconfirmed_bootstrap_rejected():
+def test_unconfirmed_bootstrap_blocks_entry_but_not_exit():
+    state = _state(
+        data_source="BOOTSTRAP_VALID_BUT_UNCONFIRMED",
+        live_sequence_confirmed=False,
+    )
+    q_exit = resolve_executable_quote(
+        "T", "yes", purpose=QuotePurpose.EXIT, state=state
+    )
+    assert isinstance(q_exit, ExecutableQuote)
+
+    q_entry = resolve_executable_quote(
+        "T", "yes", purpose=QuotePurpose.ENTRY, state=state
+    )
+    assert isinstance(q_entry, QuoteUnavailable)
+    assert q_entry.reason == QuoteUnavailableReason.BOOK_UNCONFIRMED_SEQUENCE
+
+
+def test_missing_timestamp_fails_closed_with_freshness_gate():
     q = resolve_executable_quote(
         "T",
         "yes",
         purpose=QuotePurpose.EXIT,
-        state=_state(
-            data_source="BOOTSTRAP_VALID_BUT_UNCONFIRMED",
-            live_sequence_confirmed=False,
-        ),
+        required_freshness_ms=1000,
+        state=_state(last_book_update_ts=0.0),
     )
     assert isinstance(q, QuoteUnavailable)
-    assert q.reason == QuoteUnavailableReason.BOOK_UNCONFIRMED_SEQUENCE
+    assert q.reason == QuoteUnavailableReason.QUOTE_STALE
+    assert "missing" in q.detail
+
+
+def test_yes_ladder_only_book_allows_no_entry_not_yes_entry():
+    """YES bids imply a cheap NO ask; no YES ask exists to buy."""
+    state = _state(
+        best_bid_cents=99,
+        best_ask_cents=None,
+        best_no_bid_cents=None,
+        best_no_ask_cents=1,
+        yes_bids=[(99, 5), (98, 3)],
+        no_bids=[],
+    )
+    q_no = resolve_executable_quote(
+        "T", "no", quantity=2, purpose=QuotePurpose.ENTRY, state=state
+    )
+    assert isinstance(q_no, ExecutableQuote)
+    assert q_no.best_ask_cents == 1
+    assert q_no.vwap_cents == 1
+    assert q_no.available_depth == 8
+
+    q_yes = resolve_executable_quote(
+        "T", "yes", quantity=1, purpose=QuotePurpose.ENTRY, state=state
+    )
+    assert isinstance(q_yes, QuoteUnavailable)
+    assert q_yes.reason == QuoteUnavailableReason.HELD_SIDE_ASK_UNAVAILABLE
+
+
+def test_no_ladder_only_book_allows_yes_entry_not_no_entry():
+    """NO bids imply a cheap YES ask; no NO ask exists to buy."""
+    state = _state(
+        best_bid_cents=None,
+        best_ask_cents=1,
+        best_no_bid_cents=99,
+        best_no_ask_cents=None,
+        yes_bids=[],
+        no_bids=[(99, 6), (98, 4)],
+    )
+    q_yes = resolve_executable_quote(
+        "T", "yes", quantity=2, purpose=QuotePurpose.ENTRY, state=state
+    )
+    assert isinstance(q_yes, ExecutableQuote)
+    assert q_yes.best_ask_cents == 1
+    assert q_yes.vwap_cents == 1
+    assert q_yes.available_depth == 10
+
+    q_no = resolve_executable_quote(
+        "T", "no", quantity=1, purpose=QuotePurpose.ENTRY, state=state
+    )
+    assert isinstance(q_no, QuoteUnavailable)
+    assert q_no.reason == QuoteUnavailableReason.HELD_SIDE_ASK_UNAVAILABLE
 
 
 def test_one_sided_incident_book_no_bid_99():
@@ -198,3 +264,57 @@ def test_no_state_returns_missing():
     q = resolve_executable_quote("T", "yes", purpose=QuotePurpose.EXIT, state=None)
     assert isinstance(q, QuoteUnavailable)
     assert q.reason == QuoteUnavailableReason.STATE_MISSING
+
+
+def test_fractional_ladder_sizes_are_preserved_in_depth_and_vwap():
+    state = _state(
+        yes_bids=[(60, 0.40), (59, 0.75)],
+        min_depth_yes=0.40,
+    )
+    q = resolve_executable_quote(
+        "T", "yes", quantity=0.65, purpose=QuotePurpose.EXIT, state=state
+    )
+    assert isinstance(q, ExecutableQuote)
+    assert q.best_level_size == 0.40
+    assert q.available_depth == 1.15
+    assert q.depth_sufficient is True
+    assert abs(q.vwap_cents - ((60 * 0.40 + 59 * 0.25) / 0.65)) < 1e-9
+
+
+def test_rest_divergence_correction_accepts_one_sided_rest_reference():
+    # NO bid derives only from the YES ask.  A valid terminal REST book may
+    # carry that ask while the YES bid leg is empty; requiring both legs
+    # blocks the split-tape correction exactly when terminal books converge.
+    state = _state(
+        yes_bids=[(60, 3)],
+        no_bids=[(38, 4)],
+        last_ws_bid_cents=60,
+        last_ws_ask_cents=57,       # locked/crossed WS evidence
+        last_rest_bid_cents=None,
+        last_rest_ask_cents=61,
+        last_rest_quote_update_ts=time.monotonic(),
+    )
+    q = resolve_executable_quote(
+        "T", "no", purpose=QuotePurpose.EXIT, state=state
+    )
+    assert isinstance(q, ExecutableQuote)
+    assert q.best_bid_cents == 39   # 100 - one-sided REST YES ask
+    assert q.corrected_to_rest is True
+
+
+def test_scalar_fallback_touch_does_not_fabricate_depth():
+    """A ticker/REST scalar BBO may attest a price, but absent size evidence
+    must remain insufficient instead of becoming a phantom one-contract level."""
+    state = _state(
+        best_bid_cents=60,
+        yes_bids=[],
+        min_depth_yes=0,
+    )
+    q = resolve_executable_quote(
+        "T", "yes", quantity=1, purpose=QuotePurpose.EXIT, state=state
+    )
+    assert isinstance(q, ExecutableQuote)
+    assert q.best_bid_cents == 60
+    assert q.vwap_cents is None
+    assert q.available_depth == 0
+    assert q.depth_sufficient is False

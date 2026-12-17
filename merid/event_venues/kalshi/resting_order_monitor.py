@@ -247,8 +247,8 @@ def _emit_resting_lifecycle(
         row.update(fields)
         try:
             _RESTING_LIFECYCLE_PATH.parent.mkdir(parents=True, exist_ok=True)
-            with open(_RESTING_LIFECYCLE_PATH, "a", encoding="utf-8") as _f:
-                _f.write(_json.dumps(row, default=str) + "\n")
+            from utils.async_jsonl_writer import get_async_jsonl_writer
+            get_async_jsonl_writer(_RESTING_LIFECYCLE_PATH).append(row)
         except Exception as _we:
             logger.debug("[RESTING-LIFECYCLE] ledger write failed: %s", _we)
         if event not in ("RESTING_ORDER_RECHECKED",):

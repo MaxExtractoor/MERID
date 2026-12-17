@@ -67,11 +67,11 @@ class ExecutableQuote:
     best_ask_cents: Optional[float]
 
     # Depth: size at the touched top level and VWAP over ``quantity``
-    best_level_size: int = 0            # contracts at the touched level
+    best_level_size: float = 0          # contracts at the touched level
     vwap_cents: Optional[float] = None  # depth-weighted executable price for qty
-    available_depth: int = 0            # contracts covering the walked ladder
+    available_depth: float = 0          # contracts covering the walked ladder
     depth_sufficient: bool = False      # True when available_depth >= quantity
-    quantity: int = 1
+    quantity: float = 1
 
     # Provenance / trust
     derived_from_reciprocal: bool = False   # True when price came from the
@@ -89,12 +89,12 @@ class ExecutableQuote:
     seconds_to_expiry: Optional[float] = None
 
     # Walked ladder ((price_cents, size) held-side, best-first) for audit
-    levels: Tuple[Tuple[int, int], ...] = ()
+    levels: Tuple[Tuple[float, float], ...] = ()
 
     # Own-liquidity overlay (self-trade-prevention aware depth simulation)
     stp_policy: str = "taker_at_cross"         # self-trade prevention simulated
-    own_liquidity_blocked: int = 0             # own contracts on the walked ladder
-    external_depth_contracts: int = 0          # fillable depth excluding own
+    own_liquidity_blocked: float = 0           # own contracts on the walked ladder
+    external_depth_contracts: float = 0        # fillable depth excluding own
     own_book_anomaly: bool = False             # own qty > public level (desync)
     own_unattributable: int = 0                # own orders with unresolved level
 
@@ -119,13 +119,13 @@ class QuoteUnavailable:
     seconds_to_expiry: Optional[float] = None
 
 
-def _ladder_levels(levels: Any) -> List[Tuple[int, int]]:
+def _ladder_levels(levels: Any) -> List[Tuple[float, float]]:
     """Normalize a ladder payload (state.yes_bids / state.no_bids) into a
     list of (price_cents, size) sorted best-first (descending price).
 
     Accepts lists of tuples/lists/dicts; silently drops malformed rows.
     """
-    out: List[Tuple[int, int]] = []
+    out: List[Tuple[float, float]] = []
     if not levels or not isinstance(levels, (list, tuple)):
         return out
     for lvl in levels:
@@ -140,7 +140,7 @@ def _ladder_levels(levels: Any) -> List[Tuple[int, int]]:
             size = getattr(lvl, "size", getattr(lvl, "count", None))
         try:
             p = float(price)
-            s = int(size)
+            s = float(size)
         except (TypeError, ValueError):
             continue
         if p == int(p):
@@ -175,14 +175,22 @@ def _as_price(value: Any):
     return p
 
 
-def _as_size(value: Any) -> int:
+def _as_size(value: Any) -> float:
+    """Preserve Kalshi centi-contract size precision.
+
+    ``count_fp`` liquidity is fractional (0.01-contract grid).  Integer
+    truncation made 0.40-contract terminal levels invisible to exit depth
+    and VWAP validation.  Integral values still compare equal to their
+    historical integer form.
+    """
     try:
-        return max(0, int(value))
+        size = max(0.0, round(float(value), 4))
     except (TypeError, ValueError):
         return 0
+    return int(size) if size == int(size) else size
 
 
-def _normalize_own_order(o: Any) -> Tuple[Optional[str], Optional[str], Optional[int], int]:
+def _normalize_own_order(o: Any) -> Tuple[Optional[str], Optional[str], Optional[float], float]:
     """Normalize a registry order record to (action, outcome, price_cents, qty).
 
     ``action`` is "buy"/"sell" in economic terms; ``outcome`` is "yes"/"no".
@@ -308,11 +316,11 @@ def _own_qty_by_level(
 
 
 def _vwap_with_ownership(
-    levels: List[Tuple[int, int]],
+    levels: List[Tuple[float, float]],
     own_qty_map: dict,
     quantity: int,
     stp: str = "taker_at_cross",
-) -> Tuple[Optional[float], int, int, int, bool]:
+) -> Tuple[Optional[float], float, float, float, bool]:
     """Ownership-aware depth walk.
 
     Simulates the configured self-trade-prevention policy:
@@ -359,7 +367,7 @@ def _vwap_with_ownership(
     return total_cost / covered, covered, top_external, own_blocked, anomaly
 
 
-def _vwap(levels: List[Tuple[int, int]], quantity: int) -> Tuple[Optional[float], int, int]:
+def _vwap(levels: List[Tuple[float, float]], quantity: float) -> Tuple[Optional[float], float, float]:
     """Walk ``levels`` (best-first, in the trade's own price space) for
     ``quantity`` contracts.
 
@@ -385,7 +393,7 @@ def _vwap(levels: List[Tuple[int, int]], quantity: int) -> Tuple[Optional[float]
     return total_cost / covered, covered, top_size
 
 
-def _held_ladders(state: KalshiMarketState, held_side: str) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]]]:
+def _held_ladders(state: KalshiMarketState, held_side: str) -> Tuple[List[Tuple[float, float]], List[Tuple[float, float]]]:
     """Return (direct_ladder, reciprocal_ladder) in the held side's price space.
 
     - YES: direct = yes_bids (YES bid side) ; reciprocal asks = no_bids mapped
@@ -430,12 +438,15 @@ def _rest_divergence_corrected_bid(
         if not isinstance(rest_ts, (int, float)):
             return None
         max_rest_age_s = float(os.environ.get("MERID_EXIT_QUOTE_REST_MAX_AGE_S", "5.0"))
-        if (
-            rest_bid is None
-            or rest_ask is None
-            or rest_ts <= 0
-            or (time.monotonic() - rest_ts) > max_rest_age_s
-        ):
+        if rest_ts <= 0 or (time.monotonic() - rest_ts) > max_rest_age_s:
+            return None
+        # A valid terminal book is often one-sided.  The correction needs
+        # only the leg that derives the held-side bid: YES needs the YES bid;
+        # NO needs the YES ask (NO_bid = 100 - YES_ask).  Requiring the
+        # opposite REST leg reintroduced direction-blind two-sided gating.
+        if held_side == "yes" and rest_bid is None:
+            return None
+        if held_side == "no" and rest_ask is None:
             return None
         from merid.event_venues.kalshi.binary_price_space import yes_to_no_price as _y2n_eq
         ws_held_bid = float(ws_bid) if held_side == "yes" else float(_y2n_eq(ws_ask))
@@ -484,7 +495,10 @@ def resolve_executable_quote(
         )
 
     now = time.monotonic()
-    quantity = max(1, int(quantity or 1))
+    try:
+        quantity = max(0.01, round(float(quantity if quantity is not None else 1), 2))
+    except (TypeError, ValueError):
+        quantity = 1
 
     def _unavail(reason: str, detail: str = "", st: Optional[KalshiMarketState] = state) -> QuoteUnavailable:
         bid = ask = None
@@ -529,7 +543,8 @@ def resolve_executable_quote(
                         f"data_quality={dq}")
 
     src = getattr(state, "data_source", "") or ""
-    if (src == "BOOTSTRAP_VALID_BUT_UNCONFIRMED"
+    if (purpose == QuotePurpose.ENTRY
+            and src == "BOOTSTRAP_VALID_BUT_UNCONFIRMED"
             and not getattr(state, "live_sequence_confirmed", False)):
         return _unavail(QuoteUnavailableReason.BOOK_UNCONFIRMED_SEQUENCE,
                         "bootstrap snapshot without live-sequence confirmation")
@@ -537,7 +552,10 @@ def resolve_executable_quote(
     _raw_ts = getattr(state, "last_book_update_ts", None)
     last_book_ts = float(_raw_ts) if isinstance(_raw_ts, (int, float)) else 0.0
     age_ms = (now - last_book_ts) * 1000.0 if last_book_ts else None
-    if required_freshness_ms is not None and last_book_ts:
+    if required_freshness_ms is not None:
+        if not last_book_ts:
+            return _unavail(QuoteUnavailableReason.QUOTE_STALE,
+                            "missing book timestamp")
         if age_ms is not None and age_ms > required_freshness_ms:
             return _unavail(QuoteUnavailableReason.QUOTE_STALE,
                             f"age={age_ms:.0f}ms > {required_freshness_ms:.0f}ms")
@@ -602,8 +620,14 @@ def resolve_executable_quote(
         # gates above already validated the owner.  Mark as reciprocal.
         derived = True
         if not trade_levels:
-            _sz = getattr(state, "no_bid_size" if held_side == "no" else "yes_bid_size", 0)
-            trade_levels = [(touched, _as_size(_sz) or 1)]
+            _sz = getattr(state, "no_bid_size" if held_side == "no" else "yes_bid_size", None)
+            if _sz is None:
+                _sz = getattr(state, "min_depth_no" if held_side == "no" else "min_depth_yes", 0)
+            # A scalar fallback BBO can attest an executable touch without
+            # attesting any size.  Keep zero depth as zero; inventing one
+            # contract would make depth-dependent exits believe liquidity
+            # that the venue never published.
+            trade_levels = [(touched, _as_size(_sz))]
 
     if purpose == QuotePurpose.ENTRY and not trade_levels:
         derived = True
@@ -612,7 +636,10 @@ def resolve_executable_quote(
             top_size = _as_size(state.get_executable_ask_size(held_side, ask_cents))
         except Exception:
             top_size = 0
-        trade_levels = [(ask_cents, top_size or 1)]
+        # Unknown/empty fallback depth remains zero.  The limit price may be
+        # executable, but depth-dependent logic must not treat a fabricated
+        # one-contract level as fillable liquidity.
+        trade_levels = [(ask_cents, top_size)]
 
     # ── Own-liquidity overlay ────────────────────────────────────────────
     # The public ladder includes our own resting orders.  Simulate the

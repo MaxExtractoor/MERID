@@ -326,23 +326,15 @@ def test_both_models_same_snapshot_consistent_sign(asset):
 # ---------------------------------------------------------------------------
 
 def test_market_implied_vol_is_relative_annualized():
-    """Inversion is no-Ito (sigma = ln(S/K)/(z*sqrt(T))); feeding it back into
-    the full d2 leaves a residual of exactly -sigma^2 T/2 in the numerator.
-    At realistic 15m vols this is a small systematic, not a unit error."""
+    """Implied-vol inversion must invert the same lognormal digital used by
+    the forward path, including the -sigma^2 T/2 drift correction."""
     implied = _compute_market_implied_vol(
         spot_price=100.06, strike_price=100.0, seconds_to_expiry=300.0,
         market_prob=0.60,
     )
     assert implied is not None and 0.05 < implied < 3.0  # relative, annualized
     c = _compute_bachelier_components(100.06, 100.0, 300.0, implied)
-    # d2 = z_target - sigma*sqrt(T)/2 by construction of the inversion.
-    t_years = 300.0 / _SPY
-    correction = implied * math.sqrt(t_years) / 2.0
-    expected_p = 0.5 * (1.0 + math.erf(
-        (statistics_inv_cdf(0.60) - correction) / math.sqrt(2.0)
-    ))
-    assert c["p_yes_raw"] == pytest.approx(expected_p, abs=2e-4)
-    assert abs(c["p_yes_raw"] - 0.60) < 0.01  # bounded systematic
+    assert c["p_yes_raw"] == pytest.approx(0.60, abs=1e-12)
 
 
 def statistics_inv_cdf(p: float) -> float:
@@ -350,22 +342,35 @@ def statistics_inv_cdf(p: float) -> float:
     return statistics.NormalDist().inv_cdf(p)
 
 
-def test_implied_vol_residual_scales_with_sigma_squared_t():
-    """The omitted -sigma^2 T/2 term means the inversion under-prices by an
-    amount growing with implied vol; at extreme implied vols the bias is a
-    few tenths of a probability point - worth flagging, not a defect."""
+@pytest.mark.parametrize(
+    "spot,strike,market_prob",
+    [
+        (100.06, 100.0, 0.60),   # positive log-moneyness
+        (100.0, 100.5, 0.35),    # negative moneyness: choose the small root
+        (100.5, 100.0, 0.65),
+        (100.0, 100.06, 0.40),
+    ],
+)
+def test_implied_vol_exactly_round_trips_forward_digital(spot, strike, market_prob):
+    """The inversion is a solver for the corrected d2 equation, not an
+    approximation.  In particular the negative-moneyness quadratic has two
+    positive roots; the economically continuous low-vol root must be chosen."""
     implied = _compute_market_implied_vol(
-        spot_price=100.0, strike_price=100.5, seconds_to_expiry=300.0,
-        market_prob=0.35,
+        spot_price=spot, strike_price=strike, seconds_to_expiry=300.0,
+        market_prob=market_prob,
     )
     assert implied is not None
-    c = _compute_bachelier_components(100.0, 100.5, 300.0, implied)
-    t_years = 300.0 / _SPY
-    correction = implied * math.sqrt(t_years) / 2.0
-    expected_p = 0.5 * (1.0 + math.erf(
-        (statistics_inv_cdf(0.35) - correction) / math.sqrt(2.0)
-    ))
-    assert c["p_yes_raw"] == pytest.approx(expected_p, abs=2e-4)
+    c = _compute_bachelier_components(spot, strike, 300.0, implied)
+    assert c["p_yes_raw"] == pytest.approx(market_prob, abs=1e-12)
+
+
+def test_implied_vol_rejects_directionally_inconsistent_market_probability():
+    """A quote implying the opposite side of the strike from spot is evidence
+    of stale strike/quote state, not a trustworthy volatility estimate."""
+    assert _compute_market_implied_vol(
+        spot_price=100.5, strike_price=100.0, seconds_to_expiry=300.0,
+        market_prob=0.35,
+    ) is None
 
 
 # ---------------------------------------------------------------------------
@@ -409,3 +414,28 @@ def test_metadata_fields_present():
     assert d.seconds_to_expiry == pytest.approx(120.0)
     assert d.remaining_count == 60
     assert math.isfinite(d.mean) and math.isfinite(d.std) and d.std > 0
+
+
+# ---------------------------------------------------------------------------
+# 10. One-sided books do not identify implied-vol consensus probability.
+# ---------------------------------------------------------------------------
+
+def test_market_implied_prob_requires_two_sided_bbo():
+    from merid.prediction.trade_decision import market_implied_prob_from_bbo_cents
+
+    assert market_implied_prob_from_bbo_cents(49.0, 51.0) == pytest.approx(0.50)
+    assert market_implied_prob_from_bbo_cents(94.9, 95.1) == pytest.approx(0.95)
+
+
+def test_market_implied_prob_rejects_one_sided_and_crossed_books():
+    from merid.prediction.trade_decision import market_implied_prob_from_bbo_cents
+
+    # A bid-only or ask-only terminal book is an executable bound, not a fair
+    # probability; treating the touch (or a fabricated 50c fallback) as the
+    # consensus price poisons implied-vol inversion.
+    assert market_implied_prob_from_bbo_cents(99.0, None) is None
+    assert market_implied_prob_from_bbo_cents(None, 1.0) is None
+    assert market_implied_prob_from_bbo_cents(0.0, 1.0) is None
+    assert market_implied_prob_from_bbo_cents(99.0, 0.0) is None
+    assert market_implied_prob_from_bbo_cents(60.0, 50.0) is None
+    assert market_implied_prob_from_bbo_cents(None, None) is None

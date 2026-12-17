@@ -770,6 +770,7 @@ class KalshiWebSocketBridge:
         
         # Sequence tracking for gap detection (per-event-type to avoid false positives)
         self._last_sequence: Dict[str, Optional[int]] = {}  # event_type -> last sequence
+        self._last_ws_connection_generation: Optional[int] = None
         self._sequence_gaps: int = 0
         self._sequence_gaps_list: List[Tuple[str, int, int]] = []  # Track (event_type, gap_start, gap_end) for logging
         # Per-ticker throttle for gap-triggered REST resnapshots (Kalshi
@@ -4310,6 +4311,26 @@ class KalshiWebSocketBridge:
                 _payload["_t_bridge_recv_ns"] = _now_ns
                 _payload["_t_bridge_recv_wall_ms"] = _now_wall_ms
 
+        # A reconnect starts a new venue subscription/sequence space even if a
+        # sid is numerically reused.  Reset per-sid continuity before applying
+        # the checks below so the first frame of the fresh connection is not
+        # misread as a gap or duplicate against the dead connection.
+        if isinstance(event, dict):
+            _generation = event.get("_ws_connection_generation")
+            if isinstance(_generation, numbers.Integral) and not isinstance(_generation, bool):
+                _generation = int(_generation)
+                if self._last_ws_connection_generation is None:
+                    self._last_ws_connection_generation = _generation
+                elif _generation != self._last_ws_connection_generation:
+                    logger.info(
+                        "[WS-SEQ-RESET] connection generation %s -> %s; clearing %d sequence cursors",
+                        self._last_ws_connection_generation,
+                        _generation,
+                        len(self._last_sequence),
+                    )
+                    self._last_sequence.clear()
+                    self._last_ws_connection_generation = _generation
+
         # Minimal tracking for sequence gaps and fill metrics
         if isinstance(event, dict):
             event_type = event.get("type", "unknown")
@@ -4323,7 +4344,14 @@ class KalshiWebSocketBridge:
             # Check for sequence gaps in fill events (per-event-type tracking)
             seq = event.get("sequence") or event.get("seq") or event.get("msg_id")
             if seq is not None and isinstance(seq, numbers.Integral) and not isinstance(seq, bool):
-                event_type = "fill"
+                _seq_generation = event.get("_ws_connection_generation")
+                _gen_suffix = (
+                    int(_seq_generation)
+                    if isinstance(_seq_generation, numbers.Integral)
+                    and not isinstance(_seq_generation, bool)
+                    else 0
+                )
+                event_type = f"fill:gen{_gen_suffix}"
                 if event_type in self._last_sequence:
                     expected = self._last_sequence[event_type] + 1
                     if seq > expected:
@@ -4366,7 +4394,18 @@ class KalshiWebSocketBridge:
                     or "unknown"
                 )
                 _sid = event.get("sid")
-                event_type = f"orderbook:sid{_sid}" if _sid is not None else "orderbook"
+                _seq_generation = event.get("_ws_connection_generation")
+                _gen_suffix = (
+                    int(_seq_generation)
+                    if isinstance(_seq_generation, numbers.Integral)
+                    and not isinstance(_seq_generation, bool)
+                    else 0
+                )
+                event_type = (
+                    f"orderbook:sid{_sid}:gen{_gen_suffix}"
+                    if _sid is not None
+                    else f"orderbook:gen{_gen_suffix}"
+                )
                 if event_type in self._last_sequence:
                     expected = self._last_sequence[event_type] + 1
                     if seq > expected:

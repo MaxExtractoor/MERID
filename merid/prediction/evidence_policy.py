@@ -2073,8 +2073,8 @@ def escape_fills_today(path: Optional[str] = None, now: Optional[float] = None) 
     now = time.time() if now is None else float(now)
     day = datetime.fromtimestamp(now, tz=timezone.utc).date().isoformat()
     try:
-        with open(path or escape_state_path(), "r", encoding="utf-8") as f:
-            rec = json.load(f)
+        from utils.durable_paths import load_json_doc_cached
+        rec = load_json_doc_cached(path or escape_state_path())
         if rec.get("date") == day:
             return int(rec.get("count") or 0)
     except Exception:
@@ -2105,6 +2105,8 @@ def record_escape_submission(
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(json.dumps({"date": day, "count": count}))
         os.replace(tmp, p)
+        from utils.durable_paths import update_json_doc_cache
+        update_json_doc_cache(p, {"date": day, "count": count})
     except Exception:
         pass
     return count
@@ -2116,8 +2118,8 @@ def record_escape_submission(
 
 def _rehab_state(path: Optional[str] = None) -> Dict[str, float]:
     try:
-        with open(path or rehab_state_path(), "r", encoding="utf-8") as f:
-            rec = json.load(f)
+        from utils.durable_paths import load_json_doc_cached
+        rec = load_json_doc_cached(path or rehab_state_path())
         if isinstance(rec, dict):
             return {
                 str(k): float(v)
@@ -2162,5 +2164,7 @@ def _record_rehab_probe(
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(json.dumps({"cells": rec}))
         os.replace(tmp, p)
+        from utils.durable_paths import update_json_doc_cache
+        update_json_doc_cache(p, {"cells": rec})
     except Exception:
         pass

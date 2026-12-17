@@ -562,8 +562,8 @@ def _load_state(path: Optional[str] = None, now: Optional[float] = None) -> dict
     day = datetime.fromtimestamp(now, tz=timezone.utc).date().isoformat()
     st = {"date": day, "lanes": {}}
     try:
-        with open(path or lane_state_path(), "r", encoding="utf-8") as f:
-            rec = json.load(f)
+        from utils.durable_paths import load_json_doc_cached
+        rec = load_json_doc_cached(path or lane_state_path())
         if rec.get("date") == day and isinstance(rec.get("lanes"), dict):
             st["lanes"] = rec["lanes"]
     except Exception:
@@ -625,6 +625,8 @@ def record_lane_attempt(
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(json.dumps(st, separators=(",", ":")))
         os.replace(tmp, p)
+        from utils.durable_paths import update_json_doc_cache
+        update_json_doc_cache(p, st)
     except Exception:
         pass
     return int(trec["n"]), int(rec["count"])

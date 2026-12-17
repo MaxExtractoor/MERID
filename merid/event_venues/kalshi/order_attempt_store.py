@@ -1562,3 +1562,46 @@ class OrderAttemptStore:
             for inst in cls._instances.values():
                 inst.close()
 
+
+
+def reset_order_attempt_store_for_testing() -> None:
+    """Remove all persisted attempt rows across known store instances (tests only).
+
+    The store is intentionally durable so that a re-routed intent can dedupe
+    against in-flight attempts.  Within a pytest session the tmp-redirected db
+    is shared by every test in the worker, so without this hook a terminal row
+    written by one test (e.g. a FILLED taker) silently blocks the submission
+    claim of any later test whose deterministic client_order_id collides —
+    an isolation leak that cannot exist in production, where each test would
+    be a separate process lifetime.
+
+    Test-support path: never raise.  Some tests monkeypatch the module-level
+    ``OrderAttemptStore`` name to a factory lambda (substituting a tmp-path
+    instance), so the class attributes may be unreachable at teardown; in that
+    situation the only stores in play are test-local anyway, making the wipe
+    a correct no-op.
+    """
+    try:
+        registry = getattr(OrderAttemptStore, "_instances", None)
+        if not isinstance(registry, dict):
+            return
+        lock = getattr(OrderAttemptStore, "_lock", None)
+        if lock is not None:
+            with lock:
+                instances = list(registry.values())
+        else:
+            instances = list(registry.values())
+    except Exception:
+        return
+    for inst in instances:
+        try:
+            conn = inst._get_conn()
+            conn.execute("DELETE FROM order_attempts")
+            conn.execute("DELETE FROM exit_order_attempts")
+            conn.execute("DELETE FROM exit_order_attempt_events")
+            conn.execute("DELETE FROM order_attempt_fill_events")
+            conn.commit()
+        except Exception:
+            # Test-support path: a store whose schema was never initialized in
+            # this process has nothing to wipe; never fail the test run.
+            pass

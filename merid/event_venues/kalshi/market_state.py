@@ -1323,7 +1323,14 @@ class KalshiMarketStateStore:
         state.data_quality = "GOOD"
         state.book_consistency = "GOOD"
         state.transition = "VALID"
-        state.executable = True
+        # Attestation restores trust in the book evidence; it must not
+        # fabricate liquidity on a side the venue reported empty.  A
+        # one-sided book is executable for the direction backed by its
+        # populated ladder, while a both-empty book remains non-executable.
+        state.executable = (
+            state.best_bid_cents is not None
+            or state.best_ask_cents is not None
+        )
         state.recovery_attested = True
         state.recovery_source = source
         state.recovery_ts = time.monotonic()
@@ -3755,9 +3762,9 @@ class KalshiMarketStateStore:
 
         best_bid = getattr(state, "best_bid_cents", None)
         best_ask = getattr(state, "best_ask_cents", None)
-        if best_bid is None or best_ask is None:
+        if best_bid is None and best_ask is None:
             return False, "NO-BIDASK"
-        if best_bid > best_ask:
+        if best_bid is not None and best_ask is not None and best_bid > best_ask:
             return False, f"CROSSED-BOOK:bid={best_bid}c>ask={best_ask}c"
 
         return True, ""
@@ -3913,8 +3920,14 @@ class KalshiMarketStateStore:
         ws_age_s = time.monotonic() - state.last_ws_update_ts if state.last_ws_update_ts > 0 else float("inf")
         rest_age_s = time.monotonic() - state.last_rest_quote_update_ts if state.last_rest_quote_update_ts > 0 else float("inf")
 
-        has_ws = state.last_ws_bid_cents is not None and state.last_ws_ask_cents is not None
-        has_rest = state.last_rest_bid_cents is not None and state.last_rest_ask_cents is not None
+        has_ws = (
+            state.last_ws_bid_cents is not None
+            or state.last_ws_ask_cents is not None
+        )
+        has_rest = (
+            state.last_rest_bid_cents is not None
+            or state.last_rest_ask_cents is not None
+        )
         rest_usable = has_rest and rest_age_s <= max_rest_age_s
 
         # Raw cross-feed parity: always measured on the raw feeds.
@@ -3922,15 +3935,36 @@ class KalshiMarketStateStore:
         # divergent WS stream stays observable even when REST owns the
         # effective quote.
         if has_ws and has_rest:
-            state.ws_rest_bid_diff_ticks = abs(
-                state.last_ws_bid_cents - state.last_rest_bid_cents
+            state.ws_rest_bid_diff_ticks = (
+                abs(state.last_ws_bid_cents - state.last_rest_bid_cents)
+                if state.last_ws_bid_cents is not None
+                and state.last_rest_bid_cents is not None
+                else None
             )
-            state.ws_rest_ask_diff_ticks = abs(
-                state.last_ws_ask_cents - state.last_rest_ask_cents
+            state.ws_rest_ask_diff_ticks = (
+                abs(state.last_ws_ask_cents - state.last_rest_ask_cents)
+                if state.last_ws_ask_cents is not None
+                and state.last_rest_ask_cents is not None
+                else None
             )
-            state.ws_parity_healthy = max(
-                state.ws_rest_bid_diff_ticks, state.ws_rest_ask_diff_ticks
-            ) <= max_divergence_cents
+            _diffs = [
+                d for d in (
+                    state.ws_rest_bid_diff_ticks,
+                    state.ws_rest_ask_diff_ticks,
+                )
+                if d is not None
+            ]
+            _same_shape = (
+                (state.last_ws_bid_cents is not None)
+                == (state.last_rest_bid_cents is not None)
+                and (state.last_ws_ask_cents is not None)
+                == (state.last_rest_ask_cents is not None)
+            )
+            state.ws_parity_healthy = bool(
+                _same_shape
+                and _diffs
+                and max(_diffs) <= max_divergence_cents
+            )
         else:
             state.ws_rest_bid_diff_ticks = None
             state.ws_rest_ask_diff_ticks = None
@@ -5006,18 +5040,12 @@ class KalshiMarketStateStore:
                 (_ws_best_bid[1] if _ws_best_bid else 0)
                 + (_ws_best_ask[1] if _ws_best_ask else 0)
             )
-            state.depth_10c = 0
-            state.depth_10c_yes = 0
-            state.depth_10c_no = 0
+            state.depth_10c_yes = sum(sz for _, sz in state.yes_bids)
+            state.depth_10c_no = sum(sz for _, sz in state.no_bids)
+            state.depth_10c = state.depth_10c_yes + state.depth_10c_no
             state.min_depth_yes = _ws_best_bid[1] if _ws_best_bid else 0
             state.min_depth_no = _ws_best_ask[1] if _ws_best_ask else 0
-            state.quote_owner = "NONE_UNTRUSTED"
             state.degraded_mode = False
-            state.last_rest_bid_cents = None
-            state.last_rest_ask_cents = None
-            state.last_rest_yes_bids = None
-            state.last_rest_no_bids = None
-            state.last_rest_quote_update_ts = 0.0
         self._sync_unified_book(ticker, state)
 
         # A clean, authoritative snapshot can lift a circuit breaker;
@@ -5036,9 +5064,6 @@ class KalshiMarketStateStore:
             # _sync_book_fields already set the appropriate SUSPECT/INVALID
             # data_quality and executable flag; nothing to attest.
             pass
-        if _ws_snapshot_one_sided:
-            state.executable = False
-
         # Update explicit BookHealth state machine.
         if state.data_quality in ("SUSPECT", "INVALID"):
             self._set_book_health(
@@ -7912,19 +7937,14 @@ class KalshiMarketStateStore:
         u = self._get_or_create_unified(ticker)
 
         # Build typed OrderbookSnapshot from the flat KalshiMarketState fields.
-        # D-H2: require BOTH sides to be non-empty before assembling a snapshot.
-        # A one-sided book produces spread_cents=None, mid_cents=None, and
-        # implied_prob=None — all None — which confuses downstream consumers.
+        # One-sided ladders are authoritative venue truth, especially near
+        # settlement.  Preserve whichever side exists instead of erasing the
+        # whole unified book; the snapshot properties already return None for
+        # missing-side mid/spread consumers, and book freshness must advance
+        # with the latest authoritative apply rather than the last two-sided
+        # book.
         yes_bids_raw = state.yes_bids or []
         no_bids_raw = state.no_bids or []
-
-        if not yes_bids_raw or not no_bids_raw:
-            # One-sided or empty book — do not assemble a snapshot.
-            # Leave u.book as-is (None on first update; keep last valid book
-            # until a two-sided book arrives so stale-book detection still fires).
-            u.book = None
-            recompute_derived(u)
-            return
 
         def _to_levels(raw: list) -> tuple:
             levels = []
@@ -8144,8 +8164,30 @@ class KalshiMarketStateStore:
         _prior_book_update_ts = state.last_book_update_ts
         _prior_book_update_wall_ts = state.last_book_update_wall_ts
         _data_age_s = max(0.0, (applied_event_age_ms or 0.0) / 1000.0)
-        state.last_book_update_ts = time.monotonic() - _data_age_s
-        state.last_book_update_wall_ts = time.time() - _data_age_s
+        _candidate_book_update_ts = time.monotonic() - _data_age_s
+        _candidate_book_update_wall_ts = time.time() - _data_age_s
+        # Kalshi documents that conflated orderbook deltas are emitted in
+        # subscription sequence order, while their embedded ``ts_ms`` values
+        # can decrease between frames (each frame timestamps the latest change
+        # included in that frame).  A later contiguous delta therefore must not
+        # move the effective book's freshness clock backwards merely because
+        # its payload timestamp is older than the prior frame's.  Preserve the
+        # newest evidence time within one continuous WS delta book; snapshots
+        # still replace the book and re-anchor freshness to the snapshot age.
+        if (
+            channel == "orderbook_delta"
+            and via == "bridge_queue"
+            and _prior_book_update_ts > _candidate_book_update_ts
+        ):
+            state.last_book_update_ts = _prior_book_update_ts
+            state.last_book_update_wall_ts = (
+                _prior_book_update_wall_ts
+                if _prior_book_update_wall_ts > 0
+                else time.time() - max(0.0, time.monotonic() - _prior_book_update_ts)
+            )
+        else:
+            state.last_book_update_ts = _candidate_book_update_ts
+            state.last_book_update_wall_ts = _candidate_book_update_wall_ts
         ob_ts = getattr(ob, '_last_exchange_ts', None) or getattr(ob, '_snapshot_ts', None)
         if ob_ts is not None:
             logger.debug(f"[BOUNDARY-3-LOCAL→STATE] ticker={ticker} snapshot_applied exchange_ts={ob_ts} local_ts={state.last_book_update_ts}")
@@ -8201,6 +8243,41 @@ class KalshiMarketStateStore:
 
         # 2026-08-24: Track per-feed BBO ownership and timestamps.
         now = time.monotonic()
+
+        # Shape-aware quote comparison is shared by WS ownership/latch logic and
+        # the REST-poll ownership logic below.  Missing legs are valid one-sided
+        # market truth, not infinities; compare only legs present in both feeds,
+        # but treat a populated-side shape mismatch as material divergence
+        # because it changes which direction is executable.
+        rest_pref_max_age_s = _REST_BBO_MAX_AGE_S
+        rest_pref_min_div_c = _REST_BBO_MIN_DIV_CENTS
+
+        def _quote_shape_valid(bid, ask) -> bool:
+            if bid is None and ask is None:
+                return False
+            if bid is not None and ask is not None and bid >= ask:
+                return False
+            return True
+
+        def _quote_shape(bid, ask):
+            return (bid is not None, ask is not None)
+
+        def _quotes_divergent(bid_a, ask_a, bid_b, ask_b) -> bool:
+            a_any = bid_a is not None or ask_a is not None
+            b_any = bid_b is not None or ask_b is not None
+            if not (a_any and b_any):
+                return False
+            if _quote_shape(bid_a, ask_a) != _quote_shape(bid_b, ask_b):
+                return True
+            diffs = []
+            if bid_a is not None and bid_b is not None:
+                diffs.append(abs(bid_a - bid_b))
+            if ask_a is not None and ask_b is not None:
+                diffs.append(abs(ask_a - ask_b))
+            if not diffs:
+                return True
+            return max(diffs) > rest_pref_min_div_c
+
         if via == "bridge_queue":
             state.last_ws_bid_cents = state.best_bid_cents
             state.last_ws_ask_cents = state.best_ask_cents
@@ -8224,24 +8301,41 @@ class KalshiMarketStateStore:
             # effective quote.
             if (
                 state.last_rest_bid_cents is not None
-                and state.last_rest_ask_cents is not None
+                or state.last_rest_ask_cents is not None
             ):
-                if state.last_ws_bid_cents is not None:
-                    state.ws_rest_bid_diff_ticks = abs(
-                        state.last_ws_bid_cents - state.last_rest_bid_cents
+                state.ws_rest_bid_diff_ticks = (
+                    abs(state.last_ws_bid_cents - state.last_rest_bid_cents)
+                    if state.last_ws_bid_cents is not None
+                    and state.last_rest_bid_cents is not None
+                    else None
+                )
+                state.ws_rest_ask_diff_ticks = (
+                    abs(state.last_ws_ask_cents - state.last_rest_ask_cents)
+                    if state.last_ws_ask_cents is not None
+                    and state.last_rest_ask_cents is not None
+                    else None
+                )
+                _diffs = [
+                    d for d in (
+                        state.ws_rest_bid_diff_ticks,
+                        state.ws_rest_ask_diff_ticks,
                     )
-                if state.last_ws_ask_cents is not None:
-                    state.ws_rest_ask_diff_ticks = abs(
-                        state.last_ws_ask_cents - state.last_rest_ask_cents
-                    )
-                if (
-                    state.ws_rest_bid_diff_ticks is not None
-                    and state.ws_rest_ask_diff_ticks is not None
-                ):
-                    state.ws_parity_healthy = max(
-                        state.ws_rest_bid_diff_ticks, state.ws_rest_ask_diff_ticks
-                    ) <= _WS_REST_PARITY_CENTS
+                    if d is not None
+                ]
+                _same_shape = (
+                    (state.last_ws_bid_cents is not None)
+                    == (state.last_rest_bid_cents is not None)
+                    and (state.last_ws_ask_cents is not None)
+                    == (state.last_rest_ask_cents is not None)
+                )
+                state.ws_parity_healthy = bool(
+                    _same_shape
+                    and _diffs
+                    and max(_diffs) <= _WS_REST_PARITY_CENTS
+                )
+                if state.ws_rest_bid_diff_ticks is not None:
                     _set_divergence_ticks(ticker, "bid", state.ws_rest_bid_diff_ticks)
+                if state.ws_rest_ask_diff_ticks is not None:
                     _set_divergence_ticks(ticker, "ask", state.ws_rest_ask_diff_ticks)
 
             # REST-PREFERRED-BBO (2026-09-27): The Kalshi orderbook_delta stream is
@@ -8254,38 +8348,30 @@ class KalshiMarketStateStore:
             # When a recent REST BBO exists, prefer it over a divergent
             # delta-derived BBO; the router still fetches REST at submit, so REST
             # remains the ground truth either way.
-            rest_pref_max_age_s = _REST_BBO_MAX_AGE_S
-            rest_pref_min_div_c = _REST_BBO_MIN_DIV_CENTS
             rest_age_s = (
                 now - state.last_rest_quote_update_ts
                 if state.last_rest_quote_update_ts > 0
                 else float("inf")
             )
-            ws_two_sided = (
-                state.best_bid_cents is not None
-                and state.best_ask_cents is not None
-                and state.best_bid_cents < state.best_ask_cents
+
+            ws_shape_valid = _quote_shape_valid(
+                state.best_bid_cents, state.best_ask_cents
             )
-            # Divergence is only measurable when a REST BBO exists on both
-            # sides.  A missing REST bid or ask means "not comparable" - never
-            # subtract against None (crashed the batch worker) and never treat
-            # the absent reference as divergent.
-            ws_divergent = (
-                ws_two_sided
-                and state.last_rest_bid_cents is not None
-                and state.last_rest_ask_cents is not None
-                and max(
-                    abs(state.best_bid_cents - state.last_rest_bid_cents),
-                    abs(state.best_ask_cents - state.last_rest_ask_cents),
-                )
-                > rest_pref_min_div_c
+            rest_shape_available = (
+                state.last_rest_bid_cents is not None
+                or state.last_rest_ask_cents is not None
+            )
+            ws_divergent = _quotes_divergent(
+                state.best_bid_cents,
+                state.best_ask_cents,
+                state.last_rest_bid_cents,
+                state.last_rest_ask_cents,
             )
             if (
                 rest_age_s <= rest_pref_max_age_s
-                and state.last_rest_bid_cents is not None
-                and state.last_rest_ask_cents is not None
+                and rest_shape_available
                 and self._rest_ob.get_book(ticker).initialized
-                and (ws_divergent or not ws_two_sided)
+                and (ws_divergent or not ws_shape_valid)
             ):
                 # Rate-limit: this fires on every lagged delta during a fast
                 # market (hundreds/sec); one line per ticker per 10s is enough.
@@ -8318,8 +8404,10 @@ class KalshiMarketStateStore:
                 self._ws_parity_since.pop(ticker, None)
             elif (
                 _owner_pre_delta == "REST_VERIFIED_DEGRADED"
-                and state.last_rest_bid_cents is not None
-                and state.last_rest_ask_cents is not None
+                and (
+                    state.last_rest_bid_cents is not None
+                    or state.last_rest_ask_cents is not None
+                )
                 and self._rest_ob.get_book(ticker).initialized
             ):
                 # 2026-10-04 (owner-latch hysteresis): REST held the quote.
@@ -8335,7 +8423,7 @@ class KalshiMarketStateStore:
                 # quote content agree; REST staleness is then a freshness
                 # problem (REST_STALE at the coherence gate), not an ownership
                 # problem.
-                _parity_delta = ws_two_sided and not ws_divergent
+                _parity_delta = ws_shape_valid and not ws_divergent
                 if _parity_delta:
                     _streak = self._ws_promote_streak.get(ticker, 0) + 1
                     if _streak <= 1:
@@ -8360,7 +8448,7 @@ class KalshiMarketStateStore:
                 # contract above).
                 _snapshot_reclaim = (
                     channel == "orderbook_snapshot"
-                    and ws_two_sided
+                    and ws_shape_valid
                     and state.data_quality == "GOOD"
                     and (
                         rest_age_s > rest_pref_max_age_s
@@ -8395,16 +8483,13 @@ class KalshiMarketStateStore:
             else:
                 self._ws_promote_streak.pop(ticker, None)
                 self._ws_parity_since.pop(ticker, None)
-                if state.best_bid_cents is None or state.best_ask_cents is None:
-                    # No usable effective quote from any trusted owner.
-                    state.quote_owner = "NONE_UNTRUSTED"
         elif self._is_rest_orderbook_via(via):
             state.last_rest_bid_cents = state.best_bid_cents
             state.last_rest_ask_cents = state.best_ask_cents
             # Stash the REST top-N ladders so the REST-preferred-BBO path can
             # restore a consistent book (BBO + depth) when the delta stream lags.
-            state.last_rest_yes_bids = list(yes_bids) if yes_bids else None
-            state.last_rest_no_bids = list(no_bids) if no_bids else None
+            state.last_rest_yes_bids = list(yes_bids or [])
+            state.last_rest_no_bids = list(no_bids or [])
             # Quote freshness is tracked separately from general REST metadata so
             # that catalog/apply_rest_market cannot overwrite the quote clock.
             # Backdate by any queueing delay before this REST snapshot applied:
@@ -8428,17 +8513,22 @@ class KalshiMarketStateStore:
                 and state.last_ws_update_ts > 0
                 and (now - state.last_ws_update_ts) <= _ws_entry_age_s
             )
-            _ws_divergent_now = (
-                state.last_ws_bid_cents is not None
-                and state.last_ws_ask_cents is not None
-                and state.best_bid_cents is not None
-                and state.best_ask_cents is not None
-                and max(
-                    abs(state.last_ws_bid_cents - state.best_bid_cents),
-                    abs(state.last_ws_ask_cents - state.best_ask_cents),
-                ) > int(os.getenv("MERID_REST_BBO_MIN_DIV_CENTS", "3"))
+            _ws_divergent_now = _quotes_divergent(
+                state.last_ws_bid_cents,
+                state.last_ws_ask_cents,
+                state.best_bid_cents,
+                state.best_ask_cents,
             )
-            if _ws_verified_now and not _ws_divergent_now:
+            _rest_has_effective_quote = (
+                state.best_bid_cents is not None
+                or state.best_ask_cents is not None
+            )
+            if not _rest_has_effective_quote:
+                # A both-empty REST book is authoritative absence of liquidity,
+                # not a valid fallback quote owner.
+                state.quote_owner = "NONE_UNTRUSTED"
+                state.degraded_mode = False
+            elif _ws_verified_now and not _ws_divergent_now:
                 # WS book healthy and in parity — REST refreshed its markers
                 # but does not take the effective quote.
                 state.quote_owner = self._derive_ws_quote_owner(state)
@@ -8521,6 +8611,28 @@ class KalshiMarketStateStore:
             state.last_book_update_ts = _prior_book_update_ts
             state.last_book_update_wall_ts = _prior_book_update_wall_ts
 
+        def _topn_levels_to_map(raw):
+            levels = {}
+            for item in raw or []:
+                try:
+                    if isinstance(item, dict):
+                        price = item.get("price_cents", item.get("price"))
+                        size = item.get("size", item.get("quantity", item.get("count")))
+                    else:
+                        price, size = item[0], item[1]
+                    if price is not None and size is not None:
+                        levels[float(price)] = float(size)
+                except (TypeError, ValueError, IndexError):
+                    continue
+            return levels
+
+        # Duality, depth, and emptiness must describe the owner-selected
+        # effective book.  When REST owns the quote over a lagged WS ladder,
+        # validating or sizing the input WS ladder would reject/fabricate the
+        # wrong market shape.
+        owner_yes_levels = _topn_levels_to_map(state.yes_bids)
+        owner_no_levels = _topn_levels_to_map(state.no_bids)
+
         # PRODUCTION INVARIANT: YES/NO duality check
         # Kalshi binary markets have YES + NO = 100 cents invariant.
         # The orderbook carries YES bids and NO bids (asks are derived as 100 - opposite bid),
@@ -8536,36 +8648,41 @@ class KalshiMarketStateStore:
         # executable=False only when duality violations exceed threshold (data quality).
         # This prevents BOOK_NOT_INITIALIZED rejections when book is loaded but has duality issues.
         duality_violation = False
-        if best_bid is not None and best_ask is not None:
-            best_yes_bid = best_bid[0]
-            best_yes_ask = best_ask[0]
+        if state.best_bid_cents is not None and state.best_ask_cents is not None:
+            best_yes_bid = state.best_bid_cents
 
             # Get actual NO bid from NO levels if available
-            if effective_ob.no_levels:
-                actual_best_no_bid = max(effective_ob.no_levels.keys())
+            if owner_no_levels:
+                actual_best_no_bid = max(owner_no_levels.keys())
 
-                # HARDENING-FIX: Read from threshold_config instead of hardcoded literal
-                duality_tolerance_cents = _threshold_config.get_duality_thresholds().duality_tolerance_cents
                 duality_gap = 100 - (best_yes_bid + actual_best_no_bid)
                 yes_no_sum = best_yes_bid + actual_best_no_bid
 
-                # CRITICAL FIX (2026-07-26): Use absolute gap for symmetric tolerance
-                # A gap of -1c (YES+NO=101c) is as acceptable as +1c (YES+NO=99c)
-                # Both represent 1c deviation from perfect duality
-                if abs(duality_gap) > duality_tolerance_cents:
+                # In a unified binary book, YES_bid + NO_bid <= 100 is the
+                # structural no-arbitrage invariant; the positive difference
+                # is merely the displayed spread, not a violation.  The
+                # historical abs(100-sum) tolerance misclassified wide but
+                # valid two-sided books (common in thin 15m crypto tails) as
+                # corrupt.  Only a positive bid-sum excess is impossible in a
+                # simultaneous CLOB and evidence of a split-tape/conflation
+                # artifact.  Locked books (sum == 100) remain permitted here
+                # by existing policy; lane-specific persistence/fade gates
+                # decide whether the artifact is tradable.
+                bid_sum_excess = yes_no_sum - 100
+                if bid_sum_excess > 1e-9:
                     duality_violation = True
                     logger.warning(
                         "[DUALITY-RAW-OB-VIOLATION] ticker=%s "
-                        "yes_bid=%dc no_bid=%dc sum=%dc gap=%dc (tolerance=%dc) | "
+                        "yes_bid=%dc no_bid=%dc sum=%dc excess=%dc | "
                         "yes_levels=%s no_levels=%s | "
-                        "Book violates YES+NO=100 duality - marking non-executable and "
-                        "triggering REST re-sync.",
+                        "Crossed YES+NO bid sum violates no-arbitrage duality - "
+                        "marking non-executable and triggering REST re-sync.",
                         ticker,
-                        best_yes_bid, actual_best_no_bid, yes_no_sum, duality_gap, duality_tolerance_cents,
-                        sorted(effective_ob.yes_levels.items())[-3:], sorted(effective_ob.no_levels.items())[-3:]
+                        best_yes_bid, actual_best_no_bid, yes_no_sum, bid_sum_excess,
+                        sorted(owner_yes_levels.items())[-3:], sorted(owner_no_levels.items())[-3:]
                     )
                     # Track violation count and window before triggering resync
-                    self._track_duality_violation(ticker, duality_gap)
+                    self._track_duality_violation(ticker, bid_sum_excess)
                 else:
                     # Clear violation count on healthy book
                     self._clear_duality_violation(ticker)
@@ -8581,7 +8698,7 @@ class KalshiMarketStateStore:
                 # direction that IS executable.  Only a BOTH-empty book is
                 # genuinely untradeable; keep the violation for that case and
                 # otherwise log + resync for verification without the marking.
-                if effective_ob.yes_levels:
+                if owner_yes_levels:
                     logger.info(
                         "[DUALITY-ONE-SIDED-OK] ticker=%s NO ladder empty but YES ladder "
                         "has %d levels (yes_bid=%dc) - direction-aware executable: "
@@ -8624,8 +8741,13 @@ class KalshiMarketStateStore:
                     and state.best_ask_cents is not None
                     and state.best_bid_cents >= state.best_ask_cents
                 )
-                ob_one_sided = state.best_bid_cents is None or state.best_ask_cents is None
-                if ob_crossed or ob_one_sided:
+                # A one-sided ladder is valid venue truth, not corruption to be
+                # repaired from a depthless ticker quote.  Overwriting the missing
+                # leg fabricates two-sided liquidity and can price exits/taker
+                # entries against size that does not exist.  The ticker fallback
+                # is retained only for internally crossed/locked books while the
+                # authoritative orderbook resynchronizes.
+                if ob_crossed:
                     state.best_bid_cents = state.quoted_bid_cents
                     state.best_ask_cents = state.quoted_ask_cents
                     quote_override_used = True
@@ -8633,12 +8755,11 @@ class KalshiMarketStateStore:
                     self._clear_duality_violation(ticker)
                     logger.debug(
                         "[WS-TICKER-FALLBACK] ticker=%s bid=%s ask=%s quote_age_s=%.2f - "
-                        "using ticker BBO because orderbook was %s",
+                        "using ticker BBO because orderbook was crossed",
                         ticker,
                         state.quoted_bid_cents,
                         state.quoted_ask_cents,
                         quote_age_s,
-                        "crossed" if ob_crossed else "one-sided",
                     )
 
         # CRITICAL FIX (2026-08-01): Populate NO-side specific fields from the
@@ -8782,11 +8903,17 @@ class KalshiMarketStateStore:
             state.last_good_book_ts = datetime.now(timezone.utc)
             state.last_update = datetime.now(timezone.utc)
 
-        # Set executable flag: True only when we have live bid/ask data and the
-        # book is not strictly crossed.
+        # Set executable flag when at least one direction has live executable
+        # liquidity and the book is not strictly crossed.  Kalshi binary books
+        # legitimately converge one-sided: YES ask and NO bid are the same
+        # ladder, as are NO ask and YES bid.  Direction-specific resolution
+        # downstream decides which side is tradable; requiring both derived
+        # BBO legs here would trap the side that is actually executable.
         state.executable = (
-            state.best_bid_cents is not None
-            and state.best_ask_cents is not None
+            (
+                state.best_bid_cents is not None
+                or state.best_ask_cents is not None
+            )
             and not book_inverted
         )
 
@@ -8812,14 +8939,13 @@ class KalshiMarketStateStore:
             )
             state.executable = False  # Override executable flag for (0,100) anomaly
 
-        # Calculate depth.  If the orderbook channel is one-sided but the ticker
-        # quote gave us a valid mid, use the quote mid for the depth window.
-        if mid is None and state.mid_cents is not None:
-            mid = state.mid_cents
+        # Calculate depth around the owner-selected mid, never around a stale
+        # input-feed mid that lost quote ownership.
+        mid = state.mid_cents
 
         top_of_book_size = (
-            (best_bid[1] if best_bid else 0)
-            + (best_ask[1] if best_ask else 0)
+            (owner_yes_levels.get(max(owner_yes_levels), 0) if owner_yes_levels else 0)
+            + (owner_no_levels.get(max(owner_no_levels), 0) if owner_no_levels else 0)
         )
 
         # Initialize depth variables
@@ -8830,14 +8956,21 @@ class KalshiMarketStateStore:
         if mid is not None:
             lo = float(mid) - _DEPTH_WINDOW_CENTS
             hi = float(mid) + _DEPTH_WINDOW_CENTS
-            yes_depth = sum(sz for p, sz in effective_ob.yes_levels.items() if lo <= p <= hi)
+            yes_depth = sum(sz for p, sz in owner_yes_levels.items() if lo <= p <= hi)
             # CRITICAL FIX: NO depth calculation - convert NO price range to YES-equivalent range
             # NO prices should be converted to YES-equivalent: yes_equiv = 100 - no_price
             # So for NO price range, we need: lo <= 100 - no_price <= hi
             # Which means: 100 - hi <= no_price <= 100 - lo
             no_lo = 100 - hi
             no_hi = 100 - lo
-            no_depth = sum(sz for p, sz in effective_ob.no_levels.items() if no_lo <= p <= no_hi)
+            no_depth = sum(sz for p, sz in owner_no_levels.items() if no_lo <= p <= no_hi)
+            depth_10c = yes_depth + no_depth
+        elif effective_ob is not None and effective_ob.initialized:
+            # One-sided books have no meaningful mid, but their populated
+            # ladder is still real executable depth.  Count the visible ladder
+            # rather than reporting zero for the entire terminal market.
+            yes_depth = sum(owner_yes_levels.values())
+            no_depth = sum(owner_no_levels.values())
             depth_10c = yes_depth + no_depth
 
         state.top_of_book_size = top_of_book_size
@@ -8857,13 +8990,13 @@ class KalshiMarketStateStore:
         # so these sizes are reused for the opposite-side executable accessors.
         # Use the quote-override price if present, otherwise the raw orderbook BBO.
         if state.best_bid_cents is not None:
-            new_depth_yes = effective_ob.yes_levels.get(state.best_bid_cents, 0)
+            new_depth_yes = owner_yes_levels.get(state.best_bid_cents, 0)
         else:
             new_depth_yes = best_bid[1] if best_bid else 0
         if state.best_ask_cents is not None:
             # YES ask = 100 - NO bid.  Look up the NO bid level that yields this ask.
             from merid.event_venues.kalshi.binary_price_space import yes_to_no_price
-            new_depth_no = effective_ob.no_levels.get(yes_to_no_price(state.best_ask_cents), 0)
+            new_depth_no = owner_no_levels.get(yes_to_no_price(state.best_ask_cents), 0)
         else:
             new_depth_no = best_ask[1] if best_ask else 0
 
@@ -8961,10 +9094,9 @@ class KalshiMarketStateStore:
         # effective book already is the REST book; if it does not own the quote,
         # copying its stale BBO here would fabricate liquidity.
         if (
-            effective_ob is not None
-            and effective_ob.initialized
-            and not effective_ob.yes_levels
-            and not effective_ob.no_levels
+            state.book_initialized
+            and not owner_yes_levels
+            and not owner_no_levels
         ):
             state.executable = False
             if state.data_quality != "INVALID":
@@ -9026,19 +9158,14 @@ class KalshiMarketStateStore:
         u = self._get_or_create_unified(ticker)
 
         # Build typed OrderbookSnapshot from the flat KalshiMarketState fields.
-        # D-H2: require BOTH sides to be non-empty before assembling a snapshot.
-        # A one-sided book produces spread_cents=None, mid_cents=None, and
-        # implied_prob=None — all None — which confuses downstream consumers.
+        # One-sided ladders are authoritative venue truth, especially near
+        # settlement.  Preserve whichever side exists instead of erasing the
+        # whole unified book; the snapshot properties already return None for
+        # missing-side mid/spread consumers, and book freshness must advance
+        # with the latest authoritative apply rather than the last two-sided
+        # book.
         yes_bids_raw = state.yes_bids or []
         no_bids_raw = state.no_bids or []
-
-        if not yes_bids_raw or not no_bids_raw:
-            # One-sided or empty book — do not assemble a snapshot.
-            # Leave u.book as-is (None on first update; keep last valid book
-            # until a two-sided book arrives so stale-book detection still fires).
-            u.book = None
-            recompute_derived(u)
-            return
 
         def _to_levels(raw: list) -> tuple:
             levels = []

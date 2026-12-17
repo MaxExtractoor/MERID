@@ -339,8 +339,8 @@ def _load_state(path: Optional[str] = None, now: Optional[float] = None) -> dict
     day = datetime.fromtimestamp(now, tz=timezone.utc).date().isoformat()
     st = {"date": day, "count": 0, "tickers": {}}
     try:
-        with open(path or quota_state_path(), "r", encoding="utf-8") as f:
-            rec = json.load(f)
+        from utils.durable_paths import load_json_doc_cached
+        rec = load_json_doc_cached(path or quota_state_path())
         if rec.get("date") == day:
             st["count"] = int(rec.get("count") or 0)
             tickers = rec.get("tickers")
@@ -417,6 +417,8 @@ def record_quota_submission(
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(json.dumps(st, separators=(",", ":")))
         os.replace(tmp, p)
+        from utils.durable_paths import update_json_doc_cache
+        update_json_doc_cache(p, st)
     except Exception:
         pass
     return int(rec["n"]), int(st["count"])
@@ -452,5 +454,7 @@ def release_quota_submission(
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(json.dumps(st, separators=(",", ":")))
         os.replace(tmp, p)
+        from utils.durable_paths import update_json_doc_cache
+        update_json_doc_cache(p, st)
     except Exception:
         pass

@@ -682,18 +682,28 @@ def validate_market_state_for_entry(
     best_ask = getattr(state, "best_ask_cents", 0) or 0
     if best_bid == 0 and best_ask == 100:
         return MarketValidationResult(ok=False, reason="PATTERN-0100")
-    if best_bid == 0 or best_ask == 0:
+    # Kalshi terminal books are legitimately one-sided.  YES bids back the NO
+    # ask; NO bids back the YES ask.  Missing one YES-space BBO leg therefore
+    # means only one acquisition direction is unavailable, not that the market
+    # is unreadable.  Reject only when neither ladder-derived direction exists;
+    # side-specific executability remains enforced downstream.
+    if best_bid == 0 and best_ask == 0:
         return MarketValidationResult(ok=False, reason="NO-BIDASK")
 
-    if state.min_depth_yes < min_depth_yes:
+    yes_entry_depth_ok = (
+        best_ask > 0 and state.min_depth_no >= min_depth_no
+    )
+    no_entry_depth_ok = (
+        best_bid > 0 and state.min_depth_yes >= min_depth_yes
+    )
+    if not yes_entry_depth_ok and not no_entry_depth_ok:
         return MarketValidationResult(
             ok=False,
-            reason=f"DEPTH-LOW:yes_depth={state.min_depth_yes}<threshold={min_depth_yes}",
-        )
-    if state.min_depth_no < min_depth_no:
-        return MarketValidationResult(
-            ok=False,
-            reason=f"DEPTH-LOW:no_depth={state.min_depth_no}<threshold={min_depth_no}",
+            reason=(
+                "DEPTH-LOW:"
+                f"yes_entry_depth={state.min_depth_no}<threshold={min_depth_no};"
+                f"no_entry_depth={state.min_depth_yes}<threshold={min_depth_yes}"
+            ),
         )
 
     if minutes_to_expiry < MIN_TIME_TO_EXPIRY_FOR_ENTRY_MIN:
@@ -1481,8 +1491,8 @@ MERID_REGIME_DETECTOR_ENABLED = os.environ.get(
 def _maker_bid_daily_state() -> dict:
     """Read the maker-bid lane's UTC-day submission counter."""
     try:
-        with open(MERID_MAKER_BID_DAILY_FILE, "r", encoding="utf-8") as f:
-            state = json.load(f)
+        from utils.durable_paths import load_json_doc_cached
+        state = load_json_doc_cached(MERID_MAKER_BID_DAILY_FILE)
         if state.get("date") == datetime.now(timezone.utc).strftime("%Y-%m-%d"):
             return state
     except Exception:
@@ -1536,6 +1546,8 @@ def _record_maker_bid_submission() -> int:
         Path(MERID_MAKER_BID_DAILY_FILE).parent.mkdir(parents=True, exist_ok=True)
         with open(MERID_MAKER_BID_DAILY_FILE, "w", encoding="utf-8") as f:
             json.dump(state, f)
+        from utils.durable_paths import update_json_doc_cache
+        update_json_doc_cache(MERID_MAKER_BID_DAILY_FILE, state)
     except Exception:
         pass
     return state["count"]
@@ -1575,8 +1587,8 @@ _emm_window_lock = threading.Lock()
 def _emm_daily_state() -> dict:
     """Read the EMM lane's UTC-day submission counter."""
     try:
-        with open(MERID_EMM_DAILY_FILE, "r", encoding="utf-8") as f:
-            state = json.load(f)
+        from utils.durable_paths import load_json_doc_cached
+        state = load_json_doc_cached(MERID_EMM_DAILY_FILE)
         if state.get("date") == datetime.now(timezone.utc).strftime("%Y-%m-%d"):
             return state
     except Exception:
@@ -1602,6 +1614,8 @@ def _record_emm_submission(asset: str, ticker: str) -> int:
         Path(MERID_EMM_DAILY_FILE).parent.mkdir(parents=True, exist_ok=True)
         with open(MERID_EMM_DAILY_FILE, "w", encoding="utf-8") as f:
             json.dump(state, f)
+        from utils.durable_paths import update_json_doc_cache
+        update_json_doc_cache(MERID_EMM_DAILY_FILE, state)
     except Exception:
         pass
     return state["count"]
@@ -1627,8 +1641,8 @@ _canary_window_lock = threading.Lock()
 def _canary_daily_state() -> dict:
     """Read the canary lane's UTC-day submission counter."""
     try:
-        with open(MERID_CANARY_DAILY_FILE, "r", encoding="utf-8") as f:
-            state = json.load(f)
+        from utils.durable_paths import load_json_doc_cached
+        state = load_json_doc_cached(MERID_CANARY_DAILY_FILE)
         if state.get("date") == datetime.now(timezone.utc).strftime("%Y-%m-%d"):
             return state
     except Exception:
@@ -1654,6 +1668,8 @@ def _record_canary_submission(asset: str, ticker: str) -> int:
         Path(MERID_CANARY_DAILY_FILE).parent.mkdir(parents=True, exist_ok=True)
         with open(MERID_CANARY_DAILY_FILE, "w", encoding="utf-8") as f:
             json.dump(state, f)
+        from utils.durable_paths import update_json_doc_cache
+        update_json_doc_cache(MERID_CANARY_DAILY_FILE, state)
     except Exception:
         pass
     return state["count"]
@@ -2013,6 +2029,34 @@ MERID_MOMENTUM_FVG_TAKER_EDGE_PCT = float(os.getenv("MERID_MOMENTUM_FVG_TAKER_ED
 MERID_MOMENTUM_FVG_LATE_WINDOW_SECONDS = float(os.getenv("MERID_MOMENTUM_FVG_LATE_WINDOW_SECONDS", "120.0"))
 # Calibrated execution-impact reserve added to the all-in expected cost (cents).
 MERID_EV_IMPACT_RESERVE_CENTS = float(os.getenv("MERID_EV_IMPACT_RESERVE_CENTS", "0.5"))
+
+
+def _visible_ladder_depth_contracts(levels: Any) -> float:
+    """Total size in a visible ladder snapshot, tolerant of tuple/object rows.
+
+    ``depth_10c_*`` is a mid-centred liquidity metric, not acquisition depth:
+    in a wide converged book the executable ask can sit outside that window.
+    Entry feasibility must therefore use the actual ladder the taker will
+    walk; exact VWAP sufficiency is still revalidated at submit.
+    """
+    total = 0.0
+    for level in levels or []:
+        size = None
+        try:
+            if isinstance(level, dict):
+                size = level.get("size", level.get("quantity", level.get("count")))
+            elif isinstance(level, (list, tuple)) and len(level) >= 2:
+                size = level[1]
+            else:
+                size = getattr(level, "size", None)
+        except Exception:
+            size = None
+        try:
+            if size is not None:
+                total += max(0.0, float(size))
+        except (TypeError, ValueError):
+            continue
+    return total
 
 
 def _lookup_displayed_depth(market_state: Any, signal_side: str, price_cents: int) -> Optional[int]:
@@ -8357,13 +8401,13 @@ class LeanAgent15m:
         # overconfident when a bad env override or stale input is supplied.
         effective_seconds = max(float(seconds_to_expiry), 1.0)
         yes_bid_cents = max(0.0, 100.0 - no_ask) if no_ask > 0 else 0.0
-        yes_mid_cents = (
-            (yes_bid_cents + yes_ask) / 2.0
-            if yes_bid_cents > 0 and yes_ask > 0
-            else max(yes_ask, 100.0 - no_ask, 50.0)
+        # Implied-vol inversion needs a consensus fair price.  A one-sided
+        # touch is only an executable bound, and a synthetic 50c midpoint is
+        # pure fabrication in a converged book; neither may anchor volatility.
+        market_prob = market_implied_prob_from_bbo_cents(
+            yes_bid_cents,
+            yes_ask,
         )
-        yes_mid_cents = max(1.0, min(99.0, yes_mid_cents))
-        market_prob = yes_mid_cents / 100.0
 
         _vol_defaults = {"BTC": 0.60, "ETH": 0.80, "SOL": 1.00, "XRP": 1.00, "DOGE": 1.20}
         requested_vol = float(
@@ -8735,7 +8779,7 @@ class LeanAgent15m:
                 # revalidates the real book at submit — evaluation is
                 # restored, fill safety is unchanged.
                 _settle_exec_bypass = False
-                if exec_reason == "NOT-EXECUTABLE" and "15M" in (ticker or "").upper():
+                if exec_reason in ("NOT-EXECUTABLE", "NO-BIDASK") and "15M" in (ticker or "").upper():
                     try:
                         _tte_s = (minutes_to_expiry * 60.0) if minutes_to_expiry else None
                         if _settlement_lane_reachable(_tte_s):
@@ -8744,9 +8788,17 @@ class LeanAgent15m:
                             _book_age = (
                                 time.monotonic() - _book_ts if _book_ts > 0 else float("inf")
                             )
+                            _has_exec_leg = bool(
+                                _bs is not None
+                                and (
+                                    getattr(_bs, "best_bid_cents", None) is not None
+                                    or getattr(_bs, "best_ask_cents", None) is not None
+                                )
+                            )
                             _settle_exec_bypass = bool(
                                 _bs is not None
                                 and getattr(_bs, "book_initialized", False)
+                                and _has_exec_leg
                                 and _book_age <= 15.0
                             )
                     except Exception:
@@ -8990,11 +9042,20 @@ class LeanAgent15m:
         # a NO buyer consumes YES-side bids (depth_10c_yes).  Fall back to
         # the touch-level fields when the cumulative fields are absent
         # (legacy snapshots) so the gate never silently opens.
-        _yes_ladder_depth = getattr(market_state, "depth_10c_no", None)
-        _no_ladder_depth = getattr(market_state, "depth_10c_yes", None)
-        if _yes_ladder_depth is None:
+        # ``depth_10c_*`` is windowed around the mid.  On wide converged
+        # one-sided books the executable touch can be outside that window even
+        # though the ladder is real, so acquisition feasibility uses the
+        # visible ladder itself.  Submit revalidation still walks the ladder
+        # exactly and resizes/fails closed if the executable VWAP is short.
+        _yes_levels = list(getattr(market_state, "no_bids", None) or [])
+        _no_levels = list(getattr(market_state, "yes_bids", None) or [])
+        if _yes_levels:
+            _yes_ladder_depth = _visible_ladder_depth_contracts(_yes_levels)
+        else:
             _yes_ladder_depth = getattr(market_state, "min_depth_no", 0)
-        if _no_ladder_depth is None:
+        if _no_levels:
+            _no_ladder_depth = _visible_ladder_depth_contracts(_no_levels)
+        else:
             _no_ladder_depth = getattr(market_state, "min_depth_yes", 0)
         yes_depth_cc = float(_yes_ladder_depth or 0) * 100.0
         no_depth_cc = float(_no_ladder_depth or 0) * 100.0
@@ -9231,12 +9292,15 @@ class LeanAgent15m:
                 # Resolve volatility once so the distribution and the decision
                 # engine consume the same final vol (env override, realized, or
                 # market-implied) instead of the pre-resolution default.
-                dist_yes_mid = (
-                    (yes_bid + yes_ask) / 2.0
-                    if yes_bid > 0 and yes_ask > 0
-                    else (yes_ask if yes_ask > 0 else 100.0 - no_bid)
+                # One-sided terminal books do not identify a consensus mid:
+                # YES bid is a lower bound and YES ask an upper bound.  Do
+                # not invert volatility from either touch (and never from a
+                # missing-leg complement that collapses to 100c); use the
+                # realized/configured vol fallback instead.
+                dist_market_prob = market_implied_prob_from_bbo_cents(
+                    yes_bid,
+                    yes_ask,
                 )
-                dist_market_prob = max(1.0, min(99.0, dist_yes_mid)) / 100.0
                 resolved_dist_vol, _, _, _, _ = _resolve_annualized_vol(
                     asset=asset,
                     requested_vol=annualized_vol,
@@ -9837,7 +9901,10 @@ class LeanAgent15m:
                 try:
                     _tdi = decision_taker.indicators or {}
                     _td_settle_maker = (
-                        _tdi.get("entry_lane") == "settlement_convergence"
+                        os.environ.get(
+                            "MERID_SETTLEMENT_IN_WINDOW_MAKER_ENABLED", "0"
+                        ).strip().lower() in ("1", "true", "yes")
+                        and _tdi.get("entry_lane") == "settlement_convergence"
                         and not _tdi.get("settlement_lane_pre_window")
                         and int(_tdi.get("settlement_lane_observed") or 0) > 0
                     )
@@ -9907,6 +9974,33 @@ class LeanAgent15m:
                 # pinned_fav maker-mode ENTER died as
                 # pinned_fav_maker_only -> zero candidates for the rest of
                 # the day.
+                def _maker_side_spread(side: str) -> float:
+                    """Spread for a resting own-side bid.
+
+                    A missing ask is not a wide/invalid quote to be crossed;
+                    on Kalshi's bids-only book it means the complementary
+                    ladder is empty, so a post-only bid is strictly passive.
+                    Treat that shape as unbounded passivity rather than
+                    fabricating a finite spread from the agent's sentinel
+                    ask=100.
+                    """
+                    if side == "no":
+                        bid, ask, comp_bid = no_bid, no_ask, yes_bid
+                    else:
+                        bid, ask, comp_bid = yes_bid, yes_ask, no_bid
+                    bid_f = float(bid or 0.0)
+                    ask_f = float(ask or 0.0)
+                    comp_bid_f = float(comp_bid or 0.0)
+                    if bid_f <= 0.0:
+                        return 0.0
+                    ask_absent = (
+                        ask_f <= 0.0
+                        or (ask_f >= 100.0 and comp_bid_f <= 0.0)
+                    )
+                    if ask_absent:
+                        return float("inf")
+                    return ask_f - bid_f
+
                 decision_maker_bid = None
                 if _bid_pass_enabled():
                     decision_maker_bid = _call_trade_decision(
@@ -9916,11 +10010,8 @@ class LeanAgent15m:
                     )
                     if decision_maker_bid.selected_outcome is not None:
                         _mb_side = decision_maker_bid.selected_outcome
-                        _mb_spread = (
-                            (float(no_ask) - float(no_bid))
-                            if _mb_side == "no"
-                            else (float(yes_ask) - float(yes_bid))
-                        )
+
+                        _mb_spread = _maker_side_spread(_mb_side)
                         # 2026-10-15 (FIX 7): in a measured-toxic cell
                         # (reserve >= TOXIC_ASR) require book-flow
                         # confirmation at any held price — the >=50c
@@ -9985,26 +10076,34 @@ class LeanAgent15m:
                         # banked-sample arithmetic, not queue position, and a
                         # post-only bid at the touch cannot cross — the floor
                         # drops to MERID_SETTLEMENT_MAKER_MIN_SPREAD_CENTS.
-                        if (
-                            _mb_spread_floor > 0
-                            and (
-                                (decision_maker_bid.indicators or {}).get(
-                                    "entry_lane"
-                                )
-                                == "settlement_convergence"
-                                or (decision_maker_bid.indicators or {}).get(
-                                    f"{_mb_side}_admission_owner"
-                                )
-                                == "settlement_convergence"
+                        _mb_settlement_owned = (
+                            (decision_maker_bid.indicators or {}).get(
+                                "entry_lane"
                             )
-                        ):
+                            == "settlement_convergence"
+                            or (decision_maker_bid.indicators or {}).get(
+                                f"{_mb_side}_admission_owner"
+                            )
+                            == "settlement_convergence"
+                        )
+                        _settlement_maker_allowed = os.environ.get(
+                            "MERID_SETTLEMENT_IN_WINDOW_MAKER_ENABLED", "0"
+                        ).strip().lower() in ("1", "true", "yes")
+                        _mb_settlement_taker_required = bool(
+                            _mb_settlement_owned and not _settlement_maker_allowed
+                        )
+                        if _mb_spread_floor > 0 and _mb_settlement_owned:
                             _mb_spread_floor = float(
                                 os.environ.get(
                                     "MERID_SETTLEMENT_MAKER_MIN_SPREAD_CENTS",
                                     "0.0",
                                 )
                             )
-                        if _mb_spread >= _mb_spread_floor and not _mb_toxic_bf:
+                        if (
+                            _mb_spread >= _mb_spread_floor
+                            and not _mb_toxic_bf
+                            and not _mb_settlement_taker_required
+                        ):
                             # 2026-10-21: lane-owned candidates (pinned_fav,
                             # drift_fav, cheap_no_settle, threshold cells)
                             # carry their own durable counters consumed at
@@ -10127,6 +10226,20 @@ class LeanAgent15m:
                                         else "lane-counter"
                                     ),
                                 )
+                        elif _mb_settlement_taker_required:
+                            decision = replace(
+                                decision_maker_bid,
+                                selected_outcome=None,
+                                selected_action=None,
+                                selected_outcome_price=None,
+                                no_trade_reason="settlement_taker_edge_required",
+                            )
+                            logger.info(
+                                "[SETTLEMENT-TAKER-ROUTE] asset=%s side=%s blocked "
+                                "resting fallback — banked settlement lane must clear "
+                                "net taker EV and execute IOC",
+                                asset, _mb_side,
+                            )
                         elif _mb_toxic_bf:
                             decision.indicators["maker_bid_block"] = (
                                 f"toxic_bookflow:{_mb_toxic_bf} asr={_mb_asr_meas:.1f}c"
@@ -10215,14 +10328,39 @@ class LeanAgent15m:
                         "maker_bid",
                         "empirical_marginal_maker",
                     )
-                    if _emm_side is not None and (
+                    _emm_settlement_owned = bool(
+                        _emm_side is not None
+                        and (
+                            (decision_emm.indicators or {}).get("entry_lane")
+                            == "settlement_convergence"
+                            or (decision_emm.indicators or {}).get(
+                                f"{_emm_side}_admission_owner"
+                            )
+                            == "settlement_convergence"
+                        )
+                    )
+                    _emm_settlement_taker_required = bool(
+                        _emm_settlement_owned
+                        and os.environ.get(
+                            "MERID_SETTLEMENT_IN_WINDOW_MAKER_ENABLED", "0"
+                        ).strip().lower() not in ("1", "true", "yes")
+                    )
+                    if _emm_settlement_taker_required:
+                        try:
+                            decision.indicators["settlement_maker_block"] = (
+                                "settlement_taker_edge_required"
+                            )
+                        except Exception:
+                            pass
+                        logger.info(
+                            "[SETTLEMENT-TAKER-ROUTE] asset=%s side=%s blocked "
+                            "emm resting fallback — banked settlement lane is IOC-only",
+                            asset, _emm_side,
+                        )
+                    if _emm_side is not None and not _emm_settlement_taker_required and (
                         _emm_rescued or _emm_lane_owned
                     ):
-                        _emm_spread = (
-                            (float(no_ask) - float(no_bid))
-                            if _emm_side == "no"
-                            else (float(yes_ask) - float(yes_bid))
-                        )
+                        _emm_spread = _maker_side_spread(_emm_side)
                         if _emm_spread >= MERID_EMM_MIN_SPREAD_CENTS:
                             decision = decision_emm
                             liquidity_role = "maker"
@@ -10973,8 +11111,13 @@ class LeanAgent15m:
                 net_edge_taker=float(decision_taker.no_net_edge) if decision_taker is not None and decision_taker.no_net_edge is not None else None,
                 net_edge_maker=float(_dm.no_net_edge) if _dm is not None and _dm.no_net_edge is not None else None,
                 edge_threshold=float(decision.edge_threshold) if decision.edge_threshold is not None else None,
-                fee_cents_maker=float(maker_fee_no_cents),
-                fee_cents_taker=float(taker_fee_no_cents),
+                # NO-side-specific fees at the executable NO ask — the shadow
+                # scores the cheap-NO cohort, so the max-of-both-sides pair
+                # estimate would misstate the cohort's real cost basis.  The
+                # exact parabolic helper is module-imported; any failure
+                # propagates to the shadow's own try/except (telemetry-only).
+                fee_cents_maker=float(_kalshi_fee_cents_exact(float(no_ask) / 100.0, 1, "maker")),
+                fee_cents_taker=float(_kalshi_fee_cents_exact(float(no_ask) / 100.0, 1, "taker")),
                 tte_seconds=float(seconds_to_expiry),
                 z_score=float(_ind_t.get("z_score")) if _ind_t.get("z_score") is not None else None,
                 log_moneyness=float(_ind_t.get("log_moneyness")) if _ind_t.get("log_moneyness") is not None else None,
@@ -24793,6 +24936,7 @@ from merid.prediction.trade_decision import (
     compute_trade_decision,
     _resolve_annualized_vol,
     _compute_bachelier_components,
+    market_implied_prob_from_bbo_cents,
 )
 from merid.prediction.shadow_side_telemetry import write_shadow_side_record, write_model_decomposition_record
 

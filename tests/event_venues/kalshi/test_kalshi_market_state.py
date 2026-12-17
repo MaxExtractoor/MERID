@@ -1037,3 +1037,126 @@ def test_unified_book_preserves_fractional_level_sizes():
     assert [lv.size for lv in unified.yes_bids] == [0.40, 2.75]
     assert [lv.size for lv in unified.no_bids] == [0.65]
     assert unified.depth_within(2) == pytest.approx(3.15)
+
+
+class TestQuoteCoherenceOneSidedShapes:
+    def test_same_one_sided_shape_is_coherent_without_typeerror(self):
+        store = KalshiMarketStateStore()
+        ticker = "KXBTC15M-T"
+        state = store._get_or_create(ticker)
+        now = time.monotonic()
+        state.last_ws_bid_cents = 99
+        state.last_ws_ask_cents = None
+        state.last_ws_update_ts = now
+        state.last_rest_bid_cents = 99
+        state.last_rest_ask_cents = None
+        state.last_rest_quote_update_ts = now
+
+        ok, reason = store.is_quote_coherent(ticker)
+        assert ok is True, reason
+        assert state.ws_parity_healthy is True
+        assert state.ws_rest_bid_diff_ticks == 0
+        assert state.ws_rest_ask_diff_ticks is None
+
+    def test_populated_side_shape_mismatch_is_divergent(self):
+        store = KalshiMarketStateStore()
+        ticker = "KXBTC15M-T"
+        state = store._get_or_create(ticker)
+        now = time.monotonic()
+        # WS: YES ladder only.  REST: NO ladder only.  Same numeric ask/bid
+        # complement does not mean same executable shape.
+        state.last_ws_bid_cents = 99
+        state.last_ws_ask_cents = None
+        state.last_ws_update_ts = now
+        state.last_rest_bid_cents = None
+        state.last_rest_ask_cents = 1
+        state.last_rest_quote_update_ts = now
+
+        ok, reason = store.is_quote_coherent(ticker)
+        assert not ok
+        assert reason is not None and "WS_REST_DIVERGED" in reason
+        assert state.ws_parity_healthy is False
+
+    def test_pairwise_missing_legs_do_not_crash(self):
+        store = KalshiMarketStateStore()
+        ticker = "KXBTC15M-T"
+        state = store._get_or_create(ticker)
+        now = time.monotonic()
+        state.last_ws_bid_cents = 99
+        state.last_ws_ask_cents = None
+        state.last_ws_update_ts = now
+        state.last_rest_bid_cents = 98
+        state.last_rest_ask_cents = None
+        state.last_rest_quote_update_ts = now
+
+        ok, reason = store.is_quote_coherent(ticker)
+        assert ok is True, reason
+        assert state.ws_rest_bid_diff_ticks == 1
+        assert state.ws_rest_ask_diff_ticks is None
+
+
+class TestDualityInvariantSemantics:
+    def test_wide_two_sided_spread_is_valid_market_truth(self):
+        """YES_bid + NO_bid far below 100 is a wide spread, not corruption."""
+        store = KalshiMarketStateStore()
+        ticker = "KXBTC15M-WIDE"
+        state = _apply_snapshot(
+            store,
+            _snapshot_msg_15m(ticker, yes=[(1, 2)], no=[(1, 3)]),
+            via="manual",
+        )
+        assert state is not None
+        assert state.best_bid_cents == 1
+        assert state.best_ask_cents == 99
+        assert state.spread_cents == 98
+        assert state.executable is True
+        assert state.data_quality == "GOOD"
+
+    def test_positive_bid_sum_excess_is_crossed_and_non_executable(self):
+        """YES_bid + NO_bid > 100 is the actual no-arbitrage violation."""
+        store = KalshiMarketStateStore()
+        ticker = "KXBTC15M-CROSSED"
+        state = _apply_snapshot(
+            store,
+            _snapshot_msg_15m(ticker, yes=[(60, 2)], no=[(50, 3)]),
+            via="manual",
+        )
+        assert state is not None
+        # YES ask = 100 - NO bid = 50, so YES bid 60 strictly crosses it.
+        assert state.best_bid_cents == 60
+        assert state.best_ask_cents == 50
+        assert state.executable is False
+        assert state.data_quality in {"SUSPECT", "INVALID"}
+
+
+class TestConflatedDeltaFreshness:
+    def test_out_of_order_conflated_ts_does_not_backdate_book_freshness(self):
+        """Kalshi conflation permits ts_ms to decrease across sequenced deltas.
+
+        Within one continuous WS book, a later contiguous delta is newer evidence
+        even when its payload timestamp is older than the previous frame's.  The
+        served-book freshness clock must therefore be monotonic non-decreasing;
+        otherwise a 1s conflation flush can falsely stale-veto a fresh book.
+        """
+        store = KalshiMarketStateStore()
+        ticker = "KXBTC15M-CONFLATED"
+        state = store._get_or_create(ticker)
+        ob = store._ob.get_book(ticker)
+        ob.apply_snapshot({"ticker": ticker, "yes": [(50, 2)], "no": [(49, 3)]})
+
+        prior_mono = time.monotonic() - 0.20
+        prior_wall = time.time() - 0.20
+        state.last_book_update_ts = prior_mono
+        state.last_book_update_wall_ts = prior_wall
+
+        store._sync_book_fields(
+            state,
+            ob,
+            ticker,
+            via="bridge_queue",
+            channel="orderbook_delta",
+            applied_event_age_ms=800.0,
+        )
+
+        assert state.last_book_update_ts == prior_mono
+        assert state.last_book_update_wall_ts == prior_wall

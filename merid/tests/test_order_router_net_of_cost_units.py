@@ -239,3 +239,104 @@ class TestNetOfCostUnits:
         reason = _round_trip_net_of_cost_gate(intent)
         assert reason is None
         assert intent.policy_mode == "AGGRESSIVE_CONVICTION"
+
+
+class TestNetOfCostOneSidedAndPriceBasis:
+    """Direction-aware terminal-book behavior for the router cost gate."""
+
+    def _intent(self, **overrides):
+        defaults = {
+            "ticker": "KXBTC15M-26NOV172330-30",
+            "side": "no",
+            "action": "buy",
+            "price_cents": 1,
+            "count": 1,
+            "count_fp": Decimal("1"),
+            "edge_pct": 4.0,
+            "aggressiveness": 1.0,
+            "post_only": False,
+            "p_selected": 0.05,
+        }
+        defaults.update(overrides)
+        return OrderIntent(**defaults)
+
+    def _state(self, **overrides):
+        defaults = {
+            "best_bid_cents": 99,
+            "best_ask_cents": None,
+            "book_initialized": True,
+            "last_book_update_wall_ts": _time.time(),
+        }
+        defaults.update(overrides)
+        return _MockMarketState(**defaults)
+
+    @pytest.fixture(autouse=True)
+    def _patch_store_and_env(self, monkeypatch):
+        from merid.event_venues.kalshi import market_state
+
+        test_case = self
+
+        class _FakeStore:
+            def get(self, ticker):
+                return getattr(test_case, "_market_state", None)
+
+        monkeypatch.setattr(
+            market_state, "get_kalshi_market_state_store", lambda: _FakeStore()
+        )
+        monkeypatch.setenv("MERID_DISABLE_EXIT_POLICY", "0")
+
+    def test_yes_bid_only_book_supports_no_taker_entry(self):
+        """YES bids are the NO ask ladder: a cheap terminal NO purchase is
+        executable even though the YES ask leg is absent."""
+        self._market_state = self._state()
+        reason = _round_trip_net_of_cost_gate(self._intent())
+        assert reason is None
+
+    def test_yes_bid_only_book_rejects_yes_taker_entry(self):
+        """The same one-sided shape has no YES ask, so a YES taker order has
+        no opposing liquidity and must fail closed."""
+        self._market_state = self._state()
+        intent = self._intent(side="yes", price_cents=95, p_selected=0.99, edge_pct=4.0)
+        reason = _round_trip_net_of_cost_gate(intent)
+        assert reason == "net_of_cost:book_unavailable_for_direction"
+
+    def test_missing_opposing_ask_is_passive_not_a_book_failure(self):
+        """For a post-only buy, an absent opposing ask means the order cannot
+        cross; it is not missing liquidity."""
+        self._market_state = self._state()
+        intent = self._intent(
+            side="yes",
+            price_cents=95,
+            p_selected=0.99,
+            edge_pct=4.0,
+            aggressiveness=0.0,
+            post_only=True,
+        )
+        reason = _round_trip_net_of_cost_gate(intent)
+        assert reason is None
+
+    def test_spread_is_not_double_charged_at_exact_limit_price(self):
+        """Edge computed against the exact executable limit already embeds the
+        spread.  Widening the displayed spread must not change the verdict."""
+        narrow = self._state(best_bid_cents=49, best_ask_cents=51)
+        wide = self._state(best_bid_cents=40, best_ask_cents=60)
+        intent = self._intent(
+            side="yes",
+            price_cents=50,
+            p_selected=0.55,
+            edge_pct=5.0,
+            aggressiveness=1.0,
+            post_only=False,
+        )
+        self._market_state = narrow
+        narrow_reason = _round_trip_net_of_cost_gate(intent)
+        intent.policy_mode = None
+        self._market_state = wide
+        wide_reason = _round_trip_net_of_cost_gate(intent)
+        assert narrow_reason is None
+        assert wide_reason is None
+
+    def test_missing_book_timestamp_fails_closed(self):
+        self._market_state = self._state(last_book_update_wall_ts=None)
+        reason = _round_trip_net_of_cost_gate(self._intent())
+        assert reason == "net_of_cost:no_book_timestamp"

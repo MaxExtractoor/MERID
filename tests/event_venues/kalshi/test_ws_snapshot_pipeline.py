@@ -468,3 +468,94 @@ def test_old_connection_frame_cannot_restore_book(pipeline, monkeypatch):
     bridge._apply_orderbook_on_drain(event)
     _wait_book(store, TICKER, lambda b: b.last_seq == 1)
     assert store._ob.get_book(TICKER).yes_levels == {32: 7}
+
+
+def test_yes_ladder_only_snapshot_is_directionally_executable(pipeline):
+    """YES bids are valid terminal truth: they imply a cheap NO ask."""
+    ws, store = pipeline
+    store.apply_orderbook_message(
+        ws._parse_message(_snapshot(1, [["0.9900", "7.00"]], [])),
+        "bridge_queue",
+    )
+    state = _wait_state(store, TICKER, lambda s: s.best_bid_cents == 99)
+    assert state is not None
+    assert state.best_ask_cents is None
+    assert state.best_no_ask_cents == 1
+    assert state.executable is True
+    assert state.depth_10c_yes == 7
+    assert state.depth_10c == 7
+
+    ready, reason = store.is_market_execution_ready(TICKER)
+    assert ready, reason
+
+    unified = store._get_or_create_unified(TICKER)
+    assert unified.book is not None
+    assert len(unified.book.yes_bids) == 1
+    assert len(unified.book.no_bids) == 0
+
+
+def test_no_ladder_only_snapshot_is_directionally_executable(pipeline):
+    """NO bids are valid terminal truth: they imply a cheap YES ask."""
+    ws, store = pipeline
+    store.apply_orderbook_message(
+        ws._parse_message(_snapshot(1, [], [["0.9900", "6.00"]])),
+        "bridge_queue",
+    )
+    state = _wait_state(store, TICKER, lambda s: s.best_ask_cents == 1)
+    assert state is not None
+    assert state.best_bid_cents is None
+    assert state.best_no_bid_cents == 99
+    assert state.executable is True
+    assert state.depth_10c_no == 6
+    assert state.depth_10c == 6
+
+    ready, reason = store.is_market_execution_ready(TICKER)
+    assert ready, reason
+
+    unified = store._get_or_create_unified(TICKER)
+    assert unified.book is not None
+    assert len(unified.book.yes_bids) == 0
+    assert len(unified.book.no_bids) == 1
+
+
+def test_crossed_two_sided_snapshot_remains_non_executable(pipeline):
+    """YES bid 60 + NO bid 50 implies YES ask 50: internally crossed."""
+    ws, store = pipeline
+    store.apply_orderbook_message(
+        ws._parse_message(_snapshot(1, [["0.6000", "7.00"]], [["0.5000", "8.00"]])),
+        "bridge_queue",
+    )
+    state = _wait_state(store, TICKER, lambda s: s.book_initialized)
+    assert state is not None
+    assert state.best_bid_cents == 60
+    assert state.best_ask_cents == 50
+    assert state.executable is False
+
+    ready, reason = store.is_market_execution_ready(TICKER)
+    assert not ready
+    assert reason in ("NOT-EXECUTABLE", "DATA-QUALITY:INVALID")
+
+
+def test_one_sided_ws_snapshot_preserves_rest_reference_shape(pipeline):
+    """A one-sided WS frame must not erase the separate REST reference legs."""
+    ws, store = pipeline
+    store.apply_orderbook_message(
+        ws._parse_message(_snapshot(1, [["0.9900", "7.00"]], [])),
+        "bridge_queue",
+    )
+    state = _wait_state(store, TICKER, lambda s: s.best_bid_cents == 99)
+    state.last_rest_bid_cents = 98
+    state.last_rest_ask_cents = None
+    state.last_rest_yes_bids = [(98, 2)]
+    state.last_rest_no_bids = []
+    state.last_rest_quote_update_ts = time.monotonic()
+
+    store.apply_orderbook_message(
+        ws._parse_message(_snapshot(2, [["0.9900", "7.00"]], [])),
+        "bridge_queue",
+    )
+    state = _wait_state(store, TICKER, lambda s: s.best_bid_cents == 99)
+    assert state.last_rest_bid_cents == 98
+    assert state.last_rest_ask_cents is None
+    assert state.last_rest_yes_bids == [(98, 2)]
+    assert state.last_rest_no_bids == []

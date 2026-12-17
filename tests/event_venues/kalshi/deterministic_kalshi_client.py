@@ -34,6 +34,8 @@ from merid.event_venues.kalshi.port import (
     HistoricalPositionsResponse,
     MarketResult,
     Order,
+    OrderbookLevel,
+    OrderbookResult,
     Position,
     PositionsResponse,
 )
@@ -634,6 +636,37 @@ class DeterministicKalshiClient:
             price_cents=price_cents,
             average_price_cents=average_price_cents,
             raw_data=placed.raw_data or {},
+        )
+
+    async def get_orderbook(self, ticker: str) -> OrderbookResult:
+        """Port-style orderbook snapshot synthesized from the seeded BBO.
+
+        The router's WS/REST divergence guard fetches a fresh REST book through
+        this method.  Kalshi's book is bids-only: ``yes_levels`` carries YES
+        bids and ``no_levels`` carries NO bids — the YES ask is the complement
+        of the best NO bid.  The seeded simulator state is the canonical YES
+        BBO, so the NO-side bid ladder is derived as ``100 - yes_ask`` with the
+        YES-side ask size (the unified binary book makes those the same level).
+        """
+        import time as _time
+
+        book = self._orderbooks.get(ticker)
+        if book is None:
+            return OrderbookResult(success=False, error="no_seeded_orderbook")
+        yes_bid = float(book["best_bid_cents"])
+        yes_ask = float(book["best_ask_cents"])
+        bid_size = Decimal(str(book["bid_size"]))
+        ask_size = Decimal(str(book["ask_size"]))
+        no_bid = 100.0 - yes_ask
+        return OrderbookResult(
+            success=True,
+            yes_levels=[
+                OrderbookLevel(price_cents=yes_bid, size=bid_size, side="yes")
+            ],
+            no_levels=[
+                OrderbookLevel(price_cents=no_bid, size=ask_size, side="no")
+            ],
+            timestamp=_time.time(),
         )
 
     # ---------------------------------------------------------------------

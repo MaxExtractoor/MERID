@@ -103,6 +103,8 @@ def _make_lane_decision(
     yes_ask: float = 52.0,
     no_bid: float = 48.0,
     no_ask: float = 52.0,
+    yes_depth_cc: float = 200.0,
+    no_depth_cc: float = 200.0,
     min_edge: float = 0.01,
 ):
     return compute_trade_decision(
@@ -117,8 +119,8 @@ def _make_lane_decision(
         yes_ask_cents=yes_ask,
         no_bid_cents=no_bid,
         no_ask_cents=no_ask,
-        yes_depth_cc=200.0,
-        no_depth_cc=200.0,
+        yes_depth_cc=yes_depth_cc,
+        no_depth_cc=no_depth_cc,
         fee_per_contract_cents=1.0,
         annualized_vol=0.60,
         model_uncertainty=0.05,
@@ -476,6 +478,60 @@ def test_lane_probability_ceiling_passes_distribution_p():
     assert float(d.p_selected) > 0.95
     assert d.indicators.get("decision_lane") == "settlement_convergence"
     assert d.indicators.get("settlement_lane_favored_side") == "yes"
+
+
+def test_no_ladder_only_book_still_evaluates_executable_yes_entry():
+    """NO bids create the YES ask.  A missing YES bid must not veto the buy."""
+    dist = _make_dist(tte_s=15.0)
+    d = _make_lane_decision(
+        dist=dist,
+        tte_s=45.0,
+        yes_bid=0.0,
+        yes_ask=95.0,
+        no_bid=5.0,
+        no_ask=0.0,
+        yes_depth_cc=200.0,  # YES buyer consumes the NO-bid ladder
+        no_depth_cc=0.0,
+    )
+    assert d.selected_outcome == "yes", d.no_trade_reason
+    assert float(d.selected_outcome_price) == pytest.approx(0.95)
+    assert d.indicators["yes_entry_price_cents"] == pytest.approx(95.0)
+
+
+def test_yes_ladder_only_book_does_not_fabricate_yes_entry():
+    """YES bids imply only a cheap NO ask; there is no YES ask to buy."""
+    dist = _make_dist(tte_s=15.0)
+    d = _make_lane_decision(
+        dist=dist,
+        tte_s=45.0,
+        yes_bid=95.0,
+        yes_ask=0.0,
+        no_bid=0.0,
+        no_ask=5.0,
+        yes_depth_cc=0.0,
+        no_depth_cc=200.0,  # NO buyer could consume the YES-bid ladder
+    )
+    assert d.selected_outcome is None
+    assert d.indicators["yes_entry_price_cents"] == pytest.approx(100.0)
+    assert d.indicators["no_entry_price_cents"] == pytest.approx(5.0)
+
+
+def test_empty_book_is_distinct_from_one_sided_book():
+    """An entirely empty book is non-actionable; neither side is free."""
+    dist = _make_dist(tte_s=15.0)
+    d = _make_lane_decision(
+        dist=dist,
+        tte_s=45.0,
+        yes_bid=0.0,
+        yes_ask=0.0,
+        no_bid=0.0,
+        no_ask=0.0,
+        yes_depth_cc=0.0,
+        no_depth_cc=0.0,
+    )
+    assert d.selected_outcome is None
+    assert d.indicators["yes_entry_price_cents"] == pytest.approx(100.0)
+    assert d.indicators["no_entry_price_cents"] == pytest.approx(100.0)
 
 
 def test_submit_gate_reserve_parity_with_breakdown():

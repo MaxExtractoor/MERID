@@ -221,7 +221,11 @@ def revalidate_entry(inp: SubmitRevalidationInput) -> SubmitDecision:
             d.reason = f"prob_age_ms={d.prob_age_ms}>{inp.max_prob_age_ms}"
             return d
     book = inp.book
-    if book is None or not book.levels:
+    if book is None:
+        d.outcome = SUBMIT_BOOK_INVALID
+        d.reason = "no_book_levels"
+        return d
+    if not inp.post_only and not book.levels:
         d.outcome = SUBMIT_BOOK_INVALID
         d.reason = "no_book_levels"
         return d
@@ -267,12 +271,13 @@ def revalidate_entry(inp: SubmitRevalidationInput) -> SubmitDecision:
         #   * the EV floor below, computed at the limit.
         # The adverse-selection cost of resting is priced upstream in the
         # lane's own reserves (ASR), not by consuming depth.
-        best_ask = book.levels[0][0]
-        if effective_limit >= best_ask:
-            d.outcome = SUBMIT_REAPPROVAL_REQUIRED
-            d.reason = (f"post_only_crosses:limit={effective_limit}"
-                        f">=best_ask={best_ask}")
-            return d
+        if book.levels:
+            best_ask = book.levels[0][0]
+            if effective_limit >= best_ask:
+                d.outcome = SUBMIT_REAPPROVAL_REQUIRED
+                d.reason = (f"post_only_crosses:limit={effective_limit}"
+                            f">=best_ask={best_ask}")
+                return d
         permitted_cc = inp.qty_cc
         expected_cost = (
             Decimal(str(effective_limit)) * Decimal(permitted_cc) / Decimal(100)
@@ -458,15 +463,18 @@ def acquisition_book_from_state(state, held_side: str,
         ask_attr = "best_ask_cents" if held == "yes" else "best_no_ask_cents"
         ask = getattr(state, ask_attr, None)
         if ask is not None and 0 < float(ask) < 100:
-            qty = getattr(state, "top_of_book_size", 0) or 0
+            # The acquire-side ask is the complement of the OPPOSITE outcome's
+            # best bid.  ``top_of_book_size`` sums both best-bid touches and is
+            # not side-attributed; using it here can invent taker depth.  Use
+            # the complementary best-level depth instead.
+            qty_attr = "min_depth_no" if held == "yes" else "min_depth_yes"
+            qty = getattr(state, qty_attr, 0) or 0
             try:
                 qty_cc = int(Decimal(str(qty)) * Decimal("100"))
             except Exception:
                 qty_cc = 0
             if qty_cc > 0:
                 levels = [(float(ask), qty_cc)]
-    if not levels:
-        return None
     age_ms = None
     ts = getattr(state, "last_book_update_ts", None)
     if ts:

@@ -45,6 +45,9 @@ from merid.event_venues.kalshi.port import (
 from tests.event_venues.kalshi.deterministic_kalshi_client import (
     DeterministicKalshiClient,
 )
+from tests.event_venues.kalshi.router_test_harness import (
+    ENTRY_REVALIDATION_ECONOMICS,
+)
 
 # Distinct assets per test to avoid cross-test interference from the router's
 # per-asset 15-minute entry-window tracking.
@@ -104,6 +107,9 @@ class _SlotAllocatorStub:
 
     def release_slot(self, *args, **kwargs) -> None:
         pass
+
+    def get_summary(self):
+        return {"total_exposure_usd": 0.0, "slot_count": 0}
 
 
 class _DedupCacheStub:
@@ -179,6 +185,25 @@ def client(monkeypatch) -> DeterministicKalshiClient:
     reset_kalshi_execution_port_for_testing()
 
 
+@pytest.fixture(autouse=True)
+def _mirror_ws_market_state(client, monkeypatch):
+    """Mirror the deterministic client's seeded books into a WS-authoritative
+    market-state store stub.
+
+    The 2026-12 divergence-guard rework removed the fail-open bypass for
+    missing WS evidence: with no trustworthy WS or REST book an entry now
+    fails closed (``ws_resyncing:ws_not_authoritative``).  These tests exercise
+    order-construction mechanics, not the guard, so the harness models the
+    production shape honestly — a live sequence-confirmed WS book coherent
+    with the REST pull the client now serves from the same seeded state.
+    """
+    from tests.event_venues.kalshi.router_test_harness import (
+        install_ws_state_mirror,
+    )
+
+    install_ws_state_mirror(monkeypatch, client)
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -205,6 +230,9 @@ def _entry_intent(
         snapshot_ts=time.time(),
         edge_pct=5.0,
         confidence=0.7,
+        # Submit-time revalidation is fail-closed: production intents carry
+        # the selected-side probability estimate, so the harness must too.
+        **ENTRY_REVALIDATION_ECONOMICS,
         # "No trade without exit" invariant: 15m entries must carry an exit
         # policy linkage for the pre-trade gate.
         exit_policy_id="test",
@@ -348,11 +376,14 @@ async def test_maker_post_only_creates_expiring_gtc_order(
 
 
 @pytest.mark.asyncio
-async def test_taker_ioc_zero_fill_leaves_no_resting_reservation(
+async def test_taker_ioc_below_ask_rejected_fail_closed_at_submit(
     client: DeterministicKalshiClient, monkeypatch,
 ) -> None:
-    """A taker IOC that does not cross must leave nothing on the book and
-    free the gate slot for the next cycle."""
+    """A taker entry priced below the coherent fresh ask can never fill.
+    The divergence guard must not waste a submission on it: reprice within
+    the edge budget when possible, else reject fail-closed.  This intent
+    carries no edge-economics provenance, so rejection is the correct
+    outcome — and nothing may reach the exchange."""
     client.set_orderbook(TICKER_TAKER_ZERO, best_bid_cents=45, best_ask_cents=55,
                          bid_size=Decimal("10"), ask_size=Decimal("10"))
     _set_market(client, TICKER_TAKER_ZERO)
@@ -366,21 +397,57 @@ async def test_taker_ioc_zero_fill_leaves_no_resting_reservation(
 
     result = await _route(intent)
 
-    assert result.status == "unfilled_ioc", (result.status, result.reason)
+    assert result.status == "rejected", (result.status, result.reason)
+    assert result.reason.startswith("edge_lost_at_submit:not_marketable_coherent"), result.reason
 
-    # No resting reservation remains on the venue.
+    # Nothing reached the exchange: no order, no fill, no position, no debit.
     assert (await client.get_open_orders_result()).data == []
     assert client._fills == []
     assert client._balance_usd == Decimal("10000")
     assert client._position_yes.get(TICKER_TAKER_ZERO, Decimal("0")) == Decimal("0")
 
-    # The gate slot is freed so a fresh signal can retry next cycle.  The
-    # venue accepted the order and canceled the uncrossed residual, so the
-    # terminal state is CANCELED — a pre-accept refusal would be REJECTED.
-    # Both are terminal and release the slot/reservation identically.
+    # The gate slot is freed so a fresh signal can retry next cycle; the
+    # terminal record status depends on whether the venue saw the order —
+    # here it never did — but either terminal state releases identically.
     rec = _gate_record(coid)
     assert rec is not None
-    assert rec.status == OrderStatus.CANCELED
+    assert rec.status in (OrderStatus.REJECTED, OrderStatus.CANCELED), rec.status
+
+
+@pytest.mark.asyncio
+async def test_simulator_uncrossed_ioc_leaves_no_resting_reservation(
+    client: DeterministicKalshiClient,
+) -> None:
+    """Venue-semantics invariant: an IOC that does not cross leaves nothing
+    resting on the book.  Through the post-rework router this state is only
+    reachable via an in-flight race (book pulled between the guard check and
+    exchange receipt) — the guard reprices or rejects a non-marketable taker
+    entry before submission — so the invariant is pinned here at the port
+    level where the race outcome materializes."""
+    client.set_orderbook(TICKER_TAKER_ZERO, best_bid_cents=45, best_ask_cents=55,
+                         bid_size=Decimal("10"), ask_size=Decimal("10"))
+
+    from merid.event_venues.kalshi.port import CreateOrderRequest
+
+    request = CreateOrderRequest(
+        ticker=TICKER_TAKER_ZERO,
+        side="buy",
+        outcome="yes",
+        price_cents=50,  # below the 55c ask — cannot fill
+        size=Decimal("1"),
+        order_type="limit",
+        time_in_force="ioc",
+        client_order_id="test-uncrossed-ioc",
+    )
+    response = await client.create_order(request)
+
+    assert response.success
+    assert response.filled_size == Decimal("0")
+    # No resting reservation, no fill, no position, no debit.
+    assert (await client.get_open_orders_result()).data == []
+    assert client._fills == []
+    assert client._balance_usd == Decimal("10000")
+    assert client._position_yes.get(TICKER_TAKER_ZERO, Decimal("0")) == Decimal("0")
 
 
 @pytest.mark.asyncio
@@ -416,3 +483,37 @@ async def test_taker_ioc_full_fill_executes_immediately(
     rec = _gate_record(coid)
     assert rec is not None
     assert rec.status == OrderStatus.FILLED
+
+
+@pytest.mark.asyncio
+async def test_ws_authoritative_entry_passes_when_rest_unavailable(
+    client: DeterministicKalshiClient, monkeypatch,
+) -> None:
+    """Regression: the divergence guard's WS snapshot must carry quote_owner.
+
+    Before the fix the constructed snapshot omitted the field, so
+    ``_is_ws_authoritative`` could never return True and every entry depended
+    on the synchronous REST pull succeeding — a live, sequence-confirmed,
+    WS-owned book could not adjudicate its own orders when REST was down.
+    A marketable taker on an authoritative fresh WS book must pass the guard
+    with REST unavailable (``rest_unavailable_ws_marketable``)."""
+    client.set_orderbook(TICKER_TAKER_FULL, best_bid_cents=45, best_ask_cents=55,
+                         bid_size=Decimal("10"), ask_size=Decimal("10"))
+    _set_market(client, TICKER_TAKER_FULL)
+
+    # Simulate a REST outage: the port's orderbook pull fails.
+    async def _failing_orderbook(ticker):
+        raise ConnectionError("simulated REST outage")
+
+    client.get_orderbook = _failing_orderbook  # type: ignore[method-assign]
+
+    intent = _entry_intent(
+        ticker=TICKER_TAKER_FULL, price_cents=55, count=1,
+        tif="ioc", post_only=False, aggressiveness=1.0,
+    )
+    _reserve_gate(intent, monkeypatch)
+
+    result = await _route(intent)
+
+    assert result.status == "filled_live", (result.status, result.reason)
+    assert client._position_yes[TICKER_TAKER_FULL] == Decimal("1")

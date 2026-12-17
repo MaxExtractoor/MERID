@@ -248,8 +248,8 @@ class TestOrderbookSidSequenceTracking:
         KalshiWebSocketBridge._instance_created = False
         return KalshiWebSocketBridge(ws=MagicMock())
 
-    def _delta(self, sid, seq, ticker):
-        return {
+    def _delta(self, sid, seq, ticker, generation=None):
+        out = {
             "type": "orderbook_delta",
             "sid": sid,
             "seq": seq,
@@ -260,6 +260,9 @@ class TestOrderbookSidSequenceTracking:
                 "side": "no",
             },
         }
+        if generation is not None:
+            out["_ws_connection_generation"] = generation
+        return out
 
     def test_interleaved_tickers_same_sid_no_false_gaps(self):
         """All 5 tickers share one sid: interleaved deltas must NOT count as gaps."""
@@ -276,7 +279,7 @@ class TestOrderbookSidSequenceTracking:
         assert bridge._sequence_gaps == 0, (
             f"shared-sid interleaved deltas produced {bridge._sequence_gaps} false gaps"
         )
-        assert bridge._last_sequence.get("orderbook:sid1") == seq - 1
+        assert bridge._last_sequence.get("orderbook:sid1:gen0") == seq - 1
 
     def test_real_gap_on_sid_detected(self):
         """A dropped frame on the sid seq space still counts as a real gap."""
@@ -287,7 +290,7 @@ class TestOrderbookSidSequenceTracking:
         asyncio.run(bridge._enqueue_event(self._delta(sid=1, seq=15, ticker="KXETH15M-T")))
 
         assert bridge._sequence_gaps == 4
-        assert bridge._sequence_gaps_list == [("orderbook:sid1", 11, 14)]
+        assert bridge._sequence_gaps_list == [("orderbook:sid1:gen0", 11, 14)]
 
     def test_separate_sids_are_independent_seq_spaces(self):
         """A second subscription (e.g. rollover resubscribe) must not pollute sid1's tracker."""
@@ -301,8 +304,36 @@ class TestOrderbookSidSequenceTracking:
         asyncio.run(bridge._enqueue_event(self._delta(sid=1, seq=689001, ticker="KXETH15M-T")))
 
         assert bridge._sequence_gaps == 0
-        assert bridge._last_sequence["orderbook:sid1"] == 689001
-        assert bridge._last_sequence["orderbook:sid7"] == 2
+        assert bridge._last_sequence["orderbook:sid1:gen0"] == 689001
+        assert bridge._last_sequence["orderbook:sid7:gen0"] == 2
+
+
+    def test_connection_generation_restart_is_not_false_gap(self):
+        """A reconnect can restart the same sid at seq 1 without a false gap."""
+        import asyncio
+
+        bridge = self._bridge()
+        asyncio.run(bridge._enqueue_event(self._delta(sid=1, seq=500, ticker="KXBTC15M-T", generation=1)))
+        asyncio.run(bridge._enqueue_event(self._delta(sid=1, seq=501, ticker="KXETH15M-T", generation=1)))
+        assert bridge._sequence_gaps == 0
+
+        # New connection generation: venue sequence space restarts.
+        asyncio.run(bridge._enqueue_event(self._delta(sid=1, seq=1, ticker="KXBTC15M-T", generation=2)))
+        asyncio.run(bridge._enqueue_event(self._delta(sid=1, seq=2, ticker="KXETH15M-T", generation=2)))
+
+        assert bridge._sequence_gaps == 0
+        assert bridge._last_sequence["orderbook:sid1:gen2"] == 2
+
+    def test_same_generation_gap_still_detected_after_reconnect(self):
+        """Generation scoping must not hide real gaps inside the new connection."""
+        import asyncio
+
+        bridge = self._bridge()
+        asyncio.run(bridge._enqueue_event(self._delta(sid=1, seq=1, ticker="KXBTC15M-T", generation=2)))
+        asyncio.run(bridge._enqueue_event(self._delta(sid=1, seq=4, ticker="KXETH15M-T", generation=2)))
+
+        assert bridge._sequence_gaps == 2
+        assert bridge._sequence_gaps_list == [("orderbook:sid1:gen2", 2, 3)]
 
     def test_snapshot_and_delta_share_sid_seq_space(self):
         """Kalshi sends snapshot then deltas on the same sid with one seq counter."""

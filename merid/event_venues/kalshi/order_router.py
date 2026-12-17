@@ -4259,6 +4259,10 @@ class OrderIntent:
     exit_attempt_id: Optional[str] = None
 
     def __post_init__(self):
+        _action_norm = (self.action or "").strip().lower()
+        if _action_norm in ("buy", "sell"):
+            self.action = _action_norm
+
         # Derive canonical side/action from Kalshi-format side if needed
         if self.kalshi_side and (not self.side or not self.action):
             ks = self.kalshi_side.upper().replace("_", "")
@@ -4872,8 +4876,8 @@ def _canonical_bbo_from_ladders(
     yes_ask: Optional[Any] = None,
     no_bid: Optional[Any] = None,
     no_ask: Optional[Any] = None,
-    yes_bid_size: int = 0,
-    yes_ask_size: int = 0,
+    yes_bid_size: float = 0,
+    yes_ask_size: float = 0,
 ) -> Dict[str, Any]:
     """Build a coherent YES/NO BBO and size map from bid ladders.
 
@@ -4897,14 +4901,14 @@ def _canonical_bbo_from_ladders(
     def _first_non_empty(levels):
         for price, size in levels:
             if size and size > 0:
-                return _as_price_cents(price), int(size)
+                return _as_price_cents(price), float(size)
         return None, 0
 
     ladder_yes_bid, ladder_yes_bid_size = _first_non_empty(yes_bids)
     ladder_no_bid, ladder_no_bid_size = _first_non_empty(no_bids)
 
-    yes_bid_size = int(yes_bid_size or 0)
-    yes_ask_size = int(yes_ask_size or 0)
+    yes_bid_size = float(yes_bid_size or 0)
+    yes_ask_size = float(yes_ask_size or 0)
     # In the unified binary book the NO bid shares the YES-ask ladder and
     # the NO ask shares the YES-bid ladder.
     no_bid_size = yes_ask_size
@@ -4991,8 +4995,8 @@ def _snapshot_book(state: Optional[Any]) -> Optional[Any]:
             yes_ask=getattr(state, 'best_ask_cents', None),
             no_bid=getattr(state, 'best_no_bid_cents', None),
             no_ask=getattr(state, 'best_no_ask_cents', None),
-            yes_bid_size=int(getattr(state, 'best_bid_size', 0) or 0),
-            yes_ask_size=int(getattr(state, 'best_ask_size', 0) or 0),
+            yes_bid_size=float(getattr(state, 'best_bid_size', 0) or 0),
+            yes_ask_size=float(getattr(state, 'best_ask_size', 0) or 0),
         )
 
         scalar_mid_cents = _as_price_cents(getattr(state, 'mid_cents', None))
@@ -5059,13 +5063,18 @@ def _canonical_yes_book_from_port(ob_result: Any) -> Optional[Dict[str, Any]]:
         except Exception:
             pass
 
-    if yes_bid_cents is None or no_bid_cents is None:
+    if yes_bid_cents is None and no_bid_cents is None:
         return None
 
-    # A 1¢ locked or min-tick book is still tradable, but anything outside [1,99]
-    # or an inverted BBO means the REST snapshot is not authoritative.
-    yes_ask_cents = _price_complement_cents(no_bid_cents)
-    no_ask_cents = _price_complement_cents(yes_bid_cents)
+    # A missing side is valid venue truth on Kalshi's bids-only book, not a
+    # malformed snapshot.  Derive only the complement backed by an existing
+    # bid ladder; never invent the unsupported leg.
+    yes_ask_cents = (
+        _price_complement_cents(no_bid_cents) if no_bid_cents is not None else None
+    )
+    no_ask_cents = (
+        _price_complement_cents(yes_bid_cents) if yes_bid_cents is not None else None
+    )
 
     timestamp = getattr(ob_result, "timestamp", None)
     if timestamp is None:
@@ -5104,9 +5113,13 @@ def _rest_cache_book_from_store(ticker: str) -> Optional[Dict[str, Any]]:
     bid = getattr(st, "last_rest_bid_cents", None)
     ask = getattr(st, "last_rest_ask_cents", None)
     upd = getattr(st, "last_rest_quote_update_ts", 0.0) or 0.0
-    if bid is None or ask is None or upd <= 0:
+    if (bid is None and ask is None) or upd <= 0:
         return None
-    if not (0.0 < float(bid) < float(ask) < 100.0):
+    if bid is not None and not (0.0 < float(bid) < 100.0):
+        return None
+    if ask is not None and not (0.0 < float(ask) < 100.0):
+        return None
+    if bid is not None and ask is not None and not (float(bid) < float(ask)):
         return None
     max_age_s = float(os.environ.get("MERID_REVALIDATE_REST_CACHE_MAX_AGE_S", "2.0"))
     age_s = _time.monotonic() - upd
@@ -5115,8 +5128,8 @@ def _rest_cache_book_from_store(ticker: str) -> Optional[Dict[str, Any]]:
     return {
         "yes_bid_cents": _as_price_cents(bid),
         "yes_ask_cents": _as_price_cents(ask),
-        "no_bid_cents": _price_complement_cents(ask),
-        "no_ask_cents": _price_complement_cents(bid),
+        "no_bid_cents": _price_complement_cents(ask) if ask is not None else None,
+        "no_ask_cents": _price_complement_cents(bid) if bid is not None else None,
         "timestamp": replay_time() - age_s,
         "raw_yes_levels": 0,
         "raw_no_levels": 0,
@@ -5163,9 +5176,13 @@ def _live_book_from_store(ticker: str) -> Optional[Dict[str, Any]]:
         upd = getattr(st, "last_rest_quote_update_ts", 0.0) or 0.0
     else:
         upd = getattr(st, "last_book_update_ts", 0.0) or 0.0
-    if bid is None or ask is None or upd <= 0:
+    if (bid is None and ask is None) or upd <= 0:
         return None
-    if not (0.0 < float(bid) < float(ask) < 100.0):
+    if bid is not None and not (0.0 < float(bid) < 100.0):
+        return None
+    if ask is not None and not (0.0 < float(ask) < 100.0):
+        return None
+    if bid is not None and ask is not None and not (float(bid) < float(ask)):
         return None
     max_age_s = float(os.environ.get("MERID_REVALIDATE_REST_CACHE_MAX_AGE_S", "2.0"))
     age_s = _time.monotonic() - upd
@@ -5174,11 +5191,11 @@ def _live_book_from_store(ticker: str) -> Optional[Dict[str, Any]]:
     return {
         "yes_bid_cents": _as_price_cents(bid),
         "yes_ask_cents": _as_price_cents(ask),
-        "no_bid_cents": _price_complement_cents(ask),
-        "no_ask_cents": _price_complement_cents(bid),
+        "no_bid_cents": _price_complement_cents(ask) if ask is not None else None,
+        "no_ask_cents": _price_complement_cents(bid) if bid is not None else None,
         "timestamp": replay_time() - age_s,
-        "raw_yes_levels": 0,
-        "raw_no_levels": 0,
+        "raw_yes_levels": len(getattr(st, "yes_bids", None) or []),
+        "raw_no_levels": len(getattr(st, "no_bids", None) or []),
         "source": "live_store",
     }
 
@@ -5207,21 +5224,22 @@ def _outcome_side_for_sizing(side: Optional[str]) -> str:
     return normalized or "yes"
 
 
-def _side_aware_book_for_intent(book: Dict[str, Any], side: Optional[str]) -> Dict[str, int]:
+def _side_aware_book_for_intent(book: Optional[Dict[str, Any]], side: Optional[str]) -> Dict[str, int]:
     """Return (bid, ask) in the outcome space of the requested side."""
+    book = book or {}
     normalized_side = (side or "").strip().lower()
     if normalized_side not in ("yes", "no"):
         normalized_side = extract_outcome_side(normalized_side)
 
     if normalized_side == "no":
         return {
-            "bid_cents": book["no_bid_cents"],
-            "ask_cents": book["no_ask_cents"],
+            "bid_cents": book.get("no_bid_cents"),
+            "ask_cents": book.get("no_ask_cents"),
             "space": "NO",
         }
     return {
-        "bid_cents": book["yes_bid_cents"],
-        "ask_cents": book["yes_ask_cents"],
+        "bid_cents": book.get("yes_bid_cents"),
+        "ask_cents": book.get("yes_ask_cents"),
         "space": "YES",
     }
 
@@ -5949,13 +5967,13 @@ def _is_marketable_against_book(intent: OrderIntent, book_side: Dict[str, Any]) 
     order_price = getattr(intent, "price_cents", None)
     bid_cents = book_side.get("bid_cents")
     ask_cents = book_side.get("ask_cents")
-    if order_price is None or bid_cents is None or ask_cents is None:
+    if order_price is None:
         return False
 
     order_price = _as_price_cents(order_price)
     bid_cents = _as_price_cents(bid_cents)
     ask_cents = _as_price_cents(ask_cents)
-    if order_price is None or bid_cents is None or ask_cents is None:
+    if order_price is None:
         return False
 
     action = (getattr(intent, "action", "") or "").lower()
@@ -5966,15 +5984,17 @@ def _is_marketable_against_book(intent: OrderIntent, book_side: Dict[str, Any]) 
     is_maker = execution_mode in ("maker", "passive_quote")
 
     if is_maker:
+        # Passivity depends only on the leg the order would cross.  If that
+        # leg is absent, a post-only order is definitionally passive; the
+        # irrelevant same-side leg is not required.
         if action == "buy":
-            return order_price < ask_cents
-        else:
-            return order_price > bid_cents
-    else:
-        if action == "buy":
-            return order_price >= ask_cents
-        else:
-            return order_price <= bid_cents
+            return ask_cents is None or order_price < ask_cents
+        return bid_cents is None or order_price > bid_cents
+
+    # A taker must have real opposing liquidity at or inside its limit.
+    if action == "buy":
+        return ask_cents is not None and order_price >= ask_cents
+    return bid_cents is not None and order_price <= bid_cents
 
 
 def _post_only_strict_passivity(
@@ -5996,16 +6016,16 @@ def _post_only_strict_passivity(
     price = getattr(intent, "price_cents", None)
     bid_cents = side_book.get("bid_cents")
     ask_cents = side_book.get("ask_cents")
-    if price is None or bid_cents is None or ask_cents is None:
-        return None, None
     price = _as_price_cents(price)
     bid_cents = _as_price_cents(bid_cents)
     ask_cents = _as_price_cents(ask_cents)
-    if price is None or bid_cents is None or ask_cents is None:
+    if price is None:
         return None, None
 
     action = (getattr(intent, "action", "") or "").lower()
     if action == "buy":
+        if ask_cents is None:
+            return None, None  # no opposing liquidity to cross
         if ask_cents <= 0 or price < ask_cents:
             return None, None  # already strictly passive
         _new_px_grid = adjacent_grid_price_cents(
@@ -6049,6 +6069,8 @@ def _post_only_strict_passivity(
                 )
         return new_px, None
     if action == "sell":
+        if bid_cents is None:
+            return None, None  # no opposing liquidity to cross
         if bid_cents <= 0 or price > bid_cents:
             return None, None
         _new_px_grid = adjacent_grid_price_cents(
@@ -6226,8 +6248,8 @@ def _pf_taker_enforce_count_today() -> int:
         import json as _json
         import datetime as _dt
         _today = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d")
-        with open(_PF_TAKER_ENFORCE_STATE_PATH, "r", encoding="utf-8") as _f:
-            _st = _json.load(_f)
+        from utils.durable_paths import load_json_doc_cached
+        _st = load_json_doc_cached(_PF_TAKER_ENFORCE_STATE_PATH)
         if _st.get("date") == _today:
             return int(_st.get("count") or 0)
     except Exception:
@@ -6243,6 +6265,10 @@ def _pf_taker_enforce_record(count_delta: int = 1) -> None:
         _n = _pf_taker_enforce_count_today() + count_delta
         with open(_PF_TAKER_ENFORCE_STATE_PATH, "w", encoding="utf-8") as _f:
             _json.dump({"date": _today, "count": _n}, _f)
+        from utils.durable_paths import update_json_doc_cache
+        update_json_doc_cache(
+            _PF_TAKER_ENFORCE_STATE_PATH, {"date": _today, "count": _n}
+        )
     except Exception:
         pass
 
@@ -6351,8 +6377,8 @@ def _pf_taker_shadow_note(
             **_q,
         }
         try:
-            with open(_PF_TAKER_SHADOW_PATH, "a", encoding="utf-8") as _f:
-                _f.write(json.dumps(_rec) + "\n")
+            from utils.async_jsonl_writer import get_async_jsonl_writer
+            get_async_jsonl_writer(_PF_TAKER_SHADOW_PATH).append(_rec)
         except Exception:
             pass
         logger.info(
@@ -6780,10 +6806,27 @@ async def _revalidate_entry_economics(
             )
             _p_yes_raw_f = float(_comps["p_yes_raw"]) if _comps else 0.5
             _p_yes_f = _p_yes_raw_f
-            _yes_mid = (_book["yes_bid_cents"] + _book["yes_ask_cents"]) / 200.0
+            # Mirror the decision layer's market-anchor contract: only a
+            # two-sided book qualifies as an anchor.  One-sided terminal books
+            # still carry executable truth in one direction, but a single touch
+            # is not a fair mid and must not crash or fabricate anchor weight.
+            _yb_rv = _book.get("yes_bid_cents")
+            _ya_rv = _book.get("yes_ask_cents")
+            if _yb_rv is not None and _ya_rv is not None:
+                _yes_mid = (_yb_rv + _ya_rv) / 200.0
+            elif _yb_rv is not None:
+                _yes_mid = _yb_rv / 100.0
+            elif _ya_rv is not None:
+                _yes_mid = _ya_rv / 100.0
+            else:
+                return _rej("stale_decision_no_executable_book")
             _mkt_prob = max(0.01, min(0.99, _yes_mid))
             _anchor_w = 0.0
-            if _book["yes_ask_cents"] > _book["yes_bid_cents"]:
+            if (
+                _yb_rv is not None
+                and _ya_rv is not None
+                and _ya_rv > _yb_rv
+            ):
                 _frac = max(0.0, min(1.0, 1.0 - _tte_now / max(MERID_MARKET_ANCHOR_WINDOW_S, 1.0)))
                 _anchor_w = MERID_MARKET_ANCHOR_MIN_W + (
                     MERID_MARKET_ANCHOR_MAX_W - MERID_MARKET_ANCHOR_MIN_W
@@ -7359,19 +7402,19 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
                 reason="book_invariant_violation:ws_book_inconsistent",
                 latency_ms=round((_time.monotonic() - t0) * 1000, 2),
             )
-        if ws_state is None or ws_state_snapshot is None or ws_bid is None or ws_ask is None:
-            setattr(intent, "_submit_quote_source", "ws_only")
-            logger.info(
-                "EXECUTION-QUOTE-MODE ticker=%s mode=WS_ONLY_NO_CROSSFEED decision=ALLOW "
-                "reason=no_ws_bid_ask ws_state=%s",
-                intent.ticker,
-                "missing" if ws_state is None else "incomplete",
-            )
-            return None
+        # Missing or both-empty WS evidence is not permission to bypass the
+        # guard.  Continue with an empty, non-authoritative WS view so the
+        # fresh-REST degraded path below can adjudicate; if REST is unavailable
+        # the standard fail-closed branch rejects the entry.
         ws_snapshot = SimpleNamespace(
             best_bid_cents=ws_bid,
             best_ask_cents=ws_ask,
             data_source=getattr(ws_state, "data_source", "UNKNOWN"),
+            # ``_is_ws_authoritative`` treats quote ownership as the
+            # authoritative verdict; omitting it here silently forced every
+            # entry onto the REST-freshness adjudication path even when the
+            # WS book was live, sequence-confirmed, and owned the quote.
+            quote_owner=getattr(ws_state, "quote_owner", "") or "",
             snapshot_complete=getattr(ws_state, "snapshot_complete", False),
             live_sequence_confirmed=getattr(ws_state, "live_sequence_confirmed", False),
             book_initialized=getattr(ws_state, "book_initialized", False),
@@ -7384,8 +7427,16 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
             {
                 "yes_bid_cents": ws_bid,
                 "yes_ask_cents": ws_ask,
-                "no_bid_cents": getattr(ws_state_snapshot, "best_no_bid_cents", None) or _price_complement_cents(ws_ask),
-                "no_ask_cents": getattr(ws_state_snapshot, "best_no_ask_cents", None) or _price_complement_cents(ws_bid),
+                "no_bid_cents": (
+                    getattr(ws_state_snapshot, "best_no_bid_cents", None)
+                    if getattr(ws_state_snapshot, "best_no_bid_cents", None) is not None
+                    else _price_complement_cents(ws_ask)
+                ),
+                "no_ask_cents": (
+                    getattr(ws_state_snapshot, "best_no_ask_cents", None)
+                    if getattr(ws_state_snapshot, "best_no_ask_cents", None) is not None
+                    else _price_complement_cents(ws_bid)
+                ),
             },
             intent.side,
         )
@@ -7471,7 +7522,7 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
                 logger.info(
                     "EXECUTION-QUOTE-MODE ticker=%s mode=WS_AUTHORITATIVE decision=ALLOW "
                     "reason=rest_unavailable_ws_marketable ws_age_ms=%.0f "
-                    "ws_bid=%d ws_ask=%d order_price=%dc action=%s",
+                    "ws_bid=%s ws_ask=%s order_price=%sc action=%s",
                     intent.ticker, ws_age_ms,
                     ws_book["bid_cents"], ws_book["ask_cents"],
                     getattr(intent, "price_cents", None),
@@ -7491,7 +7542,7 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
                 logger.warning(
                     "EXECUTION-QUOTE-MODE ticker=%s mode=EXIT_STALE_FEED decision=ALLOW "
                     "reason=reduce_only_exit_bypass ws_age_ms=%.0f rest_age_ms=%.0f "
-                    "order_price=%dc — limit-bounded reduce-only exit must not be "
+                    "order_price=%sc — limit-bounded reduce-only exit must not be "
                     "vetoed by feed freshness",
                     intent.ticker, ws_age_ms, rest_age_ms,
                     getattr(intent, "price_cents", None) or 0,
@@ -7501,7 +7552,7 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
                 logger.error(
                     "EXECUTION-QUOTE-MODE ticker=%s mode=WS_AUTHORITATIVE decision=BLOCKED "
                     "reason=rest_unavailable_not_marketable ws_age_ms=%.0f "
-                    "ws_bid=%d ws_ask=%d order_price=%dc action=%s",
+                    "ws_bid=%s ws_ask=%s order_price=%sc action=%s",
                     intent.ticker, ws_age_ms,
                     ws_book["bid_cents"], ws_book["ask_cents"],
                     getattr(intent, "price_cents", None),
@@ -7539,7 +7590,7 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
             if _po_rej is not None:
                 logger.warning(
                     "[POST-ONLY-PASSIVITY] ticker=%s decision=BLOCKED reason=%s "
-                    "price=%dc rest_bid=%dc rest_ask=%dc",
+                    "price=%sc rest_bid=%sc rest_ask=%sc",
                     intent.ticker, _po_rej,
                     getattr(intent, "price_cents", 0) or 0,
                     rest_book_side["bid_cents"], rest_book_side["ask_cents"],
@@ -7555,15 +7606,40 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
                 intent.price_cents = _po_px
                 rest_marketable = _is_marketable_against_book(intent, rest_book_side)
                 logger.info(
-                    "[POST-ONLY-PASSIVITY] ticker=%s repriced %dc->%dc on fresh REST book "
-                    "bid=%dc ask=%dc — strictly passive, still within edge budget",
+                    "[POST-ONLY-PASSIVITY] ticker=%s repriced %sc->%sc on fresh REST book "
+                    "bid=%sc ask=%sc — strictly passive, still within edge budget",
                     intent.ticker, _old_po_px, _po_px,
                     rest_book_side["bid_cents"], rest_book_side["ask_cents"],
                 )
 
-        bid_divergence_cents = abs(ws_book["bid_cents"] - rest_book_side["bid_cents"])
-        ask_divergence_cents = abs(ws_book["ask_cents"] - rest_book_side["ask_cents"])
+        bid_divergence_cents = (
+            abs(ws_book["bid_cents"] - rest_book_side["bid_cents"])
+            if ws_book["bid_cents"] is not None and rest_book_side["bid_cents"] is not None
+            else 0.0
+        )
+        ask_divergence_cents = (
+            abs(ws_book["ask_cents"] - rest_book_side["ask_cents"])
+            if ws_book["ask_cents"] is not None and rest_book_side["ask_cents"] is not None
+            else 0.0
+        )
         max_divergence_cents = max(bid_divergence_cents, ask_divergence_cents)
+        _ws_any = ws_bid is not None or ws_ask is not None
+        _rest_any = (
+            (rest_book or {}).get("yes_bid_cents") is not None
+            or (rest_book or {}).get("yes_ask_cents") is not None
+        )
+        _shape_match = (
+            (ws_bid is not None) == ((rest_book or {}).get("yes_bid_cents") is not None)
+            and (ws_ask is not None) == ((rest_book or {}).get("yes_ask_cents") is not None)
+        )
+        _comparable_leg_count = int(
+            ws_book["bid_cents"] is not None and rest_book_side["bid_cents"] is not None
+        ) + int(
+            ws_book["ask_cents"] is not None and rest_book_side["ask_cents"] is not None
+        )
+        _feeds_shape_coherent = bool(
+            _ws_any and _rest_any and _shape_match and _comparable_leg_count > 0
+        )
         # 2026-10-02: record book-quality context on the intent so the
         # EXECUTION-STAGE-LATENCY / lifecycle audit rows carry it.
         setattr(intent, "_ws_rest_divergence_cents", max_divergence_cents)
@@ -7586,10 +7662,9 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
             _ws2 = market_state_store.get(intent.ticker) if market_state_store else None
             if _ws2 is not None:
                 _ws2_snapshot = _snapshot_book(_ws2)
-                if (
-                    _ws2_snapshot is not None
-                    and getattr(_ws2_snapshot, "best_bid_cents", None) is not None
-                    and getattr(_ws2_snapshot, "best_ask_cents", None) is not None
+                if _ws2_snapshot is not None and (
+                    getattr(_ws2_snapshot, "best_bid_cents", None) is not None
+                    or getattr(_ws2_snapshot, "best_ask_cents", None) is not None
                 ):
                     ws_bbo_post = (
                         _as_price_cents(_ws2_snapshot.best_bid_cents),
@@ -7600,19 +7675,26 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
 
         rest_comparable = (
             rest_usable
+            and _ws_any
+            and _rest_any
             and ws_bbo_post is not None
             and ws_bbo_post == (ws_bid, ws_ask)
-            and ws_book["bid_cents"] <= ws_book["ask_cents"]
+            and (
+                ws_book["bid_cents"] is None
+                or ws_book["ask_cents"] is None
+                or ws_book["bid_cents"] <= ws_book["ask_cents"]
+            )
         )
 
         logger.info(
             "[WS-REST-DIVERGENCE-CANONICAL] ticker=%s intent_id=%s side=%s "
             "WS yes=%s/%s no=%s/%s | REST yes=%s/%s no=%s/%s | "
-            "side=%s WS=%s/%s REST=%s/%s max_divergence=%dc tolerance=%dc "
+            "side=%s WS=%s/%s REST=%s/%s max_divergence=%sc tolerance=%sc "
             "ws_age_ms=%.0f rest_age_ms=%.0f ws_authoritative=%s",
             intent.ticker, intent.intent_id, intent.side,
             ws_bid, ws_ask,
-            100 - ws_ask, 100 - ws_bid,
+            (100 - ws_ask) if ws_ask is not None else None,
+            (100 - ws_bid) if ws_bid is not None else None,
             rest_book["yes_bid_cents"], rest_book["yes_ask_cents"],
             rest_book["no_bid_cents"], rest_book["no_ask_cents"],
             ws_book["space"], ws_book["bid_cents"], ws_book["ask_cents"],
@@ -7625,16 +7707,20 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
         ws_full_book = {
             "yes_bid_cents": ws_bid,
             "yes_ask_cents": ws_ask,
-            "no_bid_cents": 100 - ws_ask,
-            "no_ask_cents": 100 - ws_bid,
+            "no_bid_cents": (100 - ws_ask) if ws_ask is not None else None,
+            "no_ask_cents": (100 - ws_bid) if ws_bid is not None else None,
         }
         ws_consistent = _book_internal_consistent(market_state_store, ws_full_book, intent.ticker)
         rest_consistent = _book_internal_consistent(market_state_store, rest_book, intent.ticker)
 
-        if ws_book["bid_cents"] > ws_book["ask_cents"] or (not ws_consistent):
+        if (
+            ws_book["bid_cents"] is not None
+            and ws_book["ask_cents"] is not None
+            and ws_book["bid_cents"] > ws_book["ask_cents"]
+        ) or (not ws_consistent):
             logger.critical(
                 "EXECUTION-QUOTE-MODE ticker=%s mode=WS_INCONSISTENT decision=BLOCKED "
-                "reason=ws_book_inconsistent ws_bid=%d ws_ask=%d",
+                "reason=ws_book_inconsistent ws_bid=%s ws_ask=%s",
                 intent.ticker, ws_book["bid_cents"], ws_book["ask_cents"],
             )
             if market_state_store is not None:
@@ -7655,10 +7741,14 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
                 latency_ms=round((_time.monotonic() - t0) * 1000, 2),
             )
 
-        if rest_book_side["bid_cents"] > rest_book_side["ask_cents"] or (not rest_consistent):
+        if (
+            rest_book_side["bid_cents"] is not None
+            and rest_book_side["ask_cents"] is not None
+            and rest_book_side["bid_cents"] > rest_book_side["ask_cents"]
+        ) or (not rest_consistent):
             logger.error(
                 "EXECUTION-QUOTE-MODE ticker=%s mode=REST_INCONSISTENT decision=BLOCKED "
-                "reason=rest_book_inconsistent rest_bid=%d rest_ask=%d",
+                "reason=rest_book_inconsistent rest_bid=%s rest_ask=%s",
                 intent.ticker, rest_book_side["bid_cents"], rest_book_side["ask_cents"],
             )
             if _is_exit:
@@ -7686,7 +7776,7 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
                 return _drift_rej
 
         # ---- coherent: within tolerance ---------------------------------------
-        if max_divergence_cents <= tolerance_cents:
+        if max_divergence_cents <= tolerance_cents and _feeds_shape_coherent:
             # Aligned agreement is a healthy confirmation — clear any pending
             # verification state so a resolved mismatch cannot hold the ticker
             # in WS_VERIFYING forever.
@@ -7723,18 +7813,18 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
                         os.environ.get("MERID_ENTRY_MAX_CHASE_CENTS", "5")
                     )
                     _epc = min(_epc, Decimal(str(_chase))) if _epc is not None else None
-                if _epc is not None and _fresh_ask <= _epc:
+                if _epc is not None and _fresh_ask is not None and _fresh_ask <= _epc:
                     old_px = getattr(intent, "price_cents", None)
                     intent.price_cents = min(99, _epc)
                     logger.info(
                         "EXECUTION-QUOTE-MODE ticker=%s mode=REPRICED_WITHIN_EDGE decision=ALLOW "
-                        "reason=bounded_reprice_coherent price=%dc->%dc fresh_ask=%dc edge_budget=%dc",
+                        "reason=bounded_reprice_coherent price=%sc->%sc fresh_ask=%sc edge_budget=%sc",
                         intent.ticker, old_px, intent.price_cents, _fresh_ask, _epc,
                     )
                     return None
                 logger.warning(
                     "EXECUTION-QUOTE-MODE ticker=%s mode=WS_REST_COHERENT decision=BLOCKED "
-                    "reason=coherent_not_marketable price=%s fresh_ask=%dc edge_budget=%s",
+                    "reason=coherent_not_marketable price=%s fresh_ask=%sc edge_budget=%s",
                     intent.ticker, getattr(intent, "price_cents", None), _fresh_ask, _epc,
                 )
                 return OrderResult(
@@ -7745,8 +7835,8 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
                 )
             logger.info(
                 "EXECUTION-QUOTE-MODE ticker=%s mode=WS_REST_COHERENT decision=ALLOW "
-                "reason=coherent max_divergence=%dc tolerance=%dc "
-                "ws_bid=%d ws_ask=%d rest_bid=%d rest_ask=%d",
+                "reason=coherent max_divergence=%sc tolerance=%sc "
+                "ws_bid=%s ws_ask=%s rest_bid=%s rest_ask=%s",
                 intent.ticker, max_divergence_cents, tolerance_cents,
                 ws_book["bid_cents"], ws_book["ask_cents"],
                 rest_book_side["bid_cents"], rest_book_side["ask_cents"],
@@ -7766,7 +7856,11 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
 
         # 1) WS integrity first — a stale or top-locked ladder is a real data
         #    problem and makes the REST comparison meaningless anyway.
-        ws_locked = ws_book["bid_cents"] >= ws_book["ask_cents"]
+        ws_locked = (
+            ws_book["bid_cents"] is not None
+            and ws_book["ask_cents"] is not None
+            and ws_book["bid_cents"] >= ws_book["ask_cents"]
+        )
         if ws_age_ms > max_ws_age_ms or ws_locked:
             if (
                 ws_authoritative and ws_age_ms <= max_ws_age_ms and ws_locked
@@ -7778,18 +7872,18 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
                 _sel_px = getattr(intent, "selected_outcome_price_cents", None)
                 if _epc is not None and _sel_px is not None and int(_sel_px) > 0:
                     _epc = min(_epc, int(_sel_px) + int(os.environ.get("MERID_ENTRY_MAX_CHASE_CENTS", "5")))
-                    if rest_book_side["ask_cents"] <= _epc:
+                    if rest_book_side["ask_cents"] is not None and rest_book_side["ask_cents"] <= _epc:
                         intent.price_cents = float(min(Decimal("99"), _epc))
                         rest_marketable = True
                         logger.info(
-                            "[WS-REST-DIVERGENCE] bounded_reprice_locked ticker=%s price=%dc",
+                            "[WS-REST-DIVERGENCE] bounded_reprice_locked ticker=%s price=%sc",
                             intent.ticker, intent.price_cents,
                         )
             if rest_age_ms <= max_rest_age_ms and rest_marketable:
                 logger.warning(
                     "EXECUTION-QUOTE-MODE ticker=%s mode=REST_AUTHORITATIVE decision=ALLOW "
                     "reason=stale_ws_rest_marketable ws_age_ms=%.0f rest_age_ms=%.0f "
-                    "order_price=%dc action=%s ws_locked=%s",
+                    "order_price=%sc action=%s ws_locked=%s",
                     intent.ticker, ws_age_ms, rest_age_ms,
                     getattr(intent, "price_cents", None),
                     getattr(intent, "action", ""),
@@ -7852,8 +7946,8 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
             if _verdict == "persistent":
                 logger.critical(
                     "EXECUTION-QUOTE-MODE ticker=%s mode=WS_VERIFYING decision=BLOCKED "
-                    "reason=divergence_persistent_after_resnapshot max_divergence=%dc "
-                    "ws_bid=%d ws_ask=%d rest_bid=%d rest_ask=%d",
+                    "reason=divergence_persistent_after_resnapshot max_divergence=%sc "
+                    "ws_bid=%s ws_ask=%s rest_bid=%s rest_ask=%s",
                     intent.ticker, max_divergence_cents,
                     ws_book["bid_cents"], ws_book["ask_cents"],
                     rest_book_side["bid_cents"], rest_book_side["ask_cents"],
@@ -7904,8 +7998,8 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
                         logger.debug("aligned-divergence resync trigger failed for %s: %s", intent.ticker, _vr_err)
                 logger.warning(
                     "EXECUTION-QUOTE-MODE ticker=%s mode=WS_VERIFYING decision=BLOCKED "
-                    "reason=divergence_pending_resnapshot max_divergence=%dc hard=%s "
-                    "ws_bid=%d ws_ask=%d rest_bid=%d rest_ask=%d",
+                    "reason=divergence_pending_resnapshot max_divergence=%sc hard=%s "
+                    "ws_bid=%s ws_ask=%s rest_bid=%s rest_ask=%s",
                     intent.ticker, max_divergence_cents,
                     max_divergence_cents > hard_limit_cents,
                     ws_book["bid_cents"], ws_book["ask_cents"],
@@ -7968,6 +8062,7 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
                 if (
                     _buy_taker and rest_usable and not rest_marketable
                     and _epc is not None
+                    and rest_book_side["ask_cents"] is not None
                     and _epc >= rest_book_side["ask_cents"]
                     and _epc > Decimal(str(float(getattr(intent, "price_cents", 0) or 0)))
                 ):
@@ -7975,16 +8070,16 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
                     intent.price_cents = min(99, _epc)
                     logger.info(
                         "EXECUTION-QUOTE-MODE ticker=%s mode=REPRICED_WITHIN_EDGE decision=ALLOW "
-                        "reason=bounded_reprice_cover_rest price=%dc->%dc rest_ask=%dc "
-                        "edge_budget=%dc align_class=%s",
+                        "reason=bounded_reprice_cover_rest price=%sc->%sc rest_ask=%sc "
+                        "edge_budget=%sc align_class=%s",
                         intent.ticker, old_px, intent.price_cents,
                         rest_book_side["ask_cents"], _epc, _align_class,
                     )
                 setattr(intent, "_submit_quote_source", "ws")
                 logger.info(
                     "EXECUTION-QUOTE-MODE ticker=%s mode=WS_TRUSTED_REST_DIFFERENT decision=ALLOW "
-                    "reason=%s max_divergence=%dc ws_age_ms=%.0f rest_age_ms=%.0f "
-                    "ws_bid=%d ws_ask=%d rest_bid=%d rest_ask=%d order_price=%dc",
+                    "reason=%s max_divergence=%sc ws_age_ms=%.0f rest_age_ms=%.0f "
+                    "ws_bid=%s ws_ask=%s rest_bid=%s rest_ask=%s order_price=%sc",
                     intent.ticker, _align_class, max_divergence_cents,
                     ws_age_ms, rest_age_ms,
                     ws_book["bid_cents"], ws_book["ask_cents"],
@@ -7998,26 +8093,30 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
             # REST ask (the phantom-high-WS rescue from 2026-09-25) — and never
             # exceeds the edge/chase cap.
             if _buy_taker:
-                _cover_ask = (
-                    min(ws_book["ask_cents"], rest_book_side["ask_cents"])
-                    if (rest_comparable or rest_usable) else ws_book["ask_cents"]
-                )
-                if _epc is not None and _cover_ask <= _epc:
+                _cover_candidates = [
+                    px for px in (
+                        ws_book["ask_cents"],
+                        rest_book_side["ask_cents"] if (rest_comparable or rest_usable) else None,
+                    )
+                    if px is not None
+                ]
+                _cover_ask = min(_cover_candidates) if _cover_candidates else None
+                if _epc is not None and _cover_ask is not None and _cover_ask <= _epc:
                     if _epc > Decimal(str(float(getattr(intent, "price_cents", 0) or 0))):
                         old_px = getattr(intent, "price_cents", None)
                         intent.price_cents = float(min(Decimal("99"), _epc))
                         logger.info(
                             "EXECUTION-QUOTE-MODE ticker=%s mode=REPRICED_WITHIN_EDGE decision=ALLOW "
-                            "reason=bounded_reprice_ws price=%dc->%dc cover_ask=%dc edge_budget=%dc "
-                            "align_class=%s max_divergence=%dc",
+                            "reason=bounded_reprice_ws price=%sc->%sc cover_ask=%sc edge_budget=%sc "
+                            "align_class=%s max_divergence=%sc",
                             intent.ticker, old_px, intent.price_cents, _cover_ask, _epc,
                             _align_class, max_divergence_cents,
                         )
                     else:
                         logger.info(
                             "EXECUTION-QUOTE-MODE ticker=%s mode=WS_TRUSTED_REST_DIFFERENT "
-                            "decision=ALLOW reason=cover_satisfied price=%dc cover_ask=%dc "
-                            "edge_budget=%dc align_class=%s",
+                            "decision=ALLOW reason=cover_satisfied price=%sc cover_ask=%sc "
+                            "edge_budget=%sc align_class=%s",
                             intent.ticker, int(getattr(intent, "price_cents", 0) or 0),
                             _cover_ask, _epc, _align_class,
                         )
@@ -8025,7 +8124,7 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
             if _is_exit:
                 logger.warning(
                     "EXECUTION-QUOTE-MODE ticker=%s mode=EXIT_STALE_FEED decision=ALLOW "
-                    "reason=reduce_only_exit_bypass not_marketable max_divergence=%dc — "
+                    "reason=reduce_only_exit_bypass not_marketable max_divergence=%sc — "
                     "limit-bounded reduce-only exit proceeds despite divergence",
                     intent.ticker, max_divergence_cents,
                 )
@@ -8033,8 +8132,8 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
             setattr(intent, "_submit_quote_source", "ws_blocked")
             logger.warning(
                 "EXECUTION-QUOTE-MODE ticker=%s mode=EDGE_LOST decision=BLOCKED "
-                "reason=edge_lost_at_submit align_class=%s max_divergence=%dc "
-                "ws_ask=%d order_price=%s",
+                "reason=edge_lost_at_submit align_class=%s max_divergence=%sc "
+                "ws_ask=%s order_price=%s",
                 intent.ticker, _align_class, max_divergence_cents,
                 ws_book["ask_cents"], getattr(intent, "price_cents", None),
             )
@@ -8052,7 +8151,7 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
             logger.warning(
                 "EXECUTION-QUOTE-MODE ticker=%s mode=REST_AUTHORITATIVE decision=ALLOW "
                 "reason=rest_owned_divergent ws_age_ms=%.0f rest_age_ms=%.0f "
-                "max_divergence=%dc order_price=%dc action=%s",
+                "max_divergence=%sc order_price=%sc action=%s",
                 intent.ticker, ws_age_ms, rest_age_ms, max_divergence_cents,
                 getattr(intent, "price_cents", None),
                 getattr(intent, "action", ""),
@@ -8067,8 +8166,8 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
             return None
         logger.error(
             "EXECUTION-QUOTE-MODE ticker=%s mode=WS_REST_DIVERGENT decision=BLOCKED "
-            "reason=edge_lost_at_submit align_class=%s max_divergence=%dc "
-            "ws_bid=%d ws_ask=%d rest_bid=%d rest_ask=%d "
+            "reason=edge_lost_at_submit align_class=%s max_divergence=%sc "
+            "ws_bid=%s ws_ask=%s rest_bid=%s rest_ask=%s "
             "ws_age_ms=%.0f rest_age_ms=%.0f ws_authoritative=%s ws_marketable=%s rest_marketable=%s",
             intent.ticker, _align_class, max_divergence_cents,
             ws_book["bid_cents"], ws_book["ask_cents"],
@@ -8145,14 +8244,16 @@ def _validate_outcome_price_placement(
     role: str,
     price_cents: int,
     snapshot: Optional[Any],
-    micro_tolerance_cents: float = 0.5,
+    micro_tolerance_cents: float = 0.0,
 ) -> tuple[bool, Optional[str]]:
     """Validate the order in its own price space using the provided snapshot.
 
     This fixes the bug where a NO-side order was checked against the YES book
     and incorrectly rejected.  Prices are evaluated in the side they are quoted
-    in (YES price -> YES book, NO price -> NO book).  A small ``micro_tolerance``
-    prevents one-tick races from causing false rejections.
+    in (YES price -> YES book, NO price -> NO book).  Comparisons are exact
+    by default: Kalshi's tapered 0.1c terminal grid makes a legacy 0.5c
+    "one tick" tolerance both falsely reject passive sub-tick maker prices
+    and falsely accept non-marketable taker limits.
     """
     if snapshot is None:
         return False, "book_unavailable_or_invalid"
@@ -8171,9 +8272,7 @@ def _validate_outcome_price_placement(
     else:
         return False, "unknown_price_space"
 
-    if bid is None or ask is None:
-        return False, "book_unavailable_or_invalid"
-    if bid > ask:
+    if bid is not None and ask is not None and bid > ask:
         return False, f"crossed_book:{price_space}_bid={bid}>ask={ask}"
 
     action = (intent.action or "").lower()
@@ -8181,14 +8280,23 @@ def _validate_outcome_price_placement(
     is_taker = role_lower in ("taker", "aggressive")
 
     if is_taker:
-        if action == "buy" and float(price_cents) < float(ask) - micro_tolerance_cents:
-            return False, f"Taker buy price {price_cents}c below best {price_space} ask {ask}c - won't cross"
-        if action == "sell" and float(price_cents) > float(bid) + micro_tolerance_cents:
-            return False, f"Taker sell price {price_cents}c above best {price_space} bid {bid}c - won't cross"
+        # Taker execution needs the acquisition leg only: buy -> ask,
+        # sell -> bid.  The opposite leg does not affect fillability.
+        if action == "buy":
+            if ask is None:
+                return False, f"book_unavailable_or_invalid:missing_{price_space}_ask"
+            if float(price_cents) < float(ask) - micro_tolerance_cents:
+                return False, f"Taker buy price {price_cents}c below best {price_space} ask {ask}c - won't cross"
+        if action == "sell":
+            if bid is None:
+                return False, f"book_unavailable_or_invalid:missing_{price_space}_bid"
+            if float(price_cents) > float(bid) + micro_tolerance_cents:
+                return False, f"Taker sell price {price_cents}c above best {price_space} bid {bid}c - won't cross"
     else:
-        if action == "buy" and float(price_cents) >= float(ask) - micro_tolerance_cents:
+        # A missing crossing leg cannot make a post-only order marketable.
+        if action == "buy" and ask is not None and float(price_cents) >= float(ask) - micro_tolerance_cents:
             return False, f"Maker buy price {price_cents}c at/above best {price_space} ask {ask}c - would cross"
-        if action == "sell" and float(price_cents) <= float(bid) + micro_tolerance_cents:
+        if action == "sell" and bid is not None and float(price_cents) <= float(bid) + micro_tolerance_cents:
             return False, f"Maker sell price {price_cents}c at/below best {price_space} bid {bid}c - would cross"
 
     return True, None
@@ -8247,14 +8355,18 @@ def _book_diverged(
     else:
         return True
 
-    if snap_bid is None or snap_ask is None or cur_bid is None or cur_ask is None:
-        return True
-    if (
-        abs(float(cur_bid) - float(snap_bid)) > threshold_cents
-        or abs(float(cur_ask) - float(snap_ask)) > threshold_cents
-    ):
-        return True
-    return False
+    action = (getattr(intent, "action", "") or "").lower()
+    if action == "sell":
+        snap_leg = snap_bid
+        cur_leg = cur_bid
+    else:
+        snap_leg = snap_ask
+        cur_leg = cur_ask
+    if (snap_leg is None) != (cur_leg is None):
+        return True  # executable liquidity appeared/disappeared on the traded leg
+    if snap_leg is None or cur_leg is None:
+        return False
+    return abs(float(cur_leg) - float(snap_leg)) > threshold_cents
 
 
 def _maybe_reprice_on_divergence(
@@ -8779,7 +8891,7 @@ def _is_15m_crypto_entry_order(intent: OrderIntent) -> bool:
         return False
     
     # Only buy actions are entry orders
-    if intent.action != "buy":
+    if (intent.action or "").lower() != "buy":
         return False
     
     # Check if ticker matches 15m crypto pattern
@@ -10232,7 +10344,7 @@ def simulate_paper_fill(
         slippage_cents = max(slippage_cents, 1)
 
     # Buy pays up; sell receives down.
-    side_sign = 1 if intent.action == "buy" else -1
+    side_sign = 1 if (intent.action or "").lower() == "buy" else -1
     # CRITICAL FIX: 2026-07-12 - Clamp to canonical 10-75c range (expanded for market conditions)
     fill_price = max(10, min(75, requested_price + (side_sign * slippage_cents)))
 
@@ -12456,38 +12568,19 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
     # updates best_bid/best_ask and mid_cents in separate bytecode stores, so a
     # concurrent reader can see bid/ask set while mid_cents is still None.
     # Recomputing here prevents false ``book_unavailable_or_invalid`` rejections.
-    if mid_cents is None:
-        if best_bid_cents is not None and best_ask_cents is not None:
-            mid_cents = _as_price_cents((best_bid_cents + best_ask_cents) / 2.0)
-        else:
-            last_mid = getattr(state, 'last_good_mid_cents', None)
-            if last_mid is not None:
-                mid_cents = _as_price_cents(last_mid)
+    if mid_cents is None and best_bid_cents is not None and best_ask_cents is not None:
+        mid_cents = _as_price_cents((best_bid_cents + best_ask_cents) / 2.0)
 
-    # Fail closed if the book does not carry a valid mid price.  A missing or
-    # None mid indicates an uninitialized/absent snapshot and must never be
-    # priced from the input alone.
-    if mid_cents is None:
-        logger.error(
-            "[REPRICE-MID-DEBUG] ticker=%s mid_cents=%s best_bid_cents=%s best_ask_cents=%s last_good_mid_cents=%s",
-            intent.ticker, _snapshot_mid, best_bid_cents, best_ask_cents,
-            getattr(state, 'last_good_mid_cents', None)
-        )
-        raise RepriceWouldCross(
-            ticker=intent.ticker,
-            side=("no" if "no" in (intent.side or "").lower() else "yes"),
-            action=intent.action or "buy",
-            role=(intent.liquidity_role if intent.liquidity_role in ("maker", "taker") else "taker"),
-            attempted_price=float(quantize_cents_noise(intent.price_cents) or 0),
-            side_bid=best_bid_cents,
-            side_ask=best_ask_cents,
-            reason="book_unavailable_or_invalid",
-        )
+    # A one-sided book has no honest mid.  Do not resurrect the last two-sided
+    # mid: terminal books often converge one-sided precisely because the old
+    # mid is stale.  Taker pricing below anchors slippage to the executable
+    # touch instead; maker mid-improvement is skipped when no mid exists.
 
     # Preserve the book's decimal-cent precision.  Crypto 15m tails use 0.1c
     # executable levels; rounding the BBO here both misprices the touch and
     # corrupts the YES/NO complement.
-    mid_cents = _as_price_cents(mid_cents)
+    if mid_cents is not None:
+        mid_cents = _as_price_cents(mid_cents)
     if best_bid_cents is not None:
         best_bid_cents = _as_price_cents(best_bid_cents)
     if best_ask_cents is not None:
@@ -12513,13 +12606,13 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
     side_lower = intent.side.lower() if intent.side else ""
     is_no_side = "no" in side_lower
     outcome_side = "no" if is_no_side else "yes"
-    is_buy = intent.action == "buy"
-    if is_no_side:
+    is_buy = (getattr(intent, "action", "") or "").strip().lower() == "buy"
+    if is_no_side and mid_cents is not None:
         # For NO orders, use NO mid-price for price adjustment logic
         original_yes_mid = mid_cents
         mid_cents = _price_complement_cents(mid_cents)
         logger.debug(
-            "[PRICE-ADJUSTMENT] ticker=%s side=%s using NO mid=%dc (YES mid=%dc) for price adjustment",
+            "[PRICE-ADJUSTMENT] ticker=%s side=%s using NO mid=%sc (YES mid=%sc) for price adjustment",
             intent.ticker, intent.side, mid_cents, original_yes_mid
         )
 
@@ -12543,11 +12636,11 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
     # NO:  NO-ask size is the YES bid size (NO ask = 100 - YES bid);
     #      NO-bid size is the YES ask size (NO bid = 100 - YES ask).
     if is_no_side:
-        displayed_ask_size = int(_snapshot_best_bid_size)
-        displayed_bid_size = int(_snapshot_best_ask_size)
+        displayed_ask_size = float(_snapshot_best_bid_size)
+        displayed_bid_size = float(_snapshot_best_ask_size)
     else:
-        displayed_ask_size = int(_snapshot_best_ask_size)
-        displayed_bid_size = int(_snapshot_best_bid_size)
+        displayed_ask_size = float(_snapshot_best_ask_size)
+        displayed_bid_size = float(_snapshot_best_bid_size)
 
     # CRITICAL FIX 2026-08-20: Use executable quotes from the full WS ladder.
     # The top-of-book best_bid/best_ask may reference an empty price level
@@ -12560,7 +12653,7 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
     def _first_non_empty(levels):
         for price, size in levels:
             if size and size > 0:
-                return _as_price_cents(price), int(size)
+                return _as_price_cents(price), float(size)
         return None, 0
 
     _ladder_bid = None
@@ -12587,21 +12680,19 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
             _ladder_ask = _price_complement_cents(_yes_bid_price)
             _ladder_ask_size = _yes_bid_size
 
-    if _ladder_bid is not None and _ladder_ask is not None and _ladder_bid <= _ladder_ask:
+    if _ladder_bid is not None:
         side_bid = _ladder_bid
-        side_ask = _ladder_ask
         displayed_bid_size = _ladder_bid_size
+    if _ladder_ask is not None:
+        side_ask = _ladder_ask
         displayed_ask_size = _ladder_ask_size
+    if side_bid is not None and side_ask is not None and side_bid <= side_ask:
         mid_cents = _as_price_cents((side_bid + side_ask) / 2.0)
-        logger.debug(
-            "[PRICE-ADJUSTMENT] ticker=%s outcome=%s executable ladder bid=%d/%d ask=%d/%d mid=%d",
-            intent.ticker, outcome_side, side_bid, displayed_bid_size, side_ask, displayed_ask_size, mid_cents
-        )
-    else:
-        logger.debug(
-            "[PRICE-ADJUSTMENT] ticker=%s outcome=%s falling back to state best bid=%s ask=%s mid=%s",
-            intent.ticker, outcome_side, side_bid, side_ask, mid_cents
-        )
+    logger.debug(
+        "[PRICE-ADJUSTMENT] ticker=%s outcome=%s executable book bid=%s/%s ask=%s/%s mid=%s ladder_bid=%s ladder_ask=%s",
+        intent.ticker, outcome_side, side_bid, displayed_bid_size,
+        side_ask, displayed_ask_size, mid_cents, _ladder_bid, _ladder_ask,
+    )
 
     # Reject a crossed book immediately (bid > ask). A locked book (bid == ask)
     # still admits a coherent maker/taker price, so we let the role clamps decide.
@@ -12730,14 +12821,14 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
             above = adjacent_grid_price_cents(base, direction="up", ticker=intent.ticker)
             return float(above) if above is not None else None
 
-        if is_buy and original_price < mid_cents:
+        if is_buy and mid_cents is not None and original_price < mid_cents:
             adjusted_price = original_price + (mid_cents - original_price) * adjustment_factor
             below_mid = _highest_grid_price_below(mid_cents)
             if below_mid is not None:
                 adjusted_price = min(adjusted_price, below_mid)
             else:
                 adjusted_price = min(adjusted_price, mid_cents - _grid_tick_at(mid_cents))
-        elif not is_buy and original_price > mid_cents:
+        elif not is_buy and mid_cents is not None and original_price > mid_cents:
             adjusted_price = original_price - (original_price - mid_cents) * adjustment_factor
             above_mid = _lowest_grid_price_above(mid_cents)
             if above_mid is not None:
@@ -12799,7 +12890,11 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
                 # the fair slippage cap and the signal's edge budget, so the order
                 # can absorb small ask moves without being rejected before it reaches
                 # the exchange.
-                fair_cap = min(99, mid_cents + max_slippage_cents)
+                fair_cap = min(
+                    99,
+                    (mid_cents if mid_cents is not None else side_ask)
+                    + max_slippage_cents,
+                )
                 if side_ask is None:
                     raise RepriceWouldCross(
                         ticker=intent.ticker,
@@ -12986,7 +13081,11 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
                 # the fair slippage floor and the signal's edge floor, so the order can
                 # absorb small bid drops without being rejected before it reaches the
                 # exchange.
-                fair_floor = max(1, mid_cents - max_slippage_cents)
+                fair_floor = max(
+                    1,
+                    (mid_cents if mid_cents is not None else side_bid)
+                    - max_slippage_cents,
+                )
                 if side_bid is None:
                     raise RepriceWouldCross(
                         ticker=intent.ticker,
@@ -13094,7 +13193,7 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
     # Log if price was adjusted
     if adjusted_price != original_price:
         logger.info(
-            "[PRICE-ADJUSTMENT] ticker=%s adjusted price from %dc to %dc for better fill rate (mid=%dc, adjustment=25%%)",
+            "[PRICE-ADJUSTMENT] ticker=%s adjusted price from %dc to %dc for better fill rate (mid=%s, adjustment=25%%)",
             intent.ticker, original_price, adjusted_price, mid_cents
         )
     
@@ -13265,10 +13364,10 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
 
         if not _in_canonical:
             logger.warning(
-                "[PRICE-ADJUSTMENT] ticker=%s adjusted price %dc outside canonical range for side=%s - suppressing adjustment, using original price %dc",
+                "[PRICE-ADJUSTMENT] ticker=%s adjusted price %sc outside canonical range for side=%s - suppressing adjustment, using original price %sc",
                 intent.ticker, adjusted_price, canonical_side, original_price
             )
-            return original_price  # Suppress adjustment; the original intent price is already grid-aligned
+            adjusted_price = original_price
 
     # Build a single, immutable snapshot that the repricer and all downstream
     # validators will share.  This closes the book race where the repricer and
@@ -13285,8 +13384,8 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
         yes_ask=best_ask_cents,
         no_bid=_snapshot_best_no_bid,
         no_ask=_snapshot_best_no_ask,
-        yes_bid_size=int(_snapshot_best_bid_size),
-        yes_ask_size=int(_snapshot_best_ask_size),
+        yes_bid_size=float(_snapshot_best_bid_size or 0),
+        yes_ask_size=float(_snapshot_best_ask_size or 0),
     )
 
     # ``mid_cents`` has been converted into the order side's price space for
@@ -13311,10 +13410,10 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
         best_ask_cents=_snapshot_bbo["yes_ask"],
         best_no_bid_cents=_snapshot_bbo["no_bid"],
         best_no_ask_cents=_snapshot_bbo["no_ask"],
-        best_bid_size=int(_snapshot_bbo["yes_bid_size"] or 0),
-        best_ask_size=int(_snapshot_bbo["yes_ask_size"] or 0),
-        best_no_bid_size=int(_snapshot_bbo["no_bid_size"] or 0),
-        best_no_ask_size=int(_snapshot_bbo["no_ask_size"] or 0),
+        best_bid_size=float(_snapshot_bbo["yes_bid_size"] or 0),
+        best_ask_size=float(_snapshot_bbo["yes_ask_size"] or 0),
+        best_no_bid_size=float(_snapshot_bbo["no_bid_size"] or 0),
+        best_no_ask_size=float(_snapshot_bbo["no_ask_size"] or 0),
         yes_bids=_snapshot_yes_bids,
         no_bids=_snapshot_no_bids,
         mid_cents=_as_price_cents(_snapshot_yes_mid),
@@ -13372,8 +13471,10 @@ def _round_trip_net_of_cost_gate(intent: OrderIntent) -> Optional[str]:
     """Reject an entry order unless its round-trip net edge is positive.
 
     Passive/maker execution is the default.  We only allow aggressive/taker
-    execution when the taker's net-of-costs edge (after entry fee, assumed
-    taker exit fee, and spread cost) is still positive.  If only the maker
+    execution when the taker's net-of-costs edge (after entry fee and assumed
+    worst-case taker exit fee) is still positive.  The displayed spread is not
+    subtracted again here: edge is computed against the exact executable limit
+    price, so the spread is already embedded in that price.  If only the maker
     path is positive we switch the policy to NEUTRAL_MM and let it rest.  If
     neither is positive we reject with a clear reason so no risk capital is
     reserved.
@@ -13427,21 +13528,39 @@ def _round_trip_net_of_cost_gate(intent: OrderIntent) -> Optional[str]:
 
     best_bid = getattr(state, "best_bid_cents", None)
     best_ask = getattr(state, "best_ask_cents", None)
-    if best_bid is None or best_ask is None:
+    if best_bid is None and best_ask is None:
         return "net_of_cost:book_unavailable"
 
     book_initialized = getattr(state, "book_initialized", False)
     if not book_initialized:
         return "net_of_cost:book_not_initialized"
 
+    # One-sided terminal books are valid Kalshi truth.  A taker needs only the
+    # opposing ask for its selected direction (YES ask for YES, NO ask for NO;
+    # NO ask is backed by the YES-bid ladder).  A post-only buy needs no
+    # opposing ask at all: its absence means the order is definitionally
+    # passive.  Direction-specific executability remains enforced again at
+    # submit revalidation; this gate must not require a two-sided book merely
+    # to compute costs.
+    _held_side_nc = _outcome_side_for_sizing(getattr(intent, "side", None))
+    _held_ask = best_ask if _held_side_nc == "yes" else (
+        _price_complement_cents(best_bid) if best_bid is not None else None
+    )
+    _is_passive_nc = bool(getattr(intent, "post_only", False)) or (
+        float(getattr(intent, "aggressiveness", 0.0) or 0.0) <= 0.0
+    )
+    if not _is_passive_nc and _held_ask is None:
+        return "net_of_cost:book_unavailable_for_direction"
+
     last_update = getattr(state, "last_book_update_wall_ts", None)
-    if last_update:
-        seconds_to_expiry = getattr(state, "seconds_to_expiry", None)
-        minutes_to_expiry = seconds_to_expiry / 60.0 if seconds_to_expiry is not None else None
-        from merid.event_venues.kalshi.sla_config import get_md_max_age_seconds
-        max_age = get_md_max_age_seconds(minutes_to_expiry)
-        if (replay_time() - last_update) > max_age:
-            return "net_of_cost:stale_book"
+    if not last_update:
+        return "net_of_cost:no_book_timestamp"
+    seconds_to_expiry = getattr(state, "seconds_to_expiry", None)
+    minutes_to_expiry = seconds_to_expiry / 60.0 if seconds_to_expiry is not None else None
+    from merid.event_venues.kalshi.sla_config import get_md_max_age_seconds
+    max_age = get_md_max_age_seconds(minutes_to_expiry)
+    if (replay_time() - last_update) > max_age:
+        return "net_of_cost:stale_book"
 
     # Allow small duality/locked-book tolerance (matches market_state duality check).
     # Kalshi's YES and NO books can lag each other by a few cents during volatile
@@ -13449,7 +13568,11 @@ def _round_trip_net_of_cost_gate(intent: OrderIntent) -> Optional[str]:
     # rejections while the exchange data is still valid.
     from merid.event_venues.kalshi.threshold_config import get_threshold_config
     duality_tol = get_threshold_config().get_duality_thresholds().duality_tolerance_cents
-    if best_bid - best_ask > duality_tol:
+    if (
+        best_bid is not None
+        and best_ask is not None
+        and best_bid - best_ask > duality_tol
+    ):
         return "net_of_cost:crossed_book"
 
     # Canonical gross edge in cents.
@@ -13476,27 +13599,32 @@ def _round_trip_net_of_cost_gate(intent: OrderIntent) -> Optional[str]:
         # Fee lookup failure is a production safety concern; fail closed.
         return "net_of_cost:fee_computation_failed"
 
-    # Spread is quoted per contract; scale it by the fractional order size so a
-    # 4c spread on 0.17 contracts costs 0.68c, not 4c.
-    spread_cents = max(0, best_ask - best_bid) * count_value
+    # Spread is already embedded in the exact executable limit price used for
+    # gross edge.  Subtracting the displayed spread again double-charges the
+    # same cost and can veto positive-EV terminal/taker flow; it is not a cash
+    # fee in addition to paying the ask.  Keep it only as diagnostic evidence.
+    spread_cents = (
+        max(0, best_ask - best_bid) * count_value
+        if best_bid is not None and best_ask is not None
+        else 0.0
+    )
 
     # Conservative round-trip cost assumptions:
     # - Maker path: pay maker fee to enter, pay taker fee to exit worst-case.
-    # - Taker path: pay taker fee to enter, pay taker fee to exit, plus the spread.
+    # - Taker path: pay taker fee to enter and taker fee to exit worst-case.
     # 2026-09-27: when the exit policy is disabled (MERID_DISABLE_EXIT_POLICY=1)
     # every entry holds to settlement — there is no exit order and Kalshi
     # charges no settlement fee, so the exit leg is a phantom cost.  Gate on
-    # single-leg economics instead: maker pays its entry fee only; taker pays
-    # entry fee plus the spread it actually crosses.
+    # single-leg economics instead: maker/taker pay only their entry fee.
     _exits_disabled = os.environ.get(
         "MERID_DISABLE_EXIT_POLICY", "0"
     ).strip().lower() in ("1", "true", "yes")
     if _exits_disabled:
         maker_round_trip_cents = maker_fee
-        taker_round_trip_cents = taker_fee + spread_cents
+        taker_round_trip_cents = taker_fee
     else:
         maker_round_trip_cents = maker_fee + taker_fee
-        taker_round_trip_cents = 2 * taker_fee + spread_cents
+        taker_round_trip_cents = 2 * taker_fee
 
     maker_net = gross_edge_cents - maker_round_trip_cents
     taker_net = gross_edge_cents - taker_round_trip_cents
@@ -13745,7 +13873,7 @@ def _validate_price_against_orderbook(intent: OrderIntent, state: Optional[Any],
             intent.ticker, best_ask_cents, best_bid_cents, validation_ask_cents, validation_bid_cents
         )
     
-    is_buy = intent.action == "buy"
+    is_buy = (intent.action or "").lower() == "buy"
 
     # CRITICAL FIX 2026-08-09: Mode-aware price validation.
     # - maker/passive_quote: limit must not cross the inside quote.
@@ -14955,7 +15083,7 @@ def _check_market_regime_gate(
     Returns OrderResult if blocked, None if allowed.
     """
     # Only apply to BUY orders (new entries) — SELL/exit orders should pass
-    if intent.action != "buy":
+    if (intent.action or "").lower() != "buy":
         return None
 
     try:
@@ -16488,99 +16616,54 @@ def _prepare_order_for_gate(
             if _is_live_mode(mode):
                 latency = (_time.monotonic() - t0) * 1000
                 logger.warning(
-                    "[order-router] Live order rejected — book not executable (duality violation): ticker=%s executable=%s",
+                    "[order-router] Live order rejected — book not executable: ticker=%s executable=%s",
                     intent.ticker, state.executable,
                 )
                 return OrderResult(
                     status="rejected",
                     mode=mode,
-                    reason=f"book_not_executable:{intent.ticker}:duality_violation",
+                    reason=f"book_not_executable:{intent.ticker}:shape_or_quality",
                     latency_ms=round(latency, 2),
                 ), None
 
-        # Book freshness using the layered state machine
+        # Defense-in-depth freshness check in the flat market state's
+        # authoritative clock domain.  ``is_market_entry_ready`` above applies
+        # the tighter dynamic SLA; this final backstop exists only to prevent
+        # a missing or grossly stale effective book from reaching execution
+        # planning.  It must never rejuvenate the book at submit time: the
+        # legacy freshness tracker wrote ``received_ts=now`` on every order,
+        # which made every stale/dead book appear fresh.
         if _is_live_mode(mode):
-            book_age = state.book_age_s if hasattr(state, 'book_age_s') else float('inf')
-            if BOOK_FRESHNESS_AVAILABLE:
-                tracker = get_book_freshness_tracker()
-                freshness_state = tracker.get_state(intent.ticker)
-
-                diagnostic_before = freshness_state.get_diagnostic_info()
-                logger.info(
-                    f"[order-router] Freshness state BEFORE update: ticker={intent.ticker} "
-                    f"state={freshness_state.state.value} age_seconds={diagnostic_before['age_seconds']:.1f} "
-                    f"source={diagnostic_before['source']}"
+            _last_book_ts = getattr(state, "last_book_update_ts", 0.0) or 0.0
+            book_age = (
+                _time.monotonic() - float(_last_book_ts)
+                if _last_book_ts > 0.0
+                else float("inf")
+            )
+            if book_age == float("inf"):
+                latency = (_time.monotonic() - t0) * 1000
+                logger.warning(
+                    "[order-router] Live order rejected — book timestamp missing (fail-closed): ticker=%s book_initialized=%s",
+                    intent.ticker, state.book_initialized,
                 )
-
-                now = replay_time()
-                exchange_ts = None
-                received_ts = now
-                if hasattr(state, 'book_updated_ts') and state.book_updated_ts:
-                    exchange_ts = state.book_updated_ts
-                elif hasattr(state, 'last_update_ts') and state.last_update_ts:
-                    exchange_ts = state.last_update_ts
-                elif hasattr(state, 'timestamp') and state.timestamp:
-                    exchange_ts = state.timestamp
-
-                freshness_state.update_from_ws(
-                    exchange_ts=exchange_ts,
-                    received_ts=received_ts
+                return OrderResult(
+                    status="rejected",
+                    mode=mode,
+                    reason="book_timestamp_missing:fail_closed_policy",
+                    latency_ms=round(latency, 2),
+                ), None
+            if book_age > 30.0:
+                latency = (_time.monotonic() - t0) * 1000
+                logger.warning(
+                    "[order-router] Live order rejected — book too stale: ticker=%s book_age=%.1fs",
+                    intent.ticker, book_age,
                 )
-
-                diagnostic_after = freshness_state.get_diagnostic_info()
-                book_age = diagnostic_after.get("age_seconds", book_age)
-                logger.info(
-                    f"[order-router] Freshness state AFTER update: ticker={intent.ticker} "
-                    f"state={freshness_state.state.value} age_seconds={diagnostic_after['age_seconds']:.1f} "
-                    f"source={diagnostic_after['source']}"
-                )
-
-                if not freshness_state.is_tradable():
-                    latency = (_time.monotonic() - t0) * 1000
-                    diagnostic = freshness_state.get_diagnostic_info()
-                    logger.warning(
-                        "[order-router] Order rejected based on freshness state: ticker=%s state=%s age=%.1fs source=%s",
-                        intent.ticker, diagnostic["state"], diagnostic["age_seconds"], diagnostic["source"]
-                    )
-                    return OrderResult(
-                        status="rejected",
-                        mode=mode,
-                        reason=f"book_freshness_{freshness_state.state.value}:{intent.ticker}",
-                        latency_ms=round(latency, 2),
-                    ), None
-            else:
-                book_age = state.book_age_s if hasattr(state, 'book_age_s') else float('inf')
-                if book_age == float('inf') and hasattr(state, 'book_updated_ts') and state.book_updated_ts in (None, 0.0):
-                    import time as _time2
-                    state.book_updated_ts = _time2.time()
-                    if hasattr(state, 'book_age_s'):
-                        state.book_age_s = 0.0
-                    book_age = 0.0
-
-                if book_age == float('inf'):
-                    latency = (_time.monotonic() - t0) * 1000
-                    logger.warning(
-                        "[order-router] Live order rejected — book timestamp missing (fail-closed): ticker=%s book_initialized=%s",
-                        intent.ticker, state.book_initialized,
-                    )
-                    return OrderResult(
-                        status="rejected",
-                        mode=mode,
-                        reason="book_timestamp_missing:fail_closed_policy",
-                        latency_ms=round(latency, 2),
-                    ), None
-                elif book_age > 30.0:
-                    latency = (_time.monotonic() - t0) * 1000
-                    logger.warning(
-                        "[order-router] Live order rejected — book too stale: ticker=%s book_age=%.1fs",
-                        intent.ticker, book_age,
-                    )
-                    return OrderResult(
-                        status="rejected",
-                        mode=mode,
-                        reason=f"book_stale:{intent.ticker}:book_age={book_age:.1f}s",
-                        latency_ms=round(latency, 2),
-                    ), None
+                return OrderResult(
+                    status="rejected",
+                    mode=mode,
+                    reason=f"book_stale:{intent.ticker}:book_age={book_age:.1f}s",
+                    latency_ms=round(latency, 2),
+                ), None
 
     # Execution planning
     original_order_type = intent.order_type
@@ -17571,7 +17654,7 @@ async def _route_live_impl(
         # CRITICAL FIX (2026-08-10): Use canonical signed-YES exit detection. A
         # SELL that reduces an existing same-side position is an exit; a SELL
         # that opens new exposure (or is marked entry) is rejected.
-        if intent.action == "sell" and not _is_exit_order(intent):
+        if (intent.action or "").lower() == "sell" and not _is_exit_order(intent):
                 latency = (_time.monotonic() - t0) * 1000
                 logger.critical(
                     "[ENTRY-ORDER-INVARIANT-VIOLATION] ticker=%s side=%s action=%s kalshi_side=%s - "
@@ -18073,7 +18156,7 @@ async def _route_live_impl(
     _reserved_category = _rm_category
     _reserved_underlying = _underlying
     _reserved_notional = intent.count * intent.price_cents / 100.0
-    _is_sell = intent.action == "sell"
+    _is_sell = (intent.action or "").lower() == "sell"
 
     # ── B5: Sentiment-based size scalar ─────────────────────────────────────
     # SENTIMENT DECOUPLING (2026-05-14): Removed sentiment scaling logic
@@ -18642,13 +18725,22 @@ async def _route_live_impl(
                         yes_bid_cents = getattr(base_state, 'best_bid_cents', None)
                         yes_ask_cents = getattr(base_state, 'best_ask_cents', None)
                         
-                        if yes_bid_cents and yes_ask_cents:
+                        if yes_bid_cents is not None or yes_ask_cents is not None:
                             side_upper = (intent.side or "").upper()
                             is_no_side = "NO" in side_upper
                             if is_no_side:
-                                # NO-space book: no_bid = 100 - yes_ask, no_ask = 100 - yes_bid
-                                best_bid_cents = _price_complement_cents(yes_ask_cents)
-                                best_ask_cents = _price_complement_cents(yes_bid_cents)
+                                # NO-space book: no_bid = 100 - yes_ask,
+                                # no_ask = 100 - yes_bid.  Either complement is
+                                # derived only when its backing YES-space leg
+                                # exists; a missing leg remains missing.
+                                best_bid_cents = (
+                                    _price_complement_cents(yes_ask_cents)
+                                    if yes_ask_cents is not None else None
+                                )
+                                best_ask_cents = (
+                                    _price_complement_cents(yes_bid_cents)
+                                    if yes_bid_cents is not None else None
+                                )
                                 side_space = "NO"
                             else:
                                 best_bid_cents = yes_bid_cents
@@ -18687,10 +18779,16 @@ async def _route_live_impl(
                             ):
                                 if effective_action == "buy":
                                     _chase_bound = _sel_price + _chase_cap
-                                    _breached = best_ask_cents > _chase_bound
+                                    _breached = (
+                                        best_ask_cents is not None
+                                        and best_ask_cents > _chase_bound
+                                    )
                                 else:
                                     _chase_bound = _sel_price - _chase_cap
-                                    _breached = best_bid_cents < _chase_bound
+                                    _breached = (
+                                        best_bid_cents is not None
+                                        and best_bid_cents < _chase_bound
+                                    )
                                 if _breached:
                                     logger.warning(
                                         "[ENTRY-CHASE-BLOCKED] ticker=%s side=%s action=%s "
@@ -18711,9 +18809,14 @@ async def _route_live_impl(
                                     )
 
                             # For buy orders: cross spread by setting price >= best_ask
-                            if effective_action == "buy":
-                                # Calculate how many ticks to cross based on aggressiveness
-                                spread_width = float(best_ask_cents) - float(best_bid_cents)
+                            if effective_action == "buy" and best_ask_cents is not None:
+                                # Calculate how many ticks to cross based on aggressiveness.
+                                # A missing own-side bid on a one-sided book is not a zero-priced
+                                # quote; use zero visible width rather than fabricating a spread.
+                                spread_width = (
+                                    float(best_ask_cents) - float(best_bid_cents)
+                                    if best_bid_cents is not None else 0.0
+                                )
                                 _tick = float(grid_step_cents(best_ask_cents, ticker=intent.ticker))
                                 cross_ticks = max(_tick, spread_width * float(intent.aggressiveness or 0.0))
                                 
@@ -18745,8 +18848,11 @@ async def _route_live_impl(
                                 )
                             
                             # For sell orders: cross spread by setting price <= best_bid
-                            elif effective_action == "sell":
-                                spread_width = float(best_ask_cents) - float(best_bid_cents)
+                            elif effective_action == "sell" and best_bid_cents is not None:
+                                spread_width = (
+                                    float(best_ask_cents) - float(best_bid_cents)
+                                    if best_ask_cents is not None else 0.0
+                                )
                                 _tick = float(grid_step_cents(best_bid_cents, ticker=intent.ticker))
                                 cross_ticks = max(_tick, spread_width * float(intent.aggressiveness or 0.0))
                                 
@@ -20243,15 +20349,19 @@ async def _route_live_impl(
                             latency_ms=round(latency, 2),
                         )
                     _apply_pf_taker_wire_enforcement(intent, _pf_taker_plan)
+                    final_price_cents = _tk_px
+                    effective_order_type = "limit"
+                    effective_tif = "ioc"
+                    effective_post_only = False
                     create_request = _build_create_order_request(
                         intent,
                         ticker=_wire_ticker,
                         exchange_index=_resolved_exchange_index,
-                        final_price_cents=_tk_px,
-                        effective_order_type="limit",
-                        effective_tif="ioc",
+                        final_price_cents=final_price_cents,
+                        effective_order_type=effective_order_type,
+                        effective_tif=effective_tif,
                         expiration_ts=None,
-                        post_only=False,
+                        post_only=effective_post_only,
                     )
                     _pf_taker_enforce_record()
                     logger.warning(
@@ -20266,6 +20376,54 @@ async def _route_live_impl(
                         _pf_taker_plan.get("fade_ret"),
                         _pf_taker_enforce_count_today(),
                     )
+
+        _pre_submit_price = float(getattr(intent, "price_cents", 0) or 0)
+        _submit_rejection = _validate_submit_entry_economics(intent, mode, t0)
+        if _submit_rejection is not None:
+            _release_gate_record(
+                intent,
+                getattr(_submit_rejection, "reason", None) or "submit_revalidation",
+            )
+            _release_allocated_slot(intent)
+            return _submit_rejection
+        _post_submit_price = float(getattr(intent, "price_cents", 0) or 0)
+        if _post_submit_price != _pre_submit_price:
+            final_price_cents = float(final_price_cents) + (_post_submit_price - _pre_submit_price)
+            try:
+                create_request = _build_create_order_request(
+                    intent,
+                    ticker=_wire_ticker,
+                    exchange_index=_resolved_exchange_index,
+                    final_price_cents=final_price_cents,
+                    effective_order_type=effective_order_type,
+                    effective_tif=effective_tif,
+                    expiration_ts=resolved_tif.expiration_time,
+                    post_only=effective_post_only,
+                )
+            except (ValueError, OrderIdentityError) as _req_err:
+                latency = (_time.monotonic() - t0) * 1000
+                _release_gate_record(intent, f"invalid_order_request:{_req_err}")
+                _release_allocated_slot(intent)
+                return OrderResult(
+                    status="rejected",
+                    mode=mode,
+                    reason=f"invalid_order_request:{_req_err}",
+                    latency_ms=round(latency, 2),
+                )
+            _slot_reject = _revalidate_allocated_slot_reservation(
+                intent,
+                price_cents=float(final_price_cents),
+            )
+            if _slot_reject is not None:
+                latency = (_time.monotonic() - t0) * 1000
+                _release_gate_record(intent, _slot_reject)
+                _release_allocated_slot(intent)
+                return OrderResult(
+                    status="rejected",
+                    mode=mode,
+                    reason=_slot_reject,
+                    latency_ms=round(latency, 2),
+                )
 
         # Submit through the normalized execution port.  A timeout here means
         # the ack was lost in flight: the order MAY be live on the exchange.
@@ -22456,14 +22614,14 @@ def _route_order_impl(intent: OrderIntent) -> OrderResult:
     # Determine contract_type from side
     contract_type = intent.side  # "yes" or "no"
     # Determine position_type from action + side
-    if intent.action == "buy":
+    if (intent.action or "").lower() == "buy":
         position_type = f"long_{intent.side}"  # "long_yes" or "long_no"
     else:
         position_type = f"short_{intent.side}"  # "short_yes" or "short_no"
     # Determine order_action (Kalshi format)
     order_action = f"{intent.action}_{intent.side}"  # "buy_yes", "sell_no", etc.
     # Determine if entry (buy = entry, sell = exit for 15m crypto)
-    is_entry = intent.action == "buy"
+    is_entry = (intent.action or "").lower() == "buy"
     
     logger.info(
         "CANONICAL-MAPPING: thesis=%s contract=%s position=%s action=%s entry=%s market=%s",
@@ -24619,95 +24777,7 @@ async def _route_order_async_impl(intent: OrderIntent) -> OrderResult:
     return _route_sync_non_live(intent, mode, t0)
 
 
-async def route_order_async(intent: OrderIntent) -> OrderResult:
-    """Async order-routing wrapper; cleans up idempotency on every outcome."""
-    # 2026-08-26: Bound the routing lifecycle so a hung router call cannot
-    # silently consume a candidate and stall the trading loop.  The inner
-    # implementation is wrapped in a timeout; a timeout is treated as a
-    # submission_unknown outcome so the canonical state is marked for
-    # reconciliation rather than blindly retried.
-    t0 = _time.monotonic()
-    mode = _resolve_mode(intent.mode)
-    _exec_stamp(intent, "route_async_entry")
-
-    # 2026-08-27: Concurrent duplicate emission guard.  The same client_order_id
-    # must never be in two in-flight routes at the same time.  This is a fast
-    # memory-only guard in addition to the durable OrderAttemptStore check.
-    coid = getattr(intent, "client_order_id", None) or getattr(
-        intent, "idempotency_key", None
-    )
-    if coid:
-        with _IN_FLIGHT_LOCK:
-            if coid in _IN_FLIGHT_COIDS:
-                logger.warning(
-                    "[ORDER-CONCURRENT-DEDUP] client_order_id=%s is already in flight; "
-                    "returning duplicate",
-                    coid,
-                )
-                return OrderResult(
-                    status="duplicate",
-                    mode=mode,
-                    reason="duplicate:concurrent_in_flight",
-                    latency_ms=round((_time.monotonic() - t0) * 1000, 2),
-                )
-            _IN_FLIGHT_COIDS.add(coid)
-
-    route_timeout_s = float(os.environ.get("MERID_ROUTE_TIMEOUT_SECONDS", "5.0"))
-
-    # Position-owned exit authority (fail-closed): an exit intent — declared
-    # ``entry_or_exit=="exit"`` or ``reduce_only`` — must ride a live approved
-    # ExitArbiter attempt for ``{ticker}|{position_generation_id}``.  Producers
-    # propose; only the arbiter approves.  ``MERID_EXIT_ARBITER_REQUIRED=0``
-    # demotes to observe-only for staged rollout; entries are unaffected.
-    _is_exit_intent = (
-        getattr(intent, "entry_or_exit", None) == "exit"
-        or getattr(intent, "reduce_only", None) is True
-    )
-    if _is_exit_intent:
-        _arb_required = os.environ.get(
-            "MERID_EXIT_ARBITER_REQUIRED", "1"
-        ).strip() not in ("0", "false", "no")
-        _arb_attempt = None
-        try:
-            from merid.position_management.exit_arbiter import get_exit_arbiter
-            _arb_key = (
-                f"{intent.ticker}|{intent.position_generation_id}"
-                if getattr(intent, "position_generation_id", None)
-                else f"{intent.ticker}|"
-            )
-            _arb_attempt = get_exit_arbiter().validate_attempt_token(
-                _arb_key, getattr(intent, "exit_attempt_id", None),
-            )
-        except Exception as _arb_exc:
-            logger.error(
-                "[EXIT-ARBITER-GATE] validation error ticker=%s: %s",
-                intent.ticker, _arb_exc,
-            )
-        if _arb_attempt is None:
-            if _arb_required:
-                logger.critical(
-                    "[EXIT-ARBITER-GATE] REJECTED exit intent without live "
-                    "arbiter attempt: ticker=%s attempt_id=%s gen=%s source=%s",
-                    intent.ticker,
-                    getattr(intent, "exit_attempt_id", None),
-                    getattr(intent, "position_generation_id", None),
-                    getattr(intent, "source", None),
-                )
-                if coid:
-                    with _IN_FLIGHT_LOCK:
-                        _IN_FLIGHT_COIDS.discard(coid)
-                return OrderResult(
-                    status="rejected",
-                    mode=mode,
-                    reason="exit_arbiter:no_approved_attempt",
-                    latency_ms=round((_time.monotonic() - t0) * 1000, 2),
-                )
-            logger.warning(
-                "[EXIT-ARBITER-GATE] OBSERVE-ONLY bypass: exit intent without "
-                "live arbiter attempt: ticker=%s attempt_id=%s",
-                intent.ticker, getattr(intent, "exit_attempt_id", None),
-            )
-
+def _validate_submit_entry_economics(intent: OrderIntent, mode: TradingMode, t0: float, coid: Optional[str] = None) -> Optional[OrderResult]:
     # Submit-time entry EV revalidation (fail-closed): the final gate
     # recomputes the actual proposed trade at the final permitted
     # price/qty against a valid current book and a sufficiently current
@@ -24715,7 +24785,15 @@ async def route_order_async(intent: OrderIntent) -> OrderResult:
     # chain above; this gate covers entries only.  It never mutates
     # economics — a resize or a limit above the derived bound is a fresh
     # decision (submit_reapproval_required), not a silent rewrite.
-    _is_entry_intent = not _is_exit_intent
+    # Exit-ness is derived locally from the same contract route_order_async
+    # applies (entry_or_exit=="exit" or reduce_only) — this helper is invoked
+    # from both the async wrapper and _route_live_impl, so it cannot rely on
+    # a caller-scoped variable.
+    _is_exit = (
+        getattr(intent, "entry_or_exit", None) == "exit"
+        or getattr(intent, "reduce_only", None) is True
+    )
+    _is_entry_intent = not _is_exit
     if _is_entry_intent and os.environ.get(
             "MERID_SUBMIT_REVALIDATION_ENABLED", "1").strip() not in (
                 "0", "false", "no"):
@@ -24895,6 +24973,104 @@ async def route_order_async(intent: OrderIntent) -> OrderResult:
                 reason="submit_revalidation:error",
                 latency_ms=round((_time.monotonic() - t0) * 1000, 2),
             )
+
+
+
+async def route_order_async(intent: OrderIntent) -> OrderResult:
+    """Async order-routing wrapper; cleans up idempotency on every outcome."""
+    # 2026-08-26: Bound the routing lifecycle so a hung router call cannot
+    # silently consume a candidate and stall the trading loop.  The inner
+    # implementation is wrapped in a timeout; a timeout is treated as a
+    # submission_unknown outcome so the canonical state is marked for
+    # reconciliation rather than blindly retried.
+    t0 = _time.monotonic()
+    mode = _resolve_mode(intent.mode)
+    _exec_stamp(intent, "route_async_entry")
+
+    # 2026-08-27: Concurrent duplicate emission guard.  The same client_order_id
+    # must never be in two in-flight routes at the same time.  This is a fast
+    # memory-only guard in addition to the durable OrderAttemptStore check.
+    coid = getattr(intent, "client_order_id", None) or getattr(
+        intent, "idempotency_key", None
+    )
+    if coid:
+        with _IN_FLIGHT_LOCK:
+            if coid in _IN_FLIGHT_COIDS:
+                logger.warning(
+                    "[ORDER-CONCURRENT-DEDUP] client_order_id=%s is already in flight; "
+                    "returning duplicate",
+                    coid,
+                )
+                return OrderResult(
+                    status="duplicate",
+                    mode=mode,
+                    reason="duplicate:concurrent_in_flight",
+                    latency_ms=round((_time.monotonic() - t0) * 1000, 2),
+                )
+            _IN_FLIGHT_COIDS.add(coid)
+
+    route_timeout_s = float(os.environ.get("MERID_ROUTE_TIMEOUT_SECONDS", "5.0"))
+
+    # Position-owned exit authority (fail-closed): an exit intent — declared
+    # ``entry_or_exit=="exit"`` or ``reduce_only`` — must ride a live approved
+    # ExitArbiter attempt for ``{ticker}|{position_generation_id}``.  Producers
+    # propose; only the arbiter approves.  ``MERID_EXIT_ARBITER_REQUIRED=0``
+    # demotes to observe-only for staged rollout; entries are unaffected.
+    _is_exit_intent = (
+        getattr(intent, "entry_or_exit", None) == "exit"
+        or getattr(intent, "reduce_only", None) is True
+    )
+    if _is_exit_intent:
+        _arb_required = os.environ.get(
+            "MERID_EXIT_ARBITER_REQUIRED", "1"
+        ).strip() not in ("0", "false", "no")
+        _arb_attempt = None
+        try:
+            from merid.position_management.exit_arbiter import get_exit_arbiter
+            _arb_key = (
+                f"{intent.ticker}|{intent.position_generation_id}"
+                if getattr(intent, "position_generation_id", None)
+                else f"{intent.ticker}|"
+            )
+            _arb_attempt = get_exit_arbiter().validate_attempt_token(
+                _arb_key, getattr(intent, "exit_attempt_id", None),
+            )
+        except Exception as _arb_exc:
+            logger.error(
+                "[EXIT-ARBITER-GATE] validation error ticker=%s: %s",
+                intent.ticker, _arb_exc,
+            )
+        if _arb_attempt is None:
+            if _arb_required:
+                logger.critical(
+                    "[EXIT-ARBITER-GATE] REJECTED exit intent without live "
+                    "arbiter attempt: ticker=%s attempt_id=%s gen=%s source=%s",
+                    intent.ticker,
+                    getattr(intent, "exit_attempt_id", None),
+                    getattr(intent, "position_generation_id", None),
+                    getattr(intent, "source", None),
+                )
+                if coid:
+                    with _IN_FLIGHT_LOCK:
+                        _IN_FLIGHT_COIDS.discard(coid)
+                return OrderResult(
+                    status="rejected",
+                    mode=mode,
+                    reason="exit_arbiter:no_approved_attempt",
+                    latency_ms=round((_time.monotonic() - t0) * 1000, 2),
+                )
+            logger.warning(
+                "[EXIT-ARBITER-GATE] OBSERVE-ONLY bypass: exit intent without "
+                "live arbiter attempt: ticker=%s attempt_id=%s",
+                intent.ticker, getattr(intent, "exit_attempt_id", None),
+            )
+
+    if (not _is_exit_intent) and os.environ.get(
+            "MERID_SUBMIT_EARLY_REVALIDATION_ENABLED", "0").strip() not in (
+                "0", "false", "no"):
+        _early_rev = _validate_submit_entry_economics(intent, mode, t0, coid=coid)
+        if _early_rev is not None:
+            return _early_rev
 
     _exec_stamp(intent, "router_dequeue")
     try:

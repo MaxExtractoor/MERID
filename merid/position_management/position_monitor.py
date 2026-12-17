@@ -7911,6 +7911,7 @@ class PositionMonitor:
         # counter and the audit trail used to validate the gate.
         try:
             from merid.event_venues.kalshi.settlement_aligned_exit import (
+                EvDecision,
                 get_exit_evaluator,
             )
 
@@ -9299,16 +9300,23 @@ class PositionMonitor:
         own_ask = quote.best_ask_cents
 
         # Opposite-side BBO for attribution only.
+        quote_top_size = float(getattr(quote, "best_level_size", 0) or 0)
+        quote_depth = float(getattr(quote, "available_depth", 0) or 0)
         if position_side == PositionSide.YES:
             opposite_bid = getattr(state, "best_no_bid_cents", None)
             opposite_ask = getattr(state, "best_no_ask_cents", None)
-            min_depth = getattr(state, "min_depth_yes", 0)
-            has_bid_size = bool(getattr(state, "has_bid", False) and min_depth > 0)
+            min_depth = max(int(getattr(state, "min_depth_yes", 0) or 0), int(quote_depth))
+            state_has_bid_size = bool(getattr(state, "has_bid", False) and min_depth > 0)
         else:
             opposite_bid = getattr(state, "best_bid_cents", None)
             opposite_ask = getattr(state, "best_ask_cents", None)
-            min_depth = getattr(state, "min_depth_no", 0)
-            has_bid_size = bool(getattr(state, "has_no_bid", False) and min_depth > 0)
+            min_depth = max(int(getattr(state, "min_depth_no", 0) or 0), int(quote_depth))
+            state_has_bid_size = bool(getattr(state, "has_no_bid", False) and min_depth > 0)
+        # The canonical executable quote is the authority for whether the
+        # held-side bid carried size.  Flat-state metadata (has_bid/min_depth)
+        # is not updated for reciprocal/fallback-backed books and must not
+        # veto a quote-attested exit.
+        has_bid_size = bool(state_has_bid_size or quote_top_size > 0 or quote_depth > 0)
 
         # Mid for reference (YES-centric at the state layer -> own-side space).
         mid_cents = getattr(state, "mid_cents", None)

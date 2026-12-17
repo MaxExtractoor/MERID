@@ -346,10 +346,8 @@ def _emit(event: Dict[str, Any]) -> None:
         event["record_id"] = _record_id(
             str(event.get("evaluation_id")), str(event["content_hash"]))
         event["actual_evaluation_ts"] = event.get("evaluation_end_ts") or time.time()
-        path = log_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with _lock, open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(event, default=str) + "\n")
+        from utils.async_jsonl_writer import get_async_jsonl_writer
+        get_async_jsonl_writer(log_path()).append(event)
         with _lock:
             _counters["emitted"] += 1
             _counters[event.get("terminal_state", "partial")] = (
@@ -379,10 +377,8 @@ def log_opportunity(row: Dict[str, Any]) -> None:
         return
     try:
         row.setdefault("record_type", "opportunity")
-        path = opportunity_log_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with _lock, open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(row, default=str) + "\n")
+        from utils.async_jsonl_writer import get_async_jsonl_writer
+        get_async_jsonl_writer(opportunity_log_path()).append(row)
     except Exception as exc:
         with _lock:
             _counters["emit_failed"] += 1

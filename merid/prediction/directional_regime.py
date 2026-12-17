@@ -2975,8 +2975,8 @@ _pinned_fav_counter_lock = threading.RLock()
 def _pinned_fav_count_for_day(path: str, day: str) -> int:
     """Read the emission budget, rolling over only to a later UTC day."""
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            rec = json.load(f)
+        from utils.durable_paths import load_json_doc_cached
+        rec = load_json_doc_cached(path)
     except FileNotFoundError:
         return 0
     stored_day = rec["date"]
@@ -3034,6 +3034,8 @@ def record_pinned_fav_submission(
                 tmp = f.name
                 json.dump({"date": day, "count": count}, f)
             os.replace(tmp, p)
+            from utils.durable_paths import update_json_doc_cache
+            update_json_doc_cache(p, {"date": day, "count": count})
         finally:
             if tmp and os.path.exists(tmp):
                 os.remove(tmp)
@@ -3073,6 +3075,8 @@ def refund_pinned_fav_submission(
                 tmp = f.name
                 json.dump({"date": day, "count": count}, f)
             os.replace(tmp, p)
+            from utils.durable_paths import update_json_doc_cache
+            update_json_doc_cache(p, {"date": day, "count": count})
         finally:
             if tmp and os.path.exists(tmp):
                 os.remove(tmp)
@@ -3389,8 +3393,8 @@ _late_probe_counter_lock = threading.RLock()
 def _late_probe_count_for_day(path: str, day: str) -> int:
     """Read the emission budget, rolling over only to a later UTC day."""
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            rec = json.load(f)
+        from utils.durable_paths import load_json_doc_cached
+        rec = load_json_doc_cached(path)
     except FileNotFoundError:
         return 0
     stored_day = rec["date"]
@@ -3454,6 +3458,8 @@ def record_late_edge_probe_submission(
                 tmp = f.name
                 json.dump({"date": day, "count": count}, f)
             os.replace(tmp, p)
+            from utils.durable_paths import update_json_doc_cache
+            update_json_doc_cache(p, {"date": day, "count": count})
         finally:
             if tmp and os.path.exists(tmp):
                 os.remove(tmp)

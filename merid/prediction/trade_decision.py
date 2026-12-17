@@ -1770,6 +1770,37 @@ def _compute_bachelier_components(
     }
 
 
+def market_implied_prob_from_bbo_cents(
+    yes_bid_cents: Optional[float],
+    yes_ask_cents: Optional[float],
+) -> Optional[float]:
+    """Return a defensible YES market probability for implied-vol inversion.
+
+    Implied-vol inversion needs a consensus fair price.  A two-sided BBO mid
+    is a defensible approximation; a one-sided touch is only an executable
+    bound (bid lower bound / ask upper bound), not a consensus probability.
+    Using the touch — or fabricating a 50c midpoint — in a converged terminal
+    book injects large phantom volatility into the Bachelier/settlement
+    models.  Crossed or incomplete books therefore return ``None`` and the
+    vol resolver falls back to realized/configured volatility.
+    """
+    try:
+        if yes_bid_cents is None or yes_ask_cents is None:
+            return None
+        bid = float(yes_bid_cents)
+        ask = float(yes_ask_cents)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not (math.isfinite(bid) and math.isfinite(ask)):
+        return None
+    if bid <= 0.0 or ask <= 0.0 or bid > ask:
+        return None
+    mid = (bid + ask) / 2.0
+    if not (0.0 < mid < 100.0):
+        return None
+    return mid / 100.0
+
+
 def _compute_market_implied_vol(
     spot_price: float,
     strike_price: float,
@@ -1802,7 +1833,31 @@ def _compute_market_implied_vol(
     # quoted price is stale or the strike is stale; do not trust the implied vol.
     if log_moneyness * z_target <= 0:
         return None
-    sigma = log_moneyness / (z_target * math.sqrt(t_years))
+
+    # Invert the same lognormal digital used by `_compute_bachelier_components`:
+    #   z = (ln(S/K) - sigma^2 T / 2) / (sigma sqrt(T)).
+    # With x = sigma sqrt(T), x solves x^2 + 2 z x - 2 ln(S/K) = 0.
+    # The older inversion omitted the -sigma^2 T/2 term, so feeding its output
+    # back into the corrected forward model systematically failed to reproduce
+    # the market probability.  The algebra has two positive roots in the
+    # negative-moneyness case; choose the smaller root, which is continuous
+    # with the low-volatility/no-Ito solution.  The larger root is a high-vol
+    # artifact in which the downside drift correction, not uncertainty around
+    # the strike, dominates the digital price.  Evaluate both algebraic roots
+    # explicitly; simply rationalizing one branch silently selects the large
+    # high-vol root for negative moneyness.
+    discriminant = z_target * z_target + 2.0 * log_moneyness
+    if discriminant < 0.0:
+        return None
+    root = math.sqrt(discriminant)
+    positive_roots = [
+        x for x in (-z_target + root, -z_target - root)
+        if math.isfinite(x) and x > 0.0
+    ]
+    if not positive_roots:
+        return None
+    x = min(positive_roots)
+    sigma = x / math.sqrt(t_years)
     if not math.isfinite(sigma) or sigma <= 0:
         return None
     return sigma
@@ -4736,13 +4791,17 @@ def _compute_trade_decision_impl(
     # mid-market price is used only as an optional implied-vol cross-check, never
     # as the p_yes estimate.  Resolved vol, source, band, and z-score are
     # recorded in indicators for telemetry and audit.
-    yes_mid_cents = (
-        (yes_bid_cents + yes_ask_cents) / 2.0
-        if yes_bid_cents > 0 and yes_ask_cents > 0
-        else (yes_ask_cents if yes_ask_cents > 0 else 100.0 - no_bid_cents)
+    # Implied-vol inversion needs a consensus fair price.  A one-sided touch
+    # is only an executable bound (bid lower bound / ask upper bound), not a
+    # midpoint; a synthetic 50c fallback is even less defensible in a
+    # converged terminal book.  When the BBO is incomplete or crossed, pass
+    # None so the resolver uses realized/configured volatility instead of
+    # manufacturing phantom market-implied vol.  The market-anchor shrinker
+    # below already requires a valid two-sided BBO before consuming this.
+    market_prob = market_implied_prob_from_bbo_cents(
+        yes_bid_cents,
+        yes_ask_cents,
     )
-    yes_mid_cents = max(1.0, min(99.0, yes_mid_cents))
-    market_prob = yes_mid_cents / 100.0
 
     resolved_vol, vol_source, band_min, band_max, components = _resolve_annualized_vol(
         asset=asset,
@@ -9591,12 +9650,28 @@ def _compute_trade_decision_impl(
     # meaningful market lean on assets whose historical fade cohort is
     # toxic.  See the cohort table next to MERID_FADE_BLOCK_MIN_LEAN_CENTS.
     if selected_outcome is not None:
-        _mkt_mid = (float(yes_bid_cents) + float(yes_ask_cents)) / 200.0
-        _mkt_lean_c = (_mkt_mid - 0.5) * 100.0
-        indicators["market_lean_cents"] = _mkt_lean_c
-        _fade = (
-            (selected_outcome == "yes" and _mkt_lean_c < -MERID_FADE_BLOCK_MIN_LEAN_CENTS)
-            or (selected_outcome == "no" and _mkt_lean_c > MERID_FADE_BLOCK_MIN_LEAN_CENTS)
+        if yes_bid_cents > 0 and yes_ask_cents > 0:
+            _mkt_mid = (float(yes_bid_cents) + float(yes_ask_cents)) / 200.0
+        elif yes_bid_cents > 0:
+            _mkt_mid = float(yes_bid_cents) / 100.0
+        elif yes_ask_cents > 0:
+            _mkt_mid = float(yes_ask_cents) / 100.0
+        elif no_bid_cents > 0:
+            _mkt_mid = (100.0 - float(no_bid_cents)) / 100.0
+        else:
+            _mkt_mid = None
+        _mkt_lean_c = (
+            (_mkt_mid - 0.5) * 100.0 if _mkt_mid is not None else 0.0
+        )
+        indicators["market_lean_cents"] = (
+            _mkt_lean_c if _mkt_mid is not None else None
+        )
+        _fade = bool(
+            _mkt_mid is not None
+            and (
+                (selected_outcome == "yes" and _mkt_lean_c < -MERID_FADE_BLOCK_MIN_LEAN_CENTS)
+                or (selected_outcome == "no" and _mkt_lean_c > MERID_FADE_BLOCK_MIN_LEAN_CENTS)
+            )
         )
         if _fade:
             indicators["fade_gate_evaluated"] = True

@@ -1605,3 +1605,111 @@ def test_price_validation_uses_repricer_snapshot_over_mutated_state():
     )
 
     assert _validate_price_against_orderbook(intent, mutated_state) is None
+
+
+def _book_state(yes_bids, no_bids):
+    import time
+    from types import SimpleNamespace
+
+    yes_bid = max((p for p, _s in yes_bids), default=None)
+    no_bid = max((p for p, _s in no_bids), default=None)
+    return SimpleNamespace(
+        quote_owner="WS_FRESH_VERIFIED",
+        last_book_update_wall_ts=time.time(),
+        last_book_update_ts=time.monotonic(),
+        yes_bids=list(yes_bids),
+        no_bids=list(no_bids),
+        best_bid_cents=yes_bid,
+        best_ask_cents=(100 - no_bid) if no_bid is not None else None,
+        best_no_bid_cents=no_bid,
+        best_no_ask_cents=(100 - yes_bid) if yes_bid is not None else None,
+        best_bid_size=(dict(yes_bids).get(yes_bid, 0) if yes_bid is not None else 0),
+        best_ask_size=(dict(no_bids).get(no_bid, 0) if no_bid is not None else 0),
+        mid_cents=None,
+        sequence=1,
+        book_initialized=True,
+    )
+
+
+def test_book_diverged_detects_traded_leg_disappearance():
+    from types import SimpleNamespace
+    from merid.event_venues.kalshi.order_router import _book_diverged
+
+    intent = SimpleNamespace(side="yes", action="buy", intent_id="test")
+    snapshot = SimpleNamespace(best_bid_cents=None, best_ask_cents=1)
+    # YES-only book: no NO-bid ladder, hence no YES ask remains executable.
+    state = _book_state(yes_bids=[(99, 5)], no_bids=[])
+    assert _book_diverged(intent, snapshot, state) is True
+
+
+def test_book_diverged_detects_traded_leg_appearance():
+    from types import SimpleNamespace
+    from merid.event_venues.kalshi.order_router import _book_diverged
+
+    intent = SimpleNamespace(side="yes", action="buy", intent_id="test")
+    snapshot = SimpleNamespace(best_bid_cents=None, best_ask_cents=None)
+    # NO-only book: NO bid 99 implies YES ask 1.
+    state = _book_state(yes_bids=[], no_bids=[(99, 5)])
+    assert _book_diverged(intent, snapshot, state) is True
+
+
+def test_book_diverged_same_one_sided_shape_is_stable():
+    from types import SimpleNamespace
+    from merid.event_venues.kalshi.order_router import _book_diverged
+
+    intent = SimpleNamespace(side="yes", action="buy", intent_id="test")
+    snapshot = SimpleNamespace(best_bid_cents=None, best_ask_cents=1)
+    state = _book_state(yes_bids=[], no_bids=[(99, 5)])
+    assert _book_diverged(intent, snapshot, state) is False
+
+
+def test_price_placement_missing_crossing_leg_is_post_only_passive_but_not_taker():
+    from merid.event_venues.kalshi.order_router import (
+        OrderIntent,
+        _snapshot_book,
+        _validate_outcome_price_placement,
+    )
+
+    state = _book_state(yes_bids=[(99, 5)], no_bids=[])
+    snap = _snapshot_book(state)
+    intent = OrderIntent(
+        ticker="KXBTC15M-T",
+        side="yes",
+        action="buy",
+        price_cents=1,
+        count=1,
+    )
+    ok, reason = _validate_outcome_price_placement(intent, "taker", 1, snap)
+    assert not ok
+    assert "missing_yes_ask" in reason
+
+    ok, reason = _validate_outcome_price_placement(intent, "maker", 1, snap)
+    assert ok, reason
+
+
+def test_fractional_tick_price_placement_is_exact_not_half_cent_tolerance():
+    from merid.event_venues.kalshi.order_router import (
+        OrderIntent,
+        _snapshot_book,
+        _validate_outcome_price_placement,
+    )
+
+    state = _book_state(yes_bids=[(98.0, 5)], no_bids=[(0.8, 4)])
+    snap = _snapshot_book(state)
+    # YES ask = 100 - best NO bid = 99.2 on the tapered terminal grid.
+    intent = OrderIntent(
+        ticker="KXBTC15M-T",
+        side="yes",
+        action="buy",
+        price_cents=99.1,
+        count=1,
+    )
+    ok, reason = _validate_outcome_price_placement(intent, "maker", 99.1, snap)
+    assert ok, reason  # one 0.1c tick below the ask is strictly passive
+
+    ok, reason = _validate_outcome_price_placement(intent, "taker", 99.1, snap)
+    assert not ok
+    assert "won't cross" in reason
+
+    ok, reason = _validate_outcome_price_placement(intent, "taker", 99.2, snap)
+    assert ok, reason
