@@ -34,6 +34,12 @@ def _isolate_evidence(monkeypatch, tmp_path):
     no machine-local artifact can leak into these tests (or be written by them)."""
     path = tmp_path / "live_entry_evidence.json"
     monkeypatch.setenv("MERID_LIVE_EVIDENCE_PATH", str(path))
+    # Production .env disables the export (MERID_LIVE_EVIDENCE_EXPORT=0 —
+    # an ops posture against the documented audit-DB contention incidents);
+    # load_dotenv refills deleted vars at import so the default must be set
+    # explicitly.  This file exists to test the artifact machinery — the
+    # export-off behavior itself is covered per-test below.
+    monkeypatch.setenv("MERID_LIVE_EVIDENCE_EXPORT", "1")
     monkeypatch.setattr(_td, "MERID_LIVE_EVIDENCE_GATE", True)
     monkeypatch.setattr(_td, "MERID_LIVE_EVIDENCE_MARGIN", 0.03)
     monkeypatch.setattr(_td, "MERID_LIVE_EVIDENCE_MIN_ASSET_SAMPLES", 30)

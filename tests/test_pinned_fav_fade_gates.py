@@ -37,6 +37,14 @@ def _env(monkeypatch):
         "MERID_PINNED_FAV_MAX_DECISION_AGE_S": "30",
         "MERID_RESTING_PF_FADE_MODE": "shadow",
         "MERID_RESTING_PF_FADE_BP": "10",
+        # Pin to CODE DEFAULTS: production .env deliberately re-widened the
+        # pf taker band (MAX_ASK 94->96, operator-directed 2026-11-30) and
+        # cleared the DOGE exclusion (2026-12-01 falsified-lane re-enablement).
+        # These tests verify the mechanism under default configuration;
+        # load_dotenv refills deleted vars at import, so they must be set
+        # explicitly (the pattern tests/conftest.py documents).
+        "MERID_PF_TAKER_EXCLUDE_ASSETS": "DOGE",
+        "MERID_PF_TAKER_MAX_ASK": "94",
     }.items():
         monkeypatch.setenv(key, value)
     orr._PF_LOCKED_BOOK_SEEN.clear()

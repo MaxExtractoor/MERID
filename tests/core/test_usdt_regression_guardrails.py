@@ -63,6 +63,11 @@ ALLOWED_USDT_FILES = {
     "data/binanceus_oracle.py",
     "data/live_price_feed.py",
     "data/us_compliant_data_sources.py",
+    # Binance public spot-feed wire symbols: USDT-margined spot pairs are the
+    # deepest, most BRTI-correlated books on Binance (see module docstring);
+    # the feed publishes bare asset spot prices, no stablecoin accounting.
+    "merid/data/binance_spot_ws.py",
+    "tests/test_binance_spot_ws.py",
     # Legacy submit-endpoint fixture maps BTC-USD -> BTC/USDT price lookup
     "tests/test_golden_path.py",
     # Binance API integration files (Binance uses BTCUSDT as native symbol)
@@ -100,9 +105,24 @@ ALLOWED_USDT_FILES = {
 # Directories to exclude from scanning
 
 def _iter_py_files(root):
-    """Yield .py files under root, pruning vendored/generated trees."""
+    """Yield .py files under root, pruning vendored/generated trees.
+
+    Uses the git-tracked file set (tests/repo_scan.py) rather than a raw
+    os.walk: on the production host the untracked artifact trees
+    (``audit_output_*``, backups, ``logs/``) are not covered by the prune
+    list and made the walk effectively unbounded.  Tracked-file scope is
+    identical for guardrail purposes — untracked scratch files are not
+    shipped code.  Falls back to the original walk when git is
+    unavailable.
+    """
     import os as _os
     from pathlib import Path as _Path
+    from tests.repo_scan import tracked_python_files
+
+    tracked = tracked_python_files(root)
+    if tracked is not None:
+        yield from tracked
+        return
     _prune = {"node_modules", "__pycache__", ".venv", "venv", ".git", "dist", "build", ".claude"}
     for r, dirs, files in _os.walk(root):
         dirs[:] = [d for d in dirs if d not in _prune]

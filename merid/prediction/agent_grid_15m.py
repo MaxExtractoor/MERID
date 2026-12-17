@@ -9182,13 +9182,15 @@ class LeanAgent15m:
         # Settlement-aware distribution model (opt-in, V2).  Treats the contract
         # payoff as the final 60-second CF RTI average, not a point price at
         # expiry.  Disabled by default until shadow/live calibration is complete.
-        # When enabled it is the authoritative probability source: any failure to
-        # build it rejects the entry rather than silently falling back to the
-        # point-Bachelier path.
+        # When enabled it is the authoritative probability source.  A missing
+        # module (deployment error) rejects the entry fail-closed below; a
+        # transient build failure instead degrades to the point-Bachelier path
+        # with the settlement lane disabled for the eval (2026-11-24, see the
+        # build-failure handler) — never a silent fallback in either case.
         settlement_distribution: Optional[Any] = None
-        # 2026-10-26: per-eval V2 status for the decision record.  Build failures
-        # still reject; this makes the flag_off/built distinction a persisted
-        # fact rather than an inference from raw-probability shape.
+        # 2026-10-26: per-eval V2 status for the decision record.  This makes
+        # the flag_off/built/degraded distinction a persisted fact rather
+        # than an inference from raw-probability shape.
         self._last_v2_dist_status = "flag_off"
         if MERID_SETTLEMENT_DISTRIBUTION_V2:
             self._last_v2_dist_status = "enabled"
@@ -12356,14 +12358,18 @@ class LeanAgent15m:
 
         logger.info(
             "[FEED-ALIGNMENT] asset=%s spot_source=%s spot_staleness_ms=%s "
-            "velocity_source=%s velocity_age_ms=%s velocity=%.6f "
+            "velocity_source=%s velocity_age_ms=%s velocity=%s "
             "pricing_reference_age_ms=%s cfb_age_ms=%s cfb_exec_eligible=%s settlement_reference=%s",
             asset,
             feed_context["spot_source"],
             feed_context["spot_staleness_ms"],
             feed_context["velocity_source"],
             feed_context["velocity_age_ms"],
-            getattr(self, "_last_velocity_value", 0.0),
+            # %s not %.6f: _last_velocity_value is None until the first
+            # velocity computation, and a numeric spec raises inside the
+            # logging call — silently killing this telemetry line in
+            # production exactly when velocity diagnostics matter most.
+            getattr(self, "_last_velocity_value", None),
             feed_context["pricing_reference_age_ms"],
             feed_context["cfb_age_ms"],
             feed_context["cfb_execution_eligible"],

@@ -88,11 +88,20 @@ def _make_market():
             market_id="KXBTC15M-TEST",
             end_date=expiry,
             raw_data={
+                # Realistic live-contract wording: the contract-spec
+                # proposition classifier requires the comparison clause
+                # ("is at least") or it fails closed as
+                # proposition_clause_absent — correct production behavior
+                # that the fixture must satisfy to reach the gates under test.
                 "rules_primary": (
-                    "The expiration value is the arithmetic mean of the CF "
-                    "Benchmarks Bitcoin Real-Time Index (BRTI) values published "
-                    "at one-second intervals during the final 60 seconds "
-                    "preceding expiration."
+                    "If the simple average of the sixty seconds of CF "
+                    "Benchmarks' BRTI before expiration is at least the simple "
+                    "average of the sixty seconds of CF Benchmarks' BRTI "
+                    "before the start of the expiration hour, then the market "
+                    "resolves to Yes. The expiration value is the arithmetic "
+                    "mean of the CF Benchmarks Bitcoin Real-Time Index (BRTI) "
+                    "values published at one-second intervals during the "
+                    "final 60 seconds preceding expiration."
                 ),
                 "rules_secondary": None,
                 "resolution_source": "CF Benchmarks",
@@ -151,12 +160,21 @@ def test_signal_rejects_entry_when_latest_rti_tick_missing(monkeypatch):
     assert rejections and rejections[-1][0] == "cf_rti_latest_tick_invalid"
 
 
-def test_settlement_v2_build_failure_blocks_entry(monkeypatch):
-    """With V2 enabled, a distribution build failure must reject the entry
-    rather than silently falling back to the point-Bachelier model."""
+def test_settlement_v2_build_failure_degrades_not_vetoes(monkeypatch):
+    """With V2 enabled, a distribution build failure must NOT hard-veto the
+    eval.  2026-11-24 (commit 5e0a95f2): the old hard-veto killed EVERY lane
+    for the asset/tick — including lanes that never consume the settlement
+    distribution — precisely in the final-60s window where late entries
+    matter most, whenever RTI feed jitter left elapsed slots unobserved.
+    The build failure now degrades to ``settlement_distribution=None``
+    (identical to the flag-off path): the settlement lane cannot claim
+    banked-sample edge without the distribution so it does not fire that
+    eval, while all other lanes evaluate normally on their own economics.
+    ``_last_v2_dist_status`` must persist ``build_failed`` for audit."""
     import merid.prediction.agent_grid_15m as ag
 
     agent, rejections = _make_agent()
+    agent._compute_hybrid_p_yes = lambda **kwargs: None
     _patch_strike_and_rti(monkeypatch, ag, _obs(value=65000.25))
     monkeypatch.setattr(ag, "MERID_SETTLEMENT_DISTRIBUTION_V2", True)
     monkeypatch.setattr(ag, "_SETTLEMENT_DISTRIBUTION_AVAILABLE", True)
@@ -173,12 +191,15 @@ def test_settlement_v2_build_failure_blocks_entry(monkeypatch):
     import merid.data.cf_rti_adapter as cf
     monkeypatch.setattr(cf, "get_rti_history", lambda *a, **k: [])
 
-    result = ag.LeanAgent15m._generate_trade_decision_signal(
+    ag.LeanAgent15m._generate_trade_decision_signal(
         agent, "BTC", 65000.0, _make_market(), 10.0, tick=0
     )
 
-    assert result is None
-    assert rejections and rejections[-1][0] == "settlement_distribution_unavailable"
+    # The degradation contract: no hard veto, status persisted for audit.
+    assert all(
+        r[0] != "settlement_distribution_unavailable" for r in rejections
+    ), rejections
+    assert agent._last_v2_dist_status == "build_failed"
 
 
 def test_settlement_v2_module_unavailable_blocks_entry(monkeypatch):
@@ -229,13 +250,21 @@ def test_settlement_v2_off_skips_distribution(monkeypatch):
     assert all(r[0] != "settlement_distribution_unavailable" for r in rejections)
 
 
+# Routing matrix pinned to the 2026-11-23 evidence-backed redesign: the
+# ask-priced maker pass is evaluated for routing comparison but can NEVER
+# emit — an order priced at the ask crosses the book and cannot rest as
+# post_only (Kalshi 'post only cross'; submit_revalidation
+# 'post_only_crosses').  When taker economics clear at the ask the candidate
+# routes taker IOC; when they do not, the only emission vehicle is the
+# bid-priced maker_bid pass, which this matrix explicitly disables — the
+# bid-pass machinery has its own lane-specific coverage.
 @pytest.mark.parametrize("tte, gross_edge, taker_allowed, maker_allowed, expected_role", [
-    (600, "0.04", True, True, "maker"),
+    (600, "0.04", True, True, "taker"),   # taker-clearing routes IOC even at marginal edge
     (600, "0.08", True, True, "taker"),
     (120, "0.04", True, True, "taker"),
     (60, "0.04", False, True, None),
     (120, "0.04", False, True, None),
-    (600, "0.04", False, True, "maker"),
+    (600, "0.04", False, True, None),     # ask-priced maker selection alone cannot emit
     (600, "0.04", True, False, "taker"),
     (600, "0.04", False, False, None),
 ])
@@ -282,6 +311,10 @@ def test_enabled_maker_taker_signal_selection(
             no_trade_reason=None if allowed else "test_no_edge",
         )
 
+    # Deterministic lane control: the bid-priced pass is the sole emission
+    # vehicle for resting orders and is governed by env-driven lane flags
+    # (which production .env values would otherwise leak into this matrix).
+    monkeypatch.setattr(ag, "_bid_pass_enabled", lambda: False)
     monkeypatch.setattr(ag, "compute_trade_decision", decision_for_role)
     result = ag.LeanAgent15m._generate_trade_decision_signal(
         agent, "BTC", 65000.0, market, tte / 60.0, tick=0,

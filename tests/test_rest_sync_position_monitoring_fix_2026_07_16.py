@@ -26,9 +26,11 @@ class TestRestSyncPositionMonitoring:
         # Get the source code of sync_from_rest
         source = inspect.getsource(KalshiPositionCache.sync_from_rest)
         
-        # Verify logic to add positions to PositionMonitor
+        # Verify logic to add positions to PositionMonitor.  The registration
+        # mechanism is ``upsert_position`` (the state/provenance-preserving
+        # path that superseded the blind-overwrite ``add_position``).
         assert "PositionMonitor" in source
-        assert "add_position" in source
+        assert "upsert_position" in source
         # Verify the comment explaining the fix
         assert "REST-sync" in source or "rest sync" in source.lower()
         assert "PositionMonitor" in source
@@ -63,8 +65,10 @@ class TestRestSyncPositionMonitoring:
         # Get the source code of sync_from_rest
         source = inspect.getsource(KalshiPositionCache.sync_from_rest)
         
-        # Verify monitor registration logic
-        assert "register" in source.lower() or "add_position" in source
+        # Verify monitor registration logic.  Registration is the
+        # state/provenance-preserving ``upsert_position`` path (which
+        # superseded the blind-overwrite ``add_position``).
+        assert "upsert_position" in source
         # Verify it happens after positions are processed
         assert "positions_processed" in source
         # Verify it's in a try-except for safety

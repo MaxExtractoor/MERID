@@ -97,9 +97,13 @@ class TestPriceRangeConsistency:
             is_price_in_side_aware_range
         )
         
-        # Verify YES side-aware range is 1c-75c
-        assert is_price_in_side_aware_range(75, "yes") == True
-        assert is_price_in_side_aware_range(76, "yes") == False
+        # Verify YES side-aware range is 1c-95c.  The ceiling was raised from
+        # 75c on 2026-09-24/10-31 (see binary_price_space.py): the 75c collar
+        # was the dominant live entry blocker, banning every favorite-side
+        # buy, while the corrected-fee EV gate already bounds entry prices by
+        # model fair value.
+        assert is_price_in_side_aware_range(95, "yes") == True
+        assert is_price_in_side_aware_range(96, "yes") == False
         
         # Verify NO side-aware range is 25c-99c
         assert is_price_in_side_aware_range(25, "no") == True

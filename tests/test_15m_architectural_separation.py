@@ -91,8 +91,21 @@ class Test15mArchitecturalSeparation:
         }
 
     def _get_python_files(self, directory: Path) -> List[Path]:
-        """Get all Python files in a directory (pruning vendored trees)."""
+        """Get all Python files in a directory (pruning vendored trees).
+
+        Uses the git-tracked file set (tests/repo_scan.py) rather than a raw
+        os.walk: on the production host ``data/`` holds the untracked
+        multi-hundred-thousand-file artifact store, which made the walk
+        effectively unbounded.  Tracked-file scope is identical for
+        guardrail purposes.  Falls back to the original walk when git is
+        unavailable.
+        """
         import os
+        from tests.repo_scan import tracked_python_files
+
+        tracked = tracked_python_files(directory)
+        if tracked is not None:
+            return list(tracked)
         prune = {"node_modules", "__pycache__", ".venv", "venv", ".git", "dist", "build"}
         found: List[Path] = []
         for root, dirs, files in os.walk(directory):
@@ -105,7 +118,7 @@ class Test15mArchitecturalSeparation:
         imports = []
         
         try:
-            with open(file_path, 'r', encoding='utf-8') as f:
+            with open(file_path, 'r', encoding='utf-8-sig') as f:
                 content = f.read()
             
             tree = ast.parse(content)
@@ -186,7 +199,7 @@ class Test15mArchitecturalSeparation:
         assert entry_point.exists(), "15m entry point web/main_15m_lean.py does not exist"
         
         # Check that it defines a FastAPI app
-        content = entry_point.read_text(encoding='utf-8')
+        content = entry_point.read_text(encoding='utf-8-sig')
         assert "app = FastAPI(" in content, "15m entry point does not define FastAPI app"
         assert "title=\"Kalshi 15m Lean Stack - main_15m_lean.py\"" in content, "15m entry point has incorrect title"
 

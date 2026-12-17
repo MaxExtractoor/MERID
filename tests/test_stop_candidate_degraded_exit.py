@@ -387,17 +387,25 @@ def test_close_for_ticker_on_flat(tmp_path):
 
 
 def test_normalize_never_expands_loss_envelope():
-    """Tick normalization is a one-way ratchet: for a reduce-only sell the
-    limit is a minimum acceptable price, so sub-cent residue must round up
-    (tighter), never down past the computed bound."""
-    assert sc._normalize_venue_limit(15.4, "no") == 16
-    assert sc._normalize_venue_limit(15.4, "yes") == 16
-    assert sc._normalize_venue_limit(15.0, "no") == 15
-    assert sc._normalize_venue_limit(0.2, "no") == 1      # venue floor
-    assert sc._normalize_venue_limit(99.6, "no") == 99    # venue ceiling
+    """Tick normalization is a one-way ratchet on the verified tapered
+    deci-cent crypto-15m grid (0.1c steps outside 10-90c, whole cents
+    within): for a reduce-only sell the limit is a minimum acceptable price,
+    so sub-cent residue must round up (tighter), never down past the
+    computed bound.  Sub-cent tail prices are executable venue reality, so
+    on-grid values pass through unrounded."""
+    tk = "KXBTC15M-26NOV270100-00"
+    # Whole-cent mid-grid: sub-cent residue rounds up.
+    assert sc._normalize_venue_limit(15.4, "no", ticker=tk) == 16
+    assert sc._normalize_venue_limit(15.4, "yes", ticker=tk) == 16
+    assert sc._normalize_venue_limit(15.0, "no", ticker=tk) == 15
+    # Deci-cent tails: on-grid sub-cent prices are executable as-is.
+    assert sc._normalize_venue_limit(0.2, "no", ticker=tk) == 0.2
+    assert sc._normalize_venue_limit(99.6, "no", ticker=tk) == 99.6
+    # Off-grid residue in the tail rounds up to the next deci-cent.
+    assert sc._normalize_venue_limit(98.99, "no", ticker=tk) == 99
     for raw in (1.0, 5.5, 22.3, 50.0, 80.9, 98.99):
         for side in ("yes", "no"):
-            assert sc._normalize_venue_limit(raw, side) >= int(raw)
+            assert sc._normalize_venue_limit(raw, side, ticker=tk) >= raw - 1e-9
 
 
 def test_no_branch_on_other_rejections(monkeypatch, tmp_path):

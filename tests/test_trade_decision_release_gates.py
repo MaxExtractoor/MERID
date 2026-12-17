@@ -45,6 +45,48 @@ def _disable_market_anchor(monkeypatch):
     monkeypatch.setattr(_td, "MERID_CALIBRATION_CAP_FULL_RANGE", False)
 
 
+@pytest.fixture(autouse=True)
+def _neutralize_production_env_lane_leakage(monkeypatch):
+    """Pin decision-layer lane flags to code defaults.
+
+    The production .env arms lanes that are default-OFF in code
+    (``MERID_TREND_YES_HI_ENABLED=1``, ``MERID_PINNED_FAV_ENABLED=1``,
+    ``MERID_REVERSAL_SCALP_ENABLED=1``, ``MERID_LATE_EDGE_PROBE_ENABLED=1``,
+    ``MERID_EV_PROBE_ENABLED=1``) and tightens the exit-only cutoff
+    (``MERID_EXIT_ONLY_CUTOFF_S=10`` vs default 30).  ``load_dotenv`` with
+    ``override=False`` refills them at first import, so deleting is not
+    enough — they must be explicitly set to test-safe values, the pattern
+    tests/conftest.py documents.  An armed lane changes the qualify-chain
+    structure for EVERY price (e.g. the trend-hi block returns its sentinel
+    for every out-of-band price), so these unit tests — each written to
+    isolate one gate against code defaults — cannot otherwise reach the
+    gate they name.  Lane-specific behavior is controlled per-test.
+    """
+    for var in (
+        "MERID_TREND_YES_HI_ENABLED",
+        "MERID_PINNED_FAV_ENABLED",
+        "MERID_REVERSAL_SCALP_ENABLED",
+        "MERID_LATE_EDGE_PROBE_ENABLED",
+        "MERID_EV_PROBE_ENABLED",
+        "MERID_FAV_SETTLE_ALIGN_ENABLED",
+        "MERID_LATE_TAKER_LANE_ENABLED",
+    ):
+        monkeypatch.setenv(var, "0")
+    # The cheap-longshot FLB guard (default ON, evidence-backed 2026-12-15)
+    # binds every admission path with a 4c premium below 45c and a hard
+    # floor below 20c.  It postdates these tests and preempts the gates
+    # they isolate (held-price floor, LCB canary threshold, cost-stack
+    # arithmetic) — the scenarios here are marginal-edge constructions the
+    # premium legitimately vetoes.  The guard has dedicated coverage in
+    # tests/test_counter_model_lotto_fixes_2026_12_15.py; disabling it here
+    # keeps each test focused on the mechanism it names, the same isolation
+    # discipline the fade-gate neutralization below documents.
+    monkeypatch.setenv("MERID_CHEAP_LOTTO_GUARD_ENABLED", "0")
+    # Fall back to MERID_FINAL_MINUTE_CUTOFF_S / the 30s code default so a
+    # 30s-to-expiry scenario is inside the window the tests describe.
+    monkeypatch.delenv("MERID_EXIT_ONLY_CUTOFF_S", raising=False)
+
+
 def _make_decision(
     *,
     spot: float = 100.0,
@@ -290,9 +332,9 @@ def test_confidence_never_exact_default_sentinel():
     assert float(d.confidence) != 0.95
 
 
-def test_rejects_final_minute():
+def test_rejects_final_minute(monkeypatch):
     """No entries are permitted inside the final-minute cutoff window."""
-    os.environ["MERID_FINAL_MINUTE_CUTOFF_S"] = "60"
+    monkeypatch.setenv("MERID_FINAL_MINUTE_CUTOFF_S", "60")
     d = _make_decision(spot=100.5, strike=100.0, seconds_to_expiry=30.0, yes_ask=42.0)
     assert d.selected_outcome is None
     assert d.no_trade_reason == "final_minute_entry_disabled"
@@ -764,10 +806,15 @@ def test_pi_star_uses_exact_fractional_fee(monkeypatch):
 
     # 40c NO contract, maker fee = 0.0175 * 1 * 0.40 * 0.60 * 100 = 0.42c.
     fee_cents = 0.42
-    # p_no = 0.5041 clears the canonical cost stack and required edge.
+    # p_no = 0.58 clears the canonical cost stack and required edge with
+    # margin.  (Calibrated 2026-12-17: the Bayesian-LCB uncertainty reserve
+    # — z=1.645 x the default model_uncertainty=0.05 — now subtracts ~8.2c
+    # inside the cost stack; the original 0.5041 calibration predates that
+    # reserve and no longer reaches admission.  The fee-precision invariants
+    # under test are independent of the probability level.)
     d = _make_decision(
         min_edge=0.02,
-        p_yes_model=0.4959,
+        p_yes_model=0.42,
         yes_bid=59.0,
         yes_ask=60.0,
         no_bid=39.0,

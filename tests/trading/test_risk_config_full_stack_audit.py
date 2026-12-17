@@ -168,9 +168,22 @@ def test_route_order_async_rejects_unauthorized_caller():
 
 
 def _iter_py_files(root):
-    """Yield .py files under root, pruning vendored/generated trees."""
+    """Yield .py files under root, pruning vendored/generated trees.
+
+    Uses the git-tracked file set (tests/repo_scan.py) rather than a raw
+    os.walk: on the production host the untracked artifact trees are not
+    covered by the prune list and made walks effectively unbounded.
+    Tracked-file scope is identical for guardrail purposes.  Falls back to
+    the original walk when git is unavailable.
+    """
     import os as _os
     from pathlib import Path as _Path
+    from tests.repo_scan import tracked_python_files
+
+    tracked = tracked_python_files(root)
+    if tracked is not None:
+        yield from tracked
+        return
     _prune = {"node_modules", "__pycache__", ".venv", "venv", ".git", "dist", "build", ".claude"}
     for r, dirs, files in _os.walk(root):
         dirs[:] = [d for d in dirs if d not in _prune]
