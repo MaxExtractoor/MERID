@@ -968,6 +968,32 @@ def _reset_order_attempt_store_for_isolation():
 
 
 @pytest.fixture(autouse=True)
+def _reset_order_decision_ledger_for_isolation():
+    """Reset the order-decision ledger singleton before/after every test.
+
+    The ledger keeps a process-wide in-memory index keyed by decision_id and
+    raises on duplicates.  Test helpers conventionally use fixed ids
+    (``test_decision``), so without a per-test reset the second test in the
+    worker to evaluate a decision crashes the ledger write and — worse — the
+    contamination is order-dependent, making veto-attribution assertions
+    flaky in a way that cannot exist in production, where each decision id is
+    unique.  xdist already shards tests across processes, so no test can rely
+    on another test's ledger records even today.
+    """
+    from merid.execution.order_decision_ledger import reset_order_decision_ledger
+    from utils.durable_paths import pytest_state_dir
+
+    # The scratch redirect matters as much as the reset: the ledger's default
+    # log dir is the repository's own ``logs/order_decisions`` — on the live
+    # box that is production telemetry, and every test evaluation was
+    # appending synthetic ``test_decision`` events into it.
+    _dir = pytest_state_dir() / "order_decisions"
+    reset_order_decision_ledger(log_dir=_dir)
+    yield
+    reset_order_decision_ledger(log_dir=_dir)
+
+
+@pytest.fixture(autouse=True)
 def _reset_merid_profile_for_non_15m_tests(request, monkeypatch):
     """Clear the .env-loaded MERID_PROFILE for tests outside 15m directories.
 
