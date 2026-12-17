@@ -5849,12 +5849,19 @@ market YES (`expiration_value=0.7584` vs `floor_strike=0.7554`) at
   mode, orbiter 54c scope, relief-cannot-zero-floor semantics, measured
   ASR defense-in-depth, and startup/runtime log rotation/retention.
 
-**Operational note:** the production trading process was absent during
-this repair (last decision-loop output around 14:42:57Z, before the XRP
-settlement).  Consequently `strategy_decision_outcomes` for the loss was
-still `PENDING` when inspected; that is a process-availability/bookkeeping
-lag, not uncertainty about the exchange result, which was fetched directly
-from Kalshi.  The settlement poller should grade it after the next clean
-production startup.  All code/.env changes bind only at production
-restart; do not assume the old running process (if any reappears) has
-these gates.
+**Post-restart operational validation:** the production process had been
+absent during the repair (last decision-loop output around 14:42:57Z,
+before settlement).  It was restarted on commit `f216fec9` at 18:12Z;
+preflight passed and the runtime transitioned to `LIVE_ENTRIES_ENABLED`
+at 18:12:49Z.  The settlement poller backfilled
+`KXXRP15M-26DEC170945-45` at 18:13:10Z; the decision-outcome row is now
+`SETTLED` with `realized_net_pnl_cents=-54`,
+`capital_realized_pnl_cents=-54`, and
+`exit_attribution=held_to_settlement`.  The exact cell
+`cbp_xrp_no_50_60_t300_600` is now `SUSPENDED` by the lane's own economic
+stop (`rolling_3_mean_net_pnl=-31.14c`), so even probationary re-entry in
+that cell must re-earn capacity under the documented suspension rules.
+The fresh active order-decision JSONL is small again and no new Windows
+EINVAL ledger-write failure appeared in the initial post-restart scan.
+A transient Kalshi 429 made bankroll `DEGRADED` for roughly one minute at
+18:15-18:16Z, then recovered to `FRESH`; unified health returned to `ok`.
