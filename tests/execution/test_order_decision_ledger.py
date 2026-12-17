@@ -1,6 +1,7 @@
 """Tests for the order decision ledger."""
 
 import json
+import os
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -277,3 +278,55 @@ def test_fractional_tail_prices_survive_decision_ledger_round_trip(ledger: Order
         for line in (tmp_path / "order_decisions.jsonl").read_text().splitlines()
     ]
     assert any(p.get("submitted_price_cents") == pytest.approx(95.3) for p in payloads)
+
+
+def test_oversize_active_decision_log_rotates_on_startup(tmp_path: Path, monkeypatch):
+    """2026-12-17 production defect: the shared active JSONL grew past 20GB.
+    Startup must rotate it instead of continuing to fsync/append the huge file."""
+    active = tmp_path / "order_decisions.jsonl"
+    active.write_bytes(b"x" * 64)
+    monkeypatch.setenv("MERID_ORDER_DECISION_LOG_MAX_BYTES", "32")
+    monkeypatch.setenv("MERID_ORDER_DECISION_LOG_BACKUPS", "4")
+
+    ledger = OrderDecisionLedger(log_dir=tmp_path)
+
+    rotated = list(tmp_path.glob("order_decisions.*.jsonl"))
+    assert len(rotated) == 1
+    assert rotated[0].stat().st_size == 64
+    assert not active.exists() or active.stat().st_size == 0
+
+    ledger.start(OrderDecisionRecord(decision_id="dec-rotate", run_id="run", ticker="T", asset="BTC"))
+    assert active.exists()
+    assert json.loads(active.read_text().splitlines()[0])["decision_id"] == "dec-rotate"
+
+
+def test_decision_log_rotation_is_bounded_and_keeps_newest(tmp_path: Path, monkeypatch):
+    active = tmp_path / "order_decisions.jsonl"
+    active.write_bytes(b"x" * 64)
+    for idx in range(3):
+        old = tmp_path / f"order_decisions.20261217_00000{idx}.jsonl"
+        old.write_bytes(b"old")
+        os.utime(old, (1000000000 + idx, 1000000000 + idx))
+    monkeypatch.setenv("MERID_ORDER_DECISION_LOG_MAX_BYTES", "32")
+    monkeypatch.setenv("MERID_ORDER_DECISION_LOG_BACKUPS", "1")
+
+    OrderDecisionLedger(log_dir=tmp_path)
+
+    rotated = list(tmp_path.glob("order_decisions.*.jsonl"))
+    assert len(rotated) == 1
+    assert rotated[0].stat().st_size == 64
+
+
+def test_decision_log_rotates_during_runtime_writes(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("MERID_ORDER_DECISION_LOG_MAX_BYTES", "80")
+    monkeypatch.setenv("MERID_ORDER_DECISION_ROTATE_CHECK_S", "0")
+    monkeypatch.setenv("MERID_ORDER_DECISION_LOG_BACKUPS", "4")
+    ledger = OrderDecisionLedger(log_dir=tmp_path)
+    record = OrderDecisionRecord(decision_id="dec-runtime-rotate", run_id="run", ticker="T", asset="BTC")
+
+    ledger.start(record)
+    ledger.record_terminal("dec-runtime-rotate", "unfilled", "test")
+
+    assert list(tmp_path.glob("order_decisions.*.jsonl"))
+    active_lines = (tmp_path / "order_decisions.jsonl").read_text().splitlines()
+    assert active_lines

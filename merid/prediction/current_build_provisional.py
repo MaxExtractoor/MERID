@@ -331,13 +331,33 @@ def provisional_mid_band_no_relief_cents(cell: ProvisionalCell) -> float:
     return max(0.0, _env_float("MERID_CBP_MID_BAND_RELIEF_NO_CENTS", 0.0))
 
 
+def provisional_mid_band_min_effective_ev_cents() -> float:
+    """Lower bound that mid-band relief may leave behind.
+
+    The relief was designed when the blunt 30-80c dead zone made the
+    affected cells unreachable.  With that dead zone disabled, a 1c relief
+    on the current 1c NO floor silently zeroed the residual-margin gate and
+    admitted +0.15c coin-flip entries.  Relief may shave a larger cell floor,
+    but it may not erase the positive margin unless the operator explicitly
+    lowers this bound.
+    """
+    return max(
+        0.0,
+        _env_float("MERID_CBP_MID_BAND_MIN_EFFECTIVE_EV_CENTS", 1.0),
+    )
+
+
 def cell_min_ev_cents(cell: ProvisionalCell) -> float:
     """The cell's live min net EV — env overrides apply even post-import."""
-    return max(
-        provisional_min_ev_floor_cents(),
-        provisional_min_ev_cents(cell.asset, cell.side)
-        - provisional_mid_band_no_relief_cents(cell),
-    )
+    relief = provisional_mid_band_no_relief_cents(cell)
+    floor = provisional_min_ev_floor_cents()
+    base = provisional_min_ev_cents(cell.asset, cell.side)
+    if relief > 0.0 and base > 0.0:
+        floor = max(
+            floor,
+            min(base, provisional_mid_band_min_effective_ev_cents()),
+        )
+    return max(floor, base - relief)
 
 
 def price_band_label(cell: ProvisionalCell) -> str:

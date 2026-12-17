@@ -911,7 +911,7 @@ def strike_orbiter_block(
     over the trailing ``MERID_ORBITER_WINDOW_S`` (default 240s).  A stable
     pin — the profitable final-minute cohort — has zero crossings; a
     failed trend has one; an orbiting strike has two or more.  Vetoes
-    entries at or above ``MERID_ORBITER_MIN_PRICE_C`` (default 55c) when
+    entries at or above ``MERID_ORBITER_MIN_PRICE_C`` (default 50c) when
     crossings >= ``MERID_ORBITER_MIN_CROSSINGS`` (default 2).  A second
     independent measure — the near-strike residence fraction (share of
     trailing ticks within ``MERID_ORBITER_NEAR_BP`` of the strike) —
@@ -935,7 +935,9 @@ def strike_orbiter_block(
         return None
     if not (math.isfinite(strike) and strike > 0 and math.isfinite(price)):
         return None
-    if price < _env_float("MERID_ORBITER_MIN_PRICE_C", 55.0):
+    # 50c is the breakeven price of a literal coin flip before costs; the
+    # old 55c floor left the 50-54.99c knife-edge pocket unguarded.
+    if price < _env_float("MERID_ORBITER_MIN_PRICE_C", 50.0):
         return None
     try:
         from merid.data.cf_rti_adapter import get_rti_history
@@ -1472,6 +1474,12 @@ def moneyness_blocked_band_cents(
     return (lo, hi)
 
 
+def _moneyness_clearance_mode() -> str:
+    """Coin-flip clearance semantics; default is volatility-scaled z-primary."""
+    mode = os.environ.get("MERID_MONEYNESS_CLEARANCE_MODE", "z_primary").strip().lower()
+    return mode if mode in ("z_primary", "either") else "z_primary"
+
+
 def coin_flip_block_reason(
     distance_to_strike: Optional[float],
     zscore: Optional[float],
@@ -1482,10 +1490,19 @@ def coin_flip_block_reason(
     the claimed model edge there is regime-tilt noise, and under the
     profit_only lifecycle the losing tail rides to settlement.  2026-10-07
     audit (72 reconstructed positions): |dist|<2bp ran 59% wins at -2.5c
-    avg, |z|<0.3 ran 61% wins — while |dist|>=10bp went 82%/+4.6c.  A
-    candidate passes on EITHER real displacement (|d| >= floor) OR model
-    separation (|z| >= floor); missing measurements degrade to no-block —
-    the data_state gate owns absent spot/strike upstream.
+    avg, |z|<0.3 ran 61% wins — while |dist|>=10bp went 82%/+4.6c.
+
+    2026-12-17 correction: raw basis-point distance is not an independent
+    all-clear.  Whether 6bp is meaningful depends on remaining time and
+    realized volatility; that is exactly what the z-score measures.  The
+    legacy EITHER leg let high-volatility noise escape the veto (the live
+    XRP NO@54 loss had |z|=0.19 but cleared on a mere 6.35bp raw distance).
+    Digital-option pricing uses the volatility/time-scaled distance, so
+    z-primary is the default: when z is available it is the clearance test;
+    raw distance is only the fallback when z is missing.  Set
+    ``MERID_MONEYNESS_CLEARANCE_MODE=either`` to restore the legacy OR leg.
+    Missing measurements degrade to no-block — the data_state gate owns
+    absent spot/strike upstream.
     """
     if not moneyness_gate_enabled():
         return None
@@ -1493,9 +1510,15 @@ def coin_flip_block_reason(
     z = _finite_or_none(zscore)
     if d is None and z is None:
         return None
-    if d is not None and abs(d) >= _moneyness_min_dist_bp() / 10000.0:
-        return None
-    if z is not None and abs(z) >= _moneyness_min_abs_z():
+    z_clear = z is not None and abs(z) >= _moneyness_min_abs_z()
+    d_clear = d is not None and abs(d) >= _moneyness_min_dist_bp() / 10000.0
+    if _moneyness_clearance_mode() == "either":
+        if z_clear or d_clear:
+            return None
+    elif z is not None:
+        if z_clear:
+            return None
+    elif d_clear:
         return None
     return "moneyness_coin_flip"
 

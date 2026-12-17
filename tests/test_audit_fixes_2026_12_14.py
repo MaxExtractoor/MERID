@@ -423,8 +423,9 @@ def test_strike_orbiter_near_residence_vetoes_glued_chop():
 
 
 def test_strike_orbiter_guard_scope_and_failopen():
-    """Sub-55c entries, missing strike/price, and missing tick history all
-    pass — the guard only governs favorite-side pin-stability claims."""
+    """Sub-50c entries, missing strike/price, and missing tick history all
+    pass — the guard governs entries whose cost is at or above coin-flip
+    breakeven.  The 50-54.99c pocket is covered after the XRP NO@54 loss."""
     import time as _time
     from merid.data import cf_rti_adapter as adapter
     from merid.prediction.directional_regime import strike_orbiter_block
@@ -434,7 +435,8 @@ def test_strike_orbiter_guard_scope_and_failopen():
     # heavy orbiting tape
     series = [(s, strike * (0.999 if (s // 40) % 2 == 0 else 1.001)) for s in range(240, 0, -2)]
     _feed_rti("ETH", series, now_ms)
-    assert strike_orbiter_block("ETH", strike, 52.0) is None  # sub-55c untouched
+    assert strike_orbiter_block("ETH", strike, 49.0) is None  # sub-50c untouched
+    assert strike_orbiter_block("ETH", strike, 54.0) is not None  # exact loss-price pocket
     assert strike_orbiter_block("ETH", strike, 80.0) is not None  # heavy orbit vetoes
     assert strike_orbiter_block("ETH", None, 90.0) is None
     assert strike_orbiter_block("ETH", strike, None) is None

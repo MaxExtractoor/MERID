@@ -54,6 +54,41 @@ def _default_log_dir() -> Path:
     return Path(__file__).resolve().parents[2] / "logs" / "order_decisions"
 
 
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _log_max_bytes() -> int:
+    """Size cap for the active order-decision JSONL file.
+
+    The active production file grew past 20GB by 2026-12-17.  Every event
+    append then paid the cost of opening/fsyncing a huge shared file on the
+    production spindle and intermittently failed with Windows EINVAL.  Keep
+    the active file bounded; rotated files remain available for forensics.
+    A non-positive value disables rotation (operator escape hatch only).
+    """
+    return _env_int("MERID_ORDER_DECISION_LOG_MAX_BYTES", 256 * 1024 * 1024)
+
+
+def _log_backup_count() -> int:
+    # Bounded retention.  The SQLite audit/fill ledgers are authoritative;
+    # this JSONL file is forensic redundancy, not a second system of record.
+    return max(0, _env_int("MERID_ORDER_DECISION_LOG_BACKUPS", 8))
+
+
+def _rotation_check_interval_s() -> float:
+    try:
+        return max(
+            0.0,
+            float(os.environ.get("MERID_ORDER_DECISION_ROTATE_CHECK_S", "5")),
+        )
+    except (TypeError, ValueError):
+        return 5.0
+
+
 def _decimal_or_none(value: Any) -> Optional[Decimal]:
     if value is None:
         return None
@@ -73,6 +108,14 @@ class OrderDecisionLedger:
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self._records: Dict[str, OrderDecisionRecord] = {}
         self._log_file = self.log_dir / "order_decisions.jsonl"
+        self._last_rotation_check = 0.0
+        # Rotate a pre-existing oversized active file before the writer starts.
+        # This is best-effort: a transient Windows share/lock failure must not
+        # disable decision telemetry or order submission.
+        try:
+            self._rotate_oversize_log()
+        except Exception as exc:
+            logger.warning("[ORDER-DECISION-LEDGER] startup rotation failed: %s", exc)
         # File-append offload: _append_event used to open+dumps+fsync on the
         # caller's thread — including the asyncio event loop, where bursts of
         # per-candidate events starved the loop (faulthandler samples).
@@ -329,9 +372,80 @@ class OrderDecisionLedger:
                     self._writer_started = True
         self._write_queue.put_nowait(line)
 
+    def _rotated_log_files(self) -> List[Path]:
+        files = []
+        for path in self.log_dir.glob("order_decisions.*.jsonl"):
+            try:
+                files.append((path.stat().st_mtime, path))
+            except OSError:
+                continue
+        return [path for _, path in sorted(files)]
+
+    def _prune_rotated_logs(self) -> None:
+        keep = _log_backup_count()
+        rotated = self._rotated_log_files()
+        excess = len(rotated) - keep
+        if excess <= 0:
+            return
+        for path in rotated[:excess]:
+            try:
+                path.unlink()
+                logger.warning(
+                    "[ORDER-DECISION-LEDGER] pruned rotated log beyond retention: %s",
+                    path.name,
+                )
+            except OSError as exc:
+                logger.warning(
+                    "[ORDER-DECISION-LEDGER] failed to prune rotated log %s: %s",
+                    path.name,
+                    exc,
+                )
+
+    def _rotate_oversize_log(self) -> None:
+        max_bytes = _log_max_bytes()
+        if max_bytes <= 0:
+            return
+        try:
+            size = self._log_file.stat().st_size
+        except FileNotFoundError:
+            return
+        except OSError:
+            return
+        if size < max_bytes:
+            return
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        rotated = self.log_dir / f"order_decisions.{stamp}.jsonl"
+        suffix = 1
+        while rotated.exists():
+            rotated = self.log_dir / f"order_decisions.{stamp}.{suffix}.jsonl"
+            suffix += 1
+        self._log_file.rename(rotated)
+        self._last_rotation_check = time.monotonic()
+        logger.warning(
+            "[ORDER-DECISION-LEDGER] rotated oversized decision log %s bytes -> %s",
+            size,
+            rotated.name,
+        )
+        self._prune_rotated_logs()
+
+    def _maybe_rotate_oversize_log(self) -> None:
+        interval = _rotation_check_interval_s()
+        now = time.monotonic()
+        if now - self._last_rotation_check < interval:
+            return
+        self._last_rotation_check = now
+        self._rotate_oversize_log()
+
     def _write_event_line(self, line: Dict[str, Any]) -> None:
         try:
             with _ledger_lock:
+                try:
+                    self._maybe_rotate_oversize_log()
+                except Exception as rot_exc:
+                    logger.warning(
+                        "[ORDER-DECISION-LEDGER] rotation check failed; continuing append: %s",
+                        rot_exc,
+                    )
                 with open(self._log_file, "a", encoding="utf-8") as f:
                     f.write(json.dumps(line, default=_json_default, separators=(",", ":")) + "\n")
                     f.flush()

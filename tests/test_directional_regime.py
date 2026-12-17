@@ -254,10 +254,21 @@ def test_coinflip_blocks_pinned_strike(moneyness_pinned):
     assert dr.coin_flip_block_reason(-0.0002, -0.13) == "moneyness_coin_flip"
 
 
-def test_coinflip_passes_on_either_leg(moneyness_pinned):
-    assert dr.coin_flip_block_reason(0.0006, 0.0) is None   # dist alone clears
+def test_coinflip_z_primary_raw_distance_is_not_all_clear(moneyness_pinned):
+    # 2026-12-17 XRP NO@54 loss shape: 6.35bp raw displacement but only
+    # |z|=0.19 in high mid-window volatility.  Raw distance alone is noise;
+    # the volatility/time-scaled z-score is the clearance test.
+    assert dr.coin_flip_block_reason(-0.0006354249404288125, -0.1922324035690445) == "moneyness_coin_flip"
+    assert dr.coin_flip_block_reason(0.0006, 0.0) == "moneyness_coin_flip"
     assert dr.coin_flip_block_reason(0.0000, 0.9) is None   # z alone clears
     assert dr.coin_flip_block_reason(-0.0012, -1.4) is None
+
+
+def test_coinflip_legacy_either_mode_rollback(moneyness_pinned, monkeypatch):
+    monkeypatch.setenv("MERID_MONEYNESS_CLEARANCE_MODE", "either")
+    assert dr.coin_flip_block_reason(0.0006, 0.0) is None
+    assert dr.coin_flip_block_reason(0.0000, 0.9) is None
+    assert dr.coin_flip_block_reason(0.0000, 0.1) == "moneyness_coin_flip"
 
 
 def test_coinflip_missing_measurements_degrade_open(moneyness_pinned):
@@ -270,11 +281,11 @@ def test_coinflip_missing_measurements_degrade_open(moneyness_pinned):
 def test_coinflip_env_thresholds(moneyness_pinned, monkeypatch):
     monkeypatch.setenv("MERID_MONEYNESS_MIN_DIST_BP", "10.0")
     assert dr.coin_flip_block_reason(0.0008, 0.0) == "moneyness_coin_flip"
-    assert dr.coin_flip_block_reason(0.0012, 0.0) is None
+    assert dr.coin_flip_block_reason(0.0012, 0.0) == "moneyness_coin_flip"
+    assert dr.coin_flip_block_reason(0.0012, None) is None  # dist fallback when z missing
     monkeypatch.setenv("MERID_MONEYNESS_MIN_ABS_Z", "1.0")
-    assert dr.coin_flip_block_reason(0.0012, 0.6) is None   # dist still clears
-    monkeypatch.setenv("MERID_MONEYNESS_MIN_DIST_BP", "999.0")
     assert dr.coin_flip_block_reason(0.0012, 0.6) == "moneyness_coin_flip"
+    assert dr.coin_flip_block_reason(0.0012, 1.1) is None
 
 
 def test_coinflip_gate_disabled(monkeypatch):

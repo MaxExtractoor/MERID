@@ -5738,3 +5738,123 @@ Regression coverage: `test_strike_orbiter_near_residence_vetoes_glued_chop`,
 `tests/test_audit_fixes_2026_12_14.py`; the stable-pin test's
 displacement scale corrected to +-50bp with the physical reasoning
 documented.
+
+## 2026-12-17 — XRP NO@54 coin-flip loss replay: z-primary clearance, honest cbp floor, measured-ASR re-arm, orbiter scope closure
+
+**Trigger:** operator report — another near-coin-flip loss and a demand to
+stop repeatedly buying 50/50 contracts.  The loss was
+`KXXRP15M-26DEC170945-45`, candidate
+`cand_4ff7ac5a52f07f3012833423:maker_bid`, lane/cell
+`current_build_provisional` / `cbp_xrp_no_50_60_t300_600`: NO bought 54c
+(one contract, maker, zero entry fee) at 2026-12-17T14:35:01Z with
+TTE~599s.  The fill appeared in the venue ledger as sell-YES@46c; that is
+the counterparty/form representation of the same NO@54 exposure, not a
+wrong-side execution bug.  There was no exit fill.  Kalshi finalized the
+market YES (`expiration_value=0.7584` vs `floor_strike=0.7554`) at
+14:45:03Z, so the one-contract realized loss was -54c / -$0.54.
+
+### Entry anatomy
+
+- Spot was only ~5.3-6.6bp below strike at entry (`dist=-6.35bp`,
+  `z=-0.19`, annualized vol ~0.786).  The reconstructed trailing CF RTI
+  tape had **65/65 ticks within 15bp of strike and six sign crossings** —
+  a textbook glued-to-strike orbit, not a stable pin.
+- The decision's point net edge was only **+0.148c** while its LCB was
+  **-0.674c**.  The effective provisional requirement had collapsed to
+  **0c**, so even this noise-level positive point estimate passed.
+- Pre-loss cbp settled-fill evidence already indicted the shape:
+  `|z|<0.25` ran 1/4 wins, -77c total; negative-LCB admissions ran
+  7/17 wins, -479c total, versus positive-LCB admissions +56c.  Including
+  this loss makes the low-z cohort roughly 1/5 wins / -131c.  Small-n,
+  but directionally consistent with the binary-pricing mechanism.
+- The position briefly showed +2c unrealized at 14:36, then spot rose
+  ~40bp above strike by expiry.  The discretionary exit did not fire:
+  loss stops remain disabled by durable operator policy, and the
+  discretionary evidence envelope deferred a mid-price exit with
+  TTE>120s.  That is intentional lifecycle policy, not the causal defect.
+  The loss was born at entry.
+
+### Verified admission defects and repairs
+
+1. **Raw-distance false all-clear closed.**  The legacy coin-flip test
+   passed when EITHER raw displacement >=5bp OR volatility/time-scaled
+   `|z|` cleared.  That is mathematically wrong for a digital barrier:
+   whether 6bp matters depends on remaining time and volatility, which is
+   exactly what z measures.  `coin_flip_block_reason` is now z-primary by
+   default (`MERID_MONEYNESS_CLEARANCE_MODE=z_primary`); raw distance is
+   only a fallback when z is missing.  `either` remains as an explicit
+   rollback mode.  The exact `dist=-6.35bp,z=-0.19` shape now returns
+   `moneyness_coin_flip`.
+2. **cbp mid-band relief can no longer erase the positive residual-margin
+   floor.**  Production had `MERID_PROVISIONAL_MIN_EV_C_XRP_NO=1.0` and
+   `MERID_CBP_MID_BAND_RELIEF_NO_CENTS=1.0`, yielding a zero effective
+   floor in exactly the 50-60c NO cell.  `.env` now sets relief to `0.0`
+   and `MERID_CBP_MID_BAND_MIN_EFFECTIVE_EV_CENTS=1.0`; code clamps any
+   future relief so it cannot reduce a positive base floor below that
+   positive effective bound unless the operator explicitly lowers it.
+3. **Measured adverse-selection reserve re-armed.**  `.env` had drifted
+   to `MERID_ADV_SEL_RESERVE_ENABLED=0`, contradicting the 2026-11-30
+   audited re-arm.  Restored `=1` with
+   `MERID_ADV_SEL_FLOOR_CENTS=3.0`.  This is max(static prior, measured
+   cell/floor), not a duplicate charge.  In the production-environment
+   replay the same XRP shape now charges 4.75c measured adverse selection
+   and the NO point net edge is about -3.07c before any structural veto.
+4. **Orbiter guard scope closed at coin-flip breakeven.**  The
+   near-residence orbiter veto previously started at 55c, leaving the
+   50-54.99c knife-edge pocket unguarded.  Since 50c is the pre-cost
+   breakeven of a literal coin flip, `MERID_ORBITER_MIN_PRICE_C` is now
+   50 in code default and `.env`.  Sub-50 cheap telemetry entries remain
+   open; in-window settlement-lane stable-pin exemptions remain intact.
+5. **Order-decision forensic JSONL bounded.**  The active
+   `logs/order_decisions/order_decisions.jsonl` had grown to **20.4GB**.
+   Production was repeatedly logging `[ORDER-DECISION-LEDGER] failed to
+   persist event: [Errno 22] Invalid argument`, and every append/fsync of
+   the huge shared file added avoidable spindle IO to an already
+   latency-sensitive host.  Implemented size-based rotation
+   (`MERID_ORDER_DECISION_LOG_MAX_BYTES`, default/.env 256MiB;
+   `MERID_ORDER_DECISION_LOG_BACKUPS=8`;
+   `MERID_ORDER_DECISION_ROTATE_CHECK_S=5`).  The 20.4GB file was renamed
+   non-destructively to `order_decisions.20261217_180531.jsonl`; the
+   active file starts fresh.  SQLite audit/fill ledgers remain the
+   authoritative records; the JSONL is redundant forensics.
+
+### Deliberately not changed
+
+- **No loss-stop or discretionary-exit weakening.**  External evidence
+  and prior audits both say mid-window exits in these thin books lose to
+  entry-quality selection; the evidence envelope at <85c/TTE>120s remains
+  intentional.  Loss stops remain disabled per durable operator policy.
+- **The blunt 30-80c dead zone remains disabled.**  Its own `.env` note
+  says it would kill the profitable fast-scalp favorite cohort.  The
+  repairs above are narrower structural/economic gates aimed at the
+  measured coin-flip failure mode rather than whole price bands.
+- **No XRP-specific hard block.**  XRP-NO sub-70 evidence was positive in
+  the prior audit; the defect was knife-edge/orbiter admission and
+  uncharged pick-off cost, not the asset or NO side by itself.
+
+### Validation state
+
+- Focused regression suite: **197 passed** for
+  `tests/test_directional_regime.py`,
+  `tests/test_audit_fixes_2026_12_14.py`,
+  `tests/test_current_build_provisional.py`, and
+  `tests/execution/test_order_decision_ledger.py`.
+- Compile check passed for the touched prediction/execution modules.
+- Production-env direct replay of the exact entry shape now selects no
+  trade: `no_coinflip_block=moneyness_coin_flip`, measured ASR 4.75c, and
+  NO net edge about -3.07c.  Thus at least three independent layers
+  (moneyness, honest positive EV floor, measured adverse selection) reject
+  the same candidate.
+- Regression tests cover the exact XRP NO@54 shape, the legacy rollback
+  mode, orbiter 54c scope, relief-cannot-zero-floor semantics, measured
+  ASR defense-in-depth, and startup/runtime log rotation/retention.
+
+**Operational note:** the production trading process was absent during
+this repair (last decision-loop output around 14:42:57Z, before the XRP
+settlement).  Consequently `strategy_decision_outcomes` for the loss was
+still `PENDING` when inspected; that is a process-availability/bookkeeping
+lag, not uncertainty about the exchange result, which was fetched directly
+from Kalshi.  The settlement poller should grade it after the next clean
+production startup.  All code/.env changes bind only at production
+restart; do not assume the old running process (if any reappears) has
+these gates.

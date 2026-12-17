@@ -248,6 +248,27 @@ def test_threshold_env_override(monkeypatch):
     assert cbp.provisional_min_ev_cents("ETH", "no") == 1.75
 
 
+def test_mid_band_relief_cannot_zero_effective_floor(monkeypatch):
+    """2026-12-17 XRP NO@54 regression: the production 1c floor plus 1c
+    mid-band relief silently produced a 0c admission bound.  Relief may shave
+    a larger floor but must leave positive residual margin by default."""
+    cell = cbp.resolve_provisional_cell("XRP", "no", 54.0, 500.0)
+    assert cell is not None and cell.cell_id == "cbp_xrp_no_50_60_t300_600"
+    monkeypatch.setenv("MERID_PROVISIONAL_MIN_EV_C_XRP_NO", "1.0")
+    monkeypatch.setenv("MERID_CBP_MID_BAND_RELIEF_NO_CENTS", "1.0")
+    assert cbp.cell_min_ev_cents(cell) == 1.0
+    # The mechanism still works when there is real margin to shave.
+    monkeypatch.setenv("MERID_PROVISIONAL_MIN_EV_C_XRP_NO", "2.5")
+    assert cbp.cell_min_ev_cents(cell) == 1.5
+    # The safeguard never raises a deliberately lower positive base floor.
+    monkeypatch.setenv("MERID_PROVISIONAL_MIN_EV_C_XRP_NO", "0.5")
+    assert cbp.cell_min_ev_cents(cell) == 0.5
+    # Explicit operator opt-in can still open a zero-floor measurement probe.
+    monkeypatch.setenv("MERID_PROVISIONAL_MIN_EV_C_XRP_NO", "1.0")
+    monkeypatch.setenv("MERID_CBP_MID_BAND_MIN_EFFECTIVE_EV_CENTS", "0.0")
+    assert cbp.cell_min_ev_cents(cell) == 0.0
+
+
 def test_min_ev_floor_defaults_zero(monkeypatch):
     """Without an explicit floor a negative env override clamps to 0 — the
     lane cannot admit negative-EV candidates by default."""
@@ -867,6 +888,73 @@ def test_decision_outside_domain_keeps_formula():
     ind = d.indicators
     assert ind["yes_threshold_source"] == "formula"
     assert ind["yes_thr_prov_cell_id"] is None
+
+
+def test_xrp0945_low_z_raw_distance_no_longer_admits(monkeypatch):
+    """End-to-end regression for KXXRP15M-26DEC170945-45 NO@54.
+
+    The live decision had only 6.35bp raw displacement but |z|~0.19.  The
+    legacy either-leg coin-flip gate treated the raw bp leg as an all-clear;
+    z-primary semantics must veto the same shape before lane economics.
+    """
+    monkeypatch.setenv("MERID_MONEYNESS_GATE_ENABLED", "1")
+    monkeypatch.setenv("MERID_MONEYNESS_CLEARANCE_MODE", "z_primary")
+    d = _decision(
+        asset="XRP",
+        ticker="KXXRP15M-26DEC170945-45",
+        spot_price=0.75492,
+        strike_price=0.7554,
+        seconds_to_expiry=598.925,
+        yes_bid_cents=43.0,
+        yes_ask_cents=44.0,
+        no_bid_cents=54.0,
+        no_ask_cents=57.0,
+        yes_depth_cc=1000.0,
+        no_depth_cc=1000.0,
+        fee_per_contract_cents=0.0,
+        annualized_vol=0.7856210926156467,
+        model_uncertainty=0.005,
+        route="maker_bid",
+        entry_price_basis="bid",
+    )
+    assert d.indicators["no_coinflip_block"] == "moneyness_coin_flip"
+    assert d.selected_outcome != "no"
+
+
+def test_xrp0945_economics_fail_with_measured_asr_floor(monkeypatch):
+    """Defense-in-depth on the same live shape with the coin-flip gate off.
+
+    Production had drifted to ``MERID_ADV_SEL_RESERVE_ENABLED=0`` even though
+    the 2026-11-30 loss audit re-armed the measured pick-off reserve.  With
+    the research-backed 3c cold-start floor restored, the +0.148c residual
+    margin is deeply negative and cannot satisfy even the production 1c cell
+    floor.  The static 1.5c lane prior alone was not enough.
+    """
+    monkeypatch.setenv("MERID_MONEYNESS_GATE_ENABLED", "0")
+    monkeypatch.setenv("MERID_ADV_SEL_RESERVE_ENABLED", "1")
+    monkeypatch.setenv("MERID_ADV_SEL_FLOOR_CENTS", "3.0")
+    monkeypatch.setenv("MERID_PROVISIONAL_MIN_EV_C_XRP_NO", "1.0")
+    monkeypatch.setenv("MERID_CBP_MID_BAND_RELIEF_NO_CENTS", "0.0")
+    d = _decision(
+        asset="XRP",
+        ticker="KXXRP15M-26DEC170945-45",
+        spot_price=0.75492,
+        strike_price=0.7554,
+        seconds_to_expiry=598.925,
+        yes_bid_cents=43.0,
+        yes_ask_cents=44.0,
+        no_bid_cents=54.0,
+        no_ask_cents=57.0,
+        yes_depth_cc=1000.0,
+        no_depth_cc=1000.0,
+        fee_per_contract_cents=0.0,
+        annualized_vol=0.7856210926156467,
+        model_uncertainty=0.005,
+        route="maker_bid",
+        entry_price_basis="bid",
+    )
+    assert d.indicators["no_adverse_selection_reserve_cents"] >= 3.0
+    assert d.selected_outcome != "no"
 
 
 def test_domain_validation_report():
