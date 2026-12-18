@@ -50,6 +50,10 @@ SUBMIT_RISK_CHANGED = "submit_risk_changed"
 SUBMIT_MARKET_NOT_TRADABLE = "submit_market_not_tradable"
 SUBMIT_REAPPROVAL_REQUIRED = "submit_reapproval_required"
 SUBMIT_DEPTH_UNRELIABLE = "submit_depth_unreliable"
+# 2026-12-18 (BTC-1415 continuation-fill replay): the executable ask has
+# drifted outside the lane's validated entry band — the fill would be an
+# unvalidated continuation-texture entry, not the measured cohort.
+SUBMIT_LANE_BAND_DRIFT = "submit_lane_band_drift"
 
 
 def _env_ms(name: str, default: int) -> int:
@@ -101,6 +105,10 @@ class SubmitRevalidationInput:
     # bound and returning the chase limit as permitted_limit_cents.  The
     # router applies it only for settlement_convergence taker intents.
     allow_ask_chase: bool = False
+    # 2026-12-18: the owning lane, when the intent is lane-admitted.  Lane
+    # bands define the price region the cohort evidence was measured on;
+    # the executable ask must still be inside it at submit time.
+    decision_lane: Optional[str] = None
     # self-trade-prevention policy the order will serialize; the depth
     # simulator must use the same policy or it is pricing a different trade.
     self_trade_prevention: str = "taker_at_cross"
@@ -195,6 +203,56 @@ def _walk_book_owned(
     return eligible, cost, anomaly
 
 
+def lane_entry_band_cents(lane: Optional[str], post_only: bool) -> Optional[Tuple[float, float]]:
+    """Validated entry-price band for lane-owned entries, in held-side cents.
+
+    The lane cohorts are measured at exact-price first touch inside their
+    configured bands.  A taker fill is unconditional market exposure: when
+    the executable ask has drifted outside the band between decision and
+    submit, the fill is a *different* entry than the one the evidence
+    validates — most importantly, deep downward drift in the held-side
+    price is the continuation texture (the market repricing further
+    against the mean-reversion thesis), not price improvement.  Returns
+    None for lanes without a fixed validated band (their own machinery
+    governs execution validity).
+    """
+    if not lane:
+        return None
+    try:
+        if lane == "cheap_no_settle":
+            from merid.prediction import drift_lane as _dl
+            return (_dl.cheap_no_price_lo(), _dl.cheap_no_price_hi())
+        if lane == "pinned_fav":
+            from merid.prediction import directional_regime as _dr
+            lo = _dr._env_float(
+                "MERID_PINNED_FAV_MAKER_LO" if post_only else "MERID_PINNED_FAV_PRICE_LO",
+                91.0,
+            )
+            hi = _dr._env_float(
+                "MERID_PINNED_FAV_MAKER_HI" if post_only else "MERID_PINNED_FAV_PRICE_HI",
+                96.0,
+            )
+            return (lo, hi)
+        if lane == "drift_fav":
+            from merid.prediction import drift_lane as _dl
+            return (_dl.drift_price_lo(), _dl.drift_price_hi())
+    except Exception:
+        return None
+    return None
+
+
+def lane_band_execution_fidelity_enabled() -> bool:
+    """Master switch for the lane-band execution-fidelity check.
+
+    Rollback: MERID_LANE_BAND_EXECUTION_FIDELITY=0 restores the legacy
+    behavior where a taker fill at any price at-or-below the limit was
+    accepted as price improvement regardless of cohort validity.
+    """
+    return os.environ.get(
+        "MERID_LANE_BAND_EXECUTION_FIDELITY", "1"
+    ).strip().lower() not in ("0", "false", "no", "off")
+
+
 def revalidate_entry(inp: SubmitRevalidationInput) -> SubmitDecision:
     """Recompute the proposed entry's economics at submit time."""
     d = SubmitDecision(outcome=SUBMIT_EDGE_LOST)
@@ -235,6 +293,43 @@ def revalidate_entry(inp: SubmitRevalidationInput) -> SubmitDecision:
             d.outcome = SUBMIT_BOOK_STALE
             d.reason = f"book_age_ms={d.book_age_ms}>{inp.max_book_age_ms}"
             return d
+
+    # --- lane-band execution fidelity (2026-12-18) ----------------------
+    # BTC-1415 replay: the trigger was valid in-band (NO 38-39 at YES
+    # 61-62) but YES ripped for ~15s of eval+route latency and the taker
+    # IOC filled at NO 33 — outside the measured 37-39 cohort — because
+    # the execution chain treats downward drift as free price improvement.
+    # Meanwhile reversion entries die at the edge budget above the band.
+    # That asymmetry is the fill inversion: continuation-texture fills
+    # (unvalidated, measured weak) execute while validated reversion
+    # entries never fill.  The maker reprice path has enforced the
+    # bounded-lane floor since 2026-10-29; this is the symmetric taker
+    # completion, not a new gate — the fill must be the trade the lane
+    # evidence validates, in either direction.  A small floor tolerance
+    # absorbs ordinary microstructure noise; violent continuation (the
+    # BTC case, 4+c below band) is correctly refused.
+    if (
+        not inp.post_only
+        and inp.decision_lane
+        and lane_band_execution_fidelity_enabled()
+        and book.levels
+    ):
+        _band = lane_entry_band_cents(inp.decision_lane, inp.post_only)
+        if _band is not None:
+            _lo, _hi = _band
+            try:
+                _tol = float(os.environ.get(
+                    "MERID_LANE_BAND_FLOOR_TOLERANCE_C", "1.0"))
+            except Exception:
+                _tol = 1.0
+            _best_ask = float(book.levels[0][0])
+            if _best_ask < _lo - _tol or _best_ask > _hi:
+                d.outcome = SUBMIT_LANE_BAND_DRIFT
+                d.reason = (
+                    f"lane={inp.decision_lane} ask={_best_ask}"
+                    f" outside band [{_lo},{_hi}] tol={_tol}"
+                )
+                return d
 
     # --- economic bound (reprice only within it) ------------------------
     # max acquisition price consistent with the required net edge:
@@ -646,6 +741,7 @@ def input_from_intent(
         market_trading=market_trading,
         resize_allowed=os.environ.get(
             "MERID_SUBMIT_RESIZE_ALLOWED", "0").strip() in ("1", "true"),
+        decision_lane=str(getattr(intent, "decision_lane", "") or "") or None,
         allow_ask_chase=(
             str(getattr(intent, "decision_lane", "") or "")
             == "settlement_convergence"

@@ -6309,3 +6309,41 @@ fresh model read stays in revalidation provenance.  Effect: the submit gate
 now validates the same economics the lane admitted, and its genuine
 protections (staleness, adverse price drift beyond chase budget, book
 validity, resize reapproval) are unchanged.
+
+### Addendum — lane-band execution fidelity: the continuation-fill inversion fix (2026-12-18 late, operator-directed)
+
+**Operator directive:** "the btc loss is a clear flaw — almost every time we
+execute there it becomes a loss — do not add blockers, make the actual fix."
+
+**Investigation verdict (data, not theory):** reconstruction of all 18
+cheap_no fills on 2026-12-18 joined to settlement results: the lane itself
+performed AT design — 44% win rate (8W/10L), +8.2c/trade gross, ~+108c net
+after fees on the day, and profit-lock exits were net-neutral (the SOL0900
++69c save exactly offset the seven premature exits that settled 100 anyway).
+The real defect was the **fill-texture inversion**: BTC-1415 triggered
+validly in-band (NO 38-39 at YES 61-62, 14:01:57) but YES ripped for ~15s
+of eval+route latency and the taker IOC filled at NO 33 — 4c below the
+measured 37-39 cohort — because the execution chain treats downward drift
+as free price improvement.  Meanwhile reversion entries (the validated
+texture) die at the edge budget above the band.  Both BTC@33 continuation
+fills settled worthless; in-band fills ran +46..+61c.
+
+**Fix (not a blocker — execution fidelity):** the submit gate now refuses
+taker fills whose executable ask has drifted outside the owning lane's
+validated band (`submit_lane_band_drift`).  This is the symmetric
+completion of the maker path's bounded-lane floor (in place since
+2026-10-29: "the reprice must not drift below the admission band") applied
+to the taker path — the fill must be the trade the lane evidence validates,
+in either direction.  Lanes covered: cheap_no_settle (37-39), pinned_fav
+(91-96), drift_fav (40-74).  `MERID_LANE_BAND_FLOOR_TOLERANCE_C` (default
+1.0) absorbs microstructure noise; violent continuation runs multiple
+cents.  Rollback: `MERID_LANE_BAND_EXECUTION_FIDELITY=0`.  Regression
+coverage: `tests/test_submit_lane_band_fidelity.py` (11 tests incl. the
+exact BTC-1415 reconstruction).  Lane-unowned and unbanded intents
+(settlement_convergence et al.) are unaffected.
+
+**Honest residual:** the eval-cadence+route latency (~5-15s worst case)
+remains — but with band fidelity it now produces *missed* fills rather
+than *bad* fills.  Latency reduction (grid cadence, REST-rate-limit
+pressure) is the fill-rate optimization path, measurable now that
+correctness no longer depends on it.
