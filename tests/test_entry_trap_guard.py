@@ -695,6 +695,120 @@ class TestCheapNoLaneAwareThresholds:
         assert "momentum" in reason or "falling" in reason or "stale" in reason
 
 
+class TestSettlementLaneTextureInversion:
+    """2026-12-18: the FlatTrapFilter was built for the scalper chokepoint —
+    entries whose profit IS second-scale book movement.  Applied to
+    hold-to-settlement lanes it is inverted: integer-rounded sub-cent mids
+    score the cohort's validated stable-in-band texture as flat/trap while
+    a mid falling consistently through the band (the continuation texture
+    behind the measured losses) passes every check.  The settlement-hold
+    lanes (cheap_no_settle, drift_fav, late_taker_ioc — joining the already
+    exempt settlement_convergence/pinned_fav) are exempt from the detector;
+    their economics are owned by lane bands, EV floors, the hard-drop crash
+    ceiling, and execution-time band fidelity.
+    """
+
+    PROD_EXEMPT = (
+        "settlement_convergence,pinned_fav,cheap_no_settle,drift_fav,late_taker_ioc"
+    )
+
+    @staticmethod
+    def _oscillating_rows(now):
+        """NO ask whipsawing across the 37-39 band width — mid ints alternate
+        40/37/40/37... (range 3c, reversal rate 1.0 -> 'trap' for the generic
+        detector) but ending on a HIGH print so the drop/sticky-p branches
+        cannot fire and isolate the texture-detector behavior.  This is the
+        exact texture of the 2026-12-18 DOGE 13:03 vetoes: price stabilized
+        inside the cohort band flickering across its width."""
+        seq = [40.4, 37.4, 40.4, 37.4, 40.3, 37.5, 40.4]
+        dts = [35, 30, 25, 20, 15, 10, 5]
+        return [
+            _s(now - dt, 100 - a - 1, 100 - a, a - 1, a, 0.62, 0.38)
+            for dt, a in zip(dts, seq)
+        ]
+
+    @staticmethod
+    def _flat_in_band_rows(now):
+        """NO ask rock-stable at 38c — the best possible cheap_no entry
+        state; integer-collapsed range reads 'flat' to the detector."""
+        return [
+            _s(now - dt, 61, 62, 37.4, 38.4, 0.62, 0.38)
+            for dt in (35, 30, 25, 20, 15, 10, 5)
+        ]
+
+    def test_cheap_no_whipsaw_texture_not_vetoed(self, monkeypatch):
+        monkeypatch.setenv("MERID_ENTRY_TRAP_FLAT_EXEMPT_LANES", self.PROD_EXEMPT)
+        now = 1000.0
+        rows = self._oscillating_rows(now)
+        assert etg.entry_book_veto(
+            _hist(rows)["T"], "no", lane="cheap_no_settle",
+            crosses_spread=True, now=now,
+        ) is None
+
+    def test_cheap_no_flat_in_band_taker_not_vetoed(self, monkeypatch):
+        monkeypatch.setenv("MERID_ENTRY_TRAP_FLAT_EXEMPT_LANES", self.PROD_EXEMPT)
+        now = 1000.0
+        rows = self._flat_in_band_rows(now)
+        assert etg.entry_book_veto(
+            _hist(rows)["T"], "no", lane="cheap_no_settle",
+            crosses_spread=True, now=now,
+        ) is None
+
+    def test_control_lane_still_vetoes_identical_texture(self, monkeypatch):
+        """The detector still exists for its design domain — a non-exempt
+        taker lane on the identical texture still vetoes."""
+        monkeypatch.setenv("MERID_ENTRY_TRAP_FLAT_EXEMPT_LANES", self.PROD_EXEMPT)
+        now = 1000.0
+        rows = self._oscillating_rows(now)
+        reason = etg.entry_book_veto(
+            _hist(rows)["T"], "no", lane="core",
+            crosses_spread=True, now=now,
+        )
+        assert reason == "mid_whipsaw_trap"
+        flat_reason = etg.entry_book_veto(
+            _hist(self._flat_in_band_rows(now))["T"], "no", lane="core",
+            crosses_spread=True, now=now,
+        )
+        assert flat_reason == "flat_book_taker_cross"
+
+    def test_drift_and_late_taker_flat_exempt(self, monkeypatch):
+        monkeypatch.setenv("MERID_ENTRY_TRAP_FLAT_EXEMPT_LANES", self.PROD_EXEMPT)
+        now = 1000.0
+        rows = self._oscillating_rows(now)
+        for lane in ("drift_fav", "late_taker_ioc"):
+            assert etg.entry_book_veto(
+                _hist(rows)["T"], "no", lane=lane,
+                crosses_spread=True, now=now,
+            ) is None, lane
+
+    def test_production_default_includes_settlement_lanes(self, monkeypatch):
+        """The code default — what production resolves when .env does not
+        override — must carry every settlement-hold lane."""
+        monkeypatch.delenv("MERID_ENTRY_TRAP_FLAT_EXEMPT_LANES", raising=False)
+        lanes = etg.flat_exempt_lanes()
+        for lane in (
+            "settlement_convergence", "pinned_fav", "cheap_no_settle",
+            "drift_fav", "late_taker_ioc",
+        ):
+            assert lane in lanes, lane
+
+    def test_crash_ceiling_unaffected_by_texture_exemption(self, monkeypatch):
+        """The texture exemption never touches the hard-drop crash ceiling —
+        a 20c/45s collapse still vetoes cheap_no."""
+        monkeypatch.setenv("MERID_ENTRY_TRAP_FLAT_EXEMPT_LANES", self.PROD_EXEMPT)
+        monkeypatch.setenv("MERID_ENTRY_TRAP_DROP_CHEAP_NO_C", "15.0")
+        now = 1000.0
+        rows = [
+            _s(now - dt, 100 - a - 1, 100 - a, a - 1, a, 0.6, 0.4)
+            for dt, a in ((30, 57.0), (15, 48.0), (5, 42.0), (0, 37.0))
+        ]
+        reason = etg.entry_book_veto(
+            _hist(rows)["T"], "no", lane="cheap_no_settle", now=now
+        )
+        assert reason is not None
+        assert reason.startswith("own_side_ask_falling")
+
+
 class TestProbeWeightedBasket:
     """2026-12-18: fixed-size probe emissions count at fractional weight in
     same-side basket accounting — a 1ct probe is bounded telemetry budget,

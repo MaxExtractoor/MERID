@@ -6347,3 +6347,64 @@ remains — but with band fidelity it now produces *missed* fills rather
 than *bad* fills.  Latency reduction (grid cadence, REST-rate-limit
 pressure) is the fill-rate optimization path, measurable now that
 correctness no longer depends on it.
+
+### Addendum — entry-trap texture-inversion fix + evidence-empty veto audit (2026-12-18 eve, operator-directed)
+
+**Operator directive:** "the evidence empty insufficient veto and entry trap
+is redundant and needs thoroughly investigated for flaws and bugs."
+
+**Entry-trap guard — INVERSION CONFIRMED and fixed.**  The FlatTrapFilter
+(flat/whipsaw detector) was built for the scalper chokepoint — entries whose
+profit IS second-scale book movement.  Applied to hold-to-settlement lanes
+it inverts, and the inversion is structural, not parametric:
+
+* **Integer quantization:** the detector is fed `int(round(mid))` of
+  half-cent-resolution mids.  A NO book oscillating 37.5-38.4 inside the
+  cheap_no 37-39 band rounds to a constant 38 — scored `flat` (range 0) and
+  vetoed as `flat_book_taker_cross` for the lane's taker entries.  A book
+  flickering across an integer boundary manufactures `mid_whipsaw_trap`
+  reversals out of sub-cent spread noise.
+* **The inversion:** a stable-in-band book is the cohort's *validated*
+  entry texture (the settle-hold edge was measured on exactly those
+  arrivals); a mid falling consistently through the band — the
+  continuation texture behind the measured losses — shows zero reversals
+  and a wide range, passing every check.  Production evidence: 13
+  `mid_whipsaw_trap` vetoes on cheap_no candidates across 2026-12-17/18,
+  all band-stable entries (e.g. DOGE 13:03 x3); synthetic-texture
+  reproduction confirmed stable-in-band vetoes while falling-through
+  passes cleanly.
+* **Fix:** `cheap_no_settle`, `drift_fav`, `late_taker_ioc` join
+  `settlement_convergence`/`pinned_fav` in `flat_exempt_lanes()` (the
+  exemption covers both detector branches — flat and trap).  Settlement-
+  hold economics are owned by lane bands, EV floors, the hard-drop crash
+  ceiling, and execution-time band fidelity — none of which reference
+  second-scale book texture.  Rollback: `MERID_ENTRY_TRAP_FLAT_EXEMPT_LANES`
+  to the pre-fix list.  Regression coverage:
+  `tests/test_entry_trap_guard.py::TestSettlementLaneTextureInversion`.
+  The detector still binds non-exempt (generic/scalper) flow, its design
+  domain.
+
+**Retained with rationale — the hard-drop crash ceiling** (15c/45s for
+cheap_no, 5c generic): *not* redundant with band fidelity (which governs
+fill-price drift at execution, not pre-entry velocity) and *not* inverted
+(fires on extreme velocity regardless of texture).  It is the static-prior
+breakdown guard: a violent repricing is precisely when a fixed cohort
+prior is least trustworthy.  Rare (4 fires in 2 days).  **Unmeasured
+either way** — the two 2026-12-18 cheap_no knife vetoes split (XRP 13:03
+saved ~37c, XRP 14:03 cost ~62c); stratified measurement of in-band fills
+by pre-entry velocity is the open empirical question, blocked on clean
+second-scale book history.  Do not widen or tighten without it.
+
+**Evidence-empty/insufficient veto — investigated, NOT redundant, no
+change.**  Structural findings: (1) lane admissions bypass it entirely —
+lane ownership stamps `evidence_ok` on the lane's own floor even in
+zero-evidence cells (`_lane_req_edge` substitution); (2) it binds only
+non-lane candidates in zero-evidence cells, requiring net edge >= the 1c
+sparse uplift (`MERID_EVIDENCE_SPARSE_UPLIFT_C=1.0` in .env) — i.e. it
+blocks only sub-1c-edge zero-evidence probes, trades that cannot cover
+slippage even when right; (3) it is not the YES-side blocker — the YES
+drought was caused by the moneyness caps, the WS-consistency hard-block,
+and the submit-gate probability-basis corruption, all fixed earlier
+2026-12-18 (df40d81f); (4) it is frequency-independent of the escape
+daily cap (per-trade quality vs count — different dimensions).  Zero
+observed fires in the 2026-12-17/18 production consoles.

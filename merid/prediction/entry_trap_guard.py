@@ -133,14 +133,46 @@ def book_drop_veto_c_for_lane(lane: Optional[str]) -> float:
 
 
 def flat_exempt_lanes() -> Tuple[str, ...]:
-    """Lanes exempt only from the flat-book veto — lanes whose normal entry
-    state IS a flat book (settlement convergence at 95-99c, pinned favorite
-    at 92-98c).  They still face the own-side drop veto; pinned_fav's
-    sticky-p veto is widened to the hard-veto level (2026-11-24) since its
-    calibrated p is static by design — only a >=5c collapse is a broken pin."""
+    """Lanes exempt from the flat-book AND whipsaw-trap texture vetoes —
+    lanes whose profit comes from settlement convergence, not book movement,
+    so their normal entry state IS a quiet in-band book (settlement
+    convergence at 95-99c, pinned favorite at 92-98c, cheap_no at 37-39c,
+    drift/late-taker inside their measured bands).
+
+    2026-12-18 (texture-inversion fix): the FlatTrapFilter was built for the
+    scalper chokepoint — entries whose profit IS book movement over seconds,
+    where a flat/whipsawing mid means no harvestable move.  Applied to
+    hold-to-settlement lanes the detector is inverted, and the inversion is
+    measurable in production vetoes:
+
+    * Integer quantization: the samples fed to the detector are
+      ``int(round(mid))`` of half-cent-resolution mids.  A NO book
+      oscillating 37.5-38.4 — normal thin-book texture inside the 37-39c
+      cheap_no band — rounds to a constant 38, which the detector scores
+      as ``flat`` (range 0 <= 2c) and vetoes as ``flat_book_taker_cross``
+      for the lane's taker entries.  A book flickering 37.4/38.4 rounds to
+      alternating 37/38 — every step a direction "reversal" — scored as
+      ``mid_whipsaw_trap``.  Sub-cent spread noise manufactures both
+      verdicts.
+    * The inversion: a stable-in-band book is the cohort's *validated*
+      entry texture (the settle-hold edge was measured on exactly those
+      arrivals), while a mid still falling consistently through the band —
+      the continuation texture behind the measured out-of-band losses —
+      shows zero reversals and a wide range, so it passes every check.
+      The detector as applied vetoed the good texture and waved through
+      the bad one: 13 ``mid_whipsaw_trap`` vetoes on cheap_no candidates
+      in the 2026-12-17/18 production window, all of them band-stable
+      entries.
+    * The settlement-hold lanes' economics are owned by their lane bands,
+      EV floors, the hard-drop crash ceiling above, and execution-time
+      band fidelity — none of which depend on second-scale book texture.
+
+    They still face the own-side drop veto; pinned_fav's sticky-p veto is
+    widened to the hard-veto level (2026-11-24) since its calibrated p is
+    static by design — only a >=5c collapse is a broken pin."""
     raw = os.environ.get(
         "MERID_ENTRY_TRAP_FLAT_EXEMPT_LANES",
-        "settlement_convergence,pinned_fav",
+        "settlement_convergence,pinned_fav,cheap_no_settle,drift_fav,late_taker_ioc",
     )
     return tuple(s.strip() for s in raw.split(",") if s.strip())
 
