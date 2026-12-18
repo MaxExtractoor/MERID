@@ -6489,3 +6489,72 @@ Open improvement path (the only one the evidence supports): making the
 intra-window settlement-distribution model react faster in the final
 minutes so the EV-gated exit path can fire on genuine model collapse —
 a model-latency project, not an exit-rule change.
+
+### Addendum — cheap-YES mirror cohort measurement + pinned/coin-flip investigation (2026-12-18 late, operator-directed)
+
+**Cheap YES — investigated: no lane should exist; the economics are
+correctly negative, not blocked.**  The exact-price first-touch panel
+(`logs/model_calibration_observations.jsonl` x `settlement_outcomes.jsonl`,
+Dec 1-17, first-per-ticker-side dedupe, taker fee) mirror measurement:
+
+- Validation control reproduced: cheap NO 37-39/TTE 600-899/pm>=0.35
+  pooled **+4.61c edge, 44.5% WR, n=173** (ETH confirmed toxic at -16.8c).
+- Mirror: cheap YES 37-39 same conditions pooled **-3.19c edge, 36.6%
+  WR, n=243** — negative across most assets, and the exact-price
+  decomposition alternates signs at adjacent prices (YES@37 +7.26 vs
+  YES@38 -7.12 vs YES@40 +7.28 vs YES@42 -8.81) — the signature of
+  noise, not structure.  No actionable cheap-YES pocket exists.
+- The side asymmetry itself is the interesting fact: at the same 38c
+  price point, cheap NO wins 44.5% while cheap YES wins 36.6%
+  (~1.7sigma, not conclusive but directionally consistent across the
+  panel).  Both are reversal bets — down-reversals (buying cheap NO
+  when spot is above strike) paid; up-reversals (buying cheap YES when
+  spot is below strike) did not.  Consistent with the documented
+  asymmetric mean-reversion in minute-scale crypto (negative returns
+  revert faster) but mechanistically unproven here.
+- **The generic-path rejections of cheap YES candidates
+  (`NO_POSITIVE_EXECUTABLE_EDGE` dominant) are correct economic
+  filtering, not a blocker bug.**  External research agrees: crypto 15m
+  is the best-calibrated domain measured (Le 2026 slope 0.99-1.07 at
+  0-1h; QuanterraOS Brier audit every decile within 1.1pts); without a
+  cohort-evidence lane there is no edge to harvest at any cheap price.
+
+**pinned_fav — investigated: no blocker; tape starvation since deploy.**
+19 YES-pin first-touch conditions (91-96c, TTE 600-899) occurred on
+2026-12-18 but ALL before 14:49 UTC — the last one ~4h before the first
+working stack (df40d81f) went live at 18:38Z.  Zero valid pin conditions
+have occurred since.  Pins cluster market-wide in low-volatility
+episodes (all 5 assets pin within minutes of each other); December
+frequency is 2-22/day (mean ~10).  Lane admission chain probe-verified
+clean: yes-only scope correct, taker mode, band/TTE gates pass realistic
+pin conditions on all 5 assets, moneyness-cap honoring inert.  Expect
+fills when quiet tape returns; if a valid pin cluster passes with zero
+lane activity, re-investigate with the exact timestamps.
+
+**moneyness_coin_flip veto — investigated: sound design, correctly
+calibrated, no change.**  Architecture verified: (1) z-primary clearance
+using the Bachelier spot-displacement z *preserved before the
+settlement-distribution override* — the 2026-12-02 SOL NO@62c loss fix
+prevents the forecast self-exemption loophole; (2) thresholds z>=0.5 /
+5bp fallback, documented -2.5c near-strike cohort audit basis; (3) lane
+exemptions coherent (cheap_no-qualified, settlement-lane in-window on
+banked-sample arithmetic, provisional cells price-capped at 50c for
+data acquisition).  Live firing rate only **1.3%** of rejections
+(13/1039 in 208 ticks) — not an over-firing blocker.  External research
+supports the zone filter for cost/variance/edge-density reasons: Kalshi
+taker fees peak at 50c (~1.75c parabolic), per-contract variance peaks
+there, and empirical edge density is lowest — but NOT because prices are
+miscalibrated there (the 45-55c decile is well-calibrated).  No flaw or
+bug found.
+
+**Web-research verdicts incorporated** (full digest in session): minute-
+scale FLB attenuates to ~zero in crypto 15m — cohort-conditional priors
+are the only architecture the literature leaves open (validates the
+lane design); 90-94c favorites are empirically OVERPRICED in one large
+tape study (realized losses exceed implied) — consistent with the
+thrice-falsified <94 pocket, and the lane's 91-96 early-pin cohort is a
+*volatility-selection* effect not a favorite-price effect; settlement
+lock-in (60s BRTI averaging in minute 14) is the documented edge the
+settlement lane exploits; naive momentum-chasing loses (-51% over 161
+bets) but distance-to-strike x time-remaining subsumes most predictive
+content of momentum.
