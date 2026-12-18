@@ -7016,24 +7016,87 @@ def _compute_trade_decision_impl(
                                     "pooled_transfer"
                                 )
                         elif _ed.escape_required:
-                            _escape_veto = _evidence_escape_veto_reason(
-                                asset=asset,
-                                side=_side,
-                                price_cents=float(_px),
-                                net_ev_cents=float(_ne_c),
-                                required_edge_cents=_side_bound_c,
-                                seconds_to_expiry=seconds_to_expiry,
-                                spot_price=spot_price,
-                                strike_price=strike_price,
-                                annualized_vol=resolved_vol,
-                                feature_snapshot=feature_snapshot,
-                                dir_regime=directional_regime,
-                                skip_late_window=(
-                                    _pf_bound
-                                    and _ed.code
-                                    in ("CHALLENGE_ELIGIBLE", "CELL_EVIDENCE_PASS")
-                                ),
-                            )
+                            # 2026-12-18 (live audit): the escape vetoes are
+                            # quality gates for zero-evidence exploration —
+                            # they must not be final for a candidate a
+                            # validated-cohort lane claims.  cheap_no's
+                            # admission instruments are its own cohort
+                            # measurement, lane floor, caps, and the regime
+                            # guard upstream; subjecting it to the generic
+                            # escape gates (counter_move/bookflow/knife_edge)
+                            # double-gates the cohort with unvalidated
+                            # pooled heuristics and misattributes the death
+                            # to evidence_escape ownership.  Reachability is
+                            # tested through the lane's own block function —
+                            # the single source of truth — so the exemption
+                            # can never exceed the cohort definition.  The
+                            # skip is not an admission: the lane floor,
+                            # composite required edge, and regime cascade
+                            # downstream still decide.  Rollback:
+                            # MERID_ESCAPE_VETO_LANE_OWNED_EXEMPT=0.
+                            _lane_claims_escape_candidate = False
+                            if _cheap_bound and os.environ.get(
+                                "MERID_ESCAPE_VETO_LANE_OWNED_EXEMPT", "1"
+                            ).strip().lower() in ("1", "true", "yes", "on"):
+                                try:
+                                    _lane_claims_escape_candidate = (
+                                        _dl_bound.cheap_no_block(
+                                            side="no",
+                                            side_price_cents=float(_px),
+                                            complement_price_cents=(
+                                                float(yes_price_cents)
+                                                if yes_price_cents
+                                                else None
+                                            ),
+                                            net_ev_cents=float(_ne_c),
+                                            tte_seconds=(
+                                                float(seconds_to_expiry)
+                                                if seconds_to_expiry is not None
+                                                else None
+                                            ),
+                                            p_selected=(
+                                                float(no_breakdown.p_selected)
+                                                if no_breakdown.p_selected
+                                                is not None
+                                                else None
+                                            ),
+                                            entry_price_basis=entry_price_basis,
+                                            ticker=ticker,
+                                            p_model_raw=(
+                                                1.0 - float(p_yes_raw)
+                                                if p_yes_raw is not None
+                                                else None
+                                            ),
+                                            asset=asset,
+                                        )
+                                        is None
+                                    )
+                                except Exception:
+                                    _lane_claims_escape_candidate = False
+                            if _lane_claims_escape_candidate:
+                                indicators[
+                                    f"{_side}_escape_veto_lane_owned"
+                                ] = True
+                                _escape_veto = None
+                            else:
+                                _escape_veto = _evidence_escape_veto_reason(
+                                    asset=asset,
+                                    side=_side,
+                                    price_cents=float(_px),
+                                    net_ev_cents=float(_ne_c),
+                                    required_edge_cents=_side_bound_c,
+                                    seconds_to_expiry=seconds_to_expiry,
+                                    spot_price=spot_price,
+                                    strike_price=strike_price,
+                                    annualized_vol=resolved_vol,
+                                    feature_snapshot=feature_snapshot,
+                                    dir_regime=directional_regime,
+                                    skip_late_window=(
+                                        _pf_bound
+                                        and _ed.code
+                                        in ("CHALLENGE_ELIGIBLE", "CELL_EVIDENCE_PASS")
+                                    ),
+                                )
                         if _escape_veto is not None:
                             indicators[f"{_side}_admission_owner"] = (
                                 "evidence_escape"

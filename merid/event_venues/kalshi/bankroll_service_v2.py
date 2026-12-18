@@ -1123,17 +1123,27 @@ class BankrollServiceV2:
             cache = get_position_cache()
             positions = cache.get_all_positions(validate_freshness=False)
             
-            total_portfolio_cents = 0
+            total_portfolio_cents = 0.0
             for pos in positions.values():
                 if pos.contracts > 0:
-                    cost_basis = pos.contracts * pos.avg_price_cents
+                    # 2026-12-18: contracts is Decimal, avg_price_cents is
+                    # float — the raw multiplication raised TypeError and
+                    # zeroed portfolio valuation whenever any position was
+                    # held.  Coerce explicitly; a missing entry price
+                    # contributes zero cost basis rather than poisoning the
+                    # whole valuation.
+                    try:
+                        _avg = float(pos.avg_price_cents) if pos.avg_price_cents is not None else 0.0
+                        cost_basis = float(pos.contracts) * _avg
+                    except (TypeError, ValueError):
+                        cost_basis = 0.0
                     unrealized_usd = pos.unrealized_pnl_usd or 0
                     unrealized_cents = int(
                         (Decimal(str(unrealized_usd)) * 100).to_integral_value(rounding=ROUND_HALF_UP)
                     )
                     total_portfolio_cents += cost_basis + unrealized_cents
             
-            return total_portfolio_cents
+            return int(total_portfolio_cents)
         except Exception as exc:
             logger.warning("[BankrollServiceV2] Failed to calculate portfolio value from cache: %s", exc)
             return 0

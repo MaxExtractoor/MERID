@@ -112,8 +112,15 @@ class KalshiResponsibleTradingClient:
                     total_portfolio_cents = 0
                     for pos in positions.values():
                         if pos.contracts > 0:
-                            cost_basis = pos.contracts * pos.avg_price_cents
-                            unrealized_cents = int(float(pos.unrealized_pnl_usd) * 100)
+                            # 2026-12-18: Decimal(contracts) x float(avg_price)
+                            # raised TypeError and silently zeroed valuation;
+                            # coerce explicitly (None price -> 0).
+                            try:
+                                _avg = float(pos.avg_price_cents) if pos.avg_price_cents is not None else 0.0
+                                cost_basis = float(pos.contracts) * _avg
+                            except (TypeError, ValueError):
+                                cost_basis = 0.0
+                            unrealized_cents = int(float(pos.unrealized_pnl_usd or 0) * 100)
                             total_portfolio_cents += cost_basis + unrealized_cents
                     
                     if total_portfolio_cents > 0:

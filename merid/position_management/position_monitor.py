@@ -8611,16 +8611,37 @@ class PositionMonitor:
             )
             else None,
         ):
+            # 2026-12-18: log the *binding* floor and the true comparison.
+            # The old template hardcoded `exit < entry` — but suppression
+            # also fires when the peak ratchet or hold-value floor sits
+            # above the entry anchor, so the message printed false
+            # inequalities (exit=51c < entry=38c) and misdirected replay
+            # analysis toward a phantom comparison bug.
+            _bf_floor = None
+            try:
+                from merid.event_venues.kalshi.stop_candidate import (
+                    resolve_loss_sell_floor,
+                )
+                _bf_floor = resolve_loss_sell_floor(
+                    exit_reason,
+                    _floor_entry,
+                    hold_value_cents=_hold_value_cents,
+                    peak_price_cents=position.high_watermark_cents,
+                )
+            except Exception:
+                _bf_floor = None
             logger.warning(
                 "[BREAKEVEN-FLOOR] position=%s market=%s side=%s reason=%s "
-                "exit=%dc < entry=%dc - suppressing loss-sell; position rides "
-                "to settlement",
+                "exit=%dc floor=%s entry=%dc peak=%s - suppressing sell "
+                "below floor; position rides to settlement",
                 position.position_id[:8],
                 position.market_id,
                 position.side.value,
                 exit_reason.value,
                 exit_price_cents,
+                f"{_bf_floor}c" if _bf_floor is not None else "?",
                 _floor_entry,
+                str(position.high_watermark_cents),
             )
             self._log_exit_eval(
                 position=position,

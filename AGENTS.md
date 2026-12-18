@@ -6049,3 +6049,122 @@ anyway — the waiver matters most for the legacy/test stack.
   is unmodified, and no redesign env var reaches that path — pre-existing
   test debt (mocked variance vs the variance floor), unrelated to the
   lanes.
+
+## 2026-12-18 (pm) — first-fill verification + unblock fixes (trap-veto lane-awareness, escape-veto ownership, probe-weighted basket cap)
+
+**Trigger:** first redesign fill landed live (BTC NO@38c, TTE ~810s,
++58c net — textbook cohort entry banked by hard-profit-lock at 98.9c),
+but live telemetry over the first 5h showed the lanes firing far below
+their designed cadence.  Post-fill decision-spine dissection found four
+suppressors stacked between lane admission and order submission, plus
+two latent valuation defects.  All fixed with independent rollback
+flags; live measurement plan unchanged.
+
+### Verified correct in the first fill
+
+- In-cohort entry (NO@38c inside 37-39c band, BTC in asset scope, TTE
+  ~810s inside 600-899), fixed 1ct sizing at submission
+  (`intended_qty_cc=100`; the 600 values in ledger 'start' events are
+  pre-normalization decision-time records — cosmetic only).
+- Lane attribution: `admission_owner=cheap_no_settle`,
+  `effective_required_source=canonical_plus_lane_floor`.
+- Ride-to-settlement exits: 19 mid-window take-profit attempts correctly
+  deferred by the exit envelope (bid<85, tte>120) — 2026-12-14 policy
+  working as designed; hard-profit-lock banked the deep-ITM terminal
+  move at 98.9c.
+
+### Fix 1 — entry-trap vetoes are now lane-aware for cheap_no_settle
+
+The falling-ask veto (`own_side_ask_falling`, 5c/45s) mechanically
+removes the cohort's defining entry texture: first-touch entries at
+37-39c ARE entries into a dropping ask, and the measured +4.19c edge
+already contains the full post-entry decline distribution the guard
+claims to protect against.  For a settle-hold lane there is no "wait
+for a better price".  Changes (`entry_trap_guard.py`):
+
+- `book_drop_veto_c_for_lane()`: cheap_no keeps a wide crash-level
+  ceiling `MERID_ENTRY_TRAP_DROP_CHEAP_NO_C=15` (a 15c/45s collapse is a
+  genuine news/flash anomaly — exactly when a static population prior
+  is least trustworthy); all other lanes unchanged at 5c.
+- cheap_no added to default sticky-p exempt lanes (its p is a fixed
+  cohort prior — static by design, not staleness).
+- Momentum veto exempted for cheap_no
+  (`MERID_ENTRY_TRAP_PRICE_MOM_CHEAP_NO_EXEMPT`, default 1) — gradual
+  decline into the band is the cohort's normal arrival, unlike the
+  NO@79 strong-side fade the veto was built for.
+- `.env` pins `MERID_ENTRY_TRAP_EXEMPT_LANES=settlement_convergence,
+  cheap_no_settle` and `MERID_ENTRY_TRAP_DROP_CHEAP_NO_C=15.0`.
+
+### Fix 2 — evidence_escape vetoes no longer final for lane-owned candidates
+
+Live spine: identical NO@38/39 economics split ownership — 3 rows
+claimed by `evidence_escape` (admitted none), 1 by cheap_no.  The
+escape vetoes (counter_move/bookflow/knife_edge) are quality gates for
+zero-evidence exploration; subjecting a validated-cohort candidate to
+them double-gates with unvalidated pooled heuristics AND misattributes
+the death.  Fix in `compute_trade_decision`: when
+`MERID_ESCAPE_VETO_LANE_OWNED_EXEMPT=1` (default), the escape veto is
+skipped for candidates the cheap lane's own `cheap_no_block` admits —
+reachability tested through the lane's block function as the single
+source of truth, so the exemption can never exceed the cohort
+definition.  NOT an admission: lane floor, composite required edge, and
+the regime cascade still decide downstream.  The
+`countertrend_no_rally_regime` guard is deliberately NOT exempted —
+the 0/5 rally-fill loss cluster stands until regime-conditional
+evidence refits; cheap catches consolidation entries, skips active
+rallies.
+
+### Fix 3 — probe-weighted basket cap accounting
+
+The 2026-10-20 five-way stack the cap removes was FULL-SIZE correlated
+exposure; a fixed 1ct probe is bounded telemetry budget.  Probe-lane
+emissions (per `MERID_FIXED_SIZE_PROBE_LANES`) now count at
+`MERID_BASKET_SAME_SIDE_PROBE_FRACTION=0.34` in same-side sibling
+accounting — up to 5 probe siblings pass cap=2; full-size emissions
+keep weight 1.0.  Mixed baskets accumulate by weight.  Registry
+records are backward-compatible (2-tuple legacy / 3-tuple weighted).
+Rollback: fraction=1.0 restores count semantics.
+
+### Fix 4 — breakeven-floor log template prints the binding floor
+
+`[BREAKEVEN-FLOOR]` hardcoded `exit<Nc < entry<Mc` even when the peak
+ratchet or hold-value floor (not the entry anchor) did the binding —
+printed false inequalities (exit=51c < entry=38c) that misdirected
+replay analysis toward a phantom comparison bug.  Now logs the resolved
+floor via `resolve_loss_sell_floor` plus peak.  Suppression semantics
+unchanged — log-only.
+
+### Fix 5 — Decimal x float valuation crashes (5 sites)
+
+`position_cache` positions carry `contracts: Decimal` and
+`avg_price_cents: float` — the raw multiplication raised TypeError and
+silently zeroed portfolio valuation whenever any position was held
+(46 errors in the 26s after the BTC fill).  Fixed with explicit
+coercion in `bankroll_service_v2`, `client.get_portfolio_value`,
+`responsible_trading`, and Decimal-domain math in
+`parallel_risk_runner`/`risk_pipeline_coordinator`.  All five sites had
+the identical latent defect fed by the same cache.
+
+### Verification (this pass)
+
+- Probe harness: all scenarios unchanged-correct — the fixes alter
+  reachability downstream of `compute_trade_decision`, not the
+  decision economics.
+- `tests/test_entry_trap_guard.py`: 50 passed incl. 9 new regression
+  tests (cohort-textured drop admitted at cheap_no, crash ceiling
+  binds, generic lanes keep 5c, momentum exempt + rollback, probe
+  weight fractions, mixed baskets, backward compat).
+- Lane files 116 passed; evidence files 80 passed; downstream
+  (breakeven-floor, loss-sell, bankroll) 83 passed; config 61 passed.
+
+### Operating notes
+
+- `.env` pins: `MERID_BASKET_SAME_SIDE_PROBE_FRACTION=0.34`,
+  `MERID_ESCAPE_VETO_LANE_OWNED_EXEMPT=1` (both with rationale).
+- Expected cadence change: cohort entries no longer die to the trap
+  veto on falling tapes (the common case) nor to escape ownership
+  theft; rally-regime entries still die by design.
+- Watch item: exit execution in fast terminal tapes remains somewhat
+  fragile (two of three terminal exit intents on the BTC fill didn't
+  fill; ws_book_inconsistent blocked one).  Not a redesign defect —
+  track in the measurement plan.

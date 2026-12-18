@@ -11328,12 +11328,18 @@ class LeanAgent15m:
                     # Record surviving emissions for basket accounting —
                     # emission (not fill) is the binding event, matching the
                     # consume-then-suppress convention used by the bounded
-                    # lanes' durable counters.
+                    # lanes' durable counters.  Fixed-size probe emissions
+                    # carry fractional weight (2026-12-18): a 1ct probe is
+                    # bounded telemetry budget, not the full-size correlated
+                    # exposure the cap was built against.
                     _etg.record_window_emission(
                         str(
                             getattr(decision, "ticker", "") or ticker or ""
                         ),
                         str(decision.selected_outcome),
+                        weight=_etg.emission_weight_for_lane(
+                            str(_decision_lane or "")
+                        ),
                     )
             except Exception as _etg_exc:
                 # Guard internals must not silently admit unchecked flow, but

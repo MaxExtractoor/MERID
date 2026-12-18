@@ -157,11 +157,11 @@ class ParallelRiskRunner:
                     "side": pos.side,
                     "count": pos.contracts,
                     "avg_price_dollars": Decimal(avg_price) / 100,
-                    "total_cost_dollars": Decimal(pos.contracts * avg_price) / 100,
+                    "total_cost_dollars": (Decimal(str(pos.contracts)) * Decimal(str(avg_price))) / 100,
                     "unrealized_pnl_dollars": pos.unrealized_pnl_usd,
                     "realized_pnl_dollars": pos.realized_pnl_usd,
                 }
-                total_exposure += Decimal(pos.contracts * avg_price) / 100
+                total_exposure += (Decimal(str(pos.contracts)) * Decimal(str(avg_price))) / 100
                 unrealized_pnl += pos.unrealized_pnl_usd
                 realized_pnl += pos.realized_pnl_usd
             

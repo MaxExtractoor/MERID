@@ -480,6 +480,9 @@ _ENV_OVERRIDES.update({
         "MERID_PROVISIONAL_COINFLIP_EXEMPT",
         # 2026-10-20: shared entry-trap gate toggles (all-lane admission veto).
         "MERID_ENTRY_TRAP_VETO_ENABLED", "MERID_ENTRY_FLAT_TRAP_ENABLED",
+        "MERID_ENTRY_TRAP_PRICE_MOM_ENABLED",
+        "MERID_ENTRY_TRAP_PRICE_MOM_CHEAP_NO_EXEMPT",
+        "MERID_ESCAPE_VETO_LANE_OWNED_EXEMPT",
         "MERID_TOXICITY_CHECK_FAIL_OPEN",
         # 2026-10-21: exit-protection toggles — hard-lock chase ladder,
         # scoped no-edge salvage carve-out, and the price-depth loss-exit
@@ -581,9 +584,11 @@ _ENV_OVERRIDES.update({
         # 2026-10-20: shared entry-trap gate knobs (all-lane admission veto).
         ("MERID_ENTRY_TRAP_LOOKBACK_S", "float", 1, None),
         ("MERID_ENTRY_TRAP_DROP_C", "float", 0, 99),
+        ("MERID_ENTRY_TRAP_DROP_CHEAP_NO_C", "float", 0, 99),
         ("MERID_ENTRY_TRAP_STICKY_P_DROP_C", "float", 0, 99),
         ("MERID_ENTRY_TRAP_STICKY_P_MAX_DP", "float", 0, 1),
         ("MERID_BASKET_SAME_SIDE_MAX", "int", 0, 5),
+        ("MERID_BASKET_SAME_SIDE_PROBE_FRACTION", "float", 0, 1),
         # 2026-10-21 (drift-lane epoch): mid-band maker rescue lanes.
         # drift_fav rescues below-bound 40-74c bid-basis candidates with a
         # per-position lock at entry+gain; cheap_no_settle is the

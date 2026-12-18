@@ -608,3 +608,144 @@ class TestPriceMomentumVeto:
         # When ETH is rejected downstream, release its emission slot.
         etg.release_window_emission(ticker_eth, "yes")
         assert etg.basket_same_side_veto(ticker_sol, "yes") is None
+
+
+class TestCheapNoLaneAwareThresholds:
+    """2026-12-18: cheap_no_settle's validated cohort IS first-touch entries
+    into a falling NO ask — the measured settle-hold edge was measured at
+    exactly those entries.  The lane gets a widened hard-drop ceiling
+    (crash-level protection only), sticky-p exemption (fixed cohort prior is
+    static by design), and momentum-veto exemption; every protection still
+    binds at its generic level for other lanes."""
+
+    @staticmethod
+    def _no_rows_drop(now, pairs):
+        # (dt, no_ask) — yes side is the complement
+        return [
+            _s(now - dt, 100 - a - 1, 100 - a, a - 1, a, 0.6, 0.4)
+            for dt, a in pairs
+        ]
+
+    def test_cheap_no_admits_cohort_textured_drop(self, monkeypatch):
+        """10c/45s live drop — the exact texture the cohort enters on."""
+        monkeypatch.setenv("MERID_ENTRY_TRAP_EXEMPT_LANES", "settlement_convergence,cheap_no_settle")
+        monkeypatch.setenv("MERID_ENTRY_TRAP_DROP_CHEAP_NO_C", "15.0")
+        now = 1000.0
+        rows = self._no_rows_drop(now, [(30, 47.0), (20, 43.0), (10, 40.0), (0, 37.0)])
+        assert etg.entry_book_veto(
+            _hist(rows)["T"], "no", lane="cheap_no_settle", now=now
+        ) is None
+
+    def test_cheap_no_crash_ceiling_still_binds(self, monkeypatch):
+        """A 20c/45s collapse is a news/flash anomaly — veto retained."""
+        monkeypatch.setenv("MERID_ENTRY_TRAP_EXEMPT_LANES", "settlement_convergence,cheap_no_settle")
+        monkeypatch.setenv("MERID_ENTRY_TRAP_DROP_CHEAP_NO_C", "15.0")
+        now = 1000.0
+        rows = self._no_rows_drop(now, [(30, 57.0), (15, 48.0), (5, 42.0), (0, 37.0)])
+        reason = etg.entry_book_veto(
+            _hist(rows)["T"], "no", lane="cheap_no_settle", now=now
+        )
+        assert reason is not None
+        assert reason.startswith("own_side_ask_falling")
+
+    def test_generic_lane_still_vetoes_cohort_textured_drop(self, monkeypatch):
+        """The widened ceiling is lane-scoped — other lanes keep the 5c veto."""
+        monkeypatch.setenv("MERID_ENTRY_TRAP_EXEMPT_LANES", "settlement_convergence,cheap_no_settle")
+        monkeypatch.setenv("MERID_ENTRY_TRAP_DROP_CHEAP_NO_C", "15.0")
+        now = 1000.0
+        rows = self._no_rows_drop(now, [(30, 47.0), (20, 43.0), (10, 40.0), (0, 37.0)])
+        reason = etg.entry_book_veto(
+            _hist(rows)["T"], "no", lane="drift_fav", now=now
+        )
+        assert reason is not None
+        assert reason.startswith("own_side_ask_falling")
+
+    def test_cheap_no_momentum_veto_exempt(self, monkeypatch):
+        """Gradual decline into the band is the cohort's normal arrival."""
+        monkeypatch.setenv("MERID_ENTRY_TRAP_EXEMPT_LANES", "settlement_convergence,cheap_no_settle")
+        monkeypatch.setenv("MERID_ENTRY_TRAP_DROP_CHEAP_NO_C", "15.0")
+        monkeypatch.setenv("MERID_ENTRY_TRAP_PRICE_MOM_ENABLED", "1")
+        monkeypatch.setenv("MERID_ENTRY_TRAP_PRICE_MOM_CHEAP_NO_EXEMPT", "1")
+        now = 1000.0
+        rows = self._no_rows_drop(
+            now,
+            [(100, 44.0), (85, 43.0), (70, 42.0), (55, 41.0),
+             (40, 40.0), (28, 39.0), (15, 38.0), (0, 37.0)],
+        )
+        assert etg.entry_book_veto(
+            _hist(rows)["T"], "no", lane="cheap_no_settle", now=now
+        ) is None
+
+    def test_cheap_no_momentum_exempt_rollback(self, monkeypatch):
+        """MERID_ENTRY_TRAP_PRICE_MOM_CHEAP_NO_EXEMPT=0 restores the veto."""
+        monkeypatch.setenv("MERID_ENTRY_TRAP_EXEMPT_LANES", "settlement_convergence,cheap_no_settle")
+        monkeypatch.setenv("MERID_ENTRY_TRAP_DROP_CHEAP_NO_C", "15.0")
+        monkeypatch.setenv("MERID_ENTRY_TRAP_PRICE_MOM_ENABLED", "1")
+        monkeypatch.setenv("MERID_ENTRY_TRAP_PRICE_MOM_CHEAP_NO_EXEMPT", "0")
+        now = 1000.0
+        rows = self._no_rows_drop(
+            now,
+            [(100, 44.0), (85, 43.0), (70, 42.0), (55, 41.0),
+             (40, 40.0), (28, 39.0), (15, 38.0), (0, 37.0)],
+        )
+        reason = etg.entry_book_veto(
+            _hist(rows)["T"], "no", lane="cheap_no_settle", now=now
+        )
+        assert reason is not None
+        assert "momentum" in reason or "falling" in reason or "stale" in reason
+
+
+class TestProbeWeightedBasket:
+    """2026-12-18: fixed-size probe emissions count at fractional weight in
+    same-side basket accounting — a 1ct probe is bounded telemetry budget,
+    not the full-size correlated exposure the cap was built against."""
+
+    W = "26OCT200515"
+
+    def _tick(self, series):
+        return f"KX{series}15M-{self.W}-15"
+
+    def test_probe_weight_fractional_for_probe_lanes(self, monkeypatch):
+        monkeypatch.setenv("MERID_FIXED_SIZE_PROBE_LANES", "pinned_fav,cheap_no_settle")
+        monkeypatch.setenv("MERID_BASKET_SAME_SIDE_PROBE_FRACTION", "0.34")
+        assert etg.emission_weight_for_lane("pinned_fav") == pytest.approx(0.34)
+        assert etg.emission_weight_for_lane("cheap_no_settle") == pytest.approx(0.34)
+        assert etg.emission_weight_for_lane("drift_fav") == pytest.approx(1.0)
+        assert etg.emission_weight_for_lane("") == pytest.approx(1.0)
+
+    def test_probe_siblings_do_not_cap_at_two(self, monkeypatch):
+        """Five probe emissions at 0.34 = 1.7 weighted — under cap=2."""
+        monkeypatch.setenv("MERID_BASKET_SAME_SIDE_PROBE_FRACTION", "0.34")
+        w = 0.34
+        for series in ("BTC", "ETH", "SOL", "DOGE"):
+            etg.record_window_emission(self._tick(series), "yes", weight=w)
+        # 4 siblings at 0.34 = 1.36 < 2 — a fifth probe series passes
+        assert etg.basket_same_side_veto(self._tick("XRP"), "yes") is None
+        etg.record_window_emission(self._tick("XRP"), "yes", weight=w)
+        # Now every series has emitted; re-checking any series sees 4
+        # weighted siblings = 1.36 — still no veto.
+        assert etg.basket_same_side_veto(self._tick("BTC"), "yes") is None
+
+    def test_full_weight_emissions_still_cap_at_two(self, monkeypatch):
+        """Backward compatibility: two full-size emissions still bind."""
+        monkeypatch.setenv("MERID_BASKET_SAME_SIDE_PROBE_FRACTION", "0.34")
+        etg.record_window_emission(self._tick("BTC"), "yes", weight=1.0)
+        etg.record_window_emission(self._tick("ETH"), "yes", weight=1.0)
+        reason = etg.basket_same_side_veto(self._tick("SOL"), "yes")
+        assert reason is not None
+        assert reason.startswith("basket_same_side_cap")
+
+    def test_mixed_weights_accumulate(self, monkeypatch):
+        """One full + three probes = 1.0 + 1.02 = 2.02 — caps."""
+        monkeypatch.setenv("MERID_BASKET_SAME_SIDE_PROBE_FRACTION", "0.34")
+        etg.record_window_emission(self._tick("BTC"), "yes", weight=1.0)
+        for series in ("ETH", "SOL", "DOGE"):
+            etg.record_window_emission(self._tick(series), "yes", weight=0.34)
+        reason = etg.basket_same_side_veto(self._tick("XRP"), "yes")
+        assert reason is not None
+
+    def test_default_weight_unchanged_callers(self):
+        """Callers that pass no weight keep count-of-one semantics."""
+        etg.record_window_emission(self._tick("BTC"), "yes")
+        n = etg.same_side_sibling_count(self._tick("ETH"), "yes")
+        assert n == pytest.approx(1.0)

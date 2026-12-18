@@ -102,11 +102,34 @@ def flat_trap_enabled() -> bool:
 def exempt_lanes() -> Tuple[str, ...]:
     """Lanes exempt from the sticky-p veto (banked-sample p is legitimately
     static for the settlement-convergence lane — its edge IS the divergence
-    between the banked average and the terminal tick the book quotes)."""
+    between the banked average and the terminal tick the book quotes).
+
+    2026-12-18: cheap_no_settle joins the default — its p is a fixed
+    cohort prior (MERID_CHEAP_NO_COHORT_PRIOR_P) that is static *by design*;
+    it makes no microstructure claim that could go stale."""
     raw = os.environ.get(
-        "MERID_ENTRY_TRAP_EXEMPT_LANES", "settlement_convergence"
+        "MERID_ENTRY_TRAP_EXEMPT_LANES", "settlement_convergence,cheap_no_settle"
     )
     return tuple(s.strip() for s in raw.split(",") if s.strip())
+
+
+def book_drop_veto_c_for_lane(lane: Optional[str]) -> float:
+    """Lane-aware hard-drop threshold for the own-side-ask collapse veto.
+
+    2026-12-18: cheap_no_settle's validated cohort IS first-touch entries
+    into a falling NO ask — the measured +4.19c settle-hold edge was
+    measured at exactly those entries, so the post-entry decline
+    distribution the guard protects against is already inside the
+    measurement.  The generic 5c veto mechanically removes the cohort's
+    defining entry texture.  The lane keeps a wide crash-level ceiling
+    (default 15c/45s): a collapse of that velocity is a genuine news/flash
+    anomaly — precisely when a static population prior is least
+    trustworthy.  Rollback: MERID_ENTRY_TRAP_DROP_CHEAP_NO_C=5 restores
+    the shared threshold.
+    """
+    if "cheap_no_settle" in str(lane or ""):
+        return _env_float("MERID_ENTRY_TRAP_DROP_CHEAP_NO_C", 15.0)
+    return book_drop_veto_c()
 
 
 def flat_exempt_lanes() -> Tuple[str, ...]:
@@ -127,6 +150,31 @@ def basket_same_side_max() -> int:
     crypto series.  2 lets a leader + one follower through; the 2026-10-20
     five-way same-side basket is the pattern this cap removes."""
     return int(_env_float("MERID_BASKET_SAME_SIDE_MAX", 2.0))
+
+
+def basket_probe_fraction() -> float:
+    """Weight a fixed-size probe emission carries in basket accounting.
+
+    2026-12-18: the 2026-10-20 five-way stack this cap removes was
+    FULL-SIZE correlated exposure.  A fixed 1ct probe's worst-case
+    correlated loss is bounded telemetry budget, not catastrophic
+    exposure — counting it as a full emission suppresses the probe
+    lanes' measurement flow without a matching risk reduction.  Probe
+    emissions count at this fraction (default 0.34: up to 5 probe
+    siblings pass cap=2, the 6th vetoes); full-size emissions keep
+    weight 1.0.  Set 1.0 to restore count-based semantics.
+    """
+    return _env_float("MERID_BASKET_SAME_SIDE_PROBE_FRACTION", 0.34)
+
+
+def emission_weight_for_lane(lane: Optional[str]) -> float:
+    """Basket-accounting weight for an emission from ``lane`` — fractional
+    for fixed-size probe lanes, full weight otherwise."""
+    raw = os.environ.get("MERID_FIXED_SIZE_PROBE_LANES", "")
+    probes = {s.strip() for s in raw.split(",") if s.strip()}
+    if str(lane or "") in probes:
+        return basket_probe_fraction()
+    return 1.0
 
 
 def price_momentum_enabled() -> bool:
@@ -277,7 +325,7 @@ def entry_book_veto(
         # active collapse — it is a repriced base.  Only veto when the newest
         # ask is still near the window low (the collapse is live).
         is_live_drop = newest <= low + 1.0
-        if drop >= book_drop_veto_c() and is_live_drop:
+        if drop >= book_drop_veto_c_for_lane(lane) and is_live_drop:
             return f"own_side_ask_falling:{drop:.0f}c"
         # Sticky-calibration veto: book fell materially but the p claim is
         # static — the apparent edge is staleness, not signal.  Exempt lanes
@@ -307,7 +355,7 @@ def entry_book_veto(
     # the side's own mid over a longer window and only fires while the decline
     # is still live (recent segment falling and price still near the low).
     if price_momentum_enabled():
-        _mom_reason = _price_momentum_block(history, side, now=now)
+        _mom_reason = _price_momentum_block(history, side, now=now, lane=lane)
         if _mom_reason is not None:
             return _mom_reason
     if flat_trap_enabled() and str(lane or "") not in flat_exempt_lanes():
@@ -339,7 +387,10 @@ def entry_book_veto(
 
 
 def _price_momentum_block(
-    history, side: str, now: Optional[float] = None
+    history,
+    side: str,
+    now: Optional[float] = None,
+    lane: Optional[str] = None,
 ) -> Optional[str]:
     """Return a veto reason when the side's own mid is in a live downtrend.
 
@@ -353,9 +404,20 @@ def _price_momentum_block(
     above the newest print (still falling) and the newest print sits near the
     window low (not a completed V-recovery).  Sparse history fails open —
     this is an added guard, never a new hard dependency.
+
+    2026-12-18: cheap_no_settle is exempt — a gradual NO decline into the
+    37-39c band IS the lane's validated entry texture (the cohort edge was
+    measured at exactly those arrivals), unlike the NO@79 strong-side fade
+    this veto was built for.  Truly anomalous velocity remains covered by
+    the lane's widened hard-drop ceiling.  Rollback:
+    MERID_ENTRY_TRAP_PRICE_MOM_CHEAP_NO_EXEMPT=0.
     """
     try:
         if not price_momentum_enabled() or side not in ("yes", "no"):
+            return None
+        if "cheap_no_settle" in str(lane or "") and _env_flag(
+            "MERID_ENTRY_TRAP_PRICE_MOM_CHEAP_NO_EXEMPT", True
+        ):
             return None
         now = time.time() if now is None else float(now)
         lookback = price_momentum_lookback_s()
@@ -436,14 +498,26 @@ def _ticker_series(ticker: str) -> str:
 
 
 def record_window_emission(
-    ticker: str, side: str, ts: Optional[float] = None
+    ticker: str,
+    side: str,
+    ts: Optional[float] = None,
+    weight: float = 1.0,
 ) -> None:
-    """Record an emitted entry for basket-correlation accounting."""
+    """Record an emitted entry for basket-correlation accounting.
+
+    ``weight`` is the emission's correlated-risk weight (fractional for
+    fixed-size probe lanes — see ``emission_weight_for_lane``); sibling
+    counting sums weights, so a probe does not shadow the basket like a
+    full-size emission."""
     key = _ticker_window_key(ticker)
     series = _ticker_series(ticker)
     if not key or not series or side not in ("yes", "no"):
         return
     ts = time.time() if ts is None else float(ts)
+    try:
+        weight = float(weight)
+    except (TypeError, ValueError):
+        weight = 1.0
     with _REG_LOCK:
         # 2026-11-13: window keys roll every 15m and were never evicted —
         # prune windows whose newest emission is >1h old once the registry
@@ -451,10 +525,10 @@ def record_window_emission(
         if len(_WINDOW_EMISSIONS) > 512:
             for _wk in [
                 k for k, recs in _WINDOW_EMISSIONS.items()
-                if not recs or all(ts - float(t2) > 3600.0 for _s, (_sd, t2) in recs.items())
+                if not recs or all(ts - float(t2) > 3600.0 for _s, (_sd, t2, *_rest) in recs.items())
             ]:
                 _WINDOW_EMISSIONS.pop(_wk, None)
-        (_WINDOW_EMISSIONS.setdefault(key, {}))[series] = (side, ts)
+        (_WINDOW_EMISSIONS.setdefault(key, {}))[series] = (side, ts, weight)
 
 
 def release_window_emission(
@@ -480,30 +554,41 @@ def release_window_emission(
 
 def same_side_sibling_count(
     ticker: str, side: str, now: Optional[float] = None
-) -> int:
-    """Count *sibling series* in the same window already emitted on ``side``."""
+) -> float:
+    """Weighted count of *sibling series* in the same window already emitted
+    on ``side`` — fixed-size probe emissions contribute their fractional
+    weight rather than a full count (2026-12-18)."""
     key = _ticker_window_key(ticker)
     series = _ticker_series(ticker)
     if not key or not series or side not in ("yes", "no"):
-        return 0
+        return 0.0
     with _REG_LOCK:
         recs = _WINDOW_EMISSIONS.get(key) or {}
-        return sum(
-            1 for s, (sd, _ts) in recs.items() if s != series and sd == side
-        )
+        total = 0.0
+        for s, rec in recs.items():
+            try:
+                sd = rec[0]
+                w = float(rec[2]) if len(rec) >= 3 else 1.0
+            except (TypeError, IndexError, ValueError):
+                continue
+            if s != series and sd == side:
+                total += w
+        return total
 
 
 def basket_same_side_veto(
     ticker: str, side: str, now: Optional[float] = None
 ) -> Optional[str]:
     """Veto reason when this emission would exceed the same-direction basket
-    cap for the window — the five-way single-move stack observed 2026-10-20."""
+    cap for the window — the five-way single-move stack observed 2026-10-20.
+    Sibling counts are emission-weighted (2026-12-18): fixed-size probe
+    emissions count at ``MERID_BASKET_SAME_SIDE_PROBE_FRACTION``."""
     cap = basket_same_side_max()
     if cap <= 0:
         return None
     n = same_side_sibling_count(ticker, side, now)
     if n >= cap:
-        return f"basket_same_side_cap:siblings={n}>=cap={cap}"
+        return f"basket_same_side_cap:siblings={n:g}>=cap={cap}"
     return None
 
 
