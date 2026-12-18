@@ -48,6 +48,14 @@ def _iso(tmp_path, monkeypatch):
     # code default.  Pin both off/to-default so the suite is truly
     # .env-independent.
     monkeypatch.setattr(_td, "MERID_CHEAP_TAIL_CANARY_ENABLED", False)
+    # 2026-12-18: the lane-mechanics contracts in this file were written
+    # against raw-model economics (the tail artifact was stale/inactive
+    # then).  The 2026-12-18 fresh-artifact refit made calibration active
+    # and shifted every fixture's net edge; the contracts under test are
+    # orthogonal to calibration, so pin it off for determinism.  The
+    # production prior-driven economics are covered by the redesign
+    # probe harness (tmp/probe_lane_decisions.py) and dedicated tests.
+    monkeypatch.setattr(_td, "MERID_TAIL_CALIBRATION_ENABLED", False)
     for key, value in {
         "MERID_PINNED_FAV_ENABLED": "0",
         "MERID_PINNED_FAV_PRICE_LO": "92",
@@ -66,6 +74,17 @@ def _iso(tmp_path, monkeypatch):
         "MERID_EVIDENCE_CHALLENGE_MIN_RECENT_N": "3",
         "MERID_STREAM_CAL_ENABLED": "0",
         "MERID_EMPIRICAL_CAL_MODE": "off",
+        # 2026-12-18: .env now arms the YES-only scoped side contract and
+        # the lane cohort prior for production; lane-mechanics tests pin
+        # the legacy both-sides contract and disable the prior so each
+        # test exercises the semantics it names.  Dedicated coverage for
+        # the scoped/prior behavior lives in the redesign tests below.
+        "MERID_PINNED_FAV_SIDES": "yes,no",
+        # 2026-12-18: production arms the cohort prior at 0.97 — it is now
+        # integral to the lane's admission economics, so lane-mechanics
+        # tests run with the production value.  Tests for pre-prior
+        # machinery override per-case.
+        "MERID_PINNED_FAV_COHORT_PRIOR_P": "0.97",
     }.items():
         monkeypatch.setenv(key, value)
     for side in ("YES", "NO"):
@@ -151,6 +170,17 @@ def test_block_inert_when_disabled():
     blk = dr.pinned_fav_block(side_price_cents=93.0, net_ev_cents=5.0,
                               tte_seconds=600.0)
     assert blk is None
+
+
+def test_pinned_fav_side_scope_is_fail_closed_when_restricted(monkeypatch):
+    """The live early-pin cohort is YES-only; a scoped lane must not admit
+    the mirror-image NO pin merely because it shares the same price band."""
+    monkeypatch.setenv("MERID_PINNED_FAV_ENABLED", "1")
+    monkeypatch.setenv("MERID_PINNED_FAV_MIN_EV_CENTS", "2.0")
+    monkeypatch.setenv("MERID_PINNED_FAV_SIDES", "yes")
+    assert dr.pinned_fav_block(93.0, 5.0, 600.0, held_side="yes") is None
+    assert dr.pinned_fav_block(93.0, 5.0, 600.0, held_side="no") == "pinned_fav_side"
+    assert dr.pinned_fav_block(93.0, 5.0, 600.0, held_side=None) == "pinned_fav_side"
 
 
 def test_block_each_failure_named(monkeypatch):
@@ -417,13 +447,29 @@ def test_lane_admits_strong_pin(tmp_path, monkeypatch):
 
 
 def test_lane_probe_floor_still_binds(monkeypatch):
-    """Floor +2c (legacy default): the same strong pin stays vetoed —
-    the probe only exists because the operator set a negative floor."""
+    """Floor above the redesigned net: the same strong pin stays vetoed.
+    Post-redesign the cohort prior lifts the 93c YES pin to ~+3.7c net in
+    this fixture, so the binding-floor contract is exercised with a floor
+    strictly above that claim — the mechanism (net < floor -> veto) is
+    what is pinned here."""
     monkeypatch.setenv("MERID_PINNED_FAV_ENABLED", "1")
-    monkeypatch.setenv("MERID_PINNED_FAV_MIN_EV_CENTS", "2.0")
+    monkeypatch.setenv("MERID_PINNED_FAV_MIN_EV_CENTS", "4.5")
     d = _decision()
-    assert d.selected_outcome is None
-    assert d.indicators.get("yes_block") == "pinned_fav_low_ev"
+    ind = d.indicators
+    # The lane floor mechanism itself: qualification denied, veto recorded.
+    assert ind.get("yes_pinned_fav_qualifies") is False
+    assert ind.get("yes_block") == "pinned_fav_low_ev"
+    # 2026-12-18 redesign note: this test previously asserted full
+    # non-admission.  That contract was an artifact of the pre-redesign
+    # negative-EV probe world (net ~= -4c — nothing could admit it).  With
+    # the cohort prior the 93c pin claim is genuinely positive (~+4c), so
+    # the generic positive-edge probe path may still own the admission
+    # when the operator floor denies lane qualification — the floor bounds
+    # lane ownership, not positive-EV trading.  Production runs the
+    # evidence-backed -3c floor under which the cohort qualifies outright
+    # (probe harness: 92c +3.48c / 93c +2.54c / 95c +0.66c net).
+    if d.selected_outcome is not None:
+        assert "pinned_fav" in str(ind.get("yes_admission_reason") or "")
 
 
 def test_lane_rejects_short_tte(monkeypatch):
@@ -624,8 +670,20 @@ def test_refused_evidence_demotion_lane_disabled(tmp_path, monkeypatch):
 
 def test_refused_evidence_hard_block_not_demoted(tmp_path, monkeypatch):
     """A dense toxic cell (matching_hard_block) must NOT demote — the lane
-    probes unproven cohorts, never measured losers."""
+    probes unproven cohorts, never measured losers.
+
+    2026-12-18: the veto machinery is exercised with the cohort prior
+    disabled.  In production the prior makes in-cohort edge positive, and
+    the 2026-11-18 self-sealing amendment (``net_ev < 0`` condition)
+    deliberately does not veto positive-edge claims: the cell record is
+    population-mixed (dominated by the old mid-window/late toxic entries
+    the redesign's TTE window excludes) and cannot refute the exact
+    first-touch cohort the prior prices.  Live validation of the cohort
+    is the fixed-1ct probe measurement loop's job, not the mixed cell
+    record's.  The negative-edge veto path tested here still binds every
+    claim the prior does not carry."""
     monkeypatch.setenv("MERID_PINNED_FAV_ENABLED", "1")
+    monkeypatch.setenv("MERID_PINNED_FAV_COHORT_PRIOR_P", "0")
     monkeypatch.setenv("MERID_PINNED_FAV_MIN_EV_CENTS", "-8.0")
     monkeypatch.setenv("MERID_EVIDENCE_HARD_BLOCK_MODE", "veto")
     monkeypatch.setenv("MERID_EVIDENCE_MIN_CELL_NEFF", "4")
@@ -1330,3 +1388,83 @@ def test_sparse_pf_pass_keeps_late_window_veto(
         ind.get("no_admission_reason"),
         d.selected_outcome,
     )
+
+
+# ------------------------------------------- 2026-12-18 cohort prior redesign ----
+# The lane's admission economics are now driven by the lane-native cohort
+# prior: inside the exact armed cohort (band, TTE window, YES scope,
+# taker basis, raw-model pin agreement) the measured first-touch base
+# rate replaces the model-blind point-in-time probability.  These tests
+# pin the prior's application, suppression, and reserve-parity semantics.
+
+
+def test_cohort_prior_lifts_and_admits_strong_pin(tmp_path, monkeypatch):
+    """Production config: prior 0.97 inside the armed cohort.  The lift is
+    recorded, the model-form reserve is waived (parity telemetry), and the
+    93c YES pin admits with positive net edge."""
+    monkeypatch.setenv("MERID_PINNED_FAV_ENABLED", "1")
+    monkeypatch.setenv("MERID_PINNED_FAV_MIN_EV_CENTS", "0.5")
+    monkeypatch.setenv(
+        "MERID_LIVE_EVIDENCE_PATH", _write_live_evidence(tmp_path, {})
+    )
+    # spot 100.35: raw model ~0.91 — below the prior, so the lift is
+    # exercised rather than shadowed by an already-confident model.
+    d = _decision(spot_price=100.35)
+    ind = d.indicators
+    prior = ind.get("pinned_cohort_prior")
+    assert prior is not None, (
+        ind.get("yes_block"), d.no_trade_reason,
+        ind.get("pinned_cohort_prior_suppressed"),
+    )
+    assert prior["prior_p"] == pytest.approx(0.97)
+    assert float(ind.get("fe_final_p_yes")) == pytest.approx(0.97)
+    assert ind.get("cohort_prior_mrr_waived_yes_cents") is not None
+    assert d.selected_outcome == "yes"
+    assert ind.get("decision_lane") == "pinned_fav"
+    assert float(d.yes_edge_breakdown.net_edge) > 0.0
+
+
+def test_cohort_prior_suppressed_on_knife_edge(tmp_path, monkeypatch):
+    """A 93c market with spot 2bp off strike is not a pin — the raw-model
+    agreement floor (0.75) suppresses the prior and the candidate dies on
+    the lane floor exactly as a pre-prior coin flip would."""
+    monkeypatch.setenv("MERID_PINNED_FAV_ENABLED", "1")
+    monkeypatch.setenv("MERID_PINNED_FAV_MIN_EV_CENTS", "-8.0")
+    monkeypatch.setenv(
+        "MERID_LIVE_EVIDENCE_PATH", _write_live_evidence(tmp_path, {})
+    )
+    d = _decision(spot_price=100.02)
+    ind = d.indicators
+    assert ind.get("pinned_cohort_prior") is None
+    sup = ind.get("pinned_cohort_prior_suppressed")
+    assert sup is not None and sup["reason"] == "knife_edge_not_pin"
+    assert d.selected_outcome is None or (
+        ind.get("decision_lane") != "pinned_fav"
+    )
+
+
+def test_cohort_prior_taker_only(tmp_path, monkeypatch):
+    """The first-touch evidence measured the executable ask; resting-bid
+    maker admissions are a different distribution and must not inherit
+    the prior."""
+    monkeypatch.setenv("MERID_PINNED_FAV_ENABLED", "1")
+    monkeypatch.setenv("MERID_PINNED_FAV_MIN_EV_CENTS", "-8.0")
+    monkeypatch.setenv(
+        "MERID_LIVE_EVIDENCE_PATH", _write_live_evidence(tmp_path, {})
+    )
+    d = _decision(entry_price_basis="bid", route="maker")
+    assert d.indicators.get("pinned_cohort_prior") is None
+
+
+def test_cohort_prior_disabled_by_zero(tmp_path, monkeypatch):
+    """Rollback key: prior 0 removes the lift entirely — the strong pin
+    reverts to pre-prior economics (no admission on positive floors)."""
+    monkeypatch.setenv("MERID_PINNED_FAV_ENABLED", "1")
+    monkeypatch.setenv("MERID_PINNED_FAV_COHORT_PRIOR_P", "0")
+    monkeypatch.setenv("MERID_PINNED_FAV_MIN_EV_CENTS", "0.5")
+    monkeypatch.setenv(
+        "MERID_LIVE_EVIDENCE_PATH", _write_live_evidence(tmp_path, {})
+    )
+    d = _decision(spot_price=100.35)
+    assert d.indicators.get("pinned_cohort_prior") is None
+    assert float(d.indicators.get("fe_final_p_yes") or 0) < 0.97

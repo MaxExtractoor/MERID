@@ -152,7 +152,38 @@ def apply_maker_taker_policy(intent) -> None:
                 and bool(getattr(intent, "post_only", False))
             )
         )
+        _required_liquidity_role = str(
+            getattr(_policy, "required_liquidity_role", "") or ""
+        ).strip().lower()
         intent_aggressiveness = getattr(intent, "aggressiveness", 0.0) or 0.0
+        if _required_liquidity_role == "taker":
+            # Symmetric execution contract: a lane admitted on executable-ask
+            # economics may not silently become a passive fill.  Passive fills
+            # are a different, adversely selected distribution; flag the
+            # malformed posture for pre-wire rejection and keep the order
+            # marketable so the violation is unambiguous.
+            if intent_aggressiveness <= 0.0 or bool(getattr(intent, "post_only", False)):
+                logger.warning(
+                    f"[MAKER-TAKER] lane requires taker but intent is passive "
+                    f"(aggressiveness={intent_aggressiveness:.2f}, post_only={getattr(intent, 'post_only', False)}) — flagging "
+                    f"PRE_WIRE_TAKER_UNAVAILABLE | ticker={intent.ticker} "
+                    f"lane={getattr(intent, 'decision_lane', None)}"
+                )
+                intent._execution_policy_violation = "PRE_WIRE_TAKER_UNAVAILABLE"
+            intent.post_only = False
+            if intent.fee_type == "maker":
+                intent.fee_type = "taker"
+                intent.expected_role = "taker"
+                try:
+                    from merid.event_venues.kalshi.parabolic_fees import kalshi_fee_cents_exact
+
+                    intent.estimated_fee_cents = float(kalshi_fee_cents_exact(
+                        intent.price_cents / 100.0,
+                        intent.count_fp if getattr(intent, "count_fp", None) is not None else intent.count,
+                        "taker",
+                    ))
+                except Exception:
+                    intent.estimated_fee_cents = None
         if _required_post_only:
             if intent_aggressiveness > 0.0:
                 # Marketable posture cannot satisfy the lane's post-only
@@ -194,7 +225,9 @@ def apply_maker_taker_policy(intent) -> None:
                 )
             intent.post_only = False
         else:
-            intent.post_only = role_decision.post_only
+            intent.post_only = (
+                False if _required_liquidity_role == "taker" else role_decision.post_only
+            )
         
         # Skip maker price adjustment to ensure integer cents
         # if role_decision.recommended_role.value == "maker" and best_bid_cents and best_ask_cents:
@@ -247,3 +280,8 @@ def apply_maker_taker_policy(intent) -> None:
             and getattr(intent, "post_only", False)
         ):
             intent._execution_policy_violation = "PRE_WIRE_POST_ONLY_UNAVAILABLE"
+        if (
+            str(getattr(_policy, "required_liquidity_role", "") or "").strip().lower()
+            == "taker"
+        ):
+            intent._execution_policy_violation = "PRE_WIRE_TAKER_UNAVAILABLE"

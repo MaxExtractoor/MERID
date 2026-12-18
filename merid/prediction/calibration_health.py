@@ -53,7 +53,10 @@ _ARTIFACTS: List[Dict[str, Any]] = [
             # matches MERID_EVIDENCE_STORE_RETENTION_DAYS so refits only
             # see regime-retained rows.
             "script": "scripts/refit_tail_calibration_evidence.py",
-            "args": ["--days", "7"],  # temp output path appended by the scheduler
+            # auto preserves the evidence store when healthy but falls back
+            # to the dense model-calibration panel when store ingestion is
+            # broken/empty; an empty evidence refit must never be promoted.
+            "args": ["--days", "7", "--source", "auto"],  # temp output path appended by the scheduler
         },
     },
     {

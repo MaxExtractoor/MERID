@@ -302,7 +302,6 @@ def test_drift_fav_marketable_mutation_is_flagged_pre_wire():
         "cheap_tail_canary",
         "canary_maker",
         "late_edge_probe",
-        "cheap_no_settle",
     ],
 )
 def test_other_maker_only_bounded_lanes_never_get_taker_contract(lane):
@@ -317,6 +316,61 @@ def test_other_maker_only_bounded_lanes_never_get_taker_contract(lane):
         assert pol.required_post_only is True
         assert pol.required_liquidity_role == "maker"
         assert pol.allow_taker_fallback is False
+
+
+def test_cheap_no_legacy_bid_mode_keeps_immutable_maker_contract(monkeypatch):
+    monkeypatch.setenv("MERID_CHEAP_NO_ENTRY_BASIS", "bid")
+    for posture in (True, False):
+        pol = resolve_bounded_lane_execution_policy("cheap_no_settle", post_only=posture)
+        assert pol is not None
+        assert pol.required_post_only is True
+        assert pol.required_liquidity_role == "maker"
+        assert pol.allow_taker_fallback is False
+
+
+def test_cheap_no_validated_ask_mode_gets_immutable_taker_contract(monkeypatch):
+    """The 37-39c weak-favorite fade was validated at the executable ask.
+    In that configuration even a malformed passive posture must carry the
+    taker contract so policy can fail it closed instead of silently turning
+    the trade back into the adversely selected maker cohort."""
+    monkeypatch.setenv("MERID_CHEAP_NO_ENTRY_BASIS", "ask")
+    for posture in (True, False):
+        pol = resolve_bounded_lane_execution_policy("cheap_no_settle", post_only=posture)
+        assert pol is not None
+        assert pol.required_post_only is False
+        assert pol.required_liquidity_role == "taker"
+        assert pol.allow_taker_fallback is False
+
+
+def test_required_taker_contract_flags_passive_posture_pre_wire(monkeypatch):
+    from merid.event_venues.kalshi.maker_taker_integration import (
+        apply_maker_taker_policy,
+    )
+
+    monkeypatch.setenv("MERID_CHEAP_NO_ENTRY_BASIS", "ask")
+    intent = _intent(
+        "cheap_no_settle",
+        post_only=True,
+        policy=resolve_bounded_lane_execution_policy("cheap_no_settle", post_only=True),
+    )
+    apply_maker_taker_policy(intent)
+
+    assert getattr(intent, "_execution_policy_violation", None) == (
+        "PRE_WIRE_TAKER_UNAVAILABLE"
+    )
+    assert intent.post_only is False
+
+
+def test_fixed_size_probe_lane_env_parsing(monkeypatch):
+    from merid.prediction.agent_grid_15m import _fixed_probe_lane_contracts
+
+    monkeypatch.setenv("MERID_FIXED_SIZE_PROBE_LANES", "pinned_fav,cheap_no_settle")
+    monkeypatch.setenv("MERID_FIXED_SIZE_PROBE_CONTRACTS", "1.0")
+    assert _fixed_probe_lane_contracts("pinned_fav") == pytest.approx(1.0)
+    assert _fixed_probe_lane_contracts("cheap_no_settle") == pytest.approx(1.0)
+    assert _fixed_probe_lane_contracts("drift_fav") == 0.0
+    monkeypatch.setenv("MERID_FIXED_SIZE_PROBE_CONTRACTS", "0.5")
+    assert _fixed_probe_lane_contracts("pinned_fav") == pytest.approx(0.5)
 
 
 def test_evidence_escape_is_stamped_by_posture():

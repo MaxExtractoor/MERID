@@ -52,6 +52,10 @@ def _iso(tmp_path, monkeypatch):
     for name in tuple(os.environ):
         if name.startswith(("MERID_DRIFT_", "MERID_CHEAP_NO_")) and not name.endswith("STATE_PATH"):
             monkeypatch.delenv(name, raising=False)
+    # 2026-12-18: pin tail calibration off for deterministic raw-model
+    # economics — these floor-composition contracts are orthogonal to
+    # calibration, and the fresh 2026-12-18 artifact shifted net edges.
+    monkeypatch.setattr(_td, "MERID_TAIL_CALIBRATION_ENABLED", False)
     yield
 
 
@@ -212,6 +216,25 @@ def test_cheap_no_block_each_failure_named(monkeypatch):
     # Disabled lane reports the disabled label before any other check.
     monkeypatch.delenv("MERID_CHEAP_NO_LANE_ENABLED")
     assert dl.cheap_no_block(side_price_cents=30.0, **kw) == "cheap_no_disabled"
+
+
+def test_cheap_no_entry_basis_is_route_configurable(monkeypatch):
+    """The legacy probe remains bid/maker by default, while the validated
+    37-39c cohort can be scoped to the executable-ask distribution."""
+    monkeypatch.setenv("MERID_CHEAP_NO_LANE_ENABLED", "1")
+    kw = dict(
+        side="no", complement_price_cents=70.0, tte_seconds=600.0,
+        net_ev_cents=1.0, p_selected=0.30,
+    )
+    monkeypatch.delenv("MERID_CHEAP_NO_ENTRY_BASIS", raising=False)
+    assert dl.cheap_no_entry_basis() == "bid"
+    assert dl.cheap_no_block(side_price_cents=30.0, entry_price_basis="bid", **kw) is None
+    assert dl.cheap_no_block(side_price_cents=30.0, entry_price_basis="ask", **kw) == "cheap_no_basis_not_bid"
+
+    monkeypatch.setenv("MERID_CHEAP_NO_ENTRY_BASIS", "ask")
+    assert dl.cheap_no_entry_basis() == "ask"
+    assert dl.cheap_no_block(side_price_cents=30.0, entry_price_basis="ask", **kw) is None
+    assert dl.cheap_no_block(side_price_cents=30.0, entry_price_basis="bid", **kw) == "cheap_no_basis_not_ask"
 
 
 def test_attempt_counter_is_durable_and_bounded(tmp_path, monkeypatch):
@@ -379,8 +402,15 @@ def test_midband_rescue_cannot_bypass_canonical_floor(tmp_path, monkeypatch):
         "merid.prediction.current_build_provisional.adverse_selection_reserve_cents",
         lambda *args, **kwargs: 1.0,
     )
+    # 2026-12-18: uncertainty re-pinned 0.04 -> 0.098.  With tail
+    # calibration pinned off for determinism the raw-model read at 99.85
+    # carries a strong gross edge; the marginal (0, 2)c net band this
+    # incident regression needs is reached through the uncertainty
+    # reserve — the file's standard economic modulator — not the spot.
+    # Reserve scales linearly at 1.645c per 0.01 uncertainty (Bayesian
+    # LCB z); 0.098 lands net ~= +1c, inside the marginal band.
     d = _decision(asset="DOGE", seconds_to_expiry=700.0, spot_price=99.85,
-                  model_uncertainty=0.04, no_bid_cents=50.0)
+                  model_uncertainty=0.098, no_bid_cents=50.0)
     net_c = float(d.no_edge_breakdown.net_edge) * 100.0
     assert 0.0 < net_c < 2.0, str(d.no_edge_breakdown)
     assert d.selected_outcome is None
@@ -554,3 +584,99 @@ def test_tp_targets_carry_decision_lane(tmp_path, monkeypatch):
         cache2._pending_tp_targets["coid-drift-1"]["decision_lane"]
         == "drift_fav"
     )
+
+
+# ------------------------------------------- 2026-12-18 cheap_no cohort redesign ----
+# The lane is re-scoped to the validated weak-favorite-fade cohort: NO
+# 37-39c, TTE >= 600s, raw model p_no >= 0.35 (contested pin), taker/ask
+# basis, per-asset scope (ETH excluded on negative evidence).  The
+# lane-native cohort prior (point-estimate base rate 0.44, n=837)
+# supplies the probability the market-blind model cannot.  These tests
+# pin the redesign contract end-to-end.
+
+
+def _cheap_redesign_env(monkeypatch):
+    monkeypatch.setenv("MERID_CHEAP_NO_LANE_ENABLED", "1")
+    monkeypatch.setenv("MERID_CHEAP_NO_PRICE_LO", "37")
+    monkeypatch.setenv("MERID_CHEAP_NO_PRICE_HI", "39")
+    monkeypatch.setenv("MERID_CHEAP_NO_COMPLEMENT_MIN", "55")
+    monkeypatch.setenv("MERID_CHEAP_NO_TTE_MIN_S", "600")
+    monkeypatch.setenv("MERID_CHEAP_NO_MIN_MODEL_P", "0.35")
+    monkeypatch.setenv("MERID_CHEAP_NO_ENTRY_BASIS", "ask")
+    monkeypatch.setenv("MERID_CHEAP_NO_COHORT_PRIOR_P", "0.44")
+    monkeypatch.setenv("MERID_CHEAP_NO_MIN_NET_EV_CENTS", "0.0")
+    monkeypatch.setenv("MERID_CHEAP_NO_MIN_P", "0.12")
+
+
+def _cheap_decision(asset="BTC", **over):
+    """Weak YES favorite: NO ask 38c (YES complement 62c), spot ~5bp
+    above strike so the raw model weakly agrees the pin is contested."""
+    args = dict(
+        spot_price=100.05, strike_price=100.0, seconds_to_expiry=650.0,
+        yes_bid_cents=60.0, yes_ask_cents=62.0,
+        no_bid_cents=36.0, no_ask_cents=38.0,
+        route="taker", entry_price_basis="ask",
+    )
+    args.update(over)
+    return _decision(asset=asset, **args)
+
+
+def test_cheap_no_cohort_admits_in_scope(tmp_path, monkeypatch):
+    _cheap_redesign_env(monkeypatch)
+    monkeypatch.setenv(
+        "MERID_LIVE_EVIDENCE_PATH", _write_live_evidence(tmp_path, {})
+    )
+    d = _cheap_decision()
+    ind = d.indicators
+    prior = ind.get("cheap_no_cohort_prior")
+    assert prior is not None, (
+        ind.get("no_cheap_no_block_reason"), ind.get("no_block"),
+        d.no_trade_reason,
+    )
+    assert prior["prior_p"] == pytest.approx(0.44)
+    assert d.selected_outcome == "no", (
+        ind.get("no_block"), d.no_trade_reason,
+        ind.get("no_cheap_qualifies"),
+        ind.get("no_effective_required_edge_cents"),
+        float(d.no_edge_breakdown.net_edge) * 100.0,
+    )
+    assert ind.get("decision_lane") == "cheap_no_settle"
+    assert ind.get("cohort_prior_mrr_waived_no_cents") is not None
+
+
+def test_cheap_no_eth_excluded_by_asset_scope(tmp_path, monkeypatch):
+    """ETH measured -3.89c in the validated cohort — out of scope until
+    the probe's own settled measurement graduates it."""
+    _cheap_redesign_env(monkeypatch)
+    monkeypatch.setenv(
+        "MERID_LIVE_EVIDENCE_PATH", _write_live_evidence(tmp_path, {})
+    )
+    d = _cheap_decision(asset="ETH")
+    assert d.indicators.get("no_cheap_no_block_reason") == "cheap_no_asset_scope"
+    assert d.indicators.get("decision_lane") != "cheap_no_settle"
+    assert d.indicators.get("cheap_no_cohort_prior") is None
+
+
+def test_cheap_no_midwindow_tte_still_blocked(tmp_path, monkeypatch):
+    """The toxic minute-9 cohort (TTE < 600) stays excluded — the sharp
+    cliff in the first-touch panel."""
+    _cheap_redesign_env(monkeypatch)
+    monkeypatch.setenv(
+        "MERID_LIVE_EVIDENCE_PATH", _write_live_evidence(tmp_path, {})
+    )
+    d = _cheap_decision(seconds_to_expiry=560.0)
+    assert d.indicators.get("no_cheap_no_block_reason") == "cheap_no_tte"
+    assert d.indicators.get("decision_lane") != "cheap_no_settle"
+
+
+def test_cheap_no_strong_pin_excluded(tmp_path, monkeypatch):
+    """A strong pin (raw p_no below 0.35) is the toxic subset the model-p
+    gate exists to remove — the fade only works on contested pins."""
+    _cheap_redesign_env(monkeypatch)
+    monkeypatch.setenv(
+        "MERID_LIVE_EVIDENCE_PATH", _write_live_evidence(tmp_path, {})
+    )
+    d = _cheap_decision(spot_price=100.50)  # 50bp clear: strong pin
+    blk = d.indicators.get("no_cheap_no_block_reason")
+    assert blk in ("cheap_no_low_model_p", "cheap_no_low_ev"), blk
+    assert d.indicators.get("decision_lane") != "cheap_no_settle"

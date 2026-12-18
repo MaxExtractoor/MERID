@@ -884,6 +884,7 @@ def strike_orbiter_block(
     asset: Optional[str],
     strike_price: Optional[float],
     price_cents: Optional[float],
+    seconds_to_expiry: Optional[float] = None,
 ) -> Optional[str]:
     """Veto favorite-side entries whose strike is being actively orbited.
 
@@ -926,15 +927,42 @@ def strike_orbiter_block(
     """
     if not _env_flag("MERID_ORBITER_GUARD_ENABLED", True):
         return None
+    try:
+        price = float(price_cents) if price_cents is not None else float("nan")
+    except (TypeError, ValueError):
+        price = float("nan")
+    try:
+        tte = float(seconds_to_expiry) if seconds_to_expiry is not None else None
+    except (TypeError, ValueError):
+        tte = None
+
+    def _fail_closed_required() -> bool:
+        """Deep final-minute favorites may not ride an unverifiable strike path.
+
+        Cheap exploratory entries can fail open when RTI history is absent;
+        a >=90c binary inside the last minute cannot.  That is exactly the
+        payoff shape where one photo-finish loss erases a long sequence of
+        small winners, so missing path evidence is itself a veto.
+        """
+        if not _env_flag("MERID_ORBITER_FAIL_CLOSED_DEEP", True):
+            return False
+        if not math.isfinite(price) or price < _env_float(
+            "MERID_ORBITER_FAIL_CLOSED_MIN_PRICE_C", 90.0
+        ):
+            return False
+        return tte is not None and math.isfinite(tte) and tte <= _env_float(
+            "MERID_ORBITER_FAIL_CLOSED_MAX_TTE_S", 60.0
+        )
+
+    fail_closed = _fail_closed_required()
     if not asset or strike_price is None or price_cents is None:
-        return None
+        return "strike_orbiter_unverified(no_strike_or_asset)" if fail_closed else None
     try:
         strike = float(strike_price)
-        price = float(price_cents)
     except (TypeError, ValueError):
-        return None
+        return "strike_orbiter_unverified(bad_strike)" if fail_closed else None
     if not (math.isfinite(strike) and strike > 0 and math.isfinite(price)):
-        return None
+        return "strike_orbiter_unverified(bad_inputs)" if fail_closed else None
     # 50c is the breakeven price of a literal coin flip before costs; the
     # old 55c floor left the 50-54.99c knife-edge pocket unguarded.
     if price < _env_float("MERID_ORBITER_MIN_PRICE_C", 50.0):
@@ -942,14 +970,14 @@ def strike_orbiter_block(
     try:
         from merid.data.cf_rti_adapter import get_rti_history
     except Exception:
-        return None
+        return "strike_orbiter_unverified(no_rti_adapter)" if fail_closed else None
     window_s = _env_float("MERID_ORBITER_WINDOW_S", 240.0)
     try:
         obs = get_rti_history(str(asset).upper(), max_age_s=window_s)
     except Exception:
-        return None
+        return "strike_orbiter_unverified(rti_history_error)" if fail_closed else None
     if not obs or len(obs) < 10:
-        return None
+        return "strike_orbiter_unverified(insufficient_rti_history)" if fail_closed else None
     min_crossings = int(_env_float("MERID_ORBITER_MIN_CROSSINGS", 2.0))
     # 2026-12-15 (XRP knife-edge death replay): near-strike residence
     # fraction.  The crossing counter above only sees literal straddles —
@@ -2442,6 +2470,24 @@ def pinned_fav_enabled() -> bool:
     return _env_flag("MERID_PINNED_FAV_ENABLED", False)
 
 
+def pinned_fav_sides() -> frozenset:
+    """Sides owned by the pinned-favorite lane.
+
+    The dense Dec-2026 model-calibration panel shows a large early-pin
+    asymmetry: YES-held 91-96c pins at TTE 600-719s settled cleanly while
+    the mirror-image NO-held deep pins did not.  Production therefore scopes
+    the lane with ``MERID_PINNED_FAV_SIDES`` (default both for backwards
+    compatibility in isolated tests); the live .env sets ``yes``.
+    """
+    raw = os.environ.get("MERID_PINNED_FAV_SIDES", "yes,no")
+    out = {
+        tok.strip().lower()
+        for tok in str(raw).split(",")
+        if tok.strip().lower() in ("yes", "no")
+    }
+    return frozenset(out or ("yes", "no"))
+
+
 def pinned_fav_tte_floor_exempt() -> bool:
     """2026-11-06: scoped exemption from the generic engine TTE floor.
 
@@ -2887,6 +2933,13 @@ def pinned_fav_block(
     """
     if not pinned_fav_enabled():
         return None
+    _pf_sides = pinned_fav_sides()
+    if _pf_sides != frozenset(("yes", "no")):
+        # Production always passes held_side; fail closed when a scoped lane
+        # is asked to admit a missing or out-of-scope side.  The default
+        # both-side configuration preserves the legacy/test contract.
+        if str(held_side or "").strip().lower() not in _pf_sides:
+            return "pinned_fav_side"
     if not pinned_fav_band_match(side_price_cents):
         # Fail closed when armed: a caller that forgot the band pre-check
         # must get a veto, not a pass.

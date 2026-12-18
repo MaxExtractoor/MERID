@@ -348,6 +348,17 @@ def cheap_no_enabled() -> bool:
     return _env_flag("MERID_CHEAP_NO_LANE_ENABLED", False)
 
 
+def cheap_no_assets() -> frozenset:
+    # 2026-12-18: per-asset scope from the route-matched first-touch panel.
+    # The validated 37-39c/TTE 600-899/p_model>=0.35 cohort decomposed
+    # positive on BTC (+6.68), XRP (+9.49), DOGE (+6.87), SOL (+3.06) but
+    # NEGATIVE on ETH (-3.89c) — the fade does not transfer to ETH's
+    # weak-pin population.  ETH stays out until the probe's own settled
+    # measurement says otherwise; graduation is per-asset, not blanket.
+    raw = os.environ.get("MERID_CHEAP_NO_ASSETS", "BTC,XRP,DOGE,SOL")
+    return frozenset(a.strip().upper() for a in raw.split(",") if a.strip())
+
+
 def cheap_no_price_lo() -> float:
     return _env_float("MERID_CHEAP_NO_PRICE_LO", 25.0)
 
@@ -373,6 +384,31 @@ def cheap_no_min_ev_cents() -> float:
 
 def cheap_no_min_p() -> float:
     return _env_float("MERID_CHEAP_NO_MIN_P", 0.12)
+
+
+def cheap_no_min_model_p() -> float:
+    """Raw-model reachability floor for the weak-favorite fade.
+
+    Dense-panel decomposition of NO 37-39c / TTE 600-899s shows the toxic
+    subset is the strong-pin case: raw p_model below ~0.35 ran negative,
+    while the contested weak-favorite cohort at 0.35-0.45 was positive.
+    The empirical overlay must not rescue entries the underlying state says
+    are true strong pins; fade edge exists only when the favorite is weak.
+    """
+    return _env_float("MERID_CHEAP_NO_MIN_MODEL_P", 0.0)
+
+
+def cheap_no_entry_basis() -> str:
+    """Execution basis the cheap-NO cohort was validated on.
+
+    The legacy 25-40c lane was bid/maker-only and its fills were adversely
+    selected.  The dense Dec-2026 route-matched panel instead validates the
+    narrow 37-39c weak-favorite-fade cohort at the executable ask.  Live
+    config sets ``MERID_CHEAP_NO_ENTRY_BASIS=ask``; ``bid`` preserves the
+    legacy maker probe semantics for tests/rollback.
+    """
+    basis = os.environ.get("MERID_CHEAP_NO_ENTRY_BASIS", "bid").strip().lower()
+    return basis if basis in ("bid", "ask") else "bid"
 
 
 def cheap_no_max_contracts() -> float:
@@ -406,12 +442,16 @@ def cheap_no_block(
     p_selected: Optional[float] = None,
     entry_price_basis: Optional[str] = None,
     ticker: Optional[str] = None,
+    p_model_raw: Optional[float] = None,
+    asset: Optional[str] = None,
 ) -> Optional[str]:
     """Strict cheap-NO-settle admission gate.  NO side only — the pooled
     YES-side cheap cohort measured flat-to-negative while cheap NO on
     YES-heavy books carried the underpricing."""
     if not cheap_no_enabled():
         return "cheap_no_disabled"
+    if asset and str(asset).upper() not in cheap_no_assets():
+        return "cheap_no_asset_scope"
     if str(side or "").lower() != "no":
         return "cheap_no_side"
     if not cheap_no_band_match(side_price_cents):
@@ -430,8 +470,16 @@ def cheap_no_block(
         _p = None
     if _p is None or _p < cheap_no_min_p():
         return "cheap_no_low_p"
-    if entry_price_basis != "bid":
-        return "cheap_no_basis_not_bid"
+    try:
+        _pm = float(p_model_raw) if p_model_raw is not None else None
+    except (TypeError, ValueError):
+        _pm = None
+    _pm_floor = cheap_no_min_model_p()
+    if _pm_floor > 0.0 and (_pm is None or _pm < _pm_floor):
+        return "cheap_no_low_model_p"
+    required_basis = cheap_no_entry_basis()
+    if entry_price_basis != required_basis:
+        return f"cheap_no_basis_not_{required_basis}"
     if ticker and lane_attempts_exhausted(CHEAP_NO_LANE_ID, ticker):
         return "cheap_no_attempts_exhausted"
     return None

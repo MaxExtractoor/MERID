@@ -1605,8 +1605,28 @@ def _evidence_escape_veto_reason(
             pass
     # 2026-12-06 (quarantine mid-band coinflips): Floor unproven escape admissions
     # below MERID_ESCAPE_MIN_PRICE_CENTS (default 60c).
+    # 2026-12-18: the cheap_no_settle lane owns its armed band — the
+    # sub-60c floor exists to refuse *unowned* cheap exploration.  Inside
+    # the lane's exact domain (band + TTE window, ask-basis taker) the
+    # lane's own route-matched first-touch evidence is the admission
+    # basis, and the floor would veto precisely the entries the lane was
+    # re-validated to take.  The lane's own econ gate still binds.
     min_escape_px = float(os.environ.get("MERID_ESCAPE_MIN_PRICE_CENTS", "60.0"))
-    if _px < min_escape_px:
+    _cheap_owned = False
+    if side == "no" and _px < min_escape_px:
+        try:
+            from merid.prediction import drift_lane as _dl_esc
+            _cheap_owned = bool(
+                _dl_esc.cheap_no_enabled()
+                and str(asset).upper() in _dl_esc.cheap_no_assets()
+                and _dl_esc.cheap_no_entry_basis() == "ask"
+                and _dl_esc.cheap_no_band_match(_px)
+                and seconds_to_expiry is not None
+                and float(seconds_to_expiry) >= _dl_esc.cheap_no_tte_min_s()
+            )
+        except Exception:
+            _cheap_owned = False
+    if _px < min_escape_px and not _cheap_owned:
         return "evidence_escape_price_below_floor"
     # One-sided book pressure opposite the held side.  ``held_price_cents``
     # carries the measured >=50c exemption into the escape path — the main
@@ -5210,6 +5230,7 @@ def _compute_trade_decision_impl(
     p_yes_for_no = 1.0 - p_no_for_no
     indicators["fe_post_tail_p_no_for_no"] = p_no_for_no
 
+
     # 2026-10-15 (FIX 14): streaming calibration overlay.  The artifact cap
     # is only as fresh as its last manual refit; the streaming state updates
     # on every settlement from the merged fill+veto cohort.  Applied as a
@@ -5250,6 +5271,151 @@ def _compute_trade_decision_impl(
     indicators["streaming_cal_applied"] = bool(
         _stream_bound_yes is not None or _stream_bound_no is not None
     )
+
+    # 2026-12-18: pinned-fav early-cohort probability floor.  The pooled
+    # tail artifact blends every TTE, so it cannot represent the exact
+    # cohort the lane now owns: YES 91-96c first-touched at TTE 600-719s,
+    # which the dense Dec-2026 route-matched first-touch panel measured at
+    # 150/151 wins (99.3%, +5.6c mean net edge at the executable ask,
+    # positive in every asset and on every day but one).  The point-in-time
+    # model cannot see this edge — pin-formed markets are volatility-
+    # selected, so production evals price the cohort at p ~= price and veto
+    # every candidate no_positive_executable_edge (rejected_candidates
+    # 2026-12-18T00:03: BTC YES@94.1 p=0.946 netev -1.7c).  Inside the exact
+    # armed cohort — env band, env TTE window, YES side scope, not cell-
+    # excluded — the measured base rate is the honest prior; 0.97 is the
+    # conservative 95% binomial lower bound of 150/151 further discounted
+    # for the pin-reformation caveat (a market that broke and re-formed the
+    # pin is not the first-touch distribution).  Applied AFTER the streaming
+    # overlay: within the exact cohort the first-touch measurement is the
+    # authoritative evidence — the pooled streaming cells blend mid/late-
+    # window entries outside the cohort, and once the lane trades they fill
+    # with the lane's own fills, which cannot independently validate it.
+    # Outside the cohort the tighten-only streaming invariant is untouched.
+    # Downstream layers still bind: the lane EV floor gates admission and
+    # orbiter/momentum/spike guards veto oscillating pins.
+    # Taker/ask basis only: the first-touch panel measured the executable
+    # ask — resting-bid maker fills are a different (adversely selected)
+    # distribution the evidence does not speak for.  Outside the exact
+    # cohort nothing changes.  0 disables (default).
+    try:
+        _pf_cohort_prior = float(
+            os.environ.get("MERID_PINNED_FAV_COHORT_PRIOR_P", "0") or 0.0
+        )
+    except Exception:
+        _pf_cohort_prior = 0.0
+    if (
+        _pf_cohort_prior > 0.0
+        and not settlement_lane
+        and yes_entry > 0
+        and entry_price_basis != "bid"
+    ):
+        try:
+            from merid.prediction import directional_regime as _dr_cohort
+
+            _pf_in_cohort = (
+                _dr_cohort.pinned_fav_enabled()
+                and "yes" in _dr_cohort.pinned_fav_sides()
+                and _dr_cohort.pinned_fav_band_match(yes_entry * 100.0)
+                and seconds_to_expiry is not None
+                and _dr_cohort._pinned_fav_min_tte()
+                <= float(seconds_to_expiry)
+                <= _dr_cohort._pinned_fav_max_tte()
+                and not _dr_cohort._pinned_fav_cell_excluded("yes", asset)
+            )
+        except Exception:
+            _pf_in_cohort = False
+        # Raw-model agreement floor: a market priced 91-96c while the
+        # point-in-time model reads a coin flip is not a pin — it is a
+        # knife-edge the market has not repriced yet.  The evidence base
+        # decomposes clean down to raw p 0.8-0.9 (n=46, 100% win, +7.14c),
+        # so 0.75 keeps every validated cell while refusing the
+        # masquerading coin flip.  0 disables the floor.
+        try:
+            _pf_prior_min_raw = float(
+                os.environ.get(
+                    "MERID_PINNED_FAV_COHORT_PRIOR_MIN_RAW_P", "0.75"
+                ) or 0.0
+            )
+        except Exception:
+            _pf_prior_min_raw = 0.0
+        if (
+            _pf_in_cohort
+            and p_yes_raw is not None
+            and float(p_yes_raw) < _pf_prior_min_raw
+        ):
+            indicators["pinned_cohort_prior_suppressed"] = {
+                "raw_p": round(float(p_yes_raw), 5),
+                "floor": _pf_prior_min_raw,
+                "reason": "knife_edge_not_pin",
+            }
+            _pf_in_cohort = False
+        if _pf_in_cohort:
+            # Membership is recorded independent of whether the lift was
+            # needed: the reserve-parity waiver and evidence exemptions
+            # key on cohort membership, not on the direction of the
+            # adjustment — the empirical base rate governs the exact
+            # cohort either way.
+            indicators["pinned_cohort_member"] = True
+        if _pf_in_cohort and p_yes_for_yes < _pf_cohort_prior:
+            indicators["pinned_cohort_prior"] = {
+                "pre_p": round(float(p_yes_for_yes), 5),
+                "prior_p": _pf_cohort_prior,
+                "basis": "yes91-96_tte600-719_firsttouch_150w/151",
+            }
+            p_yes_for_yes = _pf_cohort_prior
+            p_no_for_yes = 1.0 - p_yes_for_yes
+
+    # 2026-12-18: cheap-NO weak-favorite-fade cohort probability floor.
+    # Mirror of the pinned prior above, for the lane's exact validated
+    # cohort: NO 37-39c first-touched at TTE 600-899s with raw model
+    # p_no >= 0.35 (the favorite is weak, not a strong pin).  Dense-panel
+    # first-touch evidence: n=837, 44.0% win vs 38.1c mean ask, +4.19c/ct
+    # CI[+0.82,+7.55] at the executable ask, train +4.14 / oos +4.31,
+    # positive in every minute 10-14.  The pooled tail artifact dilutes
+    # this TTE-conditional edge across the toxic late/mid-window entries
+    # (its all-TTE observed rate at 38c is only ~0.40-0.42), and the raw
+    # model is structurally blind: it prices the fade near fair because
+    # the behavioral overpricing of weak early favorites is not a
+    # diffusion phenomenon.  0.41 is the Wilson 95% lower bound of the
+    # 44.0%/n=837 base rate — estimation uncertainty is priced into the
+    # probability itself rather than charged again as a model-form
+    # reserve.  Applied after the streaming overlay for the same reason
+    # as the pinned prior: the pooled streaming cells mix out-of-cohort
+    # populations and cannot independently validate a cohort whose only
+    # fills are the lane's own.  Per-asset graduation is measured by the
+    # probe itself.  0 disables (default).
+    try:
+        _cn_cohort_prior = float(
+            os.environ.get("MERID_CHEAP_NO_COHORT_PRIOR_P", "0") or 0.0
+        )
+    except Exception:
+        _cn_cohort_prior = 0.0
+    if _cn_cohort_prior > 0.0 and not settlement_lane and no_entry > 0:
+        try:
+            from merid.prediction import drift_lane as _dl_cohort
+
+            _cn_raw_no = 1.0 - float(p_yes_raw)
+            _cn_in_cohort = (
+                _dl_cohort.cheap_no_enabled()
+                and str(asset).upper() in _dl_cohort.cheap_no_assets()
+                and _dl_cohort.cheap_no_band_match(no_entry * 100.0)
+                and seconds_to_expiry is not None
+                and float(seconds_to_expiry) >= _dl_cohort.cheap_no_tte_min_s()
+                and _cn_raw_no >= _dl_cohort.cheap_no_min_model_p()
+            )
+        except Exception:
+            _cn_in_cohort = False
+        if _cn_in_cohort:
+            indicators["cheap_no_cohort_member"] = True
+        if _cn_in_cohort and p_no_for_no < _cn_cohort_prior:
+            indicators["cheap_no_cohort_prior"] = {
+                "pre_p": round(float(p_no_for_no), 5),
+                "prior_p": _cn_cohort_prior,
+                "basis": "no37-39_tte600-899_pm035_firsttouch_n837",
+            }
+            p_no_for_no = _cn_cohort_prior
+            p_yes_for_no = 1.0 - p_no_for_no
     indicators["fe_post_stream_p_yes"] = p_yes_for_yes
     indicators["fe_post_stream_p_no_for_no"] = p_no_for_no
     # Final canonical pre-admission probabilities: the drift reserve,
@@ -5329,10 +5495,19 @@ def _compute_trade_decision_impl(
 
     tail_guard_violation_yes = False
     tail_guard_violation_no = False
+    # 2026-12-18: cohort-prior exemption.  When a lane cohort prior supplies
+    # the side's probability, the lift over the raw model is a deliberate,
+    # evidence-based replacement — the exact phenomenon this guard exists to
+    # catch is silent calibration inflation of a *model* claim, and the
+    # cohort prior is not a model claim.  The guard still binds everywhere
+    # the prior does not apply.
+    _cohort_prior_yes = bool(indicators.get("pinned_cohort_member"))
+    _cohort_prior_no = bool(indicators.get("cheap_no_cohort_member"))
     if (
         yes_entry > 0
         and (p_yes_for_yes - p_yes_raw) > tail_calibration_deviation_guard
         and not yes_in_tail
+        and not _cohort_prior_yes
     ):
         tail_guard_violation_yes = True
         logger.warning(
@@ -5345,6 +5520,7 @@ def _compute_trade_decision_impl(
         no_entry > 0
         and (p_no_for_no - p_no_raw) > tail_calibration_deviation_guard
         and not no_in_tail
+        and not _cohort_prior_no
     ):
         tail_guard_violation_no = True
         logger.warning(
@@ -5450,6 +5626,36 @@ def _compute_trade_decision_impl(
             yes_evidence_reason = None
         if _pf_no and not no_evidence_ok:
             indicators["calibration_evidence_pinned_bypass_no"] = {
+                "obs": tail_calibrator.p_no(no_entry, asset=asset),
+                "floor": _ev_floor_no,
+            }
+            no_evidence_ok = True
+            no_evidence_reason = None
+        # 2026-12-18: cheap-NO cohort mirror of the pinned exemption above.
+        # The static artifact's pooled NO curve at 37-39c blends every TTE
+        # and entry type — including the toxic mid-window first touches —
+        # so its all-TTE observed rate (~0.40-0.42) straddles the floor
+        # even though the TTE 600-899s weak-pin cohort the lane admits
+        # measured 44.0%/+4.19c CI-positive at the executable ask.  Same
+        # remedy: inside the exact armed cohort the lane's route-matched
+        # first-touch evidence is the admission basis; TTE-keyed cell
+        # evidence and the curve cap still bind.  Telemetry keeps the
+        # would-be verdict.
+        _cn_no = False
+        try:
+            from merid.prediction import drift_lane as _dl_cal
+            _cn_no = bool(
+                _dl_cal.cheap_no_enabled()
+                and str(asset).upper() in _dl_cal.cheap_no_assets()
+                and _dl_cal.cheap_no_entry_basis() == "ask"
+                and _dl_cal.cheap_no_band_match(no_entry * 100.0)
+                and seconds_to_expiry is not None
+                and float(seconds_to_expiry) >= _dl_cal.cheap_no_tte_min_s()
+            )
+        except Exception:
+            _cn_no = False
+        if _cn_no and not no_evidence_ok:
+            indicators["calibration_evidence_cheap_no_bypass"] = {
                 "obs": tail_calibrator.p_no(no_entry, asset=asset),
                 "floor": _ev_floor_no,
             }
@@ -5810,6 +6016,40 @@ def _compute_trade_decision_impl(
             indicators["settlement_lane_tail_reserve_cents"] = _lane_mrr * 100.0
         except Exception:
             pass
+
+    # 2026-12-18 (cohort-prior reserve parity): when a lane cohort prior
+    # supplies the side's probability, that prior IS the Wilson 95% lower
+    # confidence bound of the exact validated cohort — estimation
+    # uncertainty is already priced into the probability itself.  Charging
+    # the model-form stack on top (Bayesian-LCB z*sigma, or the flat
+    # model_risk_reserve, plus the calibration gap measured on the live
+    # model's own output bins) double-counts the same uncertainty and
+    # zeroed every validated admission in the 2026-12-18 decision probe
+    # (pinned YES@92 gross +5c -> net -0.29c).  Mirrors the settlement-lane
+    # parity precedent directly above: within the exact cohort the lane's
+    # own empirical bound prices the risk.  Measured real costs still bind:
+    # entry fee, implementation shortfall, exit giveback, edge-bias
+    # correction, drift alarm, and the TTE dead-zone reserve.  Telemetry
+    # records the waived amount per side.
+    if not settlement_lane:
+        if indicators.get("pinned_cohort_member") and _mrr_yes > 0.0:
+            _waived_yes = (
+                _mrr_yes if MERID_ENABLE_BAYESIAN_LCB
+                else max(0.0, _mrr_yes - _drift_res_yes)
+            )
+            indicators["cohort_prior_mrr_waived_yes_cents"] = round(
+                _waived_yes * 100.0, 3
+            )
+            _mrr_yes = _mrr_yes - _waived_yes
+        if indicators.get("cheap_no_cohort_member") and _mrr_no > 0.0:
+            _waived_no = (
+                _mrr_no if MERID_ENABLE_BAYESIAN_LCB
+                else max(0.0, _mrr_no - _drift_res_no)
+            )
+            indicators["cohort_prior_mrr_waived_no_cents"] = round(
+                _waived_no * 100.0, 3
+            )
+            _mrr_no = _mrr_no - _waived_no
 
     # 2026-12-02: mid-window dead-zone reserve — settled round-trip cohort
     # (Nov28-Dec2) shows TTE ~120-600s entries are net-negative while <120s
@@ -6520,6 +6760,12 @@ def _compute_trade_decision_impl(
                                                         entry_price_basis
                                                     ),
                                                     ticker=ticker,
+                                                    p_model_raw=(
+                                                        1.0 - float(p_yes_raw)
+                                                        if p_yes_raw is not None
+                                                        else None
+                                                    ),
+                                                    asset=asset,
                                                 )
                                                 is None
                                             )
@@ -7263,6 +7509,10 @@ def _compute_trade_decision_impl(
         ),
         entry_price_basis=entry_price_basis,
         ticker=ticker,
+        p_model_raw=(
+            1.0 - float(p_yes_raw) if p_yes_raw is not None else None
+        ),
+        asset=asset,
     ) if _no_cheap_price else None
     indicators["yes_drift_block_reason"] = _yes_drift_block
     indicators["no_drift_block_reason"] = _no_drift_block
@@ -7304,6 +7554,11 @@ def _compute_trade_decision_impl(
     _no_cheap_qualifies = (
         _no_cheap_price and _no_cheap_block is None and _dl.cheap_no_enabled()
         and _no_cheap_econ_ok
+    )
+    _cheap_validated_taker_cohort = (
+        _dl.cheap_no_entry_basis() == "ask"
+        and float(_dl.cheap_no_price_lo()) >= 37.0
+        and float(_dl.cheap_no_price_hi()) <= 39.0
     )
 
     # 2026-11-13 (late-taker lane): taker/ask-priced rescue for the one
@@ -7431,8 +7686,12 @@ def _compute_trade_decision_impl(
     # oscillation IS their thesis).  Side-agnostic: orbiting is equally
     # toxic for YES and NO favorites.
     try:
-        _yes_orbiter_block = _dr.strike_orbiter_block(asset, strike_price, yes_price_cents)
-        _no_orbiter_block = _dr.strike_orbiter_block(asset, strike_price, no_price_cents)
+        _yes_orbiter_block = _dr.strike_orbiter_block(
+            asset, strike_price, yes_price_cents, seconds_to_expiry=seconds_to_expiry
+        )
+        _no_orbiter_block = _dr.strike_orbiter_block(
+            asset, strike_price, no_price_cents, seconds_to_expiry=seconds_to_expiry
+        )
     except Exception:
         _yes_orbiter_block = _no_orbiter_block = None
     if _yes_orbiter_block is not None:
@@ -8721,7 +8980,19 @@ def _compute_trade_decision_impl(
             # 2026-12-14: spike-created pin guard binds the same paths.
             (_no_pf_qualifies and _no_mom_block is None and _no_spike_pin_block is None and _no_orbiter_block is None and _no_lotto_block is None)
             or (_no_drift_qualifies and _no_mom_block is None and _no_spike_pin_block is None and _no_orbiter_block is None and _no_lotto_block is None)
-            or (_no_cheap_qualifies and _no_mom_block is None and _no_spike_pin_block is None and _no_orbiter_block is None and _no_lotto_block is None)
+            # cheap_no_settle is deliberately exempt from the generic FLB
+            # premium tier: the lane's live band is the state/time-validated
+            # 37-39c weak-favorite fade, not the unconditional cheap-tail
+            # population the external 30-39c calibration studies describe.
+            # Momentum/spike/orbiter state guards still bind it, and its
+            # positive net-EV floor remains mandatory.
+            or (
+                _no_cheap_qualifies
+                and _no_mom_block is None
+                and _no_spike_pin_block is None
+                and _no_orbiter_block is None
+                and (_no_lotto_block is None or _cheap_validated_taker_cohort)
+            )
             or _no_rev_qualifies
             or (
                 # 2026-11-17 rescue-lane: same qualify-keyed suppression

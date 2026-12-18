@@ -269,6 +269,31 @@ def _probe_lane_max_contracts() -> float:
     return max(0.01, min(v, 100.0))
 
 
+def _fixed_probe_lane_contracts(decision_lane: Optional[str]) -> float:
+    """Exact validation size for lanes listed in MERID_FIXED_SIZE_PROBE_LANES.
+
+    Lane caps alone cannot create a fixed-size experiment: quarter-Kelly may
+    legally shrink a validated 1-contract probe to 0.25 contracts, making the
+    realized sample impossible to compare with the pre-registered shadow
+    cohort.  A listed lane is therefore normalized to exactly
+    MERID_FIXED_SIZE_PROBE_CONTRACTS after every ordinary sizing reduction.
+    Hard zero-size risk vetoes remain zero — this only normalizes positive
+    approvals inside lanes whose own caps already bound the same size.
+    """
+    lane = str(decision_lane or "").strip()
+    if not lane:
+        return 0.0
+    raw = os.environ.get("MERID_FIXED_SIZE_PROBE_LANES", "")
+    lanes = {tok.strip() for tok in str(raw).split(",") if tok.strip()}
+    if lane not in lanes:
+        return 0.0
+    try:
+        v = float(os.environ.get("MERID_FIXED_SIZE_PROBE_CONTRACTS", "1.0"))
+    except Exception:
+        v = 1.0
+    return max(0.01, min(v, 3.0))
+
+
 def _probe_restricted_evidence(decision: Any) -> Tuple[bool, str]:
     """True when the selected side entered on *refused* evidence.
 
@@ -11429,6 +11454,18 @@ class LeanAgent15m:
                     "MERID_LATE_TAKER_IOC_CROSS", "1"
                 ).strip().lower() in ("1", "true", "yes")
             )
+            # cheap_no_settle's live 37-39c cohort was validated at the
+            # executable ask.  When configured for that cohort it must keep
+            # the taker route even if its uncertainty interval is still wide;
+            # flipping it post-only re-creates the legacy maker adverse-
+            # selection distribution the redesign is trying to leave behind.
+            _cn_taker = False
+            if _decision_lane == "cheap_no_settle":
+                try:
+                    from merid.prediction import drift_lane as _dl_route
+                    _cn_taker = _dl_route.cheap_no_entry_basis() == "ask"
+                except Exception:
+                    _cn_taker = False
             _cross_as_taker = (
                 _bounded_taker_cross
                 and liquidity_role == "taker"
@@ -11437,6 +11474,7 @@ class LeanAgent15m:
                     or _pf_taker_probe
                     or _wq_taker
                     or _lt_taker
+                    or _cn_taker
                 )
             )
             if (
@@ -11446,6 +11484,7 @@ class LeanAgent15m:
                 and not _pf_taker_probe
                 and not _wq_taker
                 and not _lt_taker
+                and not _cn_taker
             ):
                 logger.info(
                     "[PROBE-NO-TAKER] asset=%s side=%s lane=%s - taker cross "
@@ -12058,6 +12097,30 @@ class LeanAgent15m:
                     decision = replace(
                         decision,
                         approved_size_cc=Decimal(str(_bounded_cc)),
+                    )
+            if (
+                _decision_lane == "settlement_convergence"
+                and decision.selected_outcome is not None
+            ):
+                # Settlement entries ride to expiry by design.  The lane can
+                # remain open, but its validation size is capped separately
+                # from Kelly because one deep-tail photo-finish loss otherwise
+                # erases dozens of small convergence wins.
+                try:
+                    _settle_cap_ct = float(
+                        os.environ.get("MERID_SETTLEMENT_CONVERGENCE_MAX_CONTRACTS", "6")
+                    )
+                except Exception:
+                    _settle_cap_ct = 6.0
+                _settle_cc = _contract_cap_to_cc(max(0.01, min(_settle_cap_ct, 6.0)))
+                if _settle_cc > 0 and int(decision.approved_size_cc) > _settle_cc:
+                    decision.indicators["settlement_validation_size_cap"] = {
+                        "requested_contracts": float(decision.approved_size_cc) / 100.0,
+                        "capped_contracts": _settle_cc / 100.0,
+                    }
+                    decision = replace(
+                        decision,
+                        approved_size_cc=Decimal(str(_settle_cc)),
                     )
             # 2026-10-05: canary_taker emission gate — the decision-side
             # admission already ran; here we enforce the lane's own budget:
@@ -12814,6 +12877,24 @@ class LeanAgent15m:
                 )
             )
             return None
+
+        _fixed_probe_ct = _fixed_probe_lane_contracts(_decision_lane)
+        if (
+            _fixed_probe_ct > 0.0
+            and decision.selected_outcome is not None
+            and int(decision.approved_size_cc) > 0
+        ):
+            _fixed_cc = _contract_cap_to_cc(_fixed_probe_ct)
+            if _fixed_cc > 0 and int(decision.approved_size_cc) != _fixed_cc:
+                decision.indicators["fixed_size_probe"] = {
+                    "lane": _decision_lane,
+                    "pre_contracts": float(decision.approved_size_cc) / 100.0,
+                    "contracts": _fixed_probe_ct,
+                }
+                decision = replace(
+                    decision,
+                    approved_size_cc=Decimal(str(_fixed_cc)),
+                )
 
         return {
             "ticker": getattr(market, "ticker", asset),

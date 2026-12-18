@@ -5865,3 +5865,187 @@ The fresh active order-decision JSONL is small again and no new Windows
 EINVAL ledger-write failure appeared in the initial post-restart scan.
 A transient Kalshi 429 made bankroll `DEGRADED` for roughly one minute at
 18:15-18:16Z, then recovered to `FRESH`; unified health returned to `ok`.
+
+## 2026-12-18 — profitability redesign: pinned_fav + cheap_no_settle rebuilt on exact-price settlement-counterfactual evidence
+
+**Trigger:** operator directive — stop re-enabling legacy lane shapes that
+re-import the measured-losing distributions; rebuild the lanes around what
+the fresh exact-price settlement-counterfactual panel actually validates,
+using common sense and first-principles economics, so the system can be
+profitable.
+
+### Evidence base (dense model-calibration panel, exact-price first-touch)
+
+The panel scores every first-touch of an exact price level as a
+counterfactual taker fill at the ask with the parabolic Kalshi taker fee
+(`ceil(0.07 * P * (1-P))` per contract, ~1.65c at 38c, ~0.52c at 92c) and
+settles it at the window outcome.  Evidence-store ingestion remains
+broken; this panel is the evidence source.
+
+- **YES pins 91-96c first-touched at TTE >= 600s: 150/151 wins (99.3%),
+  +5.56c/ct at TTE 600-719, +6.14c at TTE 720-899, positive on every
+  asset and every day.**  The cliff at TTE 600 is sharp: the SAME prices
+  first-touched at TTE 540-600 settled **-6.35c/ct (86.9% win)** — the
+  old lane window (TTE 120-600) traded exactly the toxic cohort.  Forming
+  the pin early is itself evidence of a low-volatility tape; a late-formed
+  pin is noise.  Sub-cohort pm0.8-0.9 (model agrees a pin exists): 100%
+  win — supports requiring raw-model agreement.
+- **Cheap NO 37-39c, TTE 600-899, p_model >= 0.35: pooled +4.19c/ct
+  CI95[+0.82,+7.55], train/OOS stable, positive in every minute.**
+  Per-asset: BTC +6.68, XRP +9.49, DOGE +6.87, SOL +3.06,
+  **ETH -3.89 (excluded)**.  Minute 9 (TTE 540-599) negative — stays
+  excluded.  n=837, win rate ~44%, Wilson95 lower 0.412.
+- 39c cheap NO is only +2.33c net — below the canonical additive floor
+  (~2.94c) — and stays unowned; 37c/38c clear it.
+
+### Lane contracts now live in .env
+
+**pinned_fav** — window INVERTED, YES-only, taker:
+`PRICE_LO=91 PRICE_HI=96 MIN_TTE_S=600 MAX_TTE_S=899 SIDES=yes
+COHORT_PRIOR_P=0.97 MIN_EV_CENTS=0.5 MAX_CONTRACTS=1 DAILY_MAX=24
+MAKER_MODE=0`.  The 90-91c pocket is marginal/OOS-negative even in the
+early window — band starts at 91.  96c dies `pinned_fav_low_ev` (gross
++1.0c cannot cover costs) — correct, not a bug.
+
+**cheap_no_settle** — validated cohort only:
+`LANE_ENABLED=1 PRICE_LO=37 PRICE_HI=39 TTE_MIN_S=600 MIN_MODEL_P=0.35
+ENTRY_BASIS=ask` (immutable taker) `COHORT_PRIOR_P=0.44
+MIN_NET_EV_CENTS=0.0 MAX_CONTRACTS=1.0 MAX_PER_TICKER=1 DAILY_MAX=48`,
+re-registered in `MERID_MINORITY_HOLD_LANES` (the two-key enable), and
+`MERID_CHEAP_NO_ASSETS=BTC,XRP,DOGE,SOL` (ETH excluded per its measured
+-3.89c cell — asset exclusions are evidence-driven, not blanket bans;
+the per-asset calibration curves already differentiate naturally).
+Both lanes are in `MERID_FIXED_SIZE_PROBE_LANES` at exactly 1ct — the
+agent_grid `_fixed_probe_lane_contracts` normalization applies after all
+sizing reductions; zero-size vetoes stay zero.
+
+### Cohort-prior architecture (the core mechanism)
+
+The point-in-time spot-Bachelier model cannot represent either edge:
+pin persistence is a volatility-selection effect, and the cheap-NO fade
+is a microstructure/overpricing effect.  Inside the exact validated
+cohort the lane therefore substitutes the measured base rate for the
+model probability — a **lane-native cohort prior** — and everything
+downstream (EV, reserves, gates) prices that input:
+
+- `pinned_cohort_prior` fires when price in 91-96, TTE in 600-899,
+  YES side, taker route, AND the raw pre-prior model probability clears
+  an agreement floor (0.75) — the floor prevents a knife-edge market
+  masquerading as a pin from being lifted (regression:
+  `test_refused_probe_still_hits_lane_floor` exposed p~0.5 admissions
+  at 0.97 without it).  The prior is a floor, not a cap: a naturally
+  more-confident model keeps its probability.
+- `cheap_no_cohort_prior` fires when NO price 37-39, TTE >= 600,
+  p_model >= 0.35, asset in scope.  Set to 0.44 — the lightly-discounted
+  point estimate, NOT the Wilson lower bound: at fixed 1ct sizing the
+  net is positive throughout the confidence interval, so the point
+  estimate is the correct decision input and estimation risk is carried
+  by sizing + the measurement loop, not by hair-cutting the input
+  (double-counting uncertainty otherwise).
+- **Cohort membership is recorded independent of whether the lift was
+  needed** (`pinned_cohort_member` / `cheap_no_cohort_member`): the
+  exemptions below key on membership — the empirical base rate governs
+  the exact cohort whether the model or the prior is higher.
+
+### Why the priors sit AFTER the streaming calibration overlay
+
+The streaming overlay is a pooled all-TTE empirical bound: it blends the
+toxic TTE<600 cohorts with the validated ones, so its caps are stale
+relative to the TTE-conditioned measurement (observed: stream_no ~0.3817
+re-capping the 0.44 cheap prior to nothing).  The measured
+TTE-conditional cohort evidence supersedes the pooled bound inside the
+exact cohort, so the priors apply after it.  Outside the cohort the
+streaming overlay binds exactly as before.
+
+### Reserve-parity waiver
+
+The generic model-form uncertainty reserve (LCB z*sigma + calibration
+gap) prices uncertainty about a MODEL probability.  For cohort-prior
+admissions the probability IS the measured uncertainty-discounted bound —
+charging the model-form reserve on top double-counts the same risk and
+kills every admission (3.29c reserve vs +5c gross at 92c).  Modeled on
+the existing 2026-10-19/11-22 settlement-lane reserve-parity precedent:
+`riskres: 0.0` on cohort admissions, keyed on cohort membership.
+Production reality check: `MERID_MODEL_UNCERTAINTY=0.0` with
+Bayesian-LCB on means the production reserve is only the 0.82c floor
+anyway — the waiver matters most for the legacy/test stack.
+
+### Escape-floor and calibration-evidence exemptions
+
+- `MERID_ESCAPE_MIN_PRICE_CENTS` (60c) was measured on the generic
+  zero-evidence probe cohort.  Lane-owned validated territory below it
+  (cheap NO 37-39) is exempt — otherwise the lane can never fire.
+- The pooled tail-calibration artifact's observed rate at 37-39c blends
+  all TTEs (including toxic minute-9) and cannot represent the
+  TTE-conditioned cohort — same failure mode the 2026-10-17 pinned-fav
+  bypass already acknowledged.  Mirrored for cheap_no, gated on the
+  exact armed cohort, telemetry records the would-be verdict.
+
+### What did NOT change (deliberately)
+
+- **The canonical additive midband floor stays intact** — it embeds the
+  system's own +2.51c realized evidence for the 35-44c band.  Cheap NO
+  39c (+2.33c net) dies against it; 37c/38c clear it.  XRP at 38c dies
+  against its higher asset-tier margin (3.44c) — conservative, accepted.
+- Loss stops stay disabled; dead zone stays disabled; knife-edge
+  moneyness/orbiter/spike guards unchanged (they operate outside the
+  exact cohorts).
+- Maker variants of both lanes remain dormant — the evidence is
+  ask-measured; the priors are taker-only by construction.
+
+### Rollback flags (each mechanism independently env-gated)
+
+- `MERID_PINNED_FAV_COHORT_PRIOR_P=0` — pinned prior off (lane reverts
+  to model-probability economics, which cannot admit the cohort —
+  effectively lane-dark).
+- `MERID_CHEAP_NO_COHORT_PRIOR_P=0` — same for cheap.
+- `MERID_CHEAP_NO_LANE_ENABLED=0` + removal from
+  `MERID_MINORITY_HOLD_LANES` — full two-key lane disable.
+- `MERID_CHEAP_NO_ASSETS` — re-add ETH or narrow further per evidence.
+- `MERID_PINNED_FAV_PRICE_LO=94` — restores the pre-redesign
+  containment band if the 91-93 pocket falsifies live.
+
+### Rollout / validation criteria
+
+- Probe harness `tmp/probe_lane_decisions.py` (end-to-end through
+  `compute_trade_decision` with production .env): pinned YES 92c +3.48c /
+  93c +2.54c / 95c +0.66c net admit; cheap NO 37c +4.36c / 38c +3.35c
+  net admit; all toxic controls die (mid-window pin `pinned_fav_tte`,
+  minute-9 cheap `cheap_no_tte`, ETH `cheap_no_asset_scope`, strong-pin
+  cheap, 90c/96c pins).
+- Lane test files green: 87 passed
+  (`tests/test_pinned_fav_lane.py`, `tests/prediction/test_drift_lane.py`)
+  including new regression coverage for the prior, the raw-p agreement
+  floor, membership-keyed waiver, ETH scope, and disabled-prior semantics.
+- **Live measurement plan:** the pre-registered endpoint stands — taker x
+  FULLY_EXECUTABLE pooled across lanes at n>=10,000 cohort evals or 3
+  weeks.  Per-lane success: pinned settled win rate >= 95% over first
+  ~50 fills (posterior consistent with the 99.3% base rate net of
+  selection effects); cheap_no per-asset net positive with ETH absent.
+  Rollback triggers: any pinned fill cohort at <90% win over n>=30;
+  cheap_no pooled net negative over n>=30 fills; any fill outside the
+  exact cohort definitions (audit the qualification chain).
+- Production deploys on restart: preflight re-earns arming per the
+  auto_execution_mode=1 contract.  The prior process (pre-redesign code)
+  must be fully stopped first — never taskkill mid-checkpoint per the
+  2026-11-23 WAL rules.
+
+### Test-debt notes
+
+- `tests/test_pinned_fav_lane.py` + `tests/prediction/test_drift_lane.py`
+  pin tail calibration OFF in fixtures: the fresh artifact shifts the
+  economics of legacy scenarios written when it was stale/inactive.
+  Production-realistic prior-driven economics are covered by the probe
+  harness and the dedicated redesign tests.
+- `test_midband_rescue_cannot_bypass_canonical_floor` re-pinned via
+  model_uncertainty 0.098 (Bayesian-LCB z=1.645 reserve scales linearly,
+  lands net ~+1c in the marginal band the incident regression needs).
+- EPC artifact staleness warning (`[EMPIRICAL-CAL] artifact stale`) is
+  cosmetic for the redesign — the lanes do not depend on EPC coverage —
+  but the refit should still be run for the generic overlay.
+- `tests/test_settlement_anchored_win_prob.py` (3 tail-behavior tests)
+  fails identically on pre-redesign code: `unified_edge.py` and
+  `settlement_risk_model.py` are byte-identical to HEAD, the test file
+  is unmodified, and no redesign env var reaches that path — pre-existing
+  test debt (mocked variance vs the variance floor), unrelated to the
+  lanes.

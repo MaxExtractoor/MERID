@@ -100,6 +100,72 @@ def _load_pairs(db_path: str, since_ts: float) -> List[Tuple[str, str, str, floa
     return pairs
 
 
+def _load_pairs_mco(
+    observations_path: str,
+    settlements_path: str,
+    since_ts: float,
+) -> List[Tuple[str, str, str, float, int]]:
+    """Dense-panel fallback for the thin/broken evidence-store source.
+
+    ``logs/model_calibration_observations.jsonl`` carries the same executable
+    held-side price the decision engine evaluated, one row per ticker/side/TTE
+    minute, independent of lane ownership.  Joining it to settlement outcomes
+    avoids the circularity of the veto-only rejected-candidate source and the
+    current evidence-store ingestion outage.  Dedupe matches the evidence
+    source: earliest observation (max TTE) per ticker/side/2c bucket.
+    """
+    outcomes: Dict[str, str] = {}
+    with open(settlements_path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
+            if row.get("event_type") != "settlement_outcome":
+                continue
+            ticker = row.get("ticker")
+            outcome = str(row.get("outcome") or "").strip().lower()
+            if ticker and outcome in ("yes", "no"):
+                outcomes[str(ticker)] = outcome
+
+    best: Dict[Tuple[str, str, int], Tuple[float, float, int, str]] = {}
+    n_scanned = 0
+    with open(observations_path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
+            ticker = row.get("ticker")
+            side = str(row.get("side") or "").strip().lower()
+            if not ticker or side not in ("yes", "no") or ticker not in outcomes:
+                continue
+            try:
+                ts = float(row.get("ts"))
+                cents = float(row.get("entry_price_cents"))
+                tte = float(row.get("seconds_to_expiry"))
+            except (TypeError, ValueError):
+                continue
+            if ts < since_ts:
+                continue
+            n_scanned += 1
+            p = cents / 100.0
+            if not (PRICE_FLOOR <= p <= PRICE_CAP):
+                continue
+            key = (str(ticker), side, int(p * 50))
+            win = int(outcomes[str(ticker)] == side)
+            asset = str(row.get("asset") or "").upper()
+            cur = best.get(key)
+            if cur is None or tte > cur[0]:
+                best[key] = (tte, p, win, asset)
+    print(f"scanned {n_scanned} model-calibration rows in window")
+
+    return [
+        (ticker, side, asset, p, win)
+        for (ticker, side, _bucket), (_tte, p, win, asset) in best.items()
+    ]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument(
@@ -109,11 +175,30 @@ def main() -> int:
     )
     ap.add_argument("--out", default=OUT_PATH)
     ap.add_argument("--db", default=DB_PATH)
+    ap.add_argument(
+        "--source",
+        choices=("evidence", "mco", "auto"),
+        default="evidence",
+        help="evidence=outcome store only; mco=dense model-calibration panel; "
+        "auto=evidence first, falling back to mco when the store yields no rows.",
+    )
+    ap.add_argument("--observations", default="logs/model_calibration_observations.jsonl")
+    ap.add_argument("--settlements", default="logs/settlement_outcomes.jsonl")
     args = ap.parse_args()
 
     since = time.time() - args.days * 86400.0
     t0 = time.time()
-    pairs = _load_pairs(args.db, since)
+    source_used = args.source
+    pairs: List[Tuple[str, str, str, float, int]] = []
+    if args.source in ("evidence", "auto"):
+        pairs = _load_pairs(args.db, since)
+    # A healthy evidence store carries orders of magnitude more than 1k
+    # deduped rows over a 7d window.  Treat a sparse result as an ingestion
+    # failure in auto mode rather than promoting a thin artifact.
+    evidence_unhealthy = len(pairs) < 1000
+    if args.source == "mco" or (args.source == "auto" and evidence_unhealthy):
+        source_used = "mco"
+        pairs = _load_pairs_mco(args.observations, args.settlements, since)
     print(f"deduped (ticker,side,2c-bucket) observations: {len(pairs)} "
           f"(scan {time.time() - t0:.1f}s, window={args.days}d)")
 
@@ -160,7 +245,11 @@ def main() -> int:
         "n_trades": n_total,
         "per_asset": per_asset,
         "metadata": {
-            "source": "evidence_outcome_rows vs settled_yes",
+            "source": (
+                "model_calibration_observations vs settlement_outcomes"
+                if source_used == "mco"
+                else "evidence_outcome_rows vs settled_yes"
+            ),
             "fit_method": "per_side_pava_isotonic_regression_weighted",
             "held_side": "both",
             "no_source": "no_held_observations",

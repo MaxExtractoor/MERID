@@ -12,12 +12,15 @@ import argparse
 import collections
 import json
 import math
+import os
+from datetime import datetime, timezone
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--artifact", required=True)
 ap.add_argument("--start", required=True)
 ap.add_argument("--end", default="9999")
 ap.add_argument("--min-ev", type=float, default=2.0)
+ap.add_argument("--candidates", default=os.path.join("logs", "rejected_candidates.jsonl"))
 args = ap.parse_args()
 FEE = 1.5
 
@@ -33,21 +36,45 @@ for line in open("logs/settlement_outcomes.jsonl", "r", errors="replace"):
         outcomes[d["ticker"]] = str(d["outcome"]).lower()
 
 rows = []
-for line in open("logs/rejected_candidates.jsonl", "r", errors="replace"):
+for line in open(args.candidates, "r", errors="replace"):
     try:
         d = json.loads(line)
     except Exception:
         continue
-    ts = d.get("event_ts_utc") or ""
-    if d.get("type") != "rejected_candidate" or not (args.start <= ts < args.end):
+    # Source-tolerant field extraction, mirroring the fit script.  The
+    # rotated rejected-candidate log uses ISO event_ts_utc/held_price_cents;
+    # model_calibration_observations uses epoch ts/entry_price_cents and is
+    # the unbiased route-matched taker-ask panel.
+    _typ = d.get("type")
+    if _typ is not None and _typ != "rejected_candidate":
         continue
-    t, side, px, tte = d.get("ticker"), (d.get("side") or "").lower(), d.get("held_price_cents"), d.get("tte_seconds")
+    ts = d.get("event_ts_utc")
+    if ts is None:
+        _ets = d.get("ts")
+        if _ets is None:
+            continue
+        try:
+            ts = datetime.fromtimestamp(float(_ets), tz=timezone.utc).isoformat()
+        except Exception:
+            continue
+    ts = str(ts)
+    if not (args.start <= ts < args.end):
+        continue
+    t, side = d.get("ticker"), (d.get("side") or "").lower()
+    px = d.get("held_price_cents")
+    if px is None:
+        px = d.get("entry_price_cents")
+    tte = d.get("tte_seconds")
+    if tte is None:
+        tte = d.get("seconds_to_expiry")
     if t not in outcomes or px is None or tte is None:
         continue
     c = cells.get((side, int(float(px) // 10) * 10, int(float(tte) // 60)))
     if c is None:
         continue
-    # Same uplift-over-price model as the live lookup.
+    # Match the live overlay: it applies the cell's uplift to the actual
+    # held price (p = px + uplift), so price cancels out of the admission
+    # EV inside a cell.  Realized P&L below still uses the actual entry px.
     ev = 100.0 * (c["p_shrunk"] - c["avg_price_c"] / 100.0) - FEE
     if ev < args.min_ev:
         continue

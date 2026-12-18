@@ -445,6 +445,21 @@ def test_strike_orbiter_guard_scope_and_failopen():
     adapter.reset_state()
 
 
+def test_strike_orbiter_deep_final_minute_fails_closed_without_history():
+    """A >=90c final-minute binary cannot treat missing strike-path evidence
+    as an all-clear: one unverified photo-finish loss dominates the lane's
+    many small convergence wins.  Cheap/earlier probes still fail open."""
+    from merid.data import cf_rti_adapter as adapter
+    from merid.prediction.directional_regime import strike_orbiter_block
+    adapter.reset_state()
+    strike = 0.045676
+    r = strike_orbiter_block("SOL", strike, 90.0, seconds_to_expiry=30.0)
+    assert r is not None and r.startswith("strike_orbiter_unverified")
+    assert strike_orbiter_block("SOL", strike, 90.0, seconds_to_expiry=90.0) is None
+    assert strike_orbiter_block("SOL", strike, 60.0, seconds_to_expiry=30.0) is None
+    adapter.reset_state()
+
+
 # ---------------------------------------------------------------------------
 # 2026-12-15 cheap-longshot FLB guard + wide-open rollback regression tests
 # ---------------------------------------------------------------------------

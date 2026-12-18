@@ -3868,6 +3868,24 @@ def resolve_bounded_lane_execution_policy(
         "cheap_no_settle",
     ):
         return None
+    # cheap_no_settle is route-configurable because the legacy maker cohort
+    # and the dense Dec-2026 validated cohort are different distributions:
+    # the old 25-40c lane was bid-basis maker economics, while the narrow
+    # 37-39c weak-favorite fade was validated at the executable ask.  In ask
+    # mode the lane carries an immutable taker contract; in bid mode it keeps
+    # the legacy immutable maker contract below.
+    if decision_lane == "cheap_no_settle" and os.environ.get(
+        "MERID_CHEAP_NO_ENTRY_BASIS", "bid"
+    ).strip().lower() == "ask":
+        return ExecutionPolicy(
+            lane="cheap_no_settle",
+            required_post_only=False,
+            required_liquidity_role="taker",
+            allow_taker_fallback=False,
+            max_reprice_attempts=0,
+            max_order_lifetime_s=10,
+        )
+
     # These lanes are bid-basis maker economics by construction (the drift
     # lane epoch is explicit that taker fees exceed the measured edge).  They
     # have no taker-posture contract at all — even a malformed marketable
