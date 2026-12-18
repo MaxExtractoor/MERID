@@ -607,6 +607,18 @@ _ENV_OVERRIDES.update({
         ("MERID_CHEAP_NO_MAX_CONTRACTS", "float", 0.01, 100),
         ("MERID_CHEAP_NO_MAX_PER_TICKER", "int", 0, 50),
         ("MERID_CHEAP_NO_DAILY_MAX", "int", 0, 500),
+        # 2026-12-18 (profitability redesign): validated-cohort knobs.
+        # COHORT_PRIOR_P is the lane-native measured base rate substituted
+        # for the model probability inside the exact validated cohort
+        # (0 disables); MIN_MODEL_P is the raw-model reachability floor
+        # that keeps strong-pin fades out of the lane.
+        ("MERID_CHEAP_NO_COHORT_PRIOR_P", "float", 0, 1),
+        ("MERID_CHEAP_NO_MIN_MODEL_P", "float", 0, 1),
+        # Fixed-size probe normalization: lanes listed in
+        # MERID_FIXED_SIZE_PROBE_LANES are resized to exactly this many
+        # contracts after all sizing reductions (zero-size vetoes stay
+        # zero).  Estimation risk of the cohort priors is carried here.
+        ("MERID_FIXED_SIZE_PROBE_CONTRACTS", "float", 0.01, 100),
         ("MERID_FAV_LOCK_GAIN_CENTS", "int", 1, 98),
         ("MERID_EXIT_ENVELOPE_PROFIT_LOCK_C", "float", 0.1, 99),
         ("MERID_PER_TRADE_LOSS_BUDGET_CENTS", "float", 1, 5000),
@@ -679,6 +691,14 @@ _ENV_OVERRIDES.update({
         # 2026-10-21: drift-lane asset allowlist (default excludes BTC —
         # the pooled cohort measured -1.6c/contract there).
         "MERID_DRIFT_ASSETS",
+        # 2026-12-18 (profitability redesign): cheap_no asset scope
+        # (default BTC,XRP,DOGE,SOL — ETH measured -3.89c in the validated
+        # cohort), the immutable entry-basis contract (ask = taker, the
+        # basis the dense panel validated), and the comma-separated lane
+        # names the agent grid normalizes to fixed probe size.
+        "MERID_CHEAP_NO_ASSETS",
+        "MERID_CHEAP_NO_ENTRY_BASIS",
+        "MERID_FIXED_SIZE_PROBE_LANES",
         # Durable attempt-counter path for the drift/settle lanes.
         "MERID_DRIFT_LANE_STATE_PATH",
         # Comma-separated lane names exempt only from the flat-book veto
