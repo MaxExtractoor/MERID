@@ -97,6 +97,7 @@ _os.environ["MERID_FAV_LOCK_GAIN_CENTS"] = "5"
 _os.environ["MERID_DRIFT_LANE_ENABLED"] = "0"
 _os.environ["MERID_CHEAP_NO_LANE_ENABLED"] = "0"
 _os.environ["MERID_DISABLE_LOSS_STOPS"] = "0"
+_os.environ["MERID_SCOPE_PROBE_ENABLED"] = "0"
 _os.environ["MERID_NO_EDGE_LOSS_SALVAGE_ENABLED"] = "1"
 _os.environ["MERID_NO_EDGE_LOSS_SALVAGE_IGNORE_DISABLE"] = "0"
 # 2026-10-01 (post_drawdown epoch): the side-aware conviction gate

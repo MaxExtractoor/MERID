@@ -2992,13 +2992,14 @@ def pinned_fav_block(
     """
     if not pinned_fav_enabled():
         return None
+    _pf_side_scope_fail = False
     _pf_sides = pinned_fav_sides()
     if _pf_sides != frozenset(("yes", "no")):
         # Production always passes held_side; fail closed when a scoped lane
         # is asked to admit a missing or out-of-scope side.  The default
         # both-side configuration preserves the legacy/test contract.
         if str(held_side or "").strip().lower() not in _pf_sides:
-            return "pinned_fav_side"
+            _pf_side_scope_fail = True
     if not pinned_fav_band_match(side_price_cents):
         # Fail closed when armed: a caller that forgot the band pre-check
         # must get a veto, not a pass.
@@ -3042,6 +3043,25 @@ def pinned_fav_block(
         return "pinned_fav_low_ev"
     if pinned_fav_cap_remaining() <= 0:
         return "pinned_fav_daily_cap"
+    if _pf_side_scope_fail:
+        # 2026-12-18: every non-scope lane condition passed (band, cells,
+        # moneyness, TTE, maker-p, EV, caps).  Zero shadow coverage exists
+        # for the NO-side pin cohort and the realized evidence is mixed
+        # (SOL no-favorites -$4.74 vs DOGE no-favorites clean) — genuinely
+        # uncertain, the exact profile bounded live probes exist to
+        # measure.  Probe EV floor (default +2c) is far stricter than the
+        # lane's own floor.
+        try:
+            from merid.prediction import scope_probe as _sp
+
+            if _sp.try_probe_admit(
+                "pinned", asset, held_side, net_ev_cents,
+                price_cents=side_price_cents,
+            ):
+                return None
+        except Exception:
+            pass
+        return "pinned_fav_side"
     return None
 
 

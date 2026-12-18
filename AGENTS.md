@@ -6655,3 +6655,72 @@ never observed firing in production, not a blocker.  No flaws found.
   the vertical collapse.  Bounded by model accuracy at that horizon —
   needs measurement before implementation.
 - entry-latency reduction: more fills at the validated cohort texture.
+
+## 2026-12-18 (late-eve) scope-probe architecture — bounded live exploration for starved cells (operator-directed)
+
+Operator directive: hard blocks resting on old evidence suppress fill rate;
+the system needs breathing room to trade when executable edge exists and
+re-measure with the current execution stack.
+
+### The hard-block matrix (resolved production state at audit time)
+
+| cell | cheap_no | drift | late_taker | pinned | marginal |
+|---|---|---|---|---|---|
+| *:yes (all 5 assets) | no lane | NO-only | NO-only | YES-only covers | yes,no |
+| BTC/SOL/XRP/DOGE:no | yes | yes | yes | side-blocked | yes,no |
+| ETH:no | asset-blocked | yes | yes | side-blocked | yes,no |
+
+YES-side execution surface was structurally thin: only pinned (tape-starved
+90-96c) and marginal_band covered YES anywhere.
+
+### Evidence-quality audit per blocked cell — the decisive separation
+
+- **drift-YES (all assets)**: dense fresh shadow cohorts (n=50/asset) —
+  BUT the trailing EVs (-16..-24c) are artifacts of the win-cap payoff
+  (+12c) that the ride-to-settlement regime made obsolete.  Shadow win
+  determination is settle-based; only payoffs were capped.  Recomputed
+  under riding: SOL:YES 62% wr ~ +8c, DOGE:YES 56% ~ +2c, ETH:YES 52%
+  ~ -2c, XRP:YES 50% ~ -4c, BTC:YES 46% ~ -8c — mixed/marginal, NOT
+  deeply negative.  The block evidence was regime-stale.
+  **Fix shipped**: `_drift_scope_eval` now records shadows WITHOUT the
+  win cap when loss stops are disabled (regime-matched measurement);
+  trailing windows self-heal as capped samples flush.
+- **pinned NO-side**: zero shadow coverage; realized evidence mixed
+  (SOL-no -$4.74 vs DOGE-no clean) — genuinely uncertain.
+- **late_taker YES-side**: zero coverage ("YES cells were noise" in the
+  2026-11-13 shadow audit — thin, pre-current-stack).
+- **cheap_no ETH**: counterfactual-negative twice (-3.89/-16.84) but never
+  realized-fill-measured on the current stack.
+- **cheap-YES 37-39 mirror**: counterfactual-negative (-3.19c, n=243).
+  NOT probed in v1: integration requires relaxing eight `_side=="no"`
+  consultation gates in trade_decision — worst risk/reward of the set.
+
+### What shipped: merid/prediction/scope_probe.py + lane integrations
+
+Bounded live-probe admissions inside `drift_block`, `late_taker_block`,
+`cheap_no_block`, `pinned_fav_block`: a scope-excluded candidate that
+passes EVERY non-scope lane condition may admit when probe bounds hold:
+
+- probe EV floor MERID_SCOPE_PROBE_MIN_EV_C (2.0c — stricter than every
+  lane floor; never negative-expectation exploration);
+- per-cell cap MERID_SCOPE_PROBE_CELL_DAILY_CAP (2/day per lane|asset|side);
+- global cap MERID_SCOPE_PROBE_GLOBAL_DAILY_CAP (8/day — worst-case
+  tuition ~$4-6/day bounded regardless of cell count);
+- lane-native basis inherited (maker lanes probe as maker, taker as
+  taker) so evidence transfers to the release decision;
+- per-cell glob exclusions via MERID_SCOPE_PROBE_EXCLUDE_CELLS.
+
+Admissions logged to logs/scope_probe_admissions.jsonl (ticker-stamped,
+joinable to fills); counts persisted in data/scope_probe_state.json.
+Budget consumed at admission-evaluation time (conservative: realized
+probe frequency <= caps).  Graduation unchanged — cohort evidence
+release admits at full size; the probes generate the REALIZED evidence
+the shadow channel cannot.  Kill: MERID_SCOPE_PROBE_ENABLED=0.
+
+Design basis: non-stationary bandit architecture (discounted evidence,
+never-zero arms, budgeted exploration with promotion bars) — the shadow
+channel IS the free exploration arm where dense; probes cover exactly
+the cells where the fail-closed release machinery starved blind.
+
+Regression coverage: tests/test_scope_probe.py (14 tests — caps, floors,
+persistence, globs, per-lane admission both directions).

@@ -243,6 +243,19 @@ def _drift_scope_eval(
     try:
         from merid.prediction import fade_gate as _fg
 
+        # 2026-12-18: the win-cap models the lane's profit-lock exit — but in
+        # the ride-to-settlement regime (loss stops disabled) the envelope
+        # blocks mid-window lock exits and positions ride to settlement.
+        # Scoring shadows with the cap then understates settle-win payoffs
+        # by 30-50c and mis-measures the cohort for the regime it would
+        # actually trade in (drift-YES shadow EVs of -16..-24c are an
+        # artifact of the cap: the same cohorts carry 46-62% settle-win
+        # rates, i.e. mixed/marginal under ride-to-settlement).  Score
+        # uncapped when the regime rides; cap remains when locks are live.
+        _rts = (
+            os.environ.get("MERID_DISABLE_LOSS_STOPS", "0").strip().lower() in ("1", "true", "yes", "on")
+            and os.environ.get("MERID_LOSS_EXITS_ENABLED", "1").strip().lower() in ("0", "false", "no", "off")
+        )
         _fg.record_shadow_sample(
             gate="drift",
             asset=str(asset or ""),
@@ -250,7 +263,7 @@ def _drift_scope_eval(
             ticker=str(ticker or ""),
             px=float(px or 0.0),
             route=DRIFT_LANE_ID,
-            win_cap_cents=float(drift_lock_gain_cents()),
+            win_cap_cents=(None if _rts else float(drift_lock_gain_cents())),
         )
     except Exception:
         pass
@@ -326,6 +339,23 @@ def drift_block(
             )
             if _drift_scope_released(asset, side):
                 return None
+            # 2026-12-18: bounded live-probe admission (scope_probe).  The
+            # shadow channel measures counterfactual texture for free; the
+            # probe measures realized fill economics end-to-end at bounded
+            # cost.  Production excludes drift-YES by default via
+            # MERID_SCOPE_PROBE_EXCLUDE_CELLS because its shadow cohorts
+            # are already dense/fresh — the free never-zero channel is
+            # sufficient there.
+            try:
+                from merid.prediction import scope_probe as _sp
+
+                if _sp.try_probe_admit(
+                    "drift", asset, side, net_ev_cents,
+                    ticker=ticker, price_cents=side_price_cents,
+                ):
+                    return None
+            except Exception:
+                pass
         return scope_reason
     if tte_seconds is None or not (
         drift_tte_min_s() <= float(tte_seconds) <= drift_tte_max_s()
@@ -450,10 +480,42 @@ def cheap_no_block(
     YES-heavy books carried the underpricing."""
     if not cheap_no_enabled():
         return "cheap_no_disabled"
+    scope_fail = None
     if asset and str(asset).upper() not in cheap_no_assets():
-        return "cheap_no_asset_scope"
-    if str(side or "").lower() != "no":
-        return "cheap_no_side"
+        scope_fail = "cheap_no_asset_scope"
+    elif str(side or "").lower() != "no":
+        scope_fail = "cheap_no_side"
+    if scope_fail is not None:
+        # Legacy first-failure ordering preserved: the scope reason surfaces
+        # regardless of downstream conditions.  Probe admission requires
+        # every NON-scope condition passing, evaluated by re-invoking with
+        # an in-scope asset/side (the remaining checks are scope-independent:
+        # complement/p_selected arrive pre-computed for the actual side).
+        _verdict = cheap_no_block(
+            side="no",
+            side_price_cents=side_price_cents,
+            complement_price_cents=complement_price_cents,
+            net_ev_cents=net_ev_cents,
+            tte_seconds=tte_seconds,
+            p_selected=p_selected,
+            entry_price_basis=entry_price_basis,
+            ticker=ticker,
+            p_model_raw=p_model_raw,
+            asset=next(iter(sorted(cheap_no_assets())), None),
+        )
+        if _verdict is None:
+            # 2026-12-18: probe cells — YES-side mirror and ETH asset scope.
+            try:
+                from merid.prediction import scope_probe as _sp
+
+                if _sp.try_probe_admit(
+                    "cheap_no", asset, side, net_ev_cents,
+                    ticker=ticker, price_cents=side_price_cents,
+                ):
+                    return None
+            except Exception:
+                pass
+        return scope_fail
     if not cheap_no_band_match(side_price_cents):
         return "cheap_no_band"
     if complement_price_cents is not None and float(
@@ -576,10 +638,42 @@ def late_taker_block(
     evaluation must never inherit the lane floor."""
     if not late_taker_enabled():
         return "late_taker_disabled"
+    scope_fail = None
     if str(side or "").lower() not in late_taker_sides():
-        return "late_taker_side"
-    if asset is not None and str(asset).upper() not in late_taker_assets():
-        return "late_taker_asset"
+        scope_fail = "late_taker_side"
+    elif asset is not None and str(asset).upper() not in late_taker_assets():
+        scope_fail = "late_taker_asset"
+    if scope_fail is not None:
+        # Legacy first-failure ordering preserved: the scope reason
+        # surfaces regardless of downstream conditions.  Probe admission
+        # requires every NON-scope condition passing, evaluated by
+        # re-invoking with in-scope asset/side (the remaining checks are
+        # scope-independent).  Zero shadow coverage exists for these
+        # cells, so the fail-closed release machinery starves; the
+        # bounded live probe is the measurement channel.
+        _lt_sides = sorted(late_taker_sides())
+        _lt_assets = sorted(late_taker_assets())
+        _verdict = late_taker_block(
+            side=_lt_sides[0] if _lt_sides else "no",
+            side_price_cents=side_price_cents,
+            net_ev_cents=net_ev_cents,
+            tte_seconds=tte_seconds,
+            asset=(_lt_assets[0] if _lt_assets else None),
+            entry_price_basis=entry_price_basis,
+            ticker=ticker,
+        )
+        if _verdict is None:
+            try:
+                from merid.prediction import scope_probe as _sp
+
+                if _sp.try_probe_admit(
+                    "late_taker", asset, side, net_ev_cents,
+                    ticker=ticker, price_cents=side_price_cents,
+                ):
+                    return None
+            except Exception:
+                pass
+        return scope_fail
     if not late_taker_band_match(side_price_cents):
         return "late_taker_band"
     if tte_seconds is None or not (
