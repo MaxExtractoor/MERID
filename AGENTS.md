@@ -6558,3 +6558,100 @@ lock-in (60s BRTI averaging in minute 14) is the documented edge the
 settlement lane exploits; naive momentum-chasing loses (-51% over 161
 bets) but distance-to-strike x time-remaining subsumes most predictive
 content of momentum.
+
+## 2026-12-18 (eve) exit-architecture resolution + mirror/asset-block audits (operator-directed, post DOGE-1700 loss)
+
+Operator directive: resolve the repeated in-profit collapses, audit YES/NO
+mirror treatment, eliminate unjustified asset blocks, restore execution flow.
+
+### The DOGE-1700 loss anatomy (KXDOGE15M-26DEC181700-00 NO@37)
+
+Entry 21:46:16 (1ct taker, EV gate net_ev=+0.0436).  53s later
+`signal_reversal`/`edge_decay` fired at bid=49c (+12c) — envelope-deferred.
+`take_profit` (tp=50c) then fired repeatedly at 51..57c for 11 minutes
+(peak unrealized +23c at bid 60c, 21:50:20) — every attempt envelope-deferred.
+The collapse was vertical in the final ~2 minutes; by the time the TTE arm
+opened (120s) the bid was already null/0.  Settled YES: -37c + fees.
+
+### The decisive natural experiment (same day, same texture)
+
+| position | first exit signal | max bid | outcome | exit-at-first-signal would have |
+|---|---|---|---|---|
+| KXBTC15M-1630 NO@37 | 21:16:39 @52c | 72c | settled YES, -37c | saved ~+50c |
+| KXXRP15M-1630 NO@37 | 21:16ish @50c | 68c | settled NO, +63c | cost ~-52c |
+| KXDOGE15M-1700 NO@37 | 21:47:09 @49c | 60c | settled YES, loss | saved ~+50c |
+
+Identical entry texture, opposite outcomes — and the exit signals fired on
+ALL of them within a minute of entry (noise-sensitive, not predictive).
+Net of exiting the pair at first signal: ~-2c before the second taker fee.
+The model's conservative_hold did not discriminate winner from loser.
+
+### Exit-policy verdict (final, evidence-closed)
+
+No mechanical or signal-triggered mid-window exit rule is positive-edge:
+the 21-entry counterfactual replay showed every profit-target/trailing/
+time-conditioned rule loses to ride-to-settlement even hypothetically
+cost-free (-120c for the best cost-free variant), consistent with the
+martingale structure of binary prices (Doob) and the second taker fee +
+spread against a 4.19c gross cohort edge.  The collapses are vertical in
+the final 1-2 minutes — unactionable by any mechanism because the bid
+vanishes before the TTE arm opens.  The entry-edge is a selection effect
+sunk at entry; intra-window the live settlement model ≈ market, so no
+sell-vs-hold arbitrage exists either.  Even the 85c+ bid-arm exits are
+marginally negative-edge under market calibration (sell 85 - fee vs
+hold EV 85) — their value is variance reduction, not expectancy.
+
+### What WAS wrong, and fixed: trigger/envelope incoherence (f3735843)
+
+The trigger layer generated 40-160 futile exit attempts per position per
+window — every one EV-evaluated, resolved, then envelope-deferred — pure
+log-pipeline/REST pressure and telemetry noise.  `position_monitor` now
+evaluates the same `exit_envelope_allows` verdict at the `_add_candidate`
+chokepoint and suppresses generation of candidates that cannot pass,
+active only in the ride-to-settlement regime (both loss-stop flags).
+Economically neutral by construction.  Rollback: MERID_EXIT_TRIGGER_HARMONIZE=0.
+
+### Mirror-symmetry audit verdicts (measured, not asserted)
+
+- cheap YES mirror cohort (same panel/methodology as cheap_no, p_model
+  verified side-normalized): YES 37-39c TTE 600-899 pm>=0.35 → n=243,
+  wr 36.6%, edge -3.19c vs cheap NO +4.61c.  Exact-price signs alternate
+  at adjacent prices = noise.  NO cheap lane correct; no YES mirror exists.
+  Asymmetry is in spot dynamics (down-reversals pay, up-reversals don't),
+  not in contract mechanics — the measurement methodology IS symmetric.
+- NO-pin mirror at 91-96c TTE 600-899: n=4, 1/4 won — thin but adverse,
+  consistent with the documented NO-pin pin-break losses.  Insufficient
+  evidence to expand pinned to NO-side; YES-only stands.
+- drift YES cohorts measured thin/negative (2026-10-21 audit + 2026-11-12
+  incident); lane NO-only default is evidence-backed.
+- The one-sided WS snapshot `price_band_both_sides_disabled` failure mode
+  was already fixed 2026-11-22; residual rejections are genuinely empty
+  tail-window books.
+
+### Per-asset block enumeration — final state
+
+- cheap_no: BTC,XRP,DOGE,SOL — ETH excluded, evidence-backed double-measured
+  (-3.89c redesign panel; -16.84c CI[-30.2,-3.5] independent mirror
+  validation).  Graduation path documented in cheap_no_assets().
+- drift / late_taker / marginal_band / probes: all five assets (.env).
+- pinned_fav: no asset or cell exclusions active (PF_TAKER_EXCLUDE_ASSETS
+  actively set empty; PINNED_FAV_EXCLUDE_CELLS empty).
+- No blanket asset blocks remain; the only restriction (ETH cheap_no) is
+  measured-negative twice with CI significance.
+
+### Evidence-blocker audit verdict
+
+calibration_evidence floor binds only non-lane flow at measured-adverse
+cells; lane cohorts bypass on their own route-matched first-touch evidence
+(pinned + cheap_no exemptions symmetric in structure).  evidence-empty-
+insufficient binds only non-lane zero-evidence sub-1c-edge candidates —
+never observed firing in production, not a blocker.  No flaws found.
+
+### Open evidence-backed improvement directions (not yet implemented)
+
+- final-minutes settlement-value exits: extend the EV-gated sell-vs-hold
+  evaluation earlier into TTE 120-300s using the fast-spot settlement
+  model, so genuinely-doomed positions can salvage residual bid before
+  the vertical collapse.  Bounded by model accuracy at that horizon —
+  needs measurement before implementation.
+- entry-latency reduction: more fills at the validated cohort texture.
