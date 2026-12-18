@@ -6724,3 +6724,109 @@ the cells where the fail-closed release machinery starved blind.
 
 Regression coverage: tests/test_scope_probe.py (14 tests — caps, floors,
 persistence, globs, per-lane admission both directions).
+
+## 2026-12-18 evidence-pipeline end-to-end dissection + livelock repair
+
+Operator directive: the chronic 1-contract-when-degraded limitation "has been
+persistent forever and needs fully resolved — upstream, midstream, downstream,
+end to end."  Full dissection findings + the repair bundle:
+
+### Dissection verdicts (measured, production)
+
+**Upstream — extraction was livelocked, then zombie-masked:**
+- Live extraction watermark frozen since ~2026-12-05 (13.8 days); zero rows
+  in any trailing window; artifact rebuilt over empty windows with empty
+  cells while its fresh mtime read as FRESH — a double lie.
+- Measured extraction cost on the production spindle: **~95s per dense hour**
+  of outcome rows (16k veto rows per 2h chunk; outcomes are per-eval, ~26k
+  rows/6h).  The default 6h live-catch-up chunk needs ~285s — the entire
+  300s query budget — so dense chunks died in `fetchall` with zero rows
+  committed, the cursor never advanced, and every retry rescanned the
+  identical chunk.  Permanent livelock at the boundary of dense data.
+- The incremental companion store bloated to **2,047MB (99.3% freelist —
+  9.5MB of live rows)** across the evidence_key_version=2 reset; never
+  vacuumed.
+- Operator masking (documented in .env as deliberate): exporter disabled
+  (`MERID_LIVE_EVIDENCE_EXPORT=0`), age tiers stretched to 2d/4d/7d,
+  degraded cap cut to 2.  The tiered degradation system was decorative.
+
+**Midstream — freshness measured the wrong clock:**
+- `generated_at` is when the artifact was REBUILT, not the age of the data
+  inside it.  Rebuilds over stalled extraction kept writing fresh timestamps
+  over dead/empty data.  Feature-store literature names this exactly: cache
+  entries newly written from old source data are not fresh — measure event
+  age, not availability age.
+- The `prev=None` double-transition noise is multi-instance module state
+  (separate processes each track their own `_last`), not a logic bug.
+
+**Downstream — the actual size binders are lane caps, not evidence state:**
+- cheap_no `MERID_CHEAP_NO_MAX_CONTRACTS=1.0`, pinned 1, late_taker 2.0,
+  drift 3 — deliberate pilot caps, binding below the per-order cap (6) and
+  the risk-scaled budget (1100c).  Evidence caps were inert in production
+  (masked FRESH).  The chronic 1ct pain was the *combination* of pilot caps
+  plus historically-chronic STALE/UNUSABLE states (1ct/fail-closed) caused
+  by the broken pipeline.
+
+### Repair bundle (this commit)
+
+- `evidence_outcome_store.extract_range`: **streaming insertion** — rows
+  insert as the cursor streams (batched commits every 500) instead of
+  `fetchall`-then-insert.  A deadline interrupt mid-scan now leaves partial
+  progress durably committed (row_key dedup makes retries idempotent)
+  instead of zero progress.
+- Live catch-up chunk cap 21600s -> **900s** (`MERID_EVIDENCE_LIVE_CHUNK_CAP_S`);
+  backfill chunk default likewise 900s (.env `MERID_EVIDENCE_EXTRACT_CHUNK_S=900`).
+  A 15min dense chunk costs ~25s cold — always completable inside the budget.
+- **Cursor jump-forward**: when `live_ts` lags behind the artifact window,
+  jump it to the window start — extracted rows older than the window feed no
+  rollup, cell, or calibration fold (the artifact is built exclusively from
+  `read_since(since)`), so grinding weeks of dead history is pure disk
+  punishment.  `MERID_EVIDENCE_CURSOR_JUMP_FORWARD=0` disables.
+- **Backfill loops within budget** instead of one chunk per refresh — the
+  24h window fills in ~1-2h of deploy-time grinding rather than 16h.
+- **Honest freshness** (`evidence_health.assess`): freshness basis is now the
+  WORSE of build age and grace-adjusted data age (`data_asof_ts`, stamped
+  into the artifact by the exporter; grace `MERID_EVIDENCE_DATA_GRACE_S`
+  default 1800s absorbs the quarter-hour settlement-batching sawtooth).
+  Empty-window artifacts (data_asof None, rows_in_window present) tier
+  UNUSABLE regardless of build recency.  Legacy artifacts without the new
+  fields fall back to build-age measurement.
+- **Sticky promotion hysteresis** (t+/oracle-circuit-breaker pattern):
+  demotion immediate; promotion requires sustained health for
+  `MERID_EVIDENCE_PROMOTE_AFTER_S` (default 600s, ~1 refresh cycle).
+- **Production config restored**: `MERID_LIVE_EVIDENCE_EXPORT=1`; tiers back
+  to honest minute-scale 900/3600/10800 (with grace-adjusted data age these
+  mean: DEGRADED after ~45min of pipeline stall, STALE ~90min, UNUSABLE
+  ~3.5h); refresh cadence 1800 -> **600s** so the trickle stays hot and cheap.
+- Store corpse preserved as
+  `data/decision_audit_evidence_outcomes.db.corpse-20261218` (2GB — delete
+  once verified; contents were entirely pre-window dead rows).
+
+### What was deliberately NOT changed
+
+- `MERID_EVIDENCE_DEGRADED_MAX_CONTRACTS=2` kept: with honest states,
+  DEGRADED becomes rare and brief — the cap only binds when evidence is
+  genuinely untrustworthy, which is exactly when small size is correct.
+  The chronic pain was never the cap value; it was the permanent-degraded
+  zombie state, which is what got fixed.
+- Lane caps (cheap_no 1.0 etc.) untouched here — they are operator pilot
+  policy, separate from the evidence machinery.  cheap_no graduation is the
+  evidence-supported next step (cohort +4.19c over weeks of validation) but
+  is a sizing-policy decision, not a bug fix.
+- Emit-at-settlement extraction (CQRS/delta pattern — extract each market's
+  rows hot at `record_settlement` time, eliminating cold range scans
+  entirely) is the documented end-state architecture; the chunked streaming
+  repair is sufficient per measurement and far less invasive.  Revisit if
+  trickle cost proves non-trivial in steady state.
+
+### Post-deploy expectations
+
+- First 1-2h: evidence health honestly reports STALE/UNUSABLE while the
+  window backfills (extraction of 24h ≈ 38min of query time spread across
+  budgeted refreshes); evidence-dependent entries bounded meanwhile — lanes
+  with route-matched evidence exemptions trade normally.  This is honest
+  signaling, not regression.
+- Steady state: trickle extraction of a 600s refresh window is seconds-cheap
+  and cache-hot; refresh completion should be visible in
+  `data/live_entry_evidence.refresh.json` with `ok` results; artifact
+  `data_asof_ts` should track within ~20min of now.

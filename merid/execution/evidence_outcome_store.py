@@ -298,22 +298,43 @@ class EvidenceOutcomeStore:
             "MERID_EVIDENCE_DECISION_PAD_S", "21600"))
         params = (lo, hi, lo - _pad_s)
         inserted = 0
+        cols = [c for c in _ROW_COLS if c != "row_key"]
+        insert_sql = (
+            "INSERT OR IGNORE INTO evidence_outcome_rows "
+            f"(row_key, {','.join(cols)}) VALUES "
+            f"(?,{','.join('?' for _ in cols)})"
+        )
+        # 2026-12-18: stream rows instead of fetchall().  The audit-DB scan
+        # is the dominant cost on the production spindle (~95s per dense
+        # hour of outcome rows); buffering the whole result set first meant
+        # a deadline interrupt at second 299 discarded every row the scan
+        # had already produced — the all-or-nothing failure that livelocked
+        # extraction on dense chunks.  sqlite3 cursors fetch lazily, so
+        # iterating inserts rows as they stream; a mid-scan interrupt now
+        # leaves partial progress durably committed (row_key dedup makes
+        # the retry idempotent) instead of zero progress.
+        insert_batch = 0
         for sql in _QUERIES:
             if "'veto' AS src" in sql and not include_vetoes:
                 continue
-            for r in audit_conn.execute(sql, params).fetchall():
+            for r in audit_conn.execute(sql, params):
                 keys = set(r.keys())
                 row_key = "|".join(
                     str(r[k]) for k in ("src", "decision_id", "side", "mkey")
                 )
-                cols = [c for c in _ROW_COLS if c != "row_key"]
                 cur = store_conn.execute(
-                    "INSERT OR IGNORE INTO evidence_outcome_rows "
-                    f"(row_key, {','.join(cols)}) VALUES "
-                    f"(?,{','.join('?' for _ in cols)})",
+                    insert_sql,
                     (row_key, *[r[c] if c in keys else None for c in cols]),
                 )
                 inserted += cur.rowcount
+                insert_batch += 1
+                if insert_batch >= 500:
+                    # Periodic commits bound the amount of work lost to an
+                    # interrupt and release the store's write lock so the
+                    # refresh's read_since/aggregation phases and other
+                    # readers are never starved behind one long transaction.
+                    store_conn.commit()
+                    insert_batch = 0
         store_conn.commit()
         return inserted
 

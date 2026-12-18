@@ -3996,7 +3996,7 @@ class DecisionAuditLedger:
                 _ev_seed_s = float(os.environ.get(
                     "MERID_EVIDENCE_EXTRACT_SEED_S", "7200"))
                 _ev_chunk_s = float(os.environ.get(
-                    "MERID_EVIDENCE_EXTRACT_CHUNK_S", "7200"))
+                    "MERID_EVIDENCE_EXTRACT_CHUNK_S", "900"))
                 _ev_live_mark = float(
                     _ev_store.state_get(_ev_sconn, "live_ts")
                     or (now - _ev_seed_s)
@@ -4024,10 +4024,49 @@ class DecisionAuditLedger:
                 # never lost, empty historical chunks are cheap, and the
                 # steady-state trickle (cursor near now) degenerates to the
                 # original single small scan.
+                # 2026-12-18: the default chunk cap is cut 21600s -> 900s.
+                # Measured on the production spindle 2026-12-18: extraction
+                # of dense outcome rows costs ~95s per hour of history, so
+                # a 6h chunk needs ~285s — the whole 300s refresh budget.
+                # Any chunk that cannot complete inside the deadline dies
+                # in fetchall with zero rows committed, the cursor never
+                # advances, and every retry re-scans the identical chunk:
+                # extraction was observed livelocked at the same live_ts
+                # for 13.8 days.  A 15-minute chunk costs ~25s cold and a
+                # few seconds hot — always completable, and the per-chunk
+                # cursor commit compounds progress across refreshes.
                 _live_chunk_cap_s = float(os.environ.get(
-                    "MERID_EVIDENCE_LIVE_CHUNK_CAP_S", "21600"))
+                    "MERID_EVIDENCE_LIVE_CHUNK_CAP_S", "900"))
                 _live_min_budget_s = float(os.environ.get(
                     "MERID_EVIDENCE_LIVE_MIN_BUDGET_S", "20"))
+                # 2026-12-18: jump the live cursor forward when it lags far
+                # behind the artifact window.  The artifact is built ONLY
+                # from rows inside the trailing window (read_since(since));
+                # extracted rows older than the window feed no rollup, no
+                # cell, and no calibration fold.  A cursor frozen days back
+                # (observed: 13.8d) would otherwise grind chunk-by-chunk
+                # through weeks of dead history — at ~95s/hour of dense
+                # data, many hours of disk punishment for zero benefit —
+                # while the window that actually matters stays empty.
+                # Jumping to the window start lets the trickle cover fresh
+                # data immediately; the backfill cursor independently walks
+                # the window newest-first.  The skipped region is simply
+                # never extracted, which matches its contribution: nothing.
+                _jump_enabled = os.environ.get(
+                    "MERID_EVIDENCE_CURSOR_JUMP_FORWARD", "1"
+                ).strip().lower() in ("1", "true", "yes", "on")
+                if _jump_enabled and _ev_live_mark < since - _live_chunk_cap_s:
+                    logger.warning(
+                        "[DECISION-AUDIT-LEDGER] live evidence cursor "
+                        "jumped forward %.1fh -> window start (deep-lag "
+                        "region contributes nothing to the %dh artifact "
+                        "window; skipping dead extraction)",
+                        (since - _ev_live_mark) / 3600.0, int(window_hours),
+                    )
+                    _ev_live_mark = since
+                    _ev_store.state_set(
+                        _ev_sconn, "live_ts", repr(_ev_live_mark))
+                    _ev_sconn.commit()
                 _scan_lo = max(0.0, _ev_live_mark - 5.0)
                 _live_iterations = 0
                 while _scan_lo < now and _live_iterations < 400:
@@ -4071,11 +4110,26 @@ class DecisionAuditLedger:
                 # from whatever the store holds.  The cursor only advances
                 # on success (retried next refresh) and row_key dedup makes
                 # any partial commit harmless.
+                # 2026-12-18: loop backfill chunks within the remaining
+                # budget instead of one chunk per refresh.  One 2h chunk per
+                # refresh needs ~96 refreshes (~16h at 600s cadence) to fill
+                # the 24h window — during which the artifact's leading edge
+                # is thin and evidence health honestly reports degraded.
+                # The measured extraction cost (~95s per dense hour cold,
+                # seconds hot) means several small chunks fit in one
+                # refresh's budget; the cursor commit after each chunk makes
+                # every interrupt harmless, so grinding is cheap progress.
+                # The chunk size default is cut to 900s to match the live
+                # catch-up: a 2h chunk measured ~190s cold — borderline
+                # against the shared 300s deadline, the same livelock shape
+                # as the live cursor had.
+                _bf_min_budget = float(os.environ.get(
+                    "MERID_EVIDENCE_BACKFILL_MIN_BUDGET_S", "60"))
+                _bf_iterations = 0
                 try:
-                    if _ev_backfill_hi > since and (
+                    while _ev_backfill_hi > since and (
                         q_deadline - time.monotonic()
-                    ) > float(os.environ.get(
-                        "MERID_EVIDENCE_BACKFILL_MIN_BUDGET_S", "60")):
+                    ) > _bf_min_budget and _bf_iterations < 200:
                         _ev_chunk_lo = max(
                             since, _ev_backfill_hi - _ev_chunk_s)
                         _ev_store.extract_range(
@@ -4084,6 +4138,21 @@ class DecisionAuditLedger:
                         )
                         _ev_store.state_set(
                             _ev_sconn, "backfill_hi", repr(_ev_chunk_lo))
+                        # Commit per chunk: partial backfill progress must
+                        # survive a later chunk's deadline interrupt.
+                        _ev_sconn.commit()
+                        _ev_backfill_hi = _ev_chunk_lo
+                        _bf_iterations += 1
+                        if _ev_chunk_lo <= since:
+                            break
+                    if _bf_iterations > 1:
+                        logger.info(
+                            "[DECISION-AUDIT-LEDGER] evidence backfill: "
+                            "%d chunk(s) this refresh, cursor now %.2fh "
+                            "into the window",
+                            _bf_iterations,
+                            max(0.0, (_bf_iterations and now - _ev_backfill_hi) or 0.0) / 3600.0,
+                        )
                 except Exception as exc:
                     logger.warning(
                         "[DECISION-AUDIT-LEDGER] evidence backfill chunk "
@@ -4523,10 +4592,30 @@ class DecisionAuditLedger:
                 rolled[asset] = asset_rec
             return rolled
 
+        _data_asof = (
+            max(
+                (float(r.get("settled_at") or 0.0) for r in rows),
+                default=None,
+            )
+            if rows
+            else None
+        )
         out: Dict[str, Any] = {
             "version": 2,
             "generated_at": now,
             "window_hours": window_hours,
+            # 2026-12-18: data-age honesty.  ``generated_at`` is when this
+            # artifact was REBUILT; ``data_asof_ts`` is the newest settled
+            # outcome actually contributing to it.  When extraction stalls,
+            # rebuilds keep writing a fresh generated_at over dead data —
+            # the artifact then LOOKS fresh while the cells inside are
+            # hours or days old (observed live: artifact rebuilt on time
+            # with empty cells for two weeks).  evidence_health ages the
+            # artifact by the WORSE of build age and data age.  A rebuild
+            # over an empty window carries data_asof_ts=None — the honest
+            # "no evidence" signal, never a freshness reset.
+            "data_asof_ts": _data_asof,
+            "rows_in_window": len(rows),
             # Canonical market-side key version (v2 = ticker|side for all
             # sources) and honest backfill coverage: newest-first chunks
             # mean a FRESH leading edge does not imply full-window history.

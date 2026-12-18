@@ -281,6 +281,65 @@ def _age_state(age_s: Optional[float], usable: bool) -> str:
     return UNUSABLE
 
 
+def data_grace_s() -> float:
+    """Sawtooth allowance subtracted from data age before tiering.
+
+    15m markets close in aligned quarter-hour batches, so the newest
+    contributing settlement's ``settled_at`` is a step function: it jumps at
+    each batch close then sits flat up to ~15 minutes even in a perfectly
+    healthy pipeline, plus sweep and extraction-trickle latency.  Without a
+    grace subtraction the data-age measurement would flap across the
+    degraded boundary twice an hour on a healthy system.
+    """
+    return _env_float("MERID_EVIDENCE_DATA_GRACE_S", 1800.0)
+
+
+def promote_after_s() -> float:
+    """Sustained-health period required before promotion to a healthier tier.
+
+    Research basis (oracle/circuit-breaker hysteresis, e.g. t+ consecutive-
+    fresh-update recovery): demotion is immediate, promotion must be earned
+    by a pipeline that stays healthy — a single lucky rebuild does not
+    restore full evidence trust.
+    """
+    return _env_float("MERID_EVIDENCE_PROMOTE_AFTER_S", 600.0)
+
+
+_STATE_RANK = {FRESH: 0, DEGRADED: 1, STALE: 2, UNUSABLE: 3}
+
+# Sticky-tier bookkeeping: module-level so every assess() caller in the
+# process shares one view of the evidence pipeline's health trajectory.
+_sticky_lock = threading.Lock()
+_sticky: Dict[str, Any] = {"state": None, "healthy_since": None}
+
+
+def _apply_sticky_tiers(age_state: str, now: float) -> str:
+    """Demote immediately, promote only after sustained health.
+
+    ``age_state`` is the raw measurement.  A raw state healthier than the
+    currently emitted one is held back until it persists for
+    ``promote_after_s()``; a raw state equal or worse is emitted at once.
+    First assessment after process start passes through directly — boot is
+    a legitimate full re-evaluation point.
+    """
+    with _sticky_lock:
+        cur = _sticky["state"]
+        if cur is None or _STATE_RANK[age_state] >= _STATE_RANK[cur]:
+            # First assessment, or equal/worse: emit immediately.
+            _sticky["state"] = age_state
+            _sticky["healthy_since"] = None
+            return age_state
+        # Raw state is healthier than the emitted one — promotion candidate.
+        if _sticky["healthy_since"] is None:
+            _sticky["healthy_since"] = now
+            return cur
+        if now - float(_sticky["healthy_since"]) >= promote_after_s():
+            _sticky["state"] = age_state
+            _sticky["healthy_since"] = None
+            return age_state
+        return cur
+
+
 def assess(
     artifact: Optional[Dict[str, Any]],
     *,
@@ -291,20 +350,57 @@ def assess(
 
     ``artifact`` is what ``trade_decision._load_live_evidence`` returned: a
     parsed dict, or the ``{"artifact_missing": True}`` sentinel for an absent
-    or unreadable file.  Age is measured from the artifact's ``generated_at``
-    (when its data window was computed), falling back to file mtime.
+    or unreadable file.
+
+    2026-12-18 honest-aging: the freshness basis is the WORSE of build age
+    (``generated_at``/mtime — is the exporter still rebuilding?) and data
+    age (``data_asof_ts`` — how old is the newest settlement actually
+    contributing to the cells?, grace-adjusted for the quarter-hour
+    settlement batching sawtooth).  Before this, a rebuild over a stalled
+    extraction pipeline wrote a fresh ``generated_at`` over dead or empty
+    data and the artifact read FRESH forever — observed live as a two-week
+    empty-cells artifact gating entries.  An artifact whose window contains
+    no rows at all (``data_asof_ts`` absent) is treated as fully stale
+    regardless of when it was written.  Promotions are sticky
+    (``promote_after_s``); demotions are immediate.
     """
     now = time.time() if now is None else float(now)
     missing = artifact is None or bool(artifact.get("artifact_missing"))
     gen_at = None
+    data_asof = None
     if not missing:
         try:
             gen_at = float(artifact.get("generated_at") or 0.0) or None
         except (TypeError, ValueError):
             gen_at = None
+        try:
+            data_asof = float(artifact.get("data_asof_ts") or 0.0) or None
+        except (TypeError, ValueError):
+            data_asof = None
     basis = gen_at if gen_at is not None else artifact_mtime
-    age_s = (now - basis) if (basis is not None and not missing) else None
-    age_state = _age_state(age_s, usable=not missing)
+    build_age_s = (now - basis) if (basis is not None and not missing) else None
+    age_s = build_age_s
+    if not missing:
+        # Data-age contribution.  ``data_asof`` present: grace-adjusted age
+        # of the newest contributing settlement.  Absent: the artifact has
+        # an explicitly empty window (v2+ writers stamp data_asof_ts=None)
+        # — treat as unbounded staleness.  Pre-2026-12-18 artifacts lack
+        # the key entirely (no rows_in_window field either); those fall
+        # back to build-age-only measurement so old artifacts are not
+        # misclassified by a schema they predate.
+        data_age_s: Optional[float] = None
+        if data_asof is not None:
+            data_age_s = max(0.0, now - data_asof - data_grace_s())
+        elif artifact.get("rows_in_window") is not None or "data_asof_ts" in artifact:
+            data_age_s = float("inf")
+        if data_age_s is not None:
+            age_s = data_age_s if build_age_s is None else max(
+                build_age_s, data_age_s)
+    if age_s == float("inf"):
+        age_state = UNUSABLE
+    else:
+        age_state = _age_state(age_s, usable=not missing)
+    age_state = _apply_sticky_tiers(age_state, now)
 
     ov = override_until()
     override_active = ov is not None and now < ov
@@ -322,10 +418,14 @@ def assess(
     last_success = rs["last_success_at"]
     if gen_at is not None and (last_success is None or gen_at > last_success):
         last_success = gen_at
+    # An empty-window artifact tiers UNUSABLE with age_s == inf; report a
+    # large finite sentinel instead so JSON serialization downstream never
+    # emits a non-standard Infinity token.
+    display_age_s = min(age_s, 1e9) if age_s is not None else None
     health = EvidenceHealth(
         state=state,
         mode=mode,
-        age_s=age_s,
+        age_s=display_age_s,
         artifact_exists=not (artifact is None or (missing and artifact_mtime is None)),
         artifact_parse_ok=not missing,
         artifact_mtime=artifact_mtime,
@@ -394,6 +494,8 @@ def _reset_for_tests() -> None:
     _status_seeded = False
     with _transition_lock:
         _last.update({"state": None, "mode": None, "alert_at": 0.0})
+    with _sticky_lock:
+        _sticky.update({"state": None, "healthy_since": None})
     with _refresh_lock:
         _refresh_status.update({
             "last_attempt_at": None, "last_success_at": None,

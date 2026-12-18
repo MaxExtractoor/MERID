@@ -238,3 +238,113 @@ def test_degraded_caps_size_to_one_contract(_evidence_path, monkeypatch):
         pytest.skip("fixture candidate not admitted under DEGRADED margin")
     assert int(d.approved_size_cc) == 100
     assert d.indicators["evidence_size_cap"]["capped_contracts"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-18: data-age honesty + sticky promotion hysteresis
+# ---------------------------------------------------------------------------
+
+
+def _art_v2(build_age_s: float, data_age_s: float | None, rows: int = 100) -> dict:
+    """New-format artifact: build age, data age (None = empty window)."""
+    out = {
+        "generated_at": NOW - build_age_s,
+        "rows_in_window": rows,
+        "cells": {"7": {}},
+    }
+    if data_age_s is not None:
+        out["data_asof_ts"] = NOW - data_age_s
+    else:
+        out["data_asof_ts"] = None
+    return out
+
+
+def test_rebuild_over_stalled_data_is_not_fresh():
+    """The 2026-12-18 production bug: extraction frozen for days while the
+    exporter kept rebuilding — generated_at fresh, data dead.  Build-age-only
+    measurement read FRESH forever; data-age honesty must not."""
+    # built 2min ago over data whose newest settlement is 80min old:
+    # grace 1800 consumed -> effective data age ~3000s -> DEGRADED band,
+    # never FRESH.  Deeply stalled data (4h) degrades further, to UNUSABLE.
+    h = eh.assess(_art_v2(120, 80 * 60), now=NOW)
+    assert h.state in (eh.STALE, eh.DEGRADED)
+    assert h.state != eh.FRESH
+    eh._reset_for_tests()
+    h_dead = eh.assess(_art_v2(120, 4 * 3600), now=NOW)
+    assert h_dead.state == eh.UNUSABLE
+
+
+def test_empty_window_artifact_is_unusable_regardless_of_build_age():
+    h = eh.assess(_art_v2(30, None, rows=0), now=NOW)
+    assert h.state == eh.UNUSABLE
+    assert h.age_s is not None and h.age_s < float("inf")  # finite sentinel
+
+
+def test_legacy_artifact_without_data_fields_uses_build_age():
+    # pre-2026-12-18 artifacts have neither data_asof_ts nor rows_in_window
+    art = {"generated_at": NOW - 120, "cells": {"7": {}}}
+    h = eh.assess(art, now=NOW)
+    assert h.state == eh.FRESH
+
+
+def test_settlement_batching_sawtooth_inside_grace_stays_fresh():
+    # newest settlement 20min old (quarter-hour batching sawtooth) but inside
+    # the 30min grace: a healthy pipeline must not flap degraded.
+    h = eh.assess(_art_v2(60, 20 * 60), now=NOW)
+    assert h.state == eh.FRESH
+
+
+def test_data_age_worse_than_build_age_governs(monkeypatch):
+    monkeypatch.setenv("MERID_EVIDENCE_DATA_GRACE_S", "0")
+    # built just now, but data 50min old and zero grace -> DEGRADED band
+    h = eh.assess(_art_v2(5, 50 * 60), now=NOW)
+    assert h.state in (eh.DEGRADED, eh.STALE)
+
+
+def test_build_age_still_tiers_when_data_is_fresh():
+    # data fresh but the artifact itself hasn't been rebuilt in 2h (exporter
+    # dead) — build age alone must degrade it.
+    h = eh.assess(_art_v2(2 * 3600, 5 * 60), now=NOW)
+    assert h.state in (eh.DEGRADED, eh.STALE)
+
+
+def test_demotion_is_immediate():
+    assert eh.assess(_art_v2(60, 5 * 60), now=NOW).state == eh.FRESH
+    h = eh.assess({"artifact_missing": True, "generated_at": 0.0}, now=NOW)
+    assert h.state == eh.UNUSABLE
+
+
+def _good_at(t: float) -> dict:
+    """Fresh artifact as of time t (timestamps track the fake clock)."""
+    return {
+        "generated_at": t - 60,
+        "rows_in_window": 100,
+        "cells": {"7": {}},
+        "data_asof_ts": t - 5 * 60,
+    }
+
+
+def test_promotion_requires_sustained_health(monkeypatch):
+    monkeypatch.setenv("MERID_EVIDENCE_PROMOTE_AFTER_S", "600")
+    bad = {"artifact_missing": True, "generated_at": 0.0}
+    assert eh.assess(bad, now=NOW).state == eh.UNUSABLE
+    # one healthy read does not promote
+    assert eh.assess(_good_at(NOW + 10), now=NOW + 10).state == eh.UNUSABLE
+    # still inside the sustain window
+    assert eh.assess(_good_at(NOW + 400), now=NOW + 400).state == eh.UNUSABLE
+    # sustained past promote_after -> promotes
+    assert eh.assess(_good_at(NOW + 700), now=NOW + 700).state == eh.FRESH
+
+
+def test_promotion_timer_resets_on_relapse(monkeypatch):
+    monkeypatch.setenv("MERID_EVIDENCE_PROMOTE_AFTER_S", "600")
+    bad = {"artifact_missing": True, "generated_at": 0.0}
+    assert eh.assess(bad, now=NOW).state == eh.UNUSABLE
+    assert eh.assess(
+        _good_at(NOW + 10), now=NOW + 10).state == eh.UNUSABLE  # timer starts
+    # relapse before sustain completes — back to bad, timer must reset
+    assert eh.assess(bad, now=NOW + 300).state == eh.UNUSABLE
+    assert eh.assess(
+        _good_at(NOW + 610), now=NOW + 610).state == eh.UNUSABLE  # new timer
+    assert eh.assess(
+        _good_at(NOW + 1250), now=NOW + 1250).state == eh.FRESH
