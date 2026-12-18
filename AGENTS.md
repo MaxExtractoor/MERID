@@ -6265,3 +6265,47 @@ probe contract: net-negative realized cohort at n>=20 probe fills.
 - `tests/test_order_router_hardening.py` + `test_order_router_simplified_2026`
   + `test_order_router_risk_contract`: 53 passed.
 - Lane/trap/pinned/drift suites: see commit message trail.
+
+### Addendum — entry price caps retired + submit-gate basis fix (2026-12-18 eve, operator directive)
+
+**Operator directive:** "the entry price caps are a redundant blocker — the
+system needs full range to execute; those entry price caps are outdated and
+need removed."  Implemented:
+
+**1. Moneyness price caps/bands retired** (`MERID_MONEYNESS_PRICE_CAPS_ENABLED=0`,
+new master switch, default OFF).  The layer was calibrated on legacy-system
+realized fills (maker adverse selection + scalp-exit asymmetry) and overlapped
+itself into an incoherent maze — YES/NO max-entry caps at 89c stacked on
+blocked bands spanning 50-89.99c (SOL-NO) and 60-89.99c (BTC-NO), plus
+per-asset overrides, plus cap-exception probes, plus EV relief valves, plus
+the pinned-lane in-band re-application — six interacting mechanisms for one
+concept.  The lane architecture now governs admission: cohort definitions
+(lane-specific bands), evidence floors, regime guards, and bounded 1ct probe
+sizing.  The switch lives in the primitives (`moneyness_blocked_band_cents`
+returns None; `entry_price_cap_block_reason` and
+`pinned_fav_honor_moneyness_caps` go inert) so every consumer — normal path,
+in-lane re-application, pinned lane gate — disables coherently.  Rollback:
+`MERID_MONEYNESS_PRICE_CAPS_ENABLED=1` restores the full legacy layer.  Test
+fixtures that exercise cap behavior now pin the flag explicitly (plus
+`MERID_PINNED_FAV_SIDES=yes,no` — production `.env` scopes the lane yes-only
+and is ambient in the test process, a pre-existing isolation gap made visible
+by the rerun).
+
+**2. Submit-gate probability-basis corruption fixed.**  Live evidence at
+13:01:44 (first post-execution-fix router candidate): SOL BUY_NO@37c —
+in-cohort cheap_no admission — died as
+`submit_revalidation:submit_reapproval_required limit=37>max_price=34.27`.
+Chain: the decision layer computes cheap_no/pinned edge against the fixed
+cohort prior (0.44 / 0.97); `_revalidate_entry_economics` then rebound
+`intent.p_selected` to the fresh raw Bachelier model-p (~0.36) even when the
+lane was exempt from model-p decay revalidation; the submit gate
+(`_validate_submit_entry_economics` / `submit_revalidation.py`) derives its
+edge-preserving `max_price = p_held - fee - reserves - required_edge` from
+that corrupted basis and dead-lettered every in-cohort entry whose raw model
+read is structurally below the cohort prior — which is *all of them*, since
+the cohort exists precisely where the model and the empirical base rate
+diverge.  The rebind is now skipped for model-p-exempt evidence lanes; the
+fresh model read stays in revalidation provenance.  Effect: the submit gate
+now validates the same economics the lane admitted, and its genuine
+protections (staleness, adverse price drift beyond chase budget, book
+validity, resize reapproval) are unchanged.

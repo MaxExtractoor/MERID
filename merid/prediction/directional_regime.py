@@ -1459,6 +1459,17 @@ def _finite_or_none(value: Optional[float]) -> Optional[float]:
     return f if math.isfinite(f) else None
 
 
+def _price_caps_master_enabled() -> bool:
+    """2026-12-18 (operator directive): the blanket moneyness price caps and
+    blocked bands are retired — lane cohort definitions, evidence floors,
+    and bounded 1ct probe sizing govern admission now.  Default OFF;
+    MERID_MONEYNESS_PRICE_CAPS_ENABLED=1 restores the legacy cap/band layer.
+    """
+    return os.environ.get(
+        "MERID_MONEYNESS_PRICE_CAPS_ENABLED", "0"
+    ).strip().lower() in ("1", "true", "yes", "on")
+
+
 def moneyness_blocked_band_cents(
     side: Optional[str] = None,
     asset: Optional[str] = None,
@@ -1475,6 +1486,8 @@ def moneyness_blocked_band_cents(
     ``..._{SIDE}_{ASSET}`` -> ``..._{SIDE}`` -> shared.  Returns None when
     unset or degenerate.
     """
+    if not _price_caps_master_enabled():
+        return None
     side_u = str(side).upper() if side in ("yes", "no") else ""
     asset_u = str(asset).upper() if asset else ""
 
@@ -1567,6 +1580,21 @@ def entry_price_cap_block_reason(
     chain ``MERID_MONEYNESS_MAX_ENTRY_PRICE_CENTS_{YES,NO}_{ASSET}``.
     """
     if not moneyness_gate_enabled():
+        return None
+    # 2026-12-18 (operator directive — redundant-blocker consolidation):
+    # the blanket price caps/bands are disabled.  They were calibrated on
+    # realized fills of the legacy system (maker adverse selection +
+    # scalp-exit asymmetry) and overlap one another into an incoherent maze
+    # — e.g. SOL-NO band-blocked 50-89.99c AND capped >89c left only
+    # <50c/>=90c admissible, contradicting the lane architecture where
+    # cohort ownership, lane-specific bands, evidence floors, and bounded
+    # 1ct probe sizing already govern what may enter.  The system needs
+    # full range to execute; measurement now happens through the probe
+    # lanes rather than blanket suppression.  Set
+    # MERID_MONEYNESS_PRICE_CAPS_ENABLED=1 to restore the cap/band layer.
+    if os.environ.get(
+        "MERID_MONEYNESS_PRICE_CAPS_ENABLED", "0"
+    ).strip().lower() not in ("1", "true", "yes", "on"):
         return None
     cap = moneyness_max_entry_price_cents(side, asset)
     px = _finite_or_none(entry_price_cents)
@@ -2717,6 +2745,8 @@ def pinned_fav_honor_moneyness_caps() -> bool:
     authorized to override.  Set ``MERID_PINNED_FAV_HONOR_MONEYNESS_CAPS=0``
     to restore the unbounded probe.
     """
+    if not _price_caps_master_enabled():
+        return False
     return os.getenv("MERID_PINNED_FAV_HONOR_MONEYNESS_CAPS", "1").strip().lower() in (
         "1", "true", "yes", "on",
     )

@@ -41,6 +41,7 @@ def _band_env(monkeypatch):
     """Pin the production band configuration exactly as resolved .env."""
     monkeypatch.setenv("MERID_MONEYNESS_GATE_ENABLED", "1")
     monkeypatch.setenv("MERID_MONEYNESS_EV_RELIEF_ENABLED", "0")
+    monkeypatch.setenv("MERID_MONEYNESS_PRICE_CAPS_ENABLED", "1")
     monkeypatch.setenv("MERID_MONEYNESS_BLOCK_BAND_LO_CENTS_NO", "70")
     monkeypatch.setenv("MERID_MONEYNESS_BLOCK_BAND_HI_CENTS_NO", "89.99")
     monkeypatch.setenv("MERID_MONEYNESS_BLOCK_BAND_LO_CENTS_YES", "70")

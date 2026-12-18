@@ -266,6 +266,11 @@ def test_dynamic_threshold_formula_ceiling(monkeypatch):
     ``total``."""
     monkeypatch.setattr(td, "MERID_EDGE_MID_BAND_RELIEF_CENTS", 0.0)
     monkeypatch.setattr(td, "MERID_EDGE_MARGINAL_RELIEF_CENTS", 0.0)
+    # conftest.py zeroes the FLB slope env for test isolation; the formula
+    # ceiling under test is precisely the slope+convexity stack, so pin the
+    # production slope explicitly (same pattern as the decomposition tests
+    # above).
+    monkeypatch.setattr(td, "MERID_FLB_LONGSHOT_SLOPE", 0.15)
     d = _decompose_dynamic_min_required_edge(
         asset="BTC", price_cents=10, side="yes",
         yes_bid_cents=9.0, yes_ask_cents=11.0,

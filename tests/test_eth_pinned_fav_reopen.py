@@ -39,6 +39,8 @@ def _iso(tmp_path, monkeypatch):
     monkeypatch.setenv("MERID_PINNED_FAV_MAKER_MAX_TTE_S", "840")
     monkeypatch.setenv("MERID_PINNED_FAV_MAKER_MIN_P", "0.90")
     monkeypatch.setenv("MERID_PINNED_FAV_MAKER_MIN_EV_CENTS", "-12.0")
+    monkeypatch.setenv("MERID_MONEYNESS_PRICE_CAPS_ENABLED", "1")
+    monkeypatch.setenv("MERID_PINNED_FAV_SIDES", "yes,no")
     monkeypatch.setenv("MERID_PINNED_FAV_HONOR_MONEYNESS_CAPS", "1")
     # Post-reopen .env state: NO mirrors at 98 (incl. ETH), XRP probe 98/98,
     # YES side has no lane caps for any asset.

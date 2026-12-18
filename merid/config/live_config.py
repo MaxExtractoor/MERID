@@ -485,6 +485,7 @@ _ENV_OVERRIDES.update({
         "MERID_ESCAPE_VETO_LANE_OWNED_EXEMPT",
         "MERID_EXEC_REST_FIRST_ADJUDICATION",
         "MERID_CHEAP_NO_REVAL_MODEL_P",
+        "MERID_MONEYNESS_PRICE_CAPS_ENABLED",
         "MERID_TOXICITY_CHECK_FAIL_OPEN",
         # 2026-10-21: exit-protection toggles — hard-lock chase ladder,
         # scoped no-edge salvage carve-out, and the price-depth loss-exit

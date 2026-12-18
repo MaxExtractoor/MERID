@@ -9,6 +9,16 @@ from merid.prediction import trade_decision as td
 @pytest.fixture(autouse=True)
 def isolated_decisions(monkeypatch, tmp_path):
     monkeypatch.setattr(td, "MERID_ORDER_DECISION_LEDGER_ENABLED", False)
+    monkeypatch.setenv("MERID_MONEYNESS_PRICE_CAPS_ENABLED", "1")
+    monkeypatch.setenv("MERID_PINNED_FAV_SIDES", "yes,no")
+    monkeypatch.setenv("MERID_PINNED_FAV_LATE_TTE_S", "840")
+    # Pin the maker TTE window: the production .env (ambient in the test
+    # process) floors entries at redesign TTE 600+, which would veto the
+    # tte=300 cases below before the EV/cap logic under test runs.
+    monkeypatch.setenv("MERID_PINNED_FAV_MAKER_MIN_TTE_S", "45")
+    monkeypatch.setenv("MERID_PINNED_FAV_MAKER_MAX_TTE_S", "840")
+    monkeypatch.setenv("MERID_PINNED_FAV_MIN_TTE_S", "45")
+    monkeypatch.setenv("MERID_PINNED_FAV_MAX_TTE_S", "840")
     monkeypatch.setenv("MERID_LIVE_EVIDENCE_PATH", str(tmp_path / "evidence.json"))
     monkeypatch.setenv("MERID_EVIDENCE_ESCAPE_STATE_PATH", str(tmp_path / "escape.json"))
     monkeypatch.setenv("MERID_DIRECTIONAL_THROTTLE_PATH", str(tmp_path / "throttle.json"))
@@ -41,6 +51,7 @@ def test_relief_kill_switch_and_scope(monkeypatch):
 def test_zero_cap_does_not_disable_independent_block_band(monkeypatch):
     monkeypatch.setenv("MERID_MONEYNESS_GATE_ENABLED", "1")
     monkeypatch.setenv("MERID_MONEYNESS_MAX_ENTRY_PRICE_CENTS_NO_BTC", "0")
+    monkeypatch.setenv("MERID_MONEYNESS_PRICE_CAPS_ENABLED", "1")
     monkeypatch.setenv("MERID_MONEYNESS_BLOCK_BAND_LO_CENTS_NO_BTC", "51")
     monkeypatch.setenv("MERID_MONEYNESS_BLOCK_BAND_HI_CENTS_NO_BTC", "64")
     assert "_band_" in dr.entry_price_cap_block_reason(55, "no", "BTC")

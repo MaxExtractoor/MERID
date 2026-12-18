@@ -7099,7 +7099,17 @@ async def _revalidate_entry_economics(
 
     # 6) Rebind economics to the refreshed computation.
     intent.ev_net_cents = _ev_new
-    if _p_sel_fresh is not None:
+    # 2026-12-18: for model-p-exempt evidence lanes (pinned_fav,
+    # cheap_no_settle) the rebind must NOT overwrite p_selected with the
+    # fresh raw Bachelier p — the admission basis is the lane's fixed
+    # cohort prior, and the downstream submit gate
+    # (``_validate_submit_entry_economics``) derives its edge-preserving
+    # max_price from intent.p_selected.  Rebinding 0.44->0.36 corrupted
+    # that bound below the cohort ask and dead-lettered in-cohort entries
+    # as submit_reapproval_required (observed live: SOL NO@37 limit vs
+    # max_price 34.27, 2026-12-18 13:01).  The lane prior stays the basis;
+    # the fresh model read remains visible in the revalidation provenance.
+    if _p_sel_fresh is not None and not _pf_exempt_model_p:
         intent.p_selected = _p_sel_fresh
         if _p_yes_fresh is not None:
             intent.p_yes = _p_yes_fresh
@@ -7107,6 +7117,8 @@ async def _revalidate_entry_economics(
             intent.p_hat_yes_cents = _p_yes_fresh * 100.0
             intent.p_hat_no_cents = (1.0 - _p_yes_fresh) * 100.0
         intent.entry_model_probability = _p_sel_fresh
+    elif _p_sel_fresh is not None:
+        _prov["p_rebind_skipped_evidence_lane"] = True
     intent._execution_revalidated = True
     intent._revalidated_mono = _time.monotonic()
     # 2026-10-27: retain the side-aware book this ALLOW was verified

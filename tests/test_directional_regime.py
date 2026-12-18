@@ -245,6 +245,7 @@ def moneyness_pinned(monkeypatch):
     monkeypatch.setenv("MERID_MONEYNESS_GATE_ENABLED", "1")
     monkeypatch.setenv("MERID_MONEYNESS_MIN_DIST_BP", "5.0")
     monkeypatch.setenv("MERID_MONEYNESS_MIN_ABS_Z", "0.5")
+    monkeypatch.setenv("MERID_MONEYNESS_PRICE_CAPS_ENABLED", "1")
     monkeypatch.setenv("MERID_MONEYNESS_MAX_ENTRY_PRICE_CENTS", "75")
 
 

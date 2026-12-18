@@ -529,6 +529,8 @@ def test_no_side_lane_cap_veto_without_override(monkeypatch):
     pinned_fav_moneyness_cap and the normal path is reserved by the band."""
     monkeypatch.setenv("MERID_PINNED_FAV_ENABLED", "1")
     monkeypatch.setenv("MERID_PINNED_FAV_MIN_EV_CENTS", "-6.0")
+    monkeypatch.setenv("MERID_MONEYNESS_PRICE_CAPS_ENABLED", "1")
+    monkeypatch.setenv("MERID_PINNED_FAV_SIDES", "yes,no")
     monkeypatch.setenv("MERID_MONEYNESS_MAX_ENTRY_PRICE_CENTS_NO_ETH", "89")
     monkeypatch.delenv("MERID_PINNED_FAV_MONEYNESS_CAP_CENTS_NO_ETH",
                        raising=False)
@@ -577,6 +579,9 @@ def test_lane_cap_override_is_lane_scoped(monkeypatch):
     """The override must not leak into the normal path or the settlement
     lane: both keep consulting the audited per-asset cap."""
     monkeypatch.setenv("MERID_MONEYNESS_GATE_ENABLED", "1")
+    monkeypatch.setenv("MERID_MONEYNESS_PRICE_CAPS_ENABLED", "1")
+    monkeypatch.setenv("MERID_PINNED_FAV_SIDES", "yes,no")
+    monkeypatch.setenv("MERID_PINNED_FAV_LATE_TTE_S", "840")
     monkeypatch.setenv("MERID_MONEYNESS_MAX_ENTRY_PRICE_CENTS_NO_ETH", "89")
     monkeypatch.setenv("MERID_PINNED_FAV_MONEYNESS_CAP_CENTS_NO_ETH", "98")
     # Normal-path gate still vetoes the audited domain.
