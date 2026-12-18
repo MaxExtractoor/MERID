@@ -852,13 +852,57 @@ def test_confirmed_weakening_flap_preserves_label_age(regime_state):
         assert st["label_since_ts"] == first_since_ts
 
 
-def test_trendside_entry_block_exempts_maker():
+def test_trendside_entry_block_exempts_maker(monkeypatch):
     """2026-12-14: Resting maker bids are exempt from trend_regime_fresh cooldown."""
+    # Price 80c is outside every armed lane band so the 2026-12-18
+    # lane-cohort freshness exemption cannot interfere with the maker test.
+    monkeypatch.setenv("MERID_REGIME_TREND_FRESH_LANE_EXEMPT", "1")
     reg = dataclasses.replace(_synth_regime("SELL_OFF_CONFIRMED"), label_age_s=10.0)
     # Taker is blocked by fresh regime
-    blk_taker = dr.trendside_entry_block(reg, "no", -1.0, 40.0, 0.0, is_maker=False)
+    blk_taker = dr.trendside_entry_block(reg, "no", -1.0, 80.0, 0.0, is_maker=False)
     assert blk_taker is not None and blk_taker.startswith("trend_regime_fresh")
 
     # Resting maker is allowed through
-    blk_maker = dr.trendside_entry_block(reg, "no", -1.0, 40.0, 0.0, is_maker=True)
+    blk_maker = dr.trendside_entry_block(reg, "no", -1.0, 80.0, 0.0, is_maker=True)
     assert blk_maker is None
+
+
+def test_trendside_fresh_exempts_lane_band_prices(monkeypatch):
+    """2026-12-18: the freshness arm is an unvalidated texture overlay on lane
+    cohorts whose edges were measured inclusive of fresh-regime entries, and
+    it preferentially removes momentum-aligned entries — lane-band prices are
+    exempt; unowned prices keep the arm."""
+    monkeypatch.setenv("MERID_REGIME_TREND_FRESH_LANE_EXEMPT", "1")
+    # The exemption applies to *armed* lanes only — enable all three.
+    monkeypatch.setenv("MERID_CHEAP_NO_LANE_ENABLED", "1")
+    monkeypatch.setenv("MERID_DRIFT_LANE_ENABLED", "1")
+    monkeypatch.setenv("MERID_PINNED_FAV_ENABLED", "1")
+    reg = dataclasses.replace(_synth_regime("SELL_OFF_CONFIRMED"), label_age_s=10.0)
+    # Lane-band prices: cheap_no 37-39, drift 40-74, pinned 91-96 -> exempt
+    for px in (38.0, 55.0, 93.0):
+        blk = dr.trendside_entry_block(reg, "no", -1.0, px, 0.0, is_maker=False)
+        assert blk is None, f"lane-band price {px} should be exempt, got {blk}"
+    # Unowned prices still vetoed
+    for px in (20.0, 80.0):
+        blk = dr.trendside_entry_block(reg, "no", -1.0, px, 0.0, is_maker=False)
+        assert blk is not None and blk.startswith("trend_regime_fresh"), (
+            f"unowned price {px} should still be vetoed"
+        )
+
+
+def test_trendside_fresh_lane_exempt_rollback(monkeypatch):
+    """Rollback MERID_REGIME_TREND_FRESH_LANE_EXEMPT=0 restores the arm for
+    lane-band prices."""
+    monkeypatch.setenv("MERID_REGIME_TREND_FRESH_LANE_EXEMPT", "0")
+    reg = dataclasses.replace(_synth_regime("SELL_OFF_CONFIRMED"), label_age_s=10.0)
+    blk = dr.trendside_entry_block(reg, "no", -1.0, 38.0, 0.0, is_maker=False)
+    assert blk is not None and blk.startswith("trend_regime_fresh")
+
+
+def test_trendside_extension_arm_still_binds_lanes(monkeypatch):
+    """Arms 2/3 are NOT exempted: extreme extension still vetoes lane-band
+    entries paying up for an exhausted move."""
+    monkeypatch.setenv("MERID_REGIME_TREND_FRESH_LANE_EXEMPT", "1")
+    reg = dataclasses.replace(_synth_regime("SELL_OFF_CONFIRMED"), label_age_s=300.0)
+    blk = dr.trendside_entry_block(reg, "no", -5.0, 65.0, 0.0, is_maker=False)
+    assert blk is not None and blk.startswith("trend_extreme_extension")

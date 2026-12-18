@@ -558,13 +558,42 @@ def trendside_entry_block(
         return None
 
     # Arm 1 — regime persistence: a just-confirmed label is unproven for taker crosses.
+    #
+    # 2026-12-18 (lane-cohort exemption): entries priced inside an armed
+    # lane's validated band are exempt from the freshness arm.  The arm is
+    # an unvalidated texture overlay on lane cohorts whose edge was measured
+    # *inclusive* of fresh-regime entries — and its selection is inverted
+    # for them: it can only fire in the first ``min_age`` seconds after
+    # confirmation, i.e. exactly when the momentum alignment behind a
+    # trend-side lane entry is strongest (a selloff-confirmed cheap_no NO
+    # entry is transiting the band with the move, not fading it).  Stale
+    # confirmed trends — where exhaustion actually lives — never fire it.
+    # The confirmation hysteresis (sustained score + consecutive ticks +
+    # dwell) already exists to filter false flips; a second unmeasured 60s
+    # freeze on top of it double-gates the same whipsaw concern.  Arms 2/3
+    # (extreme extension, fast-leg reversal) target disjoint loss patterns
+    # and bind lanes unchanged.  Generic non-lane flow keeps the arm.
+    # Rollback: MERID_REGIME_TREND_FRESH_LANE_EXEMPT=0.
     age = getattr(regime, "label_age_s", None)
     min_age = _trend_min_label_age_s()
     if not is_maker and age is not None and min_age > 0.0 and age < min_age:
-        return (
-            f"trend_regime_fresh:{regime.label}:age={age:.0f}s"
-            f"<min={min_age:.0f}s"
-        )
+        _lane_owned = False
+        if _env_flag("MERID_REGIME_TREND_FRESH_LANE_EXEMPT", True) and price_cents is not None:
+            try:
+                from merid.prediction import drift_lane as _dl_tf
+                _pxf = float(price_cents)
+                _lane_owned = bool(
+                    (side == "no" and _dl_tf.cheap_no_enabled() and _dl_tf.cheap_no_band_match(_pxf))
+                    or (_dl_tf.drift_enabled() and _dl_tf.drift_band_match(_pxf))
+                    or (pinned_fav_enabled() and pinned_fav_band_match(_pxf))
+                )
+            except Exception:
+                _lane_owned = False
+        if not _lane_owned:
+            return (
+                f"trend_regime_fresh:{regime.label}:age={age:.0f}s"
+                f"<min={min_age:.0f}s"
+            )
 
     # Arm 2 — extreme extension: paying up for an already-exhausted move.
     z = zscore if (zscore is not None and math.isfinite(zscore)) else None

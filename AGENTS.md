@@ -6408,3 +6408,84 @@ and the submit-gate probability-basis corruption, all fixed earlier
 2026-12-18 (df40d81f); (4) it is frequency-independent of the escape
 daily cap (per-trade quality vs count — different dimensions).  Zero
 observed fires in the 2026-12-17/18 production consoles.
+
+### Addendum — trend-regime freshness-arm lane exemption + exit-policy counterfactual verdict (2026-12-18 late, operator-directed)
+
+**Trend-regime fresh-selloff veto — investigated: structurally redundant
+for lane cohorts, freshness arm exempted for lane-band entries.**
+`trendside_entry_block` (directional_regime.py) has three arms: (1)
+`trend_regime_fresh` — label age < `MERID_REGIME_TREND_MIN_AGE_S`=60s
+freezes trend-side taker entries; (2) `trend_extreme_extension` — |z|>=4
+with price >= 60c; (3) `trend_bounce_detected` — fast-leg reversal >=
+10bp.  Findings:
+
+- **Arm 1 is an unvalidated overlay on lane cohorts.**  The lane edges
+  (cheap_no +4.19c etc.) were measured on entries *inclusive* of
+  fresh-regime textures — a strong fresh selloff is exactly how YES
+  transits down through the cheap_no band with momentum behind it.  The
+  arm can only fire in the first 60s after confirmation, i.e. when the
+  momentum alignment behind a trend-side lane entry is *strongest*;
+  stale confirmed trends — where exhaustion actually lives — never fire
+  it (arm 2 owns exhaustion).  Same inversion family as the flat/trap
+  detector fixed in `ed1600f6`.
+- **Redundant with the confirmation hysteresis.**  A label only reaches
+  CONFIRMED after sustained score + consecutive directional ticks +
+  dwell (the 2026-12-14 fixes stopped dwell resets on CONFIRMED/
+  WEAKENING oscillation) — that machinery already exists to filter false
+  flips.  A second unmeasured 60s freeze on top double-gates the same
+  whipsaw concern; the 60s figure has no cited measurement anywhere in
+  the repo.
+- **No mechanical bug** in the state machine itself post-2026-12-14.
+- **Fix**: entries priced inside an armed lane band (cheap_no 37-39,
+  drift 40-74, pinned 91-96) are exempt from arm 1 only
+  (`MERID_REGIME_TREND_FRESH_LANE_EXEMPT=1` default; rollback `=0`).
+  Arms 2/3 target disjoint loss patterns (exhaustion, reversal) and bind
+  lanes unchanged.  Generic non-lane flow keeps arm 1.  Regression:
+  `tests/test_directional_regime.py::test_trendside_fresh_*`.
+- Firing frequency could not be measured — decision-level vetoes are
+  spine-only and the audit DB was too contended to scan during the
+  session; zero decision-level vetoes surfaced in 2 days of consoles.
+
+**Exit-policy counterfactual verdict — ride-to-settlement is correct;
+do NOT tighten trailing/profit exits (operator question answered with
+data).**  The two 1530-window losses (DOGE NO@36, BTC NO@38) both peaked
+deep in profit (NO 66c/74c implied, +30/+36c unrealized) before
+collapsing in the final 1-2 minutes — profitable exit opportunities did
+exist.  But the decisive test is cohort-level, not trade-level: all 21
+NO entries of 2026-12-18 replayed against real Kalshi candle paths under
+candidate exit rules vs ride-to-settlement baseline (+135c total,
++6.43/trade):
+
+| rule | total | vs RTS |
+|---|---|---|
+| profit-target +15/+20/+25/+30 | -7/+8/+38/-52 | all worse |
+| trailing 40/50/60% giveback | +102/+60/+46 | all worse |
+| time-conditioned PT in final 300/180s | -18..-100 | much worse |
+| **cost-free PT+25 final-300s upper bound** | **+15** | **-120 even with zero exit costs** |
+
+Mechanism: mechanical profit-taking converts the rare big winners
+(+62..+67 settlement payouts) into small fixed gains while losers stay
+full losses — capped winners + full losers is the worst possible
+asymmetry for a sub-50%-win-rate cohort.  External literature agrees:
+binary prices are martingales (Doob optional stopping — no mechanical
+exit rule can change expectancy); stops are strictly negative under
+random-walk/mean-reversion (Kaminski & Lo); early exits pay a second
+spread+taker fee (~2-3.5c) against a 4.19c gross edge.  Only
+EV-gated/model-based exits can add value — which is the live config
+(`MERID_ENABLE_EV_EXIT_GATE=1`).
+
+**The `exit_envelope_deferred` retry spam is correct-by-design, not a
+bug.**  The BTC-1530 position generated 89 deferred take_profit attempts
+because in ride-to-settlement regime (`MERID_DISABLE_LOSS_STOPS=1` +
+`MERID_LOSS_EXITS_ENABLED=0`) the profit-lock arm is disabled
+(`_lock_c=0.0`, 2026-12-14) — gated exits need bid >= 85c or TTE <= 120s.
+The position peaked at 74c — mid-book exits at those prices are exactly
+what the counterfactual refutes.  The envelope was doing its job.  The
+residual hygiene item: the take_profit trigger fires regardless of
+envelope reachability, wasting exit-cycle REST pressure (one attempt per
+~6s per position) — cosmetic, not economic.
+
+Open improvement path (the only one the evidence supports): making the
+intra-window settlement-distribution model react faster in the final
+minutes so the EV-gated exit path can fire on genuine model collapse —
+a model-latency project, not an exit-rule change.

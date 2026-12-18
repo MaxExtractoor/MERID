@@ -501,6 +501,9 @@ _ENV_OVERRIDES.update({
         # 2026-10-27: bounded resting-order chase/requote toggle.
         "MERID_RESTING_REPRICE_ENABLED",
         "MERID_MONEYNESS_EV_RELIEF_ENABLED",
+        # 2026-12-18: lane-cohort exemption from the unvalidated
+        # trend-regime freshness freeze arm.
+        "MERID_REGIME_TREND_FRESH_LANE_EXEMPT",
     )
 })
 _ENV_OVERRIDES.update({

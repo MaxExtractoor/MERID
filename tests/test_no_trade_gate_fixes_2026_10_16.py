@@ -199,9 +199,13 @@ def _fresh_rally_regime() -> DirectionalRegime:
     )
 
 
-def test_trendside_veto_is_named_not_catchall():
+def test_trendside_veto_is_named_not_catchall(monkeypatch):
     """Buying the trend side on a just-confirmed label is the whipsaw veto;
     the terminal reason must say so instead of 'no_qualifying_side'."""
+    # 2026-12-18: pin the lane-cohort exemption off — the synthetic decision
+    # price may sit inside an armed lane band, which is now exempt from the
+    # freshness arm; this test covers veto-reason naming, not lane exemption.
+    monkeypatch.setenv("MERID_REGIME_TREND_FRESH_LANE_EXEMPT", "0")
     d = _decision(directional_regime=_fresh_rally_regime())
     assert d.selected_outcome is None
     assert d.no_trade_reason is not None

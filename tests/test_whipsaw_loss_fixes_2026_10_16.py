@@ -442,9 +442,13 @@ def _regime(label: str, age_s: Optional[float] = None) -> dr.DirectionalRegime:
     )
 
 
-def test_trendside_fresh_regime_blocks_no_entry():
+def test_trendside_fresh_regime_blocks_no_entry(monkeypatch):
     """SELL_OFF confirmed 12s ago — buying the trend side inside the
     persistence window is the whipsaw-top case (ETH 2026-10-16)."""
+    # 2026-12-18: pin the lane-cohort exemption off — this test covers the
+    # freshness arm's own mechanics; 47c is inside the drift band and would
+    # otherwise be exempt when the lane is armed.
+    monkeypatch.setenv("MERID_REGIME_TREND_FRESH_LANE_EXEMPT", "0")
     reg = _regime("SELL_OFF_CONFIRMED", age_s=12.0)
     reason = dr.trendside_entry_block(reg, "no", zscore=-1.5, price_cents=47)
     assert reason is not None and reason.startswith("trend_regime_fresh")
