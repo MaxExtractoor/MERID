@@ -6168,3 +6168,100 @@ the identical latent defect fed by the same cache.
   fragile (two of three terminal exit intents on the BTC fill didn't
   fill; ws_book_inconsistent blocked one).  Not a redesign defect —
   track in the measurement plan.
+
+## 2026-12-18 (eve) — execution-layer consolidation: REST-first adjudication, YES execution wall removed, drift re-enabled as 1ct probe
+
+**Trigger:** operator directive — zero YES/UP fills since 2026-12-15 despite
+clean pinned ENTER decisions (DOGE YES@92 +3.0c, XRP YES@93/92, SOL YES@91
++4.1c net, all `decision=ENTER owner=pinned_fav`); 84% of quote-mode evals
+blocked since boot; `BUY_YES` router rejections 59 vs `BUY_NO` 25 with
+`book_invariant_violation:ws_book_inconsistent` the dominant reason (48).
+Operator directive: do not pause anything, fix the root causes, restore
+active YES and NO trading, re-enable all lanes, remove redundant gate
+layering.
+
+### Root cause — evidence hierarchy inverted in the execution layer
+
+KX*15M orderbooks are naturally thin/one-sided.  The WS parity state machine
+treated that normal venue texture as corruption and crash-looped
+`RESYNCING->UNTRADEABLE` all day (observed transitions: UNTRADEABLE 3936,
+DEGRADED_REST_ONLY 3633, HEALTHY 3479, RESYNCING 3454 since boot).  The
+router already pulled a fresh REST orderbook before adjudication — direct
+exchange truth, strictly better evidence than the mirrored WS book — but
+then hard-vetoed entries whenever the *unused* WS leg was internally
+inconsistent (`book_invariant_violation:ws_book_inconsistent`) or crossed,
+and mutated market state in ways that fed the resync loop.  Only
+reduce-only exits bypassed.  Result: selected entries died at the router
+en masse; YES flow (pinned_fav is YES-only) went to zero for three days.
+
+### Fix 1 — REST-first execution adjudication (`order_router.py`)
+
+When the WS leg cannot be trusted (non-authoritative ownership, crossed, or
+internally inconsistent) AND the freshly-pulled REST book is verified fresh
+(`MERID_WS_REST_MAX_REST_AGE_MS`, 500ms) and internally consistent, the REST
+book is the sole adjudicator: the WS-inconsistency veto goes inert, parity
+inputs collapse onto the REST leg, and the *same* downstream machinery
+(drift check, bounded reprice inside the edge budget + chase cap,
+marketability at limit, post-only strict passivity) judges the entry through
+the coherent path.  Preserved unchanged:
+
+- WS healthy AND consistent -> normal parity logic; genuine WS/REST
+  divergence remains meaningful fast-market evidence (the collapse only
+  applies when the WS leg is untrusted).
+- REST missing/stale/internally inconsistent -> original fail-closed veto.
+- Crossed/inconsistent REST book -> hard block.
+- Reduce-only exit bypass.
+- Adverse-drift, chase-cap, edge-budget, and marketability protections.
+
+Rollback: `MERID_EXEC_REST_FIRST_ADJUDICATION=0`.  Regression coverage:
+`tests/test_execution_rest_first_adjudication.py` — crossed-WS + fresh-REST
+adjudicates open; no-REST stays blocked; stale REST cannot adjudicate;
+rollback flag restores the veto; non-marketable-beyond-chase still rejected
+on economics rather than parity.
+
+### Fix 2 — cheap_no revalidation parity with pinned_fav
+
+`_revalidate_entry_economics` recomputes net EV at submit with a fresh
+Bachelier model-p; pinned_fav already carried an exemption because its edge
+is empirical cell evidence, not model-p.  cheap_no_settle has the same
+structural mismatch — its edge is the fixed 0.44 cohort prior measured at
+exact-price first-touch, and model mean-reversion toward the favorite IS the
+fade texture the lane monetizes.  Revalidating it against model-p decay
+double-counted the reversion.  The lane now shares the exemption with a
+lane-aware collapse floor (`MERID_CHEAP_NO_REVAL_MIN_P=0.30` — the
+strong-pin subset the evidence falsified at -12c) that still fails closed on
+genuine pin-strength collapse.  Rollback: `MERID_CHEAP_NO_REVAL_MODEL_P=0`.
+
+### Fix 3 — lane re-enablement under probe discipline (operator directive)
+
+`MERID_DRIFT_LANE_ENABLED=1` — the lane's fee-negative falsification audit
+stands as baseline; it re-enters as a bounded measurement instrument, not a
+profit center.  `MERID_FIXED_SIZE_PROBE_LANES` extended to
+`pinned_fav,cheap_no_settle,drift_fav,late_taker_ioc` — every lane now runs
+at exactly 1ct so realized fills are directly comparable across cohorts and
+worst-case tuition per fill is bounded at cents.  All other lanes
+(reversal_scalp, momentum_band, marginal_band, cheap_tail_canary,
+late_edge_probe, threshold_cell, current_build_provisional,
+evidence_cell_escape) were already flag-enabled; their scarcity was never
+lane flags — it was the execution wall above.  Rollback trigger per the
+probe contract: net-negative realized cohort at n>=20 probe fills.
+
+### What was deliberately NOT changed
+
+- The decision-layer floor stack (canonical floor + evidence cells +
+  calibration-evidence gate + escape vetoes) is untouched in this round.
+  Positive-net candidates that pass it (29 YES / 377 NO per recent 10k-row
+  scan) now reach the exchange; measured-negative cheap-YES cohorts stay
+  suppressed per their falsification evidence.  Consolidating that stack is
+  follow-up work that must be measured against live flow, not blind.
+- `countertrend_no_rally_regime` guard retained (0/5 rally-fill loss cluster
+  stands).
+- Settlement_convergence sizing unchanged (banked-sample lane, already 1ct
+  capped).
+
+### Verification
+
+- `tests/test_execution_rest_first_adjudication.py`: 5/5 pass.
+- `tests/test_order_router_hardening.py` + `test_order_router_simplified_2026`
+  + `test_order_router_risk_contract`: 53 passed.
+- Lane/trap/pinned/drift suites: see commit message trail.

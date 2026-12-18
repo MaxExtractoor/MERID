@@ -7011,16 +7011,35 @@ async def _revalidate_entry_economics(
     # leaves it unfilled).  MERID_PINNED_FAV_REVAL_MODEL_P=0 restores the
     # decay check.
     _pf_lane = str(getattr(intent, "decision_lane", "") or "") == "pinned_fav"
-    _pf_exempt_model_p = _pf_lane and os.environ.get(
+    # 2026-12-18: cheap_no_settle carries the same structural mismatch — its
+    # edge is the fixed cohort prior (44% base rate measured at exact-price
+    # first-touch), not the Bachelier model p.  Revalidating it against
+    # fresh model-p decay double-counts the mean-reversion the cohort fade
+    # monetizes: the model reverting toward the favorite IS the entry
+    # texture.  The reachability floor below still fails closed on genuine
+    # pin-strength collapse.  Rollback: MERID_CHEAP_NO_REVAL_MODEL_P=0.
+    _cn_lane = str(getattr(intent, "decision_lane", "") or "") == "cheap_no_settle"
+    _pf_exempt_model_p = (_pf_lane and os.environ.get(
         "MERID_PINNED_FAV_REVAL_MODEL_P", "1"
-    ).strip().lower() not in ("0", "false", "no", "off")
+    ).strip().lower() not in ("0", "false", "no", "off")) or (
+        _cn_lane and os.environ.get(
+            "MERID_CHEAP_NO_REVAL_MODEL_P", "1"
+        ).strip().lower() not in ("0", "false", "no", "off")
+    )
     if _pf_exempt_model_p:
         _delta_p = 0.0
         _prov["pinned_fav_model_p_exempt"] = True
         # Safety floor: exempt mean-reversion noise, but still fail closed if
         # the fresh model p collapses below the reachability bound — that is a
-        # genuine pin-break signal, not lane-overridden uncertainty.
-        _pf_min_p = float(os.environ.get("MERID_PINNED_FAV_REVAL_MIN_P", "0.80"))
+        # genuine pin-break signal, not lane-overridden uncertainty.  The
+        # floor is lane-aware: pinned reachability is the pin itself (~0.80);
+        # cheap_no's cohort REQUIRES a weak model read (decision floor 0.35)
+        # — its collapse floor marks the strong-pin subset the lane evidence
+        # falsified at -12c.
+        if _cn_lane:
+            _pf_min_p = float(os.environ.get("MERID_CHEAP_NO_REVAL_MIN_P", "0.30"))
+        else:
+            _pf_min_p = float(os.environ.get("MERID_PINNED_FAV_REVAL_MIN_P", "0.80"))
         if _p_sel_fresh is not None and _p_sel_fresh < _pf_min_p:
             return _rej(
                 f"stale_decision_model_edge_decayed:"
@@ -7398,28 +7417,31 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
         ws_state_snapshot = _snapshot_book(ws_state) if ws_state is not None else None
         ws_bid = _as_price_cents(getattr(ws_state_snapshot, "best_bid_cents", None)) if ws_state_snapshot else None
         ws_ask = _as_price_cents(getattr(ws_state_snapshot, "best_ask_cents", None)) if ws_state_snapshot else None
-        if ws_state_snapshot is not None and (
-            bool(getattr(ws_state_snapshot, "yes_crossed", False))
-            or bool(getattr(ws_state_snapshot, "no_crossed", False))
-        ):
-            logger.critical(
-                "EXECUTION-QUOTE-MODE ticker=%s mode=WS_INCONSISTENT decision=BLOCKED "
-                "reason=ws_book_crossed_canonical yes_crossed=%s no_crossed=%s",
+        # 2026-12-18: a crossed WS book no longer vetoes entries before the
+        # REST pull — the fresh REST adjudication below is direct exchange
+        # truth and supersedes the mirrored WS state.  The crossed state is
+        # recorded and folded into the downstream consistency logic, where
+        # the REST-first override can still adjudicate.  Exits keep their
+        # immediate pass-through.  Rollback with the same
+        # MERID_EXEC_REST_FIRST_ADJUDICATION=0 flag.
+        _ws_crossed_canonical = bool(
+            ws_state_snapshot is not None
+            and (
+                bool(getattr(ws_state_snapshot, "yes_crossed", False))
+                or bool(getattr(ws_state_snapshot, "no_crossed", False))
+            )
+        )
+        if _ws_crossed_canonical:
+            logger.warning(
+                "EXECUTION-QUOTE-MODE ticker=%s mode=WS_CROSSED_OBSERVED decision=DEFER "
+                "reason=ws_book_crossed_canonical yes_crossed=%s no_crossed=%s — "
+                "REST pull will adjudicate",
                 intent.ticker,
                 getattr(ws_state_snapshot, "yes_crossed", False),
                 getattr(ws_state_snapshot, "no_crossed", False),
             )
-            if market_state_store is not None:
-                market_state_store._set_snapshot_complete(intent.ticker, False, "ws_book_crossed_canonical")
-                market_state_store._set_book_health(intent.ticker, BookHealth.RESYNC_REQUESTED, "ws_book_crossed_canonical")
             if _is_exit_order(intent):
                 return None
-            return OrderResult(
-                status="rejected",
-                mode=mode,
-                reason="book_invariant_violation:ws_book_inconsistent",
-                latency_ms=round((_time.monotonic() - t0) * 1000, 2),
-            )
         # Missing or both-empty WS evidence is not permission to bypass the
         # guard.  Continue with an empty, non-authoritative WS view so the
         # fresh-REST degraded path below can adjudicate; if REST is unavailable
@@ -7730,21 +7752,60 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
         }
         ws_consistent = _book_internal_consistent(market_state_store, ws_full_book, intent.ticker)
         rest_consistent = _book_internal_consistent(market_state_store, rest_book, intent.ticker)
+        if _ws_crossed_canonical:
+            ws_consistent = False
 
+        # 2026-12-18 (execution consolidation): the WS-inconsistency hard
+        # veto only applies when WS evidence is actually being relied on.
+        # A fresh, internally-consistent REST pull IS direct exchange truth
+        # — strictly better evidence than the mirrored WS book — and the
+        # degraded-adjudication branch above already elected to judge on it.
+        # KX*15M orderbooks are naturally thin/one-sided, so the WS parity
+        # state machine spends most of its lifecycle in resync/untrusted
+        # states (observed: books crash-looping RESYNCING->UNTRADEABLE all
+        # day, 84% of quote-mode evals blocked, zero YES fills since
+        # 2026-12-15 despite 59 BUY_YES router attempts).  Vetoing a
+        # REST-verified entry because the unused WS leg is corrupt inverted
+        # the evidence hierarchy.  When REST cannot adjudicate, the original
+        # fail-closed veto applies unchanged.  Rollback:
+        # MERID_EXEC_REST_FIRST_ADJUDICATION=0.
+        _rest_first = os.environ.get(
+            "MERID_EXEC_REST_FIRST_ADJUDICATION", "1"
+        ).strip().lower() in ("1", "true", "yes", "on")
+        # REST-only adjudication applies exclusively when the WS leg cannot
+        # be trusted — non-authoritative ownership, or a crossed/inconsistent
+        # mirror.  When WS is healthy AND consistent, genuine WS/REST
+        # divergence remains meaningful fast-market evidence and the parity
+        # machinery must see it.
+        _ws_leg_untrusted = bool((not ws_authoritative) or (not ws_consistent))
+        _rest_adjudicates = bool(
+            _rest_first and rest_usable and rest_consistent
+            and _ws_leg_untrusted and not _is_exit
+        )
         if (
             ws_book["bid_cents"] is not None
             and ws_book["ask_cents"] is not None
             and ws_book["bid_cents"] > ws_book["ask_cents"]
         ) or (not ws_consistent):
-            logger.critical(
-                "EXECUTION-QUOTE-MODE ticker=%s mode=WS_INCONSISTENT decision=BLOCKED "
-                "reason=ws_book_inconsistent ws_bid=%s ws_ask=%s",
-                intent.ticker, ws_book["bid_cents"], ws_book["ask_cents"],
-            )
-            if market_state_store is not None:
-                market_state_store._set_snapshot_complete(intent.ticker, False, "ws_book_inconsistent")
-                market_state_store._set_book_health(intent.ticker, BookHealth.RESYNC_REQUESTED, "ws_book_inconsistent")
-            if _is_exit:
+            if _rest_adjudicates:
+                logger.warning(
+                    "EXECUTION-QUOTE-MODE ticker=%s mode=WS_INCONSISTENT decision=CONTINUE "
+                    "reason=rest_first_adjudication ws_bid=%s ws_ask=%s — corrupt WS leg "
+                    "ignored; fresh consistent REST adjudicates",
+                    intent.ticker, ws_book["bid_cents"], ws_book["ask_cents"],
+                )
+            else:
+                logger.critical(
+                    "EXECUTION-QUOTE-MODE ticker=%s mode=WS_INCONSISTENT decision=BLOCKED "
+                    "reason=ws_book_inconsistent ws_bid=%s ws_ask=%s",
+                    intent.ticker, ws_book["bid_cents"], ws_book["ask_cents"],
+                )
+                if market_state_store is not None:
+                    market_state_store._set_snapshot_complete(intent.ticker, False, "ws_book_inconsistent")
+                    market_state_store._set_book_health(intent.ticker, BookHealth.RESYNC_REQUESTED, "ws_book_inconsistent")
+            if _rest_adjudicates:
+                pass  # REST adjudicates — WS veto intentionally inert
+            elif _is_exit:
                 logger.warning(
                     "EXECUTION-QUOTE-MODE ticker=%s mode=EXIT_STALE_FEED decision=ALLOW "
                     "reason=reduce_only_exit_bypass ws_book_inconsistent — limit-bounded "
@@ -7752,12 +7813,13 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
                     intent.ticker,
                 )
                 return None
-            return OrderResult(
-                status="rejected",
-                mode=mode,
-                reason="book_invariant_violation:ws_book_inconsistent",
-                latency_ms=round((_time.monotonic() - t0) * 1000, 2),
-            )
+            else:
+                return OrderResult(
+                    status="rejected",
+                    mode=mode,
+                    reason="book_invariant_violation:ws_book_inconsistent",
+                    latency_ms=round((_time.monotonic() - t0) * 1000, 2),
+                )
 
         if (
             rest_book_side["bid_cents"] is not None
@@ -7782,6 +7844,28 @@ async def _ws_rest_divergence_guard(intent: OrderIntent, port: Any, mode: Any, t
                 mode=mode,
                 reason="book_invariant_violation:rest_book_inconsistent",
                 latency_ms=round((_time.monotonic() - t0) * 1000, 2),
+            )
+
+        if _rest_adjudicates:
+            # 2026-12-18 (REST-first adjudication): the REST pull is verified
+            # fresh, internally consistent exchange truth and the WS leg is
+            # corrupt/untrusted.  The parity machinery below compares the two
+            # legs — meaningless when one is garbage — so collapse the
+            # comparison inputs onto REST alone: the downstream drift check,
+            # bounded-reprice logic, and marketability test then judge exactly
+            # the evidence we trust, through the same code path as a healthy
+            # coherent book.  ``_fresh_ask`` in the reprice path already reads
+            # the REST leg, so no further rewiring is needed.
+            max_divergence_cents = 0.0
+            _feeds_shape_coherent = True
+            rest_comparable = True
+            ws_marketable = rest_marketable
+            logger.warning(
+                "EXECUTION-QUOTE-MODE ticker=%s mode=REST_FIRST decision=ADJUDICATE "
+                "reason=rest_verified_fresh rest_bid=%s rest_ask=%s rest_age_ms=%.0f — "
+                "parity inputs collapsed onto REST",
+                intent.ticker,
+                rest_book_side["bid_cents"], rest_book_side["ask_cents"], rest_age_ms,
             )
 
         if max_divergence_cents <= hard_limit_cents and rest_comparable:

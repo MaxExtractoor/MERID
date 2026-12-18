@@ -483,6 +483,8 @@ _ENV_OVERRIDES.update({
         "MERID_ENTRY_TRAP_PRICE_MOM_ENABLED",
         "MERID_ENTRY_TRAP_PRICE_MOM_CHEAP_NO_EXEMPT",
         "MERID_ESCAPE_VETO_LANE_OWNED_EXEMPT",
+        "MERID_EXEC_REST_FIRST_ADJUDICATION",
+        "MERID_CHEAP_NO_REVAL_MODEL_P",
         "MERID_TOXICITY_CHECK_FAIL_OPEN",
         # 2026-10-21: exit-protection toggles — hard-lock chase ladder,
         # scoped no-edge salvage carve-out, and the price-depth loss-exit
@@ -589,6 +591,7 @@ _ENV_OVERRIDES.update({
         ("MERID_ENTRY_TRAP_STICKY_P_MAX_DP", "float", 0, 1),
         ("MERID_BASKET_SAME_SIDE_MAX", "int", 0, 5),
         ("MERID_BASKET_SAME_SIDE_PROBE_FRACTION", "float", 0, 1),
+        ("MERID_CHEAP_NO_REVAL_MIN_P", "float", 0, 1),
         # 2026-10-21 (drift-lane epoch): mid-band maker rescue lanes.
         # drift_fav rescues below-bound 40-74c bid-basis candidates with a
         # per-position lock at entry+gain; cheap_no_settle is the
