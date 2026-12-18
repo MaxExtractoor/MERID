@@ -558,3 +558,82 @@ def test_midwin_relief_requires_raw_claim_floor(monkeypatch):
     # ETH-2345 gross edge 3.59c < 4.0c floor -> no relief
     gross_c = 3.59
     assert gross_c < td.MERID_EDGE_MIDWIN_MIN_CLAIM_CENTS
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-18 ride-to-settlement exit-trigger harmonization
+# ---------------------------------------------------------------------------
+
+
+def test_envelope_gated_reasons_all_defer_mid_window_in_rts(monkeypatch):
+    """The harmonization predicate: in the ride-to-settlement regime every
+    envelope-gated canonical reason defers at mid-book prices mid-window,
+    so suppressing their generation is economically neutral.  This pins the
+    exact deferral semantics the monitor relies on."""
+    monkeypatch.setenv("MERID_DISABLE_LOSS_STOPS", "1")
+    monkeypatch.setenv("MERID_LOSS_EXITS_ENABLED", "0")
+    from merid.event_venues.kalshi.settlement_aligned_exit import (
+        classify_exit_reason,
+        exit_envelope_allows,
+    )
+    gated = [
+        "take_profit", "dynamic_take_profit", "trailing_stop", "edge_decay",
+        "signal_reversal", "candle_reversal", "opportunity_cost", "scale_out",
+        "ratchet_floor", "ratchet_trim", "adaptive_timing",
+    ]
+    for raw in gated:
+        _, canon, _ = classify_exit_reason(raw)
+        allowed, detail = exit_envelope_allows(
+            canon, 49, 770.0, entry_price_cents=37,
+        )
+        assert not allowed, (
+            f"{raw} (canon={canon}) must defer mid-window in RTS regime "
+            f"but was allowed: {detail}"
+        )
+
+
+def test_envelope_never_defers_operational_or_emergency(monkeypatch):
+    """Operational/emergency exits are not envelope-gated — the harmonization
+    must never suppress them."""
+    monkeypatch.setenv("MERID_DISABLE_LOSS_STOPS", "1")
+    monkeypatch.setenv("MERID_LOSS_EXITS_ENABLED", "0")
+    from merid.event_venues.kalshi.settlement_aligned_exit import (
+        classify_exit_reason,
+        exit_envelope_allows,
+    )
+    for raw in ["expiry_liquidation", "settlement_guard", "reconciliation", "hard_profit_lock"]:
+        _, canon, _ = classify_exit_reason(raw)
+        allowed, detail = exit_envelope_allows(
+            canon, 49, 770.0, entry_price_cents=37,
+        )
+        assert allowed, f"{raw} must never be envelope-deferred: {detail}"
+
+
+def test_envelope_opens_at_bid_and_tte_arms_in_rts(monkeypatch):
+    """Generation must resume inside the envelope — the harmonization keys
+    off the same verdict, so these arms define where suppression lifts."""
+    monkeypatch.setenv("MERID_DISABLE_LOSS_STOPS", "1")
+    monkeypatch.setenv("MERID_LOSS_EXITS_ENABLED", "0")
+    from merid.event_venues.kalshi.settlement_aligned_exit import exit_envelope_allows
+    allowed, _ = exit_envelope_allows("take_profit", 85, 770.0, entry_price_cents=37)
+    assert allowed, "bid arm must open at 85c"
+    allowed, _ = exit_envelope_allows("take_profit", 49, 119.0, entry_price_cents=37)
+    assert allowed, "tte arm must open inside 120s"
+    allowed, detail = exit_envelope_allows("take_profit", None, 770.0, entry_price_cents=37)
+    assert not allowed, "missing bid must defer (fail toward hold)"
+
+
+def test_harmonization_wired_into_candidate_chokepoint():
+    """The suppression must live in the position monitor's _add_candidate
+    path, keyed off the downstream exit_envelope_allows verdict, and gated
+    to the ride-to-settlement regime only."""
+    import inspect
+    from merid.position_management import position_monitor as pm
+    source = inspect.getsource(pm)
+    assert "_envelope_would_defer" in source
+    assert "exit_envelope_allows" in source
+    assert "MERID_EXIT_TRIGGER_HARMONIZE" in source
+    # Must be conditioned on BOTH regime flags so loss-stop-enabled
+    # configurations are unaffected.
+    assert 'MERID_DISABLE_LOSS_STOPS' in source
+    assert 'MERID_LOSS_EXITS_ENABLED' in source

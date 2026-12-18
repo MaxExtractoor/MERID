@@ -5222,6 +5222,60 @@ class PositionMonitor:
         candidates: List[ExitDecision] = []
 
         _settle_hold_pos = _settle_hold(position, snapshot)
+
+        # 2026-12-18: ride-to-settlement trigger harmonization.  In the
+        # loss-stops-disabled regime the evidence envelope admits discretionary
+        # exits ONLY at own-bid >= MERID_EXIT_ENVELOPE_BID_CENTS or inside
+        # MERID_EXIT_ENVELOPE_TTE_S (the profit-lock arm is force-off in this
+        # regime).  Every envelope-gated candidate generated outside that
+        # envelope is therefore guaranteed to be deferred downstream — yet the
+        # triggers still fire, get EV-evaluated, resolved, and guard-rejected
+        # at a rate of 40-160 futile attempts per position per window
+        # (KXDOGE15M-26DEC181700 NO@37: 40 deferrals; KXBTC15M-26DEC181630
+        # NO@37: 89).  That volume is pure log-pipeline/REST pressure and
+        # telemetry noise with zero behavioral effect.  Evaluate the SAME
+        # downstream verdict (exit_envelope_allows) here and suppress
+        # generation when it cannot pass — economically neutral by
+        # construction, since every suppressed candidate would have been
+        # deferred anyway, and anything that can execute (bid>=85 / TTE<=120 /
+        # non-gated operational+emergency reasons) is never suppressed.
+        # Active only in the ride-to-settlement regime; when loss stops are
+        # enabled the profit-lock arm re-opens and the triggers must fire.
+        _rts_envelope_harmonize = False
+        _harmonize_bid: Optional[int] = None
+        try:
+            _rts_envelope_harmonize = (
+                os.environ.get("MERID_DISABLE_LOSS_STOPS", "0").strip().lower() in ("1", "true", "yes", "on")
+                and os.environ.get("MERID_LOSS_EXITS_ENABLED", "1").strip().lower() in ("0", "false", "no", "off")
+                and os.environ.get("MERID_EXIT_TRIGGER_HARMONIZE", "1").strip().lower() in ("1", "true", "yes", "on")
+            )
+            if _rts_envelope_harmonize and snapshot is not None:
+                _hb = getattr(snapshot, "own_side_bid_cents", None)
+                _harmonize_bid = int(_hb) if _hb is not None else None
+        except Exception:
+            _rts_envelope_harmonize = False
+
+        def _envelope_would_defer(reason: ExitReason) -> bool:
+            if not _rts_envelope_harmonize or reason is None:
+                return False
+            try:
+                from merid.event_venues.kalshi.settlement_aligned_exit import (
+                    classify_exit_reason,
+                    exit_envelope_allows,
+                )
+                _orig, _canon, _cls = classify_exit_reason(
+                    getattr(reason, "value", reason)
+                )
+                _allows, _detail = exit_envelope_allows(
+                    _canon,
+                    _harmonize_bid,
+                    remaining,
+                    entry_price_cents=getattr(position, "entry_price_cents", None),
+                )
+                return not _allows
+            except Exception:
+                return False
+
         _SETTLE_HOLD_SUPPRESSED = {
             ExitReason.TAKE_PROFIT,
             ExitReason.DYNAMIC_TAKE_PROFIT,
@@ -5243,6 +5297,21 @@ class PositionMonitor:
             source_layer: ExitSourceLayer = ExitSourceLayer.POSITION_LEVEL,
             metadata: Optional[Dict[str, Any]] = None,
         ) -> None:
+            if _envelope_would_defer(reason):
+                # The evidence envelope cannot pass this candidate in the
+                # ride-to-settlement regime — suppressing generation rather
+                # than deferring downstream.  One-shot log per position so
+                # the audit trail retains that harmonization is active.
+                if not getattr(position, "_envelope_harmonize_logged", False):
+                    position._envelope_harmonize_logged = True
+                    logger.info(
+                        "[EXIT-HARMONIZE] position=%s market=%s suppressing "
+                        "envelope-gated exit generation outside bid>=85/TTE<=120 "
+                        "envelope in ride-to-settlement regime (first reason=%s)",
+                        position.position_id[:8], position.market_id,
+                        getattr(reason, "value", reason),
+                    )
+                return
             if _settle_hold_pos and reason in _SETTLE_HOLD_SUPPRESSED:
                 # Settle-hold positions forfeit profit-family exits — the
                 # claim only pays at settlement.  The candidate is dropped
