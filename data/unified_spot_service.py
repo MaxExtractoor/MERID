@@ -305,14 +305,6 @@ class UnifiedSpotService:
         self._hb_log_interval_s = float(
             os.getenv("MERID_SPOT_LOG_THROTTLE_S", "60"))
 
-        # 2026-12-19: venue-independent frozen-content detection state.
-        # asset -> (last_price_decimal, unchanged_since_monotonic).  See
-        # _price_frozen — a byte-identical price at 1s cadence beyond the
-        # window is a venue serving frozen content, not a quiet market.
-        self._price_freeze_state: Dict[str, tuple] = {}
-        self._freeze_window_s = float(
-            os.getenv("MERID_SPOT_FREEZE_WINDOW_S", "90"))
-
         # Per-asset last successful fetch timestamp (legacy tests/health compatibility)
         self._asset_success_ts: Dict[str, float] = {}
 
@@ -445,30 +437,6 @@ class UnifiedSpotService:
                      "[UNIFIED-SPOT] Refresh complete: %d/%d successful",
                      success_count, len(self.SUPPORTED_ASSETS))
     
-    def _price_frozen(self, asset: str, price: Any) -> bool:
-        """Venue-independent frozen-content detection.
-
-        The 2026-12-19 coinbase incident class: the venue API stays
-        responsive (HTTP 200) but serves content frozen hours in the past.
-        Payload timestamps catch venues that provide them (coinbase
-        ticker); for venues that don't (binance.us ticker/price), a
-        byte-identical price at ~1s fetch cadence beyond the freeze window
-        is itself the signature — liquid crypto ticks every second even in
-        quiet tape, so 90+ identical consecutive seconds cannot be a live
-        market.  State updates only on price change so the freeze timer
-        measures true invariance.
-        """
-        try:
-            now = time.monotonic()
-            key = asset.upper()
-            prior = self._price_freeze_state.get(key)
-            if prior is None or prior[0] != price:
-                self._price_freeze_state[key] = (price, now)
-                return False
-            return (now - prior[1]) > self._freeze_window_s
-        except Exception:
-            return False
-
     async def _fetch_binanceus_price(self, asset: str) -> Optional[dict]:
         """Fetch real-time price from the BinanceUS cross-venue oracle.
 
@@ -546,19 +514,24 @@ class UnifiedSpotService:
                     candidate = await self._fetch_binanceus_price(asset)
                 else:
                     candidate = await self._fetch_ticker_public(pair)
-                if candidate and not self._price_frozen(asset, candidate['price']):
+                # 2026-12-19 (pm2): NO price-invariance freeze gating here.
+                # Empirically falsified within hours of shipping: binance.us
+                # is a thin venue for DOGE/XRP/SOL and the last-trade price
+                # is byte-identical for minutes in genuinely live quiet tape
+                # (verified: 12s+ invariant sampling during active trading).
+                # Invariance cannot distinguish a frozen feed from a quiet
+                # thin market — and the distinction does not matter anyway:
+                # if the market is quiet the static price IS correct, and if
+                # the feed freezes while the broad market moves, the CF-RTI
+                # basis gate downstream is the divergence detector designed
+                # for exactly that.  Payload-timestamp validation (coinbase)
+                # remains — it proves staleness independent of market quiet.
+                if candidate:
                     ticker_data = candidate
                     ticker_venue = _venue
                     self._hb_log(f"fetched_{asset}", logging.DEBUG,
                                  "[UNIFIED-SPOT] Fetched %s ticker (%s): $%s",
                                  asset, _venue, format_price(asset, ticker_data['price']))
-                elif candidate is not None:
-                    self._hb_log(
-                        f"frozen_reject_{asset}_{_venue}", logging.WARNING,
-                        "[UNIFIED-SPOT] %s %s price unchanged beyond %ss — "
-                        "treating as frozen content, trying next venue",
-                        asset, _venue, self._freeze_window_s,
-                    )
             except Exception as e:
                 logger.warning(f"[UNIFIED-SPOT] Ticker fetch failed for {asset} ({_venue}): {e}")
 

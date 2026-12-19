@@ -2617,10 +2617,24 @@ class KalshiFillsLedger:
 
             # CRITICAL FIX: Auto-export to CSV after new fills are ingested
             # This ensures trade_history_7days.csv is always up-to-date
-            try:
-                self.export_to_csv("trade_history_7days.csv", days=7)
-            except Exception as e:
-                logger.warning(f"Failed to auto-export CSV after HTTP ingest: {e}")
+            # 2026-12-19: throttle hard.  This export is a full 7-day scan +
+            # whole-file rewrite running synchronously on the uvicorn event
+            # loop inside ingest — on the 7200rpm spindle under audit-DB
+            # write load each export is seconds of main-loop blockage, and
+            # it fired on EVERY poll even with zero new fills.  It exists
+            # for analysis convenience only; gate on actual new fills and
+            # bound the rate (MERID_FILLS_CSV_EXPORT_MIN_INTERVAL_S).
+            if new_count > 0:
+                _csv_min_interval = float(os.environ.get(
+                    "MERID_FILLS_CSV_EXPORT_MIN_INTERVAL_S", "900"))
+                _now_mono = time.monotonic()
+                _last_export = getattr(self, "_last_csv_export_mono", 0.0)
+                if _now_mono - _last_export >= _csv_min_interval:
+                    try:
+                        self.export_to_csv("trade_history_7days.csv", days=7)
+                        self._last_csv_export_mono = _now_mono
+                    except Exception as e:
+                        logger.warning(f"Failed to auto-export CSV after HTTP ingest: {e}")
 
             # CRITICAL FIX: Notify position cache of new fills to keep cache in sync with fills ledger
             # This ensures that when fills are ingested via HTTP (through fills ledger),
@@ -2997,10 +3011,19 @@ class KalshiFillsLedger:
 
         # CRITICAL FIX: Auto-export to CSV after new fills are ingested
         # This ensures trade_history_7days.csv is always up-to-date
-        try:
-            self.export_to_csv("trade_history_7days.csv", days=7)
-        except Exception as e:
-            logger.warning(f"Failed to auto-export CSV after WS ingest: {e}")
+        # 2026-12-19: same throttle as the HTTP ingest path — see that
+        # comment.  A full-file rewrite per fill is seconds of event-loop
+        # blockage on the spindle; the CSV is analysis convenience only.
+        _csv_min_interval = float(os.environ.get(
+            "MERID_FILLS_CSV_EXPORT_MIN_INTERVAL_S", "900"))
+        _now_mono = time.monotonic()
+        _last_export = getattr(self, "_last_csv_export_mono", 0.0)
+        if _now_mono - _last_export >= _csv_min_interval:
+            try:
+                self.export_to_csv("trade_history_7days.csv", days=7)
+                self._last_csv_export_mono = _now_mono
+            except Exception as e:
+                logger.warning(f"Failed to auto-export CSV after WS ingest: {e}")
 
         # Task 5: Validate hedge fill consistency
         if fill.fill_source == "hedge":
