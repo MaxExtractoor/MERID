@@ -199,9 +199,13 @@ def test_cheap_no_floor_is_no_side_only(monkeypatch):
 # Staleness bound: adaptive tier must survive refresh lag
 # ---------------------------------------------------------------------------
 
-def test_adaptive_tier_alive_on_stale_but_usable_artifact():
-    """A 2h-old artifact is stale-but-usable: the challenge tier still runs
-    instead of collapsing to *_INSUFFICIENT (the 2026-10-22 deadlock)."""
+def test_adaptive_tier_alive_on_stale_but_usable_artifact(monkeypatch):
+    """Within the staleness bound the challenge tier still runs instead of
+    collapsing to *_INSUFFICIENT (the 2026-10-22 deadlock).  The bound is
+    pinned explicitly: production tightened MERID_EVIDENCE_STALE_S back to
+    3600 on 2026-12-18 once the refresh pipeline was repaired, so this test
+    must not read the ambient .env value."""
+    monkeypatch.setenv("MERID_EVIDENCE_STALE_S", "28800")
     cells = dict(_contradicting_doge_cell())
     art = _artifact(cells, generated_at=time.time() - 2 * 3600)
     d = ep.evaluate(
