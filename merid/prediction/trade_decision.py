@@ -4391,6 +4391,52 @@ def _assemble_side_verdict(
 # the resolver lives in directional_regime._moneyness_cap_exception.
 
 
+def _strike_doom_ceiling_cents(tte_s: float) -> float:
+    """Measured disfavored-side settle-win rate ceiling (percent) by TTE —
+    the maximum fair price for a contract bought >=20bp through the strike
+    against it.  Source: ~785 settled windows, avg60 basis, 2026-12-19:
+    TTE 500-700: 26.8% / 300-500: 13.6% / 240-300: 7.9% / 180-240: 7.2% /
+    120-180: 4.8% (>=40bp deep: 0/150) / <120: 0.6%.
+    """
+    if tte_s > 500.0:
+        return 26.8
+    if tte_s > 300.0:
+        return 13.6
+    if tte_s > 240.0:
+        return 7.9
+    if tte_s > 180.0:
+        return 7.2
+    if tte_s > 120.0:
+        return 4.8
+    return 0.6
+
+
+def _strike_doom_veto_applies(
+    cushion_adverse_bps: float,
+    tte_s: float,
+    price_cents: float,
+    margin_cents: float,
+    min_cushion_bps: float,
+) -> bool:
+    """True when an entry at ``price_cents`` is measured-negative-EV because
+    the spot is too deep through the strike against the candidate side.
+
+    Price-aware by design: a 3-6c lottery ticket under the recovery ceiling
+    can be fair and must survive; a 30-40c cheap_no/pinned-style entry above
+    it cannot (breakeven win rate at those prices exceeds every measured
+    recovery rate at depth).  Depth-aware inside the terminal band: at >=40bp
+    adverse with TTE <= 180s the measured recovery is literally zero
+    (0/150 windows) — the ceiling collapses to zero there because even a 2c
+    ticket is buying a measured-zero asset.
+    """
+    if cushion_adverse_bps < min_cushion_bps:
+        return False
+    ceiling = _strike_doom_ceiling_cents(tte_s)
+    if cushion_adverse_bps >= 40.0 and tte_s <= 180.0:
+        ceiling = 0.0
+    return price_cents > ceiling + margin_cents
+
+
 def compute_trade_decision(
     *,
     forecast_event_source: str = "production",
@@ -11072,6 +11118,66 @@ def _compute_trade_decision_impl(
                     edge_breakdown = None
         except Exception:
             pass  # fail-open on evaluation errors; the edge gate already rejected
+
+    # ── Strike-doom cushion veto (2026-12-19) ───────────────────────────────
+    # Measured over ~785 settled windows (avg60 settlement basis): when the
+    # spot is >=20bp through the strike AGAINST the candidate side at decision
+    # time, the settle-win rate collapses far below any price the lanes pay:
+    #   TTE 500-700: 26.8% recovery   TTE 300-500: 13.6%
+    #   TTE 240-300:  7.9%            TTE 180-240:  7.2%
+    #   TTE 120-180:  4.8% (>=40bp: literally 0/150)   TTE <120: 0.6%
+    # Realized-fill confirmation (Dec 9-10 sample): entries at >=15bp adverse
+    # cushion went 1/15 for net -128c; every positive-cushion bucket showed
+    # negative ride-EV.  The lanes are blind to physical strike distance —
+    # their model claims are systematically overconfident in exactly these
+    # states because the same market lag the doom-salvage exit exploits
+    # inflates the apparent recovery odds.  The physical measurement IS the
+    # model at these depths, so the veto compares the executable price
+    # against the measured recovery ceiling + a small margin, and is
+    # deliberately price-aware: a 3-6c lottery ticket at a 13% recovery
+    # ceiling early in the window can be fair and must survive.
+    # Fail-open on missing inputs — entries are availability-critical and
+    # the screen is a refinement, not a prerequisite.
+    if (
+        selected_outcome is not None
+        and edge_breakdown is not None
+        and os.environ.get("MERID_ENTRY_CUSHION_VETO_ENABLED", "1").strip().lower()
+        in ("1", "true", "yes", "on")
+    ):
+        try:
+            _cv_spot = float(spot_price) if spot_price is not None else None
+            _cv_strike = float(strike_price) if strike_price is not None else None
+            _cv_tte = float(seconds_to_expiry) if seconds_to_expiry is not None else None
+            _cv_price_c = float(edge_breakdown.executable_entry_price) * 100.0
+            if (
+                _cv_spot and _cv_strike and _cv_strike > 0 and _cv_tte is not None
+                and math.isfinite(_cv_price_c) and _cv_price_c > 0
+            ):
+                _cv_min_bps = float(os.environ.get("MERID_ENTRY_CUSHION_MIN_BPS", "20"))
+                _cv_margin = float(os.environ.get("MERID_ENTRY_CUSHION_MARGIN_CENTS", "4"))
+                _cv_raw = (_cv_spot - _cv_strike) / _cv_strike * 1e4
+                # adverse-against-candidate depth: NO suffers when spot > strike
+                _cv_cushion = _cv_raw if str(selected_outcome).lower() == "no" else -_cv_raw
+                if _strike_doom_veto_applies(
+                    _cv_cushion, _cv_tte, _cv_price_c, _cv_margin, _cv_min_bps
+                ):
+                    _cv_ceiling = _strike_doom_ceiling_cents(_cv_tte)
+                    logger.warning(
+                        "[STRIKE-DOOM-ENTRY-VETO] asset=%s ticker=%s vetoed %s@%.1fc: "
+                        "cushion=%.1fbp adverse at tte=%.0fs — measured recovery "
+                        "ceiling %.1f%% + margin %.1fc < price (lane=%s)",
+                        asset, ticker, selected_outcome.upper(), _cv_price_c,
+                        _cv_cushion, _cv_tte, _cv_ceiling, _cv_margin,
+                        str(indicators.get("decision_lane") or "(unstamped)"),
+                    )
+                    no_trade_reason = "strike_doomed_entry"
+                    indicators["strike_doomed_entry_veto"] = True
+                    indicators["strike_doomed_cushion_bps"] = round(_cv_cushion, 2)
+                    selected_outcome = None
+                    selected_action = None
+                    edge_breakdown = None
+        except Exception:
+            pass  # fail-open: never block entries on screen evaluation errors
 
     # 2026-10-20: bounded-lane admission bound must flow into
     # decision.min_required_edge -> intent.min_required_edge -> the

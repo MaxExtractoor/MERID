@@ -75,7 +75,7 @@ def _seed_canonical_position_cache():
     cache._positions.pop(market_id, None)
 
 
-def _make_state(*, no_bid=None, no_ask=None, age_ms=1000, seconds_to_expiry=200.0):
+def _make_state(*, no_bid=None, no_ask=None, age_ms=1000, seconds_to_expiry=170.0):
     state = Mock()
     state.book_updated_ts = time.monotonic() - (age_ms / 1000.0)
     state.seconds_to_expiry = seconds_to_expiry
@@ -128,7 +128,7 @@ def test_xrp2030_salvage_is_approved():
     at exit_reason_not_allowed, and would then have died at the profit floor,
     the loss cap, and the unknown-classification validator."""
     position = _make_position()
-    state = _make_state(no_bid=20, no_ask=22, seconds_to_expiry=200.0)
+    state = _make_state(no_bid=20, no_ask=22, seconds_to_expiry=170.0)
 
     approved, _price, record, _did = _run_guard(
         position, "doom_salvage", exit_price_cents=20, state=state
@@ -159,7 +159,7 @@ def test_multi_contract_salvage_approved():
     this; the correct cost-basis bound (4x90+fees) admits it because the
     alternative is -360c at settlement."""
     position = _make_position(size=4, avg_entry_price_cents=90)
-    state = _make_state(no_bid=30, no_ask=32, seconds_to_expiry=180.0)
+    state = _make_state(no_bid=30, no_ask=32, seconds_to_expiry=170.0)
 
     approved, _price, record, _did = _run_guard(
         position, "doom_salvage", exit_price_cents=30, count=4, state=state

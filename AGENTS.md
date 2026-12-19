@@ -6917,7 +6917,7 @@ and loss_cap (2026-10-07).  FOUR independent layers each killed 100% of salvages
 Plus: the cost-basis loss bound was unscaled by contract count while
 `net_worst` is count-scaled — every multi-contract salvage deeper than one
 contract's premium was rejected.  Now `max(per_contract_cap, entry) *
-closed_count + fees`.  And the one-shot latch became a 15s re-fire throttle
+closed_count + fees`.  And the one-shot latch became a 20s re-fire throttle
 (`MERID_DOOM_SALVAGE_REFIRE_S`) — the re-fire loop IS the chase mechanism
 the execution literature prescribes (IOC through-bid first order, re-quote
 every 10-20s; spreads widen 2.5-4x in minutes 14-15 per Strike15 measurements,
@@ -6946,3 +6946,59 @@ are free on KX*15M series, taker fee at salvage prices ~0.4-1.3c/contract,
 trading runs to the last second with no auction.  The TWAP-exact terminal
 pricing upgrade (banked-sample reconstruction) belongs to the TTE<120
 settlement-guard machinery, not doom (no samples banked at TTE 120-240).
+
+## 2026-12-19 (night) doom-salvage TTE tightening + strike-doom entry veto
+
+Two measurement-driven tightenings on the same avg60 spot-only pipeline
+(`tmp/doom_param_sweep.py`, ~785 settled windows, five assets):
+
+**TTE upper bound 240 -> 180.**  The deployed window extended one bucket
+past the sweep winner on a marginal-capture argument; the focused
+re-measurement falsified it.  TTE (120,180] at thr20/deep30: 99.3%
+precision, 45.1% capture; the marginal fires added by extending to
+(180,240] run ~78% precision — at 20% false-fire cost per fire the marginal
+EV is NEGATIVE (~-10.8c/fire at typical salvage bids).  Widow extension is
+exactly the false-fire regime the depth requirement exists to avoid.
+`MERID_DOOM_SALVAGE_MAX_TTE_S` default now 180.
+
+**Strike-doom entry veto** (`MERID_ENTRY_CUSHION_VETO_ENABLED=1` default,
+kill switch `=0`).  The flip-side measurement: entries are routinely
+opened already doomed.  Realized Dec 9-10 fills at >=15bp adverse cushion
+at inception went 1/15 for net -128c; every positive-cushion bucket showed
+negative ride-EV.  Recovery rates by cushion depth x TTE-at-entry (785
+windows): >=20bp adverse recovers 26.8% at TTE 500-700, 13.6% at 300-500,
+7.9% at 240-300, 7.2% at 180-240, 4.8% at 120-180, 0.6% inside 120;
+>=40bp: 26.1% early, 5.1% at 300-500, and literally 0/150 inside TTE 180.
+The lanes have no strike-distance screen at all — confirmed by reading
+every lane admission path — so the same market-lag the doom exit exploits
+inflates apparent recovery odds at entry.
+
+Implementation in `trade_decision._compute_trade_decision_impl` at the
+post-lane-selection chokepoint (mirrors the negative_ev_ride_to_settlement
+veto pattern): veto when cushion >=20bp adverse AND executable price
+exceeds the measured recovery ceiling + 4c margin.  Price-and-TTE aware by
+design — a 3-6c lottery ticket at a 13% recovery ceiling early in the
+window can be fair and survives; a 30-40c cheap entry cannot (its breakeven
+win rate exceeds every measured recovery rate at depth).  Depth-aware
+inside the terminal band: >=40bp adverse with TTE<=180 collapses the
+ceiling to zero because the measured recovery IS zero — even a 2c ticket
+is buying a measured-zero asset.  Core in pure functions
+`_strike_doom_veto_applies` / `_strike_doom_ceiling_cents` for direct unit
+testing (the pure-Bachelier test harness cannot organically select
+adverse-side entries — lane overrides are what produce them in production).
+Fail-open on missing inputs or evaluation errors — entries are
+availability-critical.  Reason string `strike_doomed_entry`; stamps
+`indicators["strike_doomed_entry_veto"]` / `["strike_doomed_cushion_bps"]`.
+Knobs: `MERID_ENTRY_CUSHION_MIN_BPS` (20), `MERID_ENTRY_CUSHION_MARGIN_CENTS` (4).
+
+Tests: `tests/test_strike_doom_entry_veto.py` (9 — pure-function geometry,
+depth-aware terminal collapse, structural wiring pin); conftest pins the
+veto off globally per the lane-flag isolation pattern.  Full decision
+regression surface green (97+ tests) with the TTE tightening applied.
+
+Open upgrade paths deliberately not yet applied (research-synthesis queue):
+partially-fixed-Asian settlement-probability trigger replacing/augmenting
+the raw cushion; IOC through-the-bid pricing for doom exits rather than
+at-bid resting orders; ~3-4c floor below which salvage is not worth the
+taker fee; mid-window profit-capture remains unaddressed by design (the
+first-signal noise proof — BTC/XRP natural experiment — still stands).

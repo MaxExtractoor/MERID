@@ -629,7 +629,11 @@ def _evaluate_doom_salvage(
     noise at these vols; the depth requirement is the entire game.
 
     All inputs fail closed (return None).  Conditions, all required:
-      - TTE inside (MERID_DOOM_SALVAGE_MIN_TTE_S=120, MAX_TTE_S=240]
+      - TTE inside (MERID_DOOM_SALVAGE_MIN_TTE_S=120, MAX_TTE_S=180]
+        — the 180-240s extension was measurement-falsified post-deploy:
+        marginal fires in that band run ~78% precision (negative marginal
+        EV, -10.8c/fire) because 3-4min remaining leaves room for
+        mean-reversion recovery that 2-3min does not
       - valid window strike and fresh validated RTI spot
       - instant-spot cushion through the strike AGAINST the held side
         >= MERID_DOOM_SALVAGE_CUSHION_BPS (default 20)
@@ -648,7 +652,7 @@ def _evaluate_doom_salvage(
         if seconds_to_expiry is None:
             return None
         min_tte = float(os.environ.get("MERID_DOOM_SALVAGE_MIN_TTE_S", "120"))
-        max_tte = float(os.environ.get("MERID_DOOM_SALVAGE_MAX_TTE_S", "240"))
+        max_tte = float(os.environ.get("MERID_DOOM_SALVAGE_MAX_TTE_S", "180"))
         if not (min_tte < seconds_to_expiry <= max_tte):
             return None
         # 2026-12-19: re-fire throttle, NOT a one-shot latch.  The original

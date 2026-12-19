@@ -98,6 +98,10 @@ _os.environ["MERID_DRIFT_LANE_ENABLED"] = "0"
 _os.environ["MERID_CHEAP_NO_LANE_ENABLED"] = "0"
 _os.environ["MERID_DISABLE_LOSS_STOPS"] = "0"
 _os.environ["MERID_SCOPE_PROBE_ENABLED"] = "0"
+# 2026-12-19: the strike-doom entry cushion veto alters terminal reasons for
+# legacy decision tests built on adverse spot/strike geometry.  Pin it off
+# globally; exercised explicitly in tests/test_strike_doom_entry_veto.py.
+_os.environ["MERID_ENTRY_CUSHION_VETO_ENABLED"] = "0"
 _os.environ["MERID_NO_EDGE_LOSS_SALVAGE_ENABLED"] = "1"
 _os.environ["MERID_NO_EDGE_LOSS_SALVAGE_IGNORE_DISABLE"] = "0"
 # 2026-10-01 (post_drawdown epoch): the side-aware conviction gate

@@ -2,7 +2,7 @@
 
 Pins the behavior of position_monitor._evaluate_doom_salvage at the winning
 parameter-sweep configuration: cushion >=20bp against the held side,
-persisted ~18s (time-based), TTE (120, 240], deep-breach >=30bp immediate,
+persisted ~18s (time-based), TTE (120, 180], deep-breach >=30bp immediate,
 salvage floor 6c — 99%+ measured precision at ~49% loser capture.
 
 The XRP-2030 failure mode: NO@35 collapsed mid-window with no exit path and
@@ -110,9 +110,9 @@ class DoomSalvageTests(unittest.TestCase):
 
     def test_xrp_failure_mode_fires(self):
         """The 2030-window shape: NO position, spot 25bp through strike at
-        TTE 240, book bidding 15c, breach persisted — must salvage."""
+        TTE 170, book bidding 15c, breach persisted — must salvage."""
         pos = _FakePosition(side="no")
-        result = self._drive(pos, _FakeSnapshot(bid=15), 240.0, _spot(25), evals=2, age_breach_s=30)
+        result = self._drive(pos, _FakeSnapshot(bid=15), 170.0, _spot(25), evals=2, age_breach_s=30)
         self.assertIsNotNone(result)
         self.assertGreaterEqual(result["cushion_bps"], 20)
         self.assertEqual(result["executable_bid_cents"], 15)
@@ -122,20 +122,20 @@ class DoomSalvageTests(unittest.TestCase):
         pos = _FakePosition(market_id="KXBTC15M-26DEC182030-30", side="yes")
         strike = 70000.0
         spot = strike * (1 - 25e-4)  # 25bp below strike — against YES
-        result = self._drive(pos, _FakeSnapshot(bid=18), 200.0, spot, strike=strike, evals=2, age_breach_s=30)
+        result = self._drive(pos, _FakeSnapshot(bid=18), 160.0, spot, strike=strike, evals=2, age_breach_s=30)
         self.assertIsNotNone(result)
         self.assertGreaterEqual(result["cushion_bps"], 20)
 
     def test_winning_position_does_not_fire(self):
         pos = _FakePosition(side="no")
-        result = self._drive(pos, _FakeSnapshot(bid=60), 240.0, _spot(-30), evals=3, age_breach_s=30)
+        result = self._drive(pos, _FakeSnapshot(bid=60), 170.0, _spot(-30), evals=3, age_breach_s=30)
         self.assertIsNone(result)
 
     def test_shallow_cushion_never_fires(self):
         """The measured-catastrophic zone: 12-19bp is one-sigma chop noise
         with 80%+ false-fire rates.  The trigger must not exist there."""
         pos = _FakePosition(side="no")
-        result = self._drive(pos, _FakeSnapshot(bid=15), 240.0, _spot(15), evals=3, age_breach_s=60)
+        result = self._drive(pos, _FakeSnapshot(bid=15), 170.0, _spot(15), evals=3, age_breach_s=60)
         self.assertIsNone(result)
 
     def test_tte_window_bounds(self):
@@ -149,13 +149,17 @@ class DoomSalvageTests(unittest.TestCase):
         self.assertIsNone(self._drive(pos2, _FakeSnapshot(bid=15), 110.0, spot, evals=2, age_breach_s=30))
         # boundary: strictly inside fires
         pos3 = _FakePosition(side="no")
-        self.assertIsNotNone(self._drive(pos3, _FakeSnapshot(bid=15), 239.0, spot, evals=2, age_breach_s=30))
+        self.assertIsNotNone(self._drive(pos3, _FakeSnapshot(bid=15), 179.0, spot, evals=2, age_breach_s=30))
+        # 181-240 is the measurement-falsified band (marginal precision ~78%,
+        # negative marginal EV) — must NOT fire
+        pos4 = _FakePosition(side="no")
+        self.assertIsNone(self._drive(pos4, _FakeSnapshot(bid=15), 200.0, spot, evals=2, age_breach_s=30))
 
     def test_bid_floor(self):
         pos = _FakePosition(side="no")
-        self.assertIsNone(self._drive(pos, _FakeSnapshot(bid=4), 240.0, _spot(25), evals=2, age_breach_s=30))
+        self.assertIsNone(self._drive(pos, _FakeSnapshot(bid=4), 170.0, _spot(25), evals=2, age_breach_s=30))
         pos2 = _FakePosition(side="no")
-        self.assertIsNotNone(self._drive(pos2, _FakeSnapshot(bid=6), 240.0, _spot(25), evals=2, age_breach_s=30))
+        self.assertIsNotNone(self._drive(pos2, _FakeSnapshot(bid=6), 170.0, _spot(25), evals=2, age_breach_s=30))
 
     def test_time_based_persistence(self):
         """Shallow-deep breach (20-30bp) must hold for the persistence
@@ -164,12 +168,12 @@ class DoomSalvageTests(unittest.TestCase):
         snap = _FakeSnapshot(bid=15)
         spot = _spot(25)
         # first eval — breach just started, no fire
-        self.assertIsNone(self._drive(pos, snap, 240.0, spot, evals=1))
+        self.assertIsNone(self._drive(pos, snap, 170.0, spot, evals=1))
         # simulate 30s of persistence — fires on the next eval
         pos._doom_first_breach_ts = time.time() - 30
         p_rti, p_store = self._patched(spot)
         with p_rti, p_store:
-            self.assertIsNotNone(_evaluate_doom_salvage(pos, snap, 240.0))
+            self.assertIsNotNone(_evaluate_doom_salvage(pos, snap, 170.0))
 
     def test_persistence_resets_when_cushion_recovers(self):
         pos = _FakePosition(side="no")
@@ -180,15 +184,15 @@ class DoomSalvageTests(unittest.TestCase):
             "merid.event_venues.kalshi.market_state.get_kalshi_market_state_store",
             return_value=store,
         ):
-            self.assertIsNone(_evaluate_doom_salvage(pos, snap, 240.0))  # breach starts
+            self.assertIsNone(_evaluate_doom_salvage(pos, snap, 170.0))  # breach starts
             self.assertIsNotNone(pos._doom_first_breach_ts)
             obs.value = _spot(5)  # cushion collapses — reset
-            self.assertIsNone(_evaluate_doom_salvage(pos, snap, 240.0))
+            self.assertIsNone(_evaluate_doom_salvage(pos, snap, 170.0))
             self.assertIsNone(pos._doom_first_breach_ts)
             obs.value = _spot(25)  # breach restarts — clock restarts
-            self.assertIsNone(_evaluate_doom_salvage(pos, snap, 240.0))
+            self.assertIsNone(_evaluate_doom_salvage(pos, snap, 170.0))
             pos._doom_first_breach_ts = time.time() - 30
-            self.assertIsNotNone(_evaluate_doom_salvage(pos, snap, 240.0))
+            self.assertIsNotNone(_evaluate_doom_salvage(pos, snap, 170.0))
 
     def test_deep_breach_fires_immediately(self):
         """>=30bp: 100% measured precision across the sweep — no wait."""
@@ -196,7 +200,7 @@ class DoomSalvageTests(unittest.TestCase):
         snap = _FakeSnapshot(bid=15)
         p_rti, p_store = self._patched(_spot(35))
         with p_rti, p_store:
-            self.assertIsNotNone(_evaluate_doom_salvage(pos, snap, 240.0))
+            self.assertIsNotNone(_evaluate_doom_salvage(pos, snap, 170.0))
 
     def test_fail_closed_on_missing_inputs(self):
         pos = _FakePosition(side="no")
@@ -204,7 +208,7 @@ class DoomSalvageTests(unittest.TestCase):
         spot = _spot(30)
         # no RTI observation at all
         with mock.patch("merid.data.cf_rti_adapter.get_live_rti", return_value=None):
-            self.assertIsNone(_evaluate_doom_salvage(pos, snap, 240.0))
+            self.assertIsNone(_evaluate_doom_salvage(pos, snap, 170.0))
         # stale RTI
         obs = _FakeObs(spot, age_ms=9000)
         store = _FakeStore(_FakeState(STRIKE))
@@ -212,16 +216,16 @@ class DoomSalvageTests(unittest.TestCase):
             "merid.event_venues.kalshi.market_state.get_kalshi_market_state_store",
             return_value=store,
         ):
-            self.assertIsNone(_evaluate_doom_salvage(pos, snap, 240.0))
+            self.assertIsNone(_evaluate_doom_salvage(pos, snap, 170.0))
         # missing strike
         obs2 = _FakeObs(spot)
         with mock.patch("merid.data.cf_rti_adapter.get_live_rti", return_value=obs2), mock.patch(
             "merid.event_venues.kalshi.market_state.get_kalshi_market_state_store",
             return_value=_FakeStore(_FakeState(None)),
         ):
-            self.assertIsNone(_evaluate_doom_salvage(pos, snap, 240.0))
+            self.assertIsNone(_evaluate_doom_salvage(pos, snap, 170.0))
         # missing bid
-        self.assertIsNone(self._drive(pos, _FakeSnapshot(bid=None), 240.0, spot, evals=1))
+        self.assertIsNone(self._drive(pos, _FakeSnapshot(bid=None), 170.0, spot, evals=1))
 
     def test_refire_throttle(self):
         """2026-12-19: NOT one-shot.  A first fire that dies unfilled must not
@@ -232,13 +236,13 @@ class DoomSalvageTests(unittest.TestCase):
         pos = _FakePosition(side="no")
         # fired 5s ago — inside the 15s throttle: suppressed
         pos._doom_salvage_last_fire_ts = _time.time() - 5
-        self.assertIsNone(self._drive(pos, _FakeSnapshot(bid=15), 240.0, _spot(30), evals=1))
+        self.assertIsNone(self._drive(pos, _FakeSnapshot(bid=15), 170.0, _spot(30), evals=1))
         # fired 20s ago — past the throttle: re-fires (the chase)
         pos._doom_salvage_last_fire_ts = _time.time() - 20
         # breach persistence state must already be established so the re-fire
         # does not re-wait the persistence window
         pos._doom_first_breach_ts = _time.time() - 20
-        self.assertIsNotNone(self._drive(pos, _FakeSnapshot(bid=15), 240.0, _spot(30), evals=1))
+        self.assertIsNotNone(self._drive(pos, _FakeSnapshot(bid=15), 170.0, _spot(30), evals=1))
 
     def test_legacy_one_shot_flag_ignored(self):
         """The retired one-shot latch must not suppress the trigger — positions
@@ -247,12 +251,12 @@ class DoomSalvageTests(unittest.TestCase):
         pos = _FakePosition(side="no")
         pos._doom_salvage_fired = True
         pos._doom_first_breach_ts = _time.time() - 20
-        self.assertIsNotNone(self._drive(pos, _FakeSnapshot(bid=15), 240.0, _spot(30), evals=1))
+        self.assertIsNotNone(self._drive(pos, _FakeSnapshot(bid=15), 170.0, _spot(30), evals=1))
 
     def test_disabled_flag(self):
         with mock.patch.dict(os.environ, {"MERID_DOOM_SALVAGE_ENABLED": "0"}):
             pos = _FakePosition(side="no")
-            self.assertIsNone(self._drive(pos, _FakeSnapshot(bid=15), 240.0, _spot(30), evals=1))
+            self.assertIsNone(self._drive(pos, _FakeSnapshot(bid=15), 170.0, _spot(30), evals=1))
 
 
 class DoomSalvagePlumbingTests(unittest.TestCase):
