@@ -7233,3 +7233,43 @@ Open threads for next cycle (measurement-before-implementation):
    the XRP-NO 75-80c cohort economics before any band reopening.
 3. `cheap_tail_canary`/`canary_taker` cohort thin-positive (n=16, +3.0c)
    — left enabled, re-measure at n>=50.
+
+### 2026-12-19 (pm) post-calibration production census + drift-alignment falsification
+
+Post-deploy production census (c659c91e, first ~7.5h): zero cheap-NO
+entries (kill confirmed live); favorite-side flow materialized
+ORGANICALLY through existing lanes — pinned_fav YES@92-93,
+evidence_cell_escape YES@78, current_build_provisional NO@79 — with all
+visible round-trips small-positive (+2.8..+11c scalp exits).  Note: the
+`taker` lane rows in order_attempts are mostly discretionary EXIT
+submissions, not entries — read lane attribution carefully.
+
+IMPORTANT GATE-STACK CORRECTION vs earlier assumptions: the 2026-12-18
+operator directive (MERID_MONEYNESS_PRICE_CAPS_ENABLED=0) retires the
+ENTIRE legacy cap/band layer including the 70-89.99 block bands — the
+favorite-middle is already open full-range, constrained by calibration
+caps + lane EV/evidence floors + regime vetoes rather than price bands.
+
+DRIFT-ALIGNMENT HYPOTHESIS FALSIFIED (task-3 measurement, decisive):
+favorite-middle cohort (62-79c, TTE>=300, market-deduped, n=753 with
+100% spine dir_regime coverage) win rates by cross-asset breadth regime
+at decision time: ALIGNED 66.5% (n=495) vs ADVERSE 65.7% (n=35) vs
+NEUTRAL 64.1% (n=223) — ZERO separation.  The 60s-breadth regime state
+does NOT condition favorite-middle outcomes; an alignment gate would
+have been another incoherent veto.  The observed 3h-window win-rate
+swings (0.385..0.818) remain unexplained — candidate drivers for the
+next measurement cycle: volatility regime, longer-horizon trend state,
+time-of-day liquidity texture.  Measurement infrastructure note:
+dir_regime IS persisted per-decision in strategy_decisions (indexed
+join to evidence rows by decision_id is cheap even under spindle
+contention); cf_rti_ticks.db archiving stopped 2026-12-11 — per-asset
+r60 reconstruction currently requires spine snapshot extraction or
+re-arming tick archival.
+
+Open measurement threads (priority order):
+1. Favorite-middle probe verdict — accumulates free now that organic
+   flow exists; read at n>=100 market-deduped settled entries per side.
+2. Exit-asymmetry re-measure under fresh calibration (are continuation
+   values now high enough to suppress value-destroying scalp exits?).
+3. Win-rate non-stationarity driver hunt — volatility-regime
+   conditioning is the next hypothesis (not drift direction).
