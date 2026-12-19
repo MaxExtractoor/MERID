@@ -46,6 +46,7 @@ from decimal import Decimal
 from enum import Enum
 from typing import Optional, Dict, Any, Union, Literal, Tuple
 import random
+from datetime import datetime
 
 from utils.logger import get_logger
 from data.spot_sla_config import get_spot_max_age
@@ -480,7 +481,38 @@ class UnifiedSpotService:
                              asset, format_price(asset, ticker_data['price']))
         except Exception as e:
             logger.warning(f"[UNIFIED-SPOT] Ticker fetch failed for {asset}: {e}")
-        
+
+        # 2026-12-19: cross-venue failover.  The cascade above is
+        # coinbase-only end to end — a single failure domain.  When the
+        # coinbase ticker fails (now including frozen-content detection via
+        # payload timestamp), substitute a BinanceUS real-time price so the
+        # downstream cache carries live cross-venue data instead of going
+        # dark or falling through to the equally-frozen coinbase /v2
+        # endpoint.  Observed live 2026-12-19: coinbase froze for 100+
+        # minutes on all assets simultaneously while binance.us tracked the
+        # kraken/bitstamp/gemini cluster within a few bps.  BinanceUS uses
+        # USDT pairs; the residual USDT/USD basis (~1-3bps) is far inside
+        # the 50bps CF-RTI gate tolerance and acceptable for a degraded
+        # reference.  The oracle existed in-repo as the documented fallback
+        # but was never wired into this cascade.
+        if ticker_data is None and not is_replay_active():
+            try:
+                from data.binanceus_oracle import get_binanceus_oracle
+                oracle = get_binanceus_oracle()
+                oracle_symbol = f"{asset}/USD"
+                if oracle.is_asset_supported(oracle_symbol):
+                    failover_price = await oracle.get_price(oracle_symbol)
+                    if failover_price and failover_price > 0:
+                        ticker_data = {'price': Decimal(str(failover_price))}
+                        self._hb_log(
+                            f"binanceus_failover_{asset}", logging.INFO,
+                            "[UNIFIED-SPOT] %s price via BinanceUS cross-venue "
+                            "failover: $%s (coinbase ticker unavailable/stale)",
+                            asset, format_price(asset, ticker_data['price']),
+                        )
+            except Exception as e:
+                logger.warning(f"[UNIFIED-SPOT] BinanceUS failover failed for {asset}: {e}")
+
         # Try public candles endpoint (no auth required) for OHLC data.
         # Throttled: the forming 60s candle has no signal value at 1s
         # cadence — see _ohlc_interval_s note in __init__.
@@ -703,6 +735,38 @@ class UnifiedSpotService:
             price = parse_price(data['price'])
             if price is None:
                 raise Exception("ticker price missing or unparsable")
+            # 2026-12-19: validate the exchange-provided payload timestamp.
+            # Observed live: api.exchange.coinbase.com began serving HTTP 200
+            # with content frozen at 16:04Z for 100+ minutes across
+            # BTC/DOGE/XRP simultaneously.  Fetch-time freshness cannot
+            # detect this — the fetch succeeds — so the frozen price flowed
+            # into the CF-RTI basis gate and vetoed ALL trading on a false
+            # divergence signal while kraken/bitstamp/binance.us all agreed
+            # with the RTI.  The ticker payload carries its own exchange
+            # timestamp (``time``); reject payloads whose exchange clock
+            # lags wall-clock beyond the configured bound so the cascade
+            # falls through to the cross-venue failover.
+            raw_ts = data.get('time')
+            if raw_ts:
+                try:
+                    ts_str = str(raw_ts).strip()
+                    if ts_str.endswith('Z'):
+                        ts_str = ts_str[:-1] + '+00:00'
+                    exch_epoch = datetime.fromisoformat(ts_str).timestamp()
+                    max_age_s = float(os.environ.get(
+                        'MERID_COINBASE_TICKER_MAX_TS_AGE_S', '15.0'))
+                    age_s = time.time() - exch_epoch
+                    if age_s > max_age_s:
+                        raise Exception(
+                            f"ticker exchange timestamp stale: {age_s:.1f}s "
+                            f"old (max {max_age_s}s) — venue serving frozen content"
+                        )
+                except ValueError:
+                    # Unparsable timestamp: do not fail the fetch, but the
+                    # payload loses its freshness proof — log loudly.
+                    logger.warning(
+                        "[UNIFIED-SPOT] %s ticker timestamp unparsable: %r", pair, raw_ts
+                    )
             return {'price': price}
         
         async def fetch_with_retry():

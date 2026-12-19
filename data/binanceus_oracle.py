@@ -57,6 +57,12 @@ class BinanceUSOracle:
         "DOGE/USD": "DOGEUSDT",
     }
     
+    # Public alias used by get_price/get_batch_prices/is_asset_supported —
+    # the class shipped referencing ``SYMBOL_MAP`` while only the private
+    # name existed (never wired in, so never exercised); surfaced 2026-12-19
+    # when the cross-venue failover integration first called get_price().
+    SYMBOL_MAP: Dict[str, str] = _SYMBOL_MAPPING
+
     # Reverse mapping for batch operations
     _REVERSE_SYMBOL_MAP: Dict[str, str] = {v: k for k, v in _SYMBOL_MAPPING.items()}
     
