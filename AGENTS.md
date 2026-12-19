@@ -7273,3 +7273,70 @@ Open measurement threads (priority order):
    values now high enough to suppress value-destroying scalp exits?).
 3. Win-rate non-stationarity driver hunt — volatility-regime
    conditioning is the next hypothesis (not drift direction).
+
+## 2026-12-19 fill-scarcity funnel census — the "missed winners" hypothesis falsified end-to-end
+
+Post-deploy (sha c659c91e) window ~7.5h, full funnel decomposition:
+
+- 48,653 decisions -> 4,790 side-evals pass BOTH net-EV floor and effective
+  edge gate (required_edge p50=1.0c — the 2026-11-21 required~7.5c suppression
+  is gone) -> gross edges of passing rows p50=+5.15c -> yet only 42 selections
+  -> 36 order attempts -> 12 fills.
+- Distinct market-sides with any passing eval: 225; ever selected: 15.
+- evidence_action on passing evals: block 2,389 / allow 2,405 — the evidence
+  layer blocks half of economically-valid candidates.
+- **Counterfactual verdict (first-passing-eval price, per-market-side dedup,
+  net of taker fees): evidence-blocked cohort n=148 settled: +0.76c +- 3.32c
+  (insignificant); evidence-ALLOWED untraded cohort n=147: -1.74c +- 3.30c.**
+  Neither cohort contains missed winners; the evidence layer shows no positive
+  discrimination but is not blocking profit either. Low frequency is honest:
+  untraded opportunity set is breakeven-at-best.
+- Execution layer: 36 attempts -> 16 rejected (ws_book_inconsistent dominant)
+  + 8 canceled + 12 filled. Vetoed-attempt cohort counterfactual previously
+  measured -5.8c/mkt (toxic) — the invariant guard is NOT destroying value.
+- Verdict: fill count is edge-scarcity-bound, not gate-bound. Expansion paths
+  ranked by evidence: (1) maker-first favorite-middle execution (net edge
+  doubles when fees drop out; adverse-selection cost is the open measurement),
+  (2) probe verdict accumulation at n>=100 market-deduped per side,
+  (3) volatility-regime conditioning (drift-direction falsified 2026-12-19).
+  Do NOT loosen evidence blocks or lane floors to chase frequency — measured
+  counterfactuals say that path adds breakeven-or-worse trades.
+
+## 2026-12-19 (pm) CORRECTION — maker-first favorite-middle is thrice-falsified; do not probe it again
+
+The funnel-census note above recommended maker-first execution as expansion
+path 1.  That recommendation was made before re-reading the pinned_fav
+maker-mode falsification history and is hereby REVERSED:
+
+- 2026-10-24: 76-89c YES maker-fill cohort settled ~50% vs the ~80-89%
+  breakeven those prices demand (vs ~64-66% win at DECISION-TIME eval prices
+  in the 60-67c bucket — the gap between the two is the adverse selection:
+  resting bids fill exactly when price reprices down through them).
+- 2026-10-28: px<=91 maker fills ran -17c/ct over 82 contracts; mechanism
+  documented — "the fill itself is the broken-pin signal".
+- Internal taker-vs-bid twin test on identical signals: maker fills ~6c/ct
+  WORSE than taker — the adverse-selection cost dwarfs the 0.6-1.7c taker
+  fee it was supposed to save.
+- 2026-11-30 operator directive: MAKER_MODE=0 enforced — "resting bids at
+  90-96c suffer catastrophic adverse selection; taker IOC eliminates maker
+  adverse selection".  Taker-mode pinned_fav is the profitable lane since.
+
+Verdict: taker execution at the ask is the correct posture for favorite
+cohorts in this product; the fee drag (0.6-1.2c/ct realized post-boot) is
+structural and smaller than any measurable alternative cost.  Frequency is
+edge-scarcity-bound, full stop.  Any future maker-resting proposal must
+first explain why its cell is exempt from the reprice-through mechanism.
+
+## 2026-12-19 (pm) volatility-regime conditioning FALSIFIED — second regime hypothesis dead
+
+Measurement: Binance 1m klines, trailing 30-min realized vol (bp/min) joined
+to the market-deduped favorite-middle cohort (62-79c, TTE>=300, n=773
+mkt-sides, Dec 18-19 dense window).  Pooled vol-tercile edges: LOW +0.96c,
+MID +1.71c, HIGH +0.50c (SEs ~2.95c) — flat.  Per-asset low-vs-high signs
+CONTRADICT (BTC/ETH high-vol-better; SOL/XRP/DOGE low-vol-better) — the
+noise signature, n~50/cell.  Verdict: trailing realized vol does not
+condition favorite-middle outcomes, same as dir_regime drift direction
+before it.  The 3h-window win-rate swings (0.385->0.818) remain real but
+driver-unidentified; further single-window hypothesis mining inflates
+false-discovery and is deprecated — any new regime hypothesis must be
+pre-registered with an out-of-sample endpoint before testing.
