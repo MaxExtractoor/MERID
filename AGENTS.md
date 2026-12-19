@@ -7394,3 +7394,34 @@ bands), not claim-based — the zone-first lane architecture is correct.
 Caveat: the dense window mostly predates the 12-19 calibration refit, so
 claimed values are the old compression-era calibration; the qualitative
 verdict (no positive marginal population) is insensitive to that.
+
+## 2026-12-19 (late) end-to-end audit findings — exits, zombies, archiver
+
+UPSTREAM:
+- Spot chain verified clean: binance.us/coinbase cross-source agree within
+  0.1%, strikes consistent — the $47k BTC print is the real price level.
+- rti-archiver daemon died 2026-12-11 08:21 — cf_rti_ticks.db 8 days stale.
+  Measurement-only impact (doom-salvage sweeps etc.); the live trading path
+  reads RTI fresh from cfb_rti_live, NOT the archive.  Restart recommended.
+
+MIDSTREAM:
+- Exit economics realized-vs-realized (Dec fills, n=49 settled-matched):
+  take_profit -13.44c/ct vs holding (n=10), current_edge_reversal -9.4c/ct
+  (n=5), hard_profit_lock +3.50c/ct (n=15).  take_profit is DISCRETIONARY
+  i.e. EV-gated — the losses passed the gate because pre-refit continuation
+  values were compression-deflated.  Sample is mostly PRE-refit; post-refit
+  re-measurement at n>=30 post-12-19 exits is the validation endpoint.
+- Suppressed loss-stop reasons (model_invalidation_loss_exit, trail) are
+  still GENERATED upstream and vetoed downstream — contract says they should
+  not fire at all.  Noise-only impact but a contract violation; suppress at
+  the candidate source.
+
+DOWNSTREAM:
+- Zombie exit-state pollution confirmed: data/position_exit_state.json has
+  1,342 records / 338 active / 605 from OCTOBER — expired positions never
+  archive, the exit monitor cycles on corpses every pass.  Root cause
+  candidates: settlement/expiry archival path not matching position keys.
+  Impact: compute noise + exposure-accounting risk.
+- Pure-fills position reconstruction cannot zero expired markets (settlement
+  is not a fill) — expired-market nonzero nets in kalshi_fills are expected,
+  not a defect; runtime cache expiry handling is the authoritative path.
