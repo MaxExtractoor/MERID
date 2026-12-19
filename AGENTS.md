@@ -7532,3 +7532,78 @@ not compute — root cause under profiling.  Related structural fix shipped
 in fe3deff7: fills_ledger CSV auto-export throttled (was a full 7-day
 rewrite on every poll + every fill, synchronously on the uvicorn loop;
 `MERID_FILLS_CSV_EXPORT_MIN_INTERVAL_S` default 900).
+
+## 2026-12-19 (pm) mirror-side hypothesis verdict — counterfactual instrument FALSIFIED, no mirror lane
+
+**Operator hypothesis under test**: when one side of a market is vetoed
+(NO-edge-below-threshold), the mirror side should carry the winning
+opportunity — e.g. NO@6c vetoed ⇒ YES@94c "clearly the winner".
+Pre-registered measurement: `scripts/measure_mirror_cohort.py` (design +
+decision rule embedded in the file), analyzed by
+`scripts/analyze_mirror_cohort.py` on cached rows
+(`reports/mirror_cohort_rows.jsonl`, 29,529 cohort pairs).
+
+**Mechanical premise check (already satisfied)**: every decision evaluates
+BOTH sides (2-of-2 side rows uniformly); `compute_edge` is mirror-exact
+(`p_no = 1 - p_yes` invariant) so the mirror edge is never ignored — it is
+absorbed by side-specific calibration before the gate sees it.
+
+**The naive counterfactual fired H1 — and was then falsified as an
+instrument artifact.**  First-pass measurement (per-market dedup, enter at
+eval-time `executable_entry_price_cents`, hold to settlement, exact taker
+fees): rejected mirror cohort (NO-edge −6..−3c, normal books) realized
+**+11.4c..+12.6c per contract** (n=314-640 mkts depending on window).
+Red flags before believing it: cohort mean px ~37c (not the favorite band
+of the hypothesis); realized edge ~2× the model-implied gross edge;
+anti-FLB winrate compression; gate-PASSED cohorts negative; TTE
+asymmetry.  The decisive cross-check — REALIZED fills (actual money, no
+fill assumptions), held-to-settlement:
+
+```text
+YES entries — realized held-to-settlement edge by price band:
+  0-25c:    -1.50c (n=441)   25-45c: -6.05c (n=162)   45-60c: -10.33c (n=93)
+  60-80c:   +1.50c (n=174)   80-101c: -1.92c (n=427)
+  taker-only 20-65c: -2.36c (n=25)
+YES entries — realized edge (c/ct, n) by price x TTE-at-fill:
+  px\TTE     0-120s       120-300s     300-500s     500-900s
+  0-30       +3.3/102     -1.6/185     -3.8/110     -8.2/91
+  30-50      -11.6/4      -19.1/22     -12.6/38     +5.5/64
+  50-101     +2.7/64      +0.5/187     -2.6/204     -5.3/225
+```
+
+Real entries in exactly the zones where the counterfactual claimed +11c
+LOSE money — including taker-only fills, which are precisely the
+execution mode the counterfactual simulates.  Meanwhile the eval-level
+(non-deduped) replication shows cohort winrates ≈ price-implied in EVERY
+price band (27-35% winrate at 25-45c, ~52% at 45-60c): the market is
+well-priced even when the model disagrees, and residuals are the
+fee/spread wedge.  **Verdict: no mirror lane.  The edge gate is honest;
+the mirror opportunity is already fully absorbed by calibration; what
+remains is adverse selection.**  The valid structural version of the
+intuition (favorites > longshots) remains harvested by pinned_fav —
+note realized YES 60-80c is the only profitable band, consistent with
+the favorite-longshot literature.
+
+**Why the instruments disagree — the counterfactual fillability flaw**:
+cohort moments are moments of model-market divergence, which concentrate
+in fast repricing.  The displayed eval-time price existed on screen but
+was never available to a real order (repricing-through; the same adverse
+selection that falsified maker-first, now in counterfactual form).
+Eval-level vs per-market-dedup sign-flip mechanics: markets with
+PERSISTENT model-market disagreement contribute many evals and lose
+heavily; transient-disagreement markets contribute few — random-per-market
+sampling overweights transients and flips the sign.  Neither unit
+rescues execution reality, as realized fills prove.
+
+**Audit-methodology correction (binding for future lane decisions)**:
+settlement-counterfactual cohort claims — including
+`strategy_decision_outcomes.counterfactual_*_pnl_cents` and
+`log_rejected_candidate` records — share this fill-assumption flaw in
+fast markets despite depth caps.  Before any lane promotion/demotion
+decision, counterfactual cohort economics MUST be validated against a
+realized-fill baseline in the same price × TTE cell.  A quantitative
+repricing/latency penalty model for counterfactual entry prices is
+pre-registered as follow-up research; do NOT ship a rushed penalty
+constant (same mistake class as the invariance detector).  Mid-band
+toxicity is already governed: YES 30-50c entries have decayed to 1ct
+probes post-governance (latest Dec 14); no new restriction warranted.
