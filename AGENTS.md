@@ -7425,3 +7425,33 @@ DOWNSTREAM:
 - Pure-fills position reconstruction cannot zero expired markets (settlement
   is not a fill) — expired-market nonzero nets in kalshi_fills are expected,
   not a defect; runtime cache expiry handling is the authoritative path.
+
+## 2026-12-19 (late) audit repairs DEPLOYED — zombie sweep live, archiver supervised, validation endpoint armed
+
+Commit 2d489c59, verified live on the 12:39 UTC restart:
+
+- **Zombie sweep VERIFIED in production**: exit-state active records 338 -> 25,
+  exactly 313 archived by stale_sweep (matching the offline rehearsal exactly,
+  zero false-sweeps).  The exit monitor no longer cycles on corpses.
+- **rti_archiver restored + supervised**: ticks flowing at 0-1s freshness all
+  5 assets; start_15m.ps1 now relaunches it on every server start using the
+  base-python resolution (no venv-redirector job-object kill chain — the
+  suspected cause of its original 12-11 death).
+- **Loss-stop generation NOT a bug**: investigation showed
+  model_invalidation_loss_exit/trail attempts reaching SUBMITTING then dying
+  TERMINAL_UNFILLED/never_dispatched — the contract's multi-layer suppression
+  is working exactly as documented (generation upstream IS the audit trail,
+  chokepoint + router vetoes block dispatch).  No change made; do not
+  "fix" this — the attempt records are intentional.
+- **Exit-validation endpoint pre-registered**: scripts/measure_exit_economics
+  _post_refit.py — read at n>=30 attributed post-refit exits or 2026-12-22.
+  Early unpowered signal (n=4): current_edge_reversal still running
+  -10.55c/ct vs holding post-refit — watch it, not yet actionable.
+  take_profit has not fired once post-refit so far.
+- Exit-research synthesis (for the next exit-policy audit): the literature
+  frame is EV-decay — exit when remaining EV = (P_true - P_mkt)(1 - P_mkt)
+  falls below ~20% of entry EV, never at fixed profit targets; for 15-min
+  binaries capital-lockup opportunity cost is ~zero and position sizes are
+  sub-Kelly, so the correct local rule is simply "sell iff executable bid >
+  model continuation value net of costs" — the EV-gate design is right,
+  continuation-value honesty was the defect the refit addresses.
