@@ -7370,3 +7370,27 @@ information source (book-queue microstructure remains theoretically
 untested but is deprioritized — expected value low after this screen).
 Implication: system frequency is bounded by market efficiency; the current
 configuration is at or near the achievable frontier for this product.
+
+## 2026-12-19 (late) required-edge floor audit — uniform across assets, do NOT lower
+
+Per-asset census of effective_required_c (post-boot side_ev sample,
+n=738-974/asset): required executable edge is essentially UNIFORM —
+p25/p50/p90 = 1.0/2.0/4.0c for BTC/ETH/SOL/DOGE, XRP marginally higher at
+p50=2.5c.  Giveback/shortfall reserve components currently price at ZERO;
+the binding floors are lane floors + taker fees, not phantom reserves.  No
+per-asset floor miscalibration exists.
+
+Floor-lowering counterfactual (evidence warehouse, median-row-per-mkt-side
+dedup, n~230/asset, dense window): claimed gross edge has NO selection
+power over realization.  Claimed +2..+4c cohorts realize negative in 4 of
+5 assets (ETH -24.7c, XRP -17.2c, DOGE -7.3c, BTC -1.8c; only SOL +2.8c);
+claimed 0..+2c cohorts are noise around zero minus fees.  Interpretation:
+model-vs-market disagreement is noise+staleness, not signal (consistent
+with the feature-screen falsification same-day).  Marginal sub-floor
+cohorts center on the ~53c coin-flip zone where expectation = -fees; a
+lower floor admits them at ~-1.3c each.  Verdict: floor recalibration
+downward is falsified; edge in this product is zone-structural (favorite
+bands), not claim-based — the zone-first lane architecture is correct.
+Caveat: the dense window mostly predates the 12-19 calibration refit, so
+claimed values are the old compression-era calibration; the qualitative
+verdict (no positive marginal population) is insensitive to that.
