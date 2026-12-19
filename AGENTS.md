@@ -6897,3 +6897,52 @@ Tests: `tests/test_doom_salvage.py` (18 tests — trigger semantics, YES/NO
 symmetry, fail-closed inputs, time-based persistence reset, deep-breach
 fast path, plumbing exemptions incl. the XRP-2030 breakeven-floor
 regression pin).
+
+## 2026-12-19 (late) doom-salvage order-guard repair — four 100%-kill layers
+
+Post-deploy dissection of doom_salvage (da5db7ab) found the trigger fully
+plumbed upstream but every salvage order dying at the loop_15m order guard —
+the same dead-code trap previously documented for hard_profit_lock (2026-10-05)
+and loss_cap (2026-10-07).  FOUR independent layers each killed 100% of salvages:
+
+1. `MERID_EXIT_ALLOWED_REASONS` — first gate, `exit_reason_not_allowed`.
+2. Discretionary profit floor — salvage is below entry BY DESIGN; fixed by
+   `_MERID_EXIT_RISK_INVALIDATION_REASONS` membership (cost-basis bound).
+3. Price-validator unknown-classification — fixed by
+   `MERID_HARD_RISK_EXIT_REASONS` membership.
+4. Winning-side hold veto — exempted: p_cal overvaluing the dying side into
+   settlement is the documented XRP-1800 failure mode; the raw-cushion
+   measurement IS the probability assessment.
+
+Plus: the cost-basis loss bound was unscaled by contract count while
+`net_worst` is count-scaled — every multi-contract salvage deeper than one
+contract's premium was rejected.  Now `max(per_contract_cap, entry) *
+closed_count + fees`.  And the one-shot latch became a 15s re-fire throttle
+(`MERID_DOOM_SALVAGE_REFIRE_S`) — the re-fire loop IS the chase mechanism
+the execution literature prescribes (IOC through-bid first order, re-quote
+every 10-20s; spreads widen 2.5-4x in minutes 14-15 per Strike15 measurements,
+so resting bids evaporate rather than fill patiently).
+
+**Meta-bug tripwire**: exit-reason registration is scattered across 5+
+disconnected frozensets in two modules; every new reason is dead-on-arrival
+unless the author knows all of them (this exact bug has now shipped THREE
+times).  `tests/test_doom_salvage_order_guard.py::test_registration_tripwire`
+walks the canonical reason map and fails loudly when any reason lacks guard
+registration.  The full consolidation into a single registry table remains
+a documented follow-up — deliberately not bundled into the bugfix deploy.
+
+Latent, not live (documented, not fixed): the stop-loss branch loss bound
+(`stop_distance + slippage + fees`) and the emergency branch
+(`MERID_EXIT_EMERGENCY_MAX_LOSS_CENTS`) are likewise unscaled by count —
+moot in the loss-stops-disabled regime (stops never fire; forced exits
+bypass the loss bound entirely), but must be fixed before any re-enablement
+of loss stops on multi-contract positions.
+
+Web-research corrections folded into the design (2026-12-19): settlement is
+a 60s arithmetic TWAP (partially-fixed Asian — banked samples deterministic),
+the strike is the window-open 60s TWAP, Kalshi is limit-orders-only (no
+market orders; IOC through-bid is the correct aggressive exit), maker fills
+are free on KX*15M series, taker fee at salvage prices ~0.4-1.3c/contract,
+trading runs to the last second with no auction.  The TWAP-exact terminal
+pricing upgrade (banked-sample reconstruction) belongs to the TTE<120
+settlement-guard machinery, not doom (no samples banked at TTE 120-240).
