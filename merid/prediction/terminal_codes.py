@@ -333,6 +333,16 @@ def canonical_terminal_code(
         or rl.startswith("trend_bounce")
         or rl.startswith("trend_no_rally")
         or rl.startswith("trend_hi_regime")
+        # 2026-12-19: the momentum/spike-pin/orbiter/lotto market-state
+        # guards — registered in the decision cascade the same day after
+        # 154 unlabeled no_qualifying_side deaths in 6h exposed the
+        # registration gap.  Structural vetoes, not edge failures; without
+        # these prefixes they fell into the evaluated-economics fallback
+        # and mislabeled as EDGE_BELOW_DYNAMIC_THRESHOLD.
+        or rl.startswith("momentum_countertrend")
+        or rl.startswith("spike_created_")
+        or rl.startswith("strike_orbiter")
+        or rl.startswith("cheap_longshot")
     ):
         return TerminalCode.STRUCTURAL_RISK_VETO.value
 

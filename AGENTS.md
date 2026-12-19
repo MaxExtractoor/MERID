@@ -7077,3 +7077,94 @@ geometry is protective by design (sells only when market overpays model
 value + margin; market-fair floor caps model-vs-market disagreement at
 15c) but this is a real regime change — watch the first
 ``[SETTLEMENT-GUARD-SELL]`` and ``EV-EXIT`` decisions closely.
+
+## 2026-12-19 (late-night) veto-registration + confidence-plumbing audit — no_qualifying_side / invalid_confidence
+
+Operator-directed deep dive on the two final-funnel veto labels, with
+external research (feed-handler/HFT staleness-detection literature).
+
+### `no_qualifying_side` — the documented-unreachable catch-all was reaching 25x/hour
+
+Production measurement (decision spine, 6h): **154 deaths** at
+`no_qualifying_side` — a label the cascade documents as a "defensive
+catch-all; should be unreachable".  95% of them (223/235 sampled rows)
+had a **framework-clean side**: every audited gate passed, yet the side
+did not qualify — proof the binding veto was invisible to the audit
+framework.  Root cause by inspection: the momentum countertrend
+(`momentum_countertrend_*`), spike-pin (`spike_created_*_pin`), strike
+orbiter (`strike_orbiter*`), cheap-longshot (`cheap_longshot_*`) and
+late-probe (`late_edge_probe_*`) guards — all added 2026-12-01..14 —
+bound `yes_qualifies`/`no_qualifies` but were never registered in (a)
+the terminal reason cascade, (b) the per-side `_side_block_reason`
+telemetry, or (c) the gate-evaluation framework.  A side they uniquely
+vetoed fell through every named branch into the catch-all.  Same
+systemic pattern as the 2026-12-19 doom-salvage order-guard repair:
+**new gates plumbed into admission logic but not into the parallel
+reason/audit implementations**.
+
+Fix shipped: the five guard families are now registered in (1) the
+decision cascade branch-entry condition and both `_gate_blocks` tuples,
+(2) the gate-evaluation framework per-side gate list
+(`{side}_momentum/spike_pin/orbiter/lotto/late_probe`), and (3)
+`terminal_codes` canonicalization (`momentum_countertrend` /
+`spike_created_` / `strike_orbiter` / `cheap_longshot` prefixes →
+STRUCTURAL_RISK_VETO — previously they fell into the evaluated-economics
+fallback and mislabeled as edge failures).  No admission behavior
+change — pure labeling/audit repair.  Production benefit: each guard's
+true suppression rate is now measurable per-family in the spine; watch
+for `strike_orbiter_unverified` (fail-closed deep-favorite leg) frequency
+specifically — if it dominates, the RTI-history availability is the real
+constraint.
+
+Known limitation: `_side_block_reason` (per-side candidate-export
+telemetry) still does not take the five guards — the framework gates now
+carry the per-side audit instead.  A future consolidation should make
+the cascade derive from one shared evaluation (single source of truth)
+rather than parallel implementations — this is the third whack-a-mole
+fix of exactly this shape (2026-10-16 trendside, 2026-12-19 doom-salvage
+guard, today).
+
+### `invalid_confidence` — the .env freshness widening was silently a no-op at the final gate
+
+Production measurement: rare but expensive — 20 deaths in 6h, each a
+**fully-qualified** trade killed at the last gate.  Root cause: a
+config-plumbing bug.  `.env` widens `MERID_BOOK_EXECUTION_MAX_AGE_MS
+=5000`, `MERID_RTI_BOOK_SKEW_MS=5000`, `MERID_RTI_EXECUTION_MAX_AGE_MS
+=3000`; `validate_trade_snapshot` and the EV gate honor them, but
+`_compute_confidence` took the thresholds as hardcoded parameter
+defaults (1000/1500/2000) that **no caller passed** — they didn't even
+exist in `compute_trade_decision`'s signature.  Measured exposure:
+`book_age_ms` across production decisions runs p50=601ms p90=1269ms
+max≈4.3s (the REST-poll cadence guarantees transport health — nothing
+exceeds ~4s), so the hardcoded 1000ms line exposed **17.7% of all
+evaluations** to `orderbook_stale` in perfectly healthy flow.
+
+Research verdict (feed-handler/HFT literature — Kumar, *Low-Latency
+Systems Fundamentals* ch.6.16; Kalshi websocket docs; Nautilus):
+time-since-last-book-change is a property of the **market**, not the
+feed — quiet books are provably not stale when the stream is
+sequence-verified and the connection is alive (Kalshi guarantees ≤10s
+ping).  The correct pattern is sequence-continuity + WS-liveness +
+BBO-parity, with age only as a long backstop; the rti-vs-book skew gate
+is dominated by independent Poisson arrival noise and should eventually
+be replaced by price-level divergence (book-mid vs rti-implied fair).
+Series composition of the freshness triple (rti_age, quote_age, skew)
+compounds false vetoes on one failure mode.
+
+Fix shipped (conservative, operator-intent-restoring): `_compute_confidence`
+now resolves the thresholds from the live config when callers don't pass
+them explicitly — the configured 5000/5000/3000 bounds apply, which is
+what the operator already intended and every other consumer honors.
+Explicit parameter passing still wins (test-pinned).  The deeper
+sequence/liveness redesign is documented here as the reference for a
+future amendment; the infrastructure (`live_sequence_confirmed`,
+`sid_frame_age_ms`, `ws_parity_healthy`) already exists in market state.
+With book_age max ~4.3s observed, the plumbed 5000ms bound means
+`orderbook_stale` should essentially stop firing — the residual
+invalid_confidence deaths post-deploy reveal the other blockers
+(near_expiry, settlement_reference, spread, depth) if any remain.
+
+Tests: `tests/test_cascade_confidence_fixes_2026_12_19.py` (11) —
+sole-veto naming for each guard family, terminal-code canonicalization,
+confidence unresolved-config legacy equivalence, widened-bound binding,
+explicit-override precedence, skew widening.

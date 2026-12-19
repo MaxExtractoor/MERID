@@ -3808,9 +3808,9 @@ def _compute_confidence(
     book_sequence_confirmed: Optional[bool] = None,
     book_initialized: Optional[bool] = None,
     cfb_execution_eligible: Optional[bool] = None,
-    rti_execution_max_age_ms: int = 2000,
-    book_execution_max_age_ms: int = 1000,
-    rti_book_skew_max_ms: int = 1500,
+    rti_execution_max_age_ms: Optional[int] = None,
+    book_execution_max_age_ms: Optional[int] = None,
+    rti_book_skew_max_ms: Optional[int] = None,
     settlement_lane: bool = False,
     entry_price_basis: str = "ask",
 ) -> ConfidenceResult:
@@ -3825,6 +3825,39 @@ def _compute_confidence(
     instead of paying it; its fill-time pickoff cost is charged explicitly
     through the adverse-selection reserve in net edge and the EV gate.
     """
+    # 2026-12-19 (plumbing repair): the freshness thresholds default to the
+    # resolved live config, not to hardcoded constants.  Production .env
+    # widened MERID_BOOK_EXECUTION_MAX_AGE_MS=5000 / MERID_RTI_BOOK_SKEW_MS=
+    # 5000 / MERID_RTI_EXECUTION_MAX_AGE_MS=3000, but this gate's thresholds
+    # existed only as hardcoded parameter defaults that no caller passed —
+    # the operator-directed widening was silently a no-op here while every
+    # other consumer (validate_trade_snapshot, the EV gate) honored it.
+    # Measured consequence: book_age_ms in production decision snapshots
+    # runs p50=601ms p90=1269ms max~4.3s (the REST-poll cadence floor), so
+    # the hardcoded 1000ms line exposed 17.7% of all evaluations to
+    # orderbook_stale in perfectly healthy flow.
+    if (
+        rti_execution_max_age_ms is None
+        or book_execution_max_age_ms is None
+        or rti_book_skew_max_ms is None
+    ):
+        try:
+            from merid.config.live_config import get_resolved_live_config
+            _live_cfg = get_resolved_live_config(allow_unresolved=True)
+        except Exception:
+            _live_cfg = None
+        if rti_execution_max_age_ms is None:
+            rti_execution_max_age_ms = int(
+                getattr(_live_cfg, "rti_execution_max_age_ms", None) or 2000
+            )
+        if book_execution_max_age_ms is None:
+            book_execution_max_age_ms = int(
+                getattr(_live_cfg, "book_execution_max_age_ms", None) or 1000
+            )
+        if rti_book_skew_max_ms is None:
+            rti_book_skew_max_ms = int(
+                getattr(_live_cfg, "rti_book_skew_ms", None) or 1500
+            )
     reasons: List[str] = []
 
     if data_quality in ("stale", "bad", "unknown"):
@@ -9895,6 +9928,24 @@ def _compute_trade_decision_impl(
                 if best_side == "yes" and not _yes_trend_hi_qualifies
                 else _no_price_cap_block if best_side == "no" else None
             ) or (
+                # 2026-12-19: the momentum/spike-pin/orbiter/lotto guards and
+                # the late-window probe bar bind every non-reversal qualify
+                # path (see yes_qualifies/no_qualifies) but were never
+                # registered in this cascade — a side they uniquely vetoed
+                # fell through to the "unreachable" no_qualifying_side
+                # catch-all (measured: 154 deaths in 6h, 95% with a
+                # framework-clean side), hiding the guards' true suppression
+                # rates from the audit funnel.
+                _yes_mom_block if best_side == "yes" else _no_mom_block
+            ) or (
+                _yes_spike_pin_block if best_side == "yes" else _no_spike_pin_block
+            ) or (
+                _yes_orbiter_block if best_side == "yes" else _no_orbiter_block
+            ) or (
+                _yes_lotto_block if best_side == "yes" else _no_lotto_block
+            ) or (
+                _yes_late_block if best_side == "yes" else _no_late_block
+            ) or (
                 best_side == "yes" and _yes_lane_terminal
             ):
                 # 2026-10-01: edge cleared the floor but a structural safety
@@ -9929,6 +9980,11 @@ def _compute_trade_decision_impl(
                         _yes_ct_lane_block if not _yes_rev_qualifies else None,
                         _yes_bookflow_block,
                         _yes_coinflip_eff,
+                        _yes_mom_block,
+                        _yes_spike_pin_block,
+                        _yes_orbiter_block,
+                        _yes_lotto_block,
+                        _yes_late_block,
                         None if (_yes_trend_hi_qualifies or _yes_rev_qualifies) else _yes_price_cap_block,
                         _yes_lane_terminal,
                     )
@@ -9942,6 +9998,11 @@ def _compute_trade_decision_impl(
                         _no_ct_lane_block if not _no_rev_qualifies else None,
                         _no_bookflow_block,
                         _no_coinflip_eff,
+                        _no_mom_block,
+                        _no_spike_pin_block,
+                        _no_orbiter_block,
+                        _no_lotto_block,
+                        _no_late_block,
                         None if _no_rev_qualifies else _no_price_cap_block,
                         None,
                     )

@@ -516,6 +516,15 @@ def evaluate_all_gates(
             (f"{side}_throttle_block", "throttle", "STRUCTURAL_RISK_VETO"),
             (f"{side}_ct_lane_block", "countertrend_lane", "STRUCTURAL_RISK_VETO"),
             (f"{side}_bookflow_block", "book_flow", "STRUCTURAL_RISK_VETO"),
+            # 2026-12-19: the momentum/spike-pin/orbiter/lotto/late guards
+            # bind qualification but were invisible to the audit framework —
+            # deaths they owned surfaced as the no_qualifying_side catch-all
+            # with a framework-clean side (measured 95% of catch-all cases).
+            (f"{side}_momentum_block", "momentum", "STRUCTURAL_RISK_VETO"),
+            (f"{side}_spike_pin_block", "spike_pin", "STRUCTURAL_RISK_VETO"),
+            (f"{side}_orbiter_block", "orbiter", "STRUCTURAL_RISK_VETO"),
+            (f"{side}_cheap_lotto_block", "lotto", "STRUCTURAL_RISK_VETO"),
+            (f"{side}_late_probe_block", "late_probe", "STRUCTURAL_RISK_VETO"),
         ):
             beval, bpass, breason = _block_gate(ind, key)
             _add(
