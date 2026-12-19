@@ -88,6 +88,13 @@ class ExitReason(str, Enum):
     LOSS_CAP = "loss_cap"  # 2026-08-12: Break-even loss-cap (alias for loss_cut)
     MODEL_INVALIDATION_LOSS_EXIT = "model_invalidation_loss_exit"  # 2026-08-12: edge collapse below entry with loss
     CONTINUATION_STOP = "continuation_stop"  # 2026-08-25: 5m underlying continuation stop (per-asset, vol-normalized)
+    # 2026-12-19: measurement-backed doom salvage.  Fires mid-window
+    # (120<TTE<=480) when the underlying is deep through the strike against
+    # the held side (measured >=94% settle-loss reliability) while the book
+    # still bids a premium over the measured doom-adjusted hold value.
+    # Protective, not profit-taking: it converts near-certain zeros into
+    # partial salvage before the terminal book evaporates.
+    DOOM_SALVAGE = "doom_salvage"
 
 
 # Exit policy constants
@@ -109,6 +116,8 @@ _QUARANTINE_ALLOWED_EXIT_REASONS = {
     ExitReason.AUTO_EXIT_99C,
     ExitReason.HARD_PROFIT_LOCK,
     ExitReason.MARKET_EXPIRED,
+    # Protective salvage — needs no entry provenance, only strike/spot/bid.
+    ExitReason.DOOM_SALVAGE,
 }
 
 

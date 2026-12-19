@@ -278,6 +278,12 @@ LOSS_SELL_EXEMPT_TRIGGERS = frozenset({
     "SETTLEMENT_GUARD",
     "HARD_STOP",
     "LOSS_CAP",
+    # 2026-12-19: doom salvage is a loss sale BY DESIGN — its internal test
+    # (measured conditional settle-loss reliability + salvage floor vs the
+    # doomed hold value) is the correct economics; anchoring it to the entry
+    # price would recreate the XRP-2030 trapped-to-zero failure it exists to
+    # fix.
+    "DOOM_SALVAGE",
 })
 
 

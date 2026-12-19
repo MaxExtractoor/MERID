@@ -181,6 +181,12 @@ EXIT_REASON_CANONICAL_MAP: Dict[str, str] = {
     # winning-side hold veto (p_cal overvalued the dying side all the way to
     # settlement in the XRP-1800 incident).
     "loss_cap": "loss_cap",
+    # 2026-12-19: measurement-backed mid-window doom salvage (see
+    # position_monitor._evaluate_doom_salvage).  Operational class: the
+    # trigger carries its own stricter internal economic test (measured
+    # conditional settle-loss reliability + salvage floor), so it must not
+    # be re-gated by the envelope, the EV gate, or the breakeven floor.
+    "doom_salvage": "doom_salvage",
 }
 
 
@@ -245,6 +251,10 @@ _OPERATIONAL_CANONICAL_REASONS = frozenset({
     "edge_decay",
     "scale_out",
     "ratchet_trim",
+    # 2026-12-19: doom salvage executes mechanically once its internal
+    # measurement-backed tests pass — operational, like the other
+    # position-monitor policy exits.
+    "doom_salvage",
 })
 
 # Genuine emergency / hard-risk liquidation.
@@ -316,6 +326,8 @@ _OPERATIONAL_TRIGGER_REASONS = frozenset({
     # Normal (soft) stop-loss and loss-cut triggers stay discretionary below.
     "HARD_STOP",
     "LOSS_CAP",
+    # 2026-12-19: measurement-backed mid-window doom salvage — operational.
+    "DOOM_SALVAGE",
 })
 _DISCRETIONARY_TRIGGER_REASONS = frozenset({
     # Flat stop losses stay gated while the operator observes the other exits.

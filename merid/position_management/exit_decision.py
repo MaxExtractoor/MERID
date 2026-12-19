@@ -56,6 +56,10 @@ class ExitPriority(int, Enum):
     SETTLEMENT_GUARD = 94
     MARKET_EXPIRED = 93
     LOSS_CAP = 56
+    # 2026-12-19: measurement-backed doom salvage — outranks every
+    # profit/signal family exit (it only fires when the position is
+    # measured-doomed), below risk/stale-data operational controls.
+    DOOM_SALVAGE = 62
     DYNAMIC_TAKE_PROFIT = 80
     RATCHET_TRIM = 75
     RATCHET_FLOOR = 70
@@ -151,6 +155,7 @@ def get_priority_for_reason(reason: ExitReason) -> ExitPriority:
         ExitReason.SETTLEMENT_GUARD: ExitPriority.SETTLEMENT_GUARD,
         ExitReason.MARKET_EXPIRED: ExitPriority.MARKET_EXPIRED,
         ExitReason.LOSS_CAP: ExitPriority.LOSS_CAP,
+        ExitReason.DOOM_SALVAGE: ExitPriority.DOOM_SALVAGE,
     }
     
     return priority_map.get(reason, ExitPriority.MANUAL)

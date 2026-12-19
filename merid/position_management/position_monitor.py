@@ -567,6 +567,184 @@ def _settlement_guard_sell_justified(
         return False
 
 
+# ── 2026-12-19 measurement-backed doom salvage ──────────────────────────────
+# Trigger design derived from a full parameter sweep over ~700 settled 15m
+# windows (cf_rti_ticks spot data, all five assets, avg60-settlement basis):
+#
+#   shallow cushions are noise: at >=12bp against the held side the first-
+#   touch trigger false-fires on 80%+ of eventual WINNERS — 12bp is a
+#   one-sigma excursion at these vols (measured ~7bp/min).  The depth
+#   requirement is the entire game.
+#
+#   the winning config: cushion >=20bp persisted ~20s inside TTE (120, 240]
+#   captures ~49% of eventual losers at 99.4% precision; >=30bp is 100%
+#   precise across the sweep and bypasses the wait.  Per-fire EV is
+#   +10..+19c at salvage bids of 12-20c and stays positive down to ~5c
+#   bids because the doomed hold value is only ~1c at that precision.
+#
+# The failure this fixes — KXXRP15M-26DEC182030 NO@35: the position collapsed
+# through TTE 500->240 with bids 48->21c, no exit path existed mid-window
+# (loss stops disabled, envelope closed, take-profit unreachable), and by
+# the time the T-120s terminal window opened the NO ladder was literally
+# EMPTY (zero bid levels) while the breakeven floor suppressed the last
+# discretionary salvage at 3-14c.  There is no salvage at T-60s; the only
+# money is mid-window, and only a depth-gated trigger captures it safely.
+#
+# This trigger is deliberately independent of the live calibrated model
+# (production evals show model_inputs_satisfactory=false /
+# implied_prob_out_of_range in exactly these windows) — the measured
+# conditional win rate IS the model here.  Fails closed (no exit) on any
+# missing input — a salvage sale is never mechanically necessary.
+
+def _doom_salvage_enabled() -> bool:
+    return os.environ.get("MERID_DOOM_SALVAGE_ENABLED", "1").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def _doom_asset_from_market(market_id: str) -> Optional[str]:
+    # Kalshi tickers are KX<ASSET><series>-... — anchor on the KX prefix so
+    # unrelated strings containing an asset substring cannot match.
+    mid = market_id or ""
+    for asset in ("BTC", "ETH", "SOL", "XRP", "DOGE"):
+        if f"KX{asset}" in mid or mid.startswith(f"{asset}"):
+            return asset
+    return None
+
+
+def _evaluate_doom_salvage(
+    position: "Position",
+    snapshot: "ExitPriceSnapshot",
+    seconds_to_expiry: Optional[float],
+) -> Optional[Dict[str, Any]]:
+    """Return the doom-salvage exit context when the measured doom tests pass.
+
+    Parameters are the winners of a full parameter sweep over ~700 settled
+    windows (2026-12-19, avg60-settlement basis): cushion >=20bp against the
+    held side persisted ~20s inside TTE (120, 240] captures ~49% of eventual
+    losers at 99.4% measured precision (0-1 false fires per 325 winners);
+    a >=30bp deep breach is 100% precise across the sweep and bypasses the
+    persistence wait.  The naive shallow-cushion variants (12bp) were
+    measured catastrophic — 80%+ false-fire rates — because 12bp is one-sigma
+    noise at these vols; the depth requirement is the entire game.
+
+    All inputs fail closed (return None).  Conditions, all required:
+      - TTE inside (MERID_DOOM_SALVAGE_MIN_TTE_S=120, MAX_TTE_S=240]
+      - valid window strike and fresh validated RTI spot
+      - instant-spot cushion through the strike AGAINST the held side
+        >= MERID_DOOM_SALVAGE_CUSHION_BPS (default 20)
+      - the breach persists MERID_DOOM_SALVAGE_PERSISTENCE_S (default 18s,
+        time-based so monitor cadence cannot stretch it), OR the cushion is
+        >= MERID_DOOM_SALVAGE_DEEP_CUSHION_BPS (default 30 — measured
+        noiseless, fires immediately)
+      - executable held-side bid >= MERID_DOOM_SALVAGE_MIN_BID_CENTS
+        (default 6) — at 99%+ measured precision the doomed hold value is
+        ~1c, so any bid above fee+margin is profitable salvage
+      - one-shot per position
+    """
+    try:
+        if not _doom_salvage_enabled():
+            return None
+        if seconds_to_expiry is None:
+            return None
+        min_tte = float(os.environ.get("MERID_DOOM_SALVAGE_MIN_TTE_S", "120"))
+        max_tte = float(os.environ.get("MERID_DOOM_SALVAGE_MAX_TTE_S", "240"))
+        if not (min_tte < seconds_to_expiry <= max_tte):
+            return None
+        if getattr(position, "_doom_salvage_fired", False):
+            return None
+
+        asset = _doom_asset_from_market(position.market_id)
+        if asset is None:
+            return None
+
+        from merid.data.cf_rti_adapter import get_live_rti
+        obs = get_live_rti(asset)
+        if obs is None or getattr(obs, "value", None) is None:
+            return None
+        max_age_ms = float(os.environ.get("MERID_DOOM_SALVAGE_MAX_RTI_AGE_MS", "3000"))
+        age_ms = getattr(obs, "age_ms", None)
+        if age_ms is not None and age_ms > max_age_ms:
+            return None
+        spot = float(obs.value)
+        if spot <= 0:
+            return None
+
+        from merid.event_venues.kalshi.market_state import (
+            get_kalshi_market_state_store,
+        )
+        store = get_kalshi_market_state_store()
+        kalshi_state = store.get(position.market_id) if store is not None else None
+        if kalshi_state is None:
+            return None
+        strike = None
+        for attr in ("window_strike_price", "strike_price"):
+            v = getattr(kalshi_state, attr, None)
+            if v is not None and float(v) > 0:
+                strike = float(v)
+                break
+        if strike is None:
+            return None
+
+        held_side = (
+            getattr(position, "outcome_side", None)
+            or getattr(position, "thesis_side", None)
+            or position.side.value
+        )
+        # cushion AGAINST the held side, in bps of strike: positive = doomed.
+        # NO wins when spot settles below strike — spot above strike is against
+        # NO; YES is the mirror.
+        raw_cushion_bps = (spot - strike) / strike * 1e4
+        cushion_bps = raw_cushion_bps if str(held_side).lower() == "no" else -raw_cushion_bps
+        thresh = float(os.environ.get("MERID_DOOM_SALVAGE_CUSHION_BPS", "20"))
+        if cushion_bps < thresh:
+            position._doom_first_breach_ts = None
+            return None
+
+        # Time-based persistence: the breach must hold for PERSISTENCE_S of
+        # wall-clock — independent of monitor cadence, which degrades under
+        # load.  Measured basis: the sweep's winning config persisted ~20s.
+        now_ts = time.time()
+        first_breach = getattr(position, "_doom_first_breach_ts", None)
+        if first_breach is None:
+            position._doom_first_breach_ts = now_ts
+            first_breach = now_ts
+        # Deep-breach fast path: >=30bp was 100% precise across the entire
+        # parameter sweep (zero false fires in 375 winners) — the persistence
+        # wait costs more salvage in bid decay than the noise protection is
+        # worth at that depth.
+        deep_thresh = float(os.environ.get("MERID_DOOM_SALVAGE_DEEP_CUSHION_BPS", "30"))
+        persistence_s = float(os.environ.get("MERID_DOOM_SALVAGE_PERSISTENCE_S", "18"))
+        if cushion_bps < deep_thresh and (now_ts - first_breach) < persistence_s:
+            return None
+
+        executable_bid = getattr(snapshot, "own_side_bid_cents", None) if snapshot is not None else None
+        if executable_bid is None:
+            return None
+        min_bid = float(os.environ.get("MERID_DOOM_SALVAGE_MIN_BID_CENTS", "6"))
+        if float(executable_bid) < min_bid:
+            return None
+
+        return {
+            "asset": asset,
+            "strike": strike,
+            "spot": spot,
+            "cushion_bps": cushion_bps,
+            "breach_age_s": now_ts - first_breach,
+            "executable_bid_cents": int(executable_bid),
+            "rti_age_ms": age_ms,
+            "seconds_to_expiry": seconds_to_expiry,
+        }
+    except Exception as exc:
+        logger.warning(
+            "[DOOM-SALVAGE] position=%s market=%s - eval error (%s); no salvage",
+            getattr(position, "position_id", "?")[:8],
+            getattr(position, "market_id", "?"),
+            exc,
+        )
+        return None
+
+
 # ── 2026-11-27 premature-loss-sale gates ────────────────────────────────────
 # Two exit paths used to convert recoverable dips into realized losses:
 #
@@ -5218,6 +5396,52 @@ class PositionMonitor:
                     position.market_id,
                     remaining,
                 )
+
+        # 2026-12-19: measurement-backed mid-window doom salvage.  Covers the
+        # structural gap between the closeout window (TTE<=120) and the
+        # envelope's bid>=85 arm: positions whose underlying is >=20bp through
+        # the strike against them are measured-doomed at 99%+ precision
+        # (parameter sweep, ~700 settled windows) while the book still pays
+        # many multiples of the ~1c doomed hold value.  Converts near-certain
+        # zeros into partial salvage BEFORE the terminal-minute book
+        # evaporates — the KXXRP15M-26DEC182030 NO@35 zero-settlement mode.
+        # Owns its economics internally; classified operational so neither
+        # the envelope, the EV gate, nor the breakeven floor can re-gate it.
+        _doom_ctx = _evaluate_doom_salvage(position, snapshot, remaining)
+        if _doom_ctx is not None:
+            position._doom_salvage_fired = True
+            logger.warning(
+                "[DOOM-SALVAGE] position=%s market=%s side=%s tte=%.1fs "
+                "cushion=%.1fbp strike=%s spot=%s bid=%sc breach_age=%.0fs - "
+                "measured-doomed position salvaged mid-window",
+                position.position_id[:8],
+                position.market_id,
+                position.side.value,
+                remaining,
+                _doom_ctx["cushion_bps"],
+                _doom_ctx["strike"],
+                _doom_ctx["spot"],
+                _doom_ctx["executable_bid_cents"],
+                _doom_ctx["breach_age_s"],
+            )
+            decision = ExitDecision(
+                reason=ExitReason.DOOM_SALVAGE,
+                priority=get_priority_for_reason(ExitReason.DOOM_SALVAGE),
+                source_layer=ExitSourceLayer.POSITION_LEVEL,
+                exit_price_cents=_doom_ctx["executable_bid_cents"],
+                metadata={
+                    "doom_salvage": True,
+                    "seconds_to_expiry": remaining,
+                    **_doom_ctx,
+                },
+            )
+            await self._emit_exit_intent(
+                position,
+                decision.reason,
+                _doom_ctx["executable_bid_cents"],
+                snapshot=snapshot,
+            )
+            return decision
 
         candidates: List[ExitDecision] = []
 

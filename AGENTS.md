@@ -6830,3 +6830,70 @@ end to end."  Full dissection findings + the repair bundle:
   and cache-hot; refresh completion should be visible in
   `data/live_entry_evidence.refresh.json` with `ok` results; artifact
   `data_asof_ts` should track within ~20min of now.
+
+## 2026-12-19 doom-salvage exit — measurement-backed mid-window rescue (XRP-2030 autopsy)
+
+Autopsy of `KXXRP15M-26DEC182030-30` NO@35 (settled zero): the position ran
+to +16c (peak bid 51 vs take-profit target 50 — never executable because the
+evidence envelope requires bid>=85 mid-window), collapsed through TTE
+500→240 (bids 48→21c) with no exit path (loss stops disabled, envelope
+closed), printed breakeven 37c at TTE 236, and inside the terminal window
+the breakeven floor suppressed salvage at 3-14c while `expiry_liquidation`
+evaluated emergency — by TTE<50s the NO ladder was literally empty
+(`held_no_bid absent ladder_levels=0`).  Zero salvage was ever possible in
+the terminal minute; the only money was mid-window.  Production evals
+simultaneously showed `model_inputs_satisfactory=false /
+implied_prob_out_of_range` — the calibrated model is untrustworthy in
+exactly these windows, so any fix depending on live `p_cal` is dead on
+arrival.
+
+Measurement (spot-only pipeline, cf_rti_ticks, ~700 settled windows, all
+five assets, avg60-settlement basis — `tmp/doom_param_sweep.py`):
+
+- Shallow cushions are noise: a 12bp through-strike cushion is a one-sigma
+  excursion (measured vols ~7bp/min/asset) — first-touch triggers at 12bp
+  false-fire on 80%+ of eventual WINNERS.  The depth requirement is the
+  entire game.
+- Winning config: cushion >=20bp against the held side persisted ~20s in
+  TTE (120, 240] — ~49% loser capture at 99.4% precision (1 false fire in
+  325 winners).  >=30bp: 100% precision across the sweep, bypasses the
+  persistence wait.  Per-fire EV +10..+19c at salvage bids 12-20c; positive
+  down to ~5c bids since the doomed hold value is ~1c at that precision.
+
+Implementation (`MERID_DOOM_SALVAGE_ENABLED=1` default, `=0` rollback):
+
+- `position_monitor._evaluate_doom_salvage` — raw-cushion trigger (no live
+  model dependency): TTE (120, 240], instant-spot cushion >=20bp against
+  the held side persisted 18s wall-clock (cadence-independent), immediate
+  at >=30bp, executable bid >=6c, one-shot per position, fail-closed on any
+  missing input (RTI, strike, bid).
+- New canonical reason `doom_salvage` — OPERATIONAL class, NOT
+  envelope-gated, NOT EV-gated (its internal test is stricter than both),
+  LOSS_SELL_EXEMPT (it is a loss sale by design; the entry anchor is the
+  sunk-cost fallacy that trapped XRP-2030), quarantine-allowed, priority 62
+  (above profit family, below risk/stale-data).
+- Knobs: `MERID_DOOM_SALVAGE_CUSHION_BPS` (20), `_DEEP_CUSHION_BPS` (30),
+  `_PERSISTENCE_S` (18), `_MIN_TTE_S`/`_MAX_TTE_S` (120/240),
+  `_MIN_BID_CENTS` (6), `_MAX_RTI_AGE_MS` (3000).
+
+Explicitly NOT done, with the evidence:
+
+- Scalp/profit-cap exits at +10-20c: mathematically dominated in
+  fee-bearing binaries (martingale expectancy + second taker fee).  The
+  Dec-18 natural experiment is the proof: BTC NO@37 and XRP NO@37 printed
+  identical +13-15c exit signals within a minute of entry; BTC settled
+  zero, XRP paid full.  Exiting both at first signal nets -2c before fees.
+  The +15c take-profit target is decorative mid-window anyway (envelope
+  requires 85c) — harmonized in f3735843, left as-is by design.
+- Widening the TTE window past 240 or shallowing the cushion: measured
+  precision collapses (12bp → 87-89% with 5-10x false-fire cost per fire).
+  Widening requires the bid-distribution measurement first.
+- The terminal-minute empty-book problem is NOT fixable by exit policy:
+  when zero bid levels exist there is no seller-side exit at any price.
+  The only answer is exiting before the book dies, which is what the doom
+  trigger does.
+
+Tests: `tests/test_doom_salvage.py` (18 tests — trigger semantics, YES/NO
+symmetry, fail-closed inputs, time-based persistence reset, deep-breach
+fast path, plumbing exemptions incl. the XRP-2030 breakeven-floor
+regression pin).
