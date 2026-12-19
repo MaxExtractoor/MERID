@@ -7340,3 +7340,33 @@ before it.  The 3h-window win-rate swings (0.385->0.818) remain real but
 driver-unidentified; further single-window hypothesis mining inflates
 false-discovery and is deprecated — any new regime hypothesis must be
 pre-registered with an out-of-sample endpoint before testing.
+
+## 2026-12-19 (late) model-improvement feature screen — NO incremental information survives validation
+
+Pre-registered design: one random row per market-side (n=1,150 sampled
+mkt-sides, 254k candidate rows, Dec 18-19 dense window), YES-space
+normalized, logistic regression, strict out-of-time split (train <
+2026-12-19T08:00Z n=826 / test after n=324), numpy Newton solver, L2=1.0.
+Features computed only from minutes fully closed before decision_ts (no
+lookahead).
+
+Results (holdout log-loss):
+- price-only baseline: train 0.5455 / test 0.5444 — generalizes clean
+- +spot momentum (ret1/3/5/15): test DEGRADES 0.5444 -> 0.5481
+- +realized vol + time-of-day: test degrades further -> 0.5527
+- ret3 coef negative vs ret5 positive in-sample — noise signature
+- cross-asset BTC-lead (best prior hypothesis): initial test improvement
+  0.5670 -> 0.5631 looked real, but robustness check: paired t=0.8 even
+  before clustering inflation, per-asset signs CONTRADICT (XRP +0.013 /
+  DOGE +0.006 vs SOL -0.004 / ETH -0.000) — false positive, rejected.
+
+Verdict: the 15-min crypto binary market is efficient at the level of all
+tested feature families (spot momentum at 1-15min horizons, realized vol,
+time-of-day, cross-asset lead-lag).  The contract price is the best
+available predictor; the harvestable edge is structural (favorite-side
+mispricing persistence, settlement convergence), not informational.  The
+model-improvement-via-features direction is CLOSED absent a genuinely new
+information source (book-queue microstructure remains theoretically
+untested but is deprioritized — expected value low after this screen).
+Implication: system frequency is bounded by market efficiency; the current
+configuration is at or near the achievable frontier for this product.
