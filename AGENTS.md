@@ -7607,3 +7607,52 @@ pre-registered as follow-up research; do NOT ship a rushed penalty
 constant (same mistake class as the invariance detector).  Mid-band
 toxicity is already governed: YES 30-50c entries have decayed to 1ct
 probes post-governance (latest Dec 14); no new restriction warranted.
+
+## 2026-12-19 (eve) disk-constraint operations — write budget, parasite patterns, archiver watchdog
+
+**Hardware reality**: single 7200rpm spindle, ~14MB/s effective sequential
+read under load (should be 100+); it is the binding infrastructure
+constraint and will not change.  Everything below is measured on the live
+system post-restart.
+
+**Measured production write budget (~79 KB/s total ≈ 6.8 GB/day)**:
+
+```text
+data\decision_audit.db(+wal)    ~21 KB/s   canonical audit spine (shed-tiered)
+logs\full.log                   ~17 KB/s   human-debugging mirror of telemetry
+logs\decision_telemetry.jsonl   ~16 KB/s   decision records + scorecards
+logs\rejected_candidates.jsonl  ~14 KB/s   counterfactual evidence base
+logs\forecast_events.jsonl      ~12 KB/s   forecast input snapshots
+```
+
+SQLite layer is already correctly tuned for a spindle (WAL,
+synchronous=NORMAL, dedicated checkpoint connection, size-triggered
+checkpoints) — the load is volume, not misconfiguration.  These telemetry
+streams are the project's evidence base; trimming them trades observability
+for marginal I/O relief the system demonstrably does not need when healthy
+(post-restart: zero eval warnings, decisions ~3s fresh).  Do NOT trim them
+speculatively — but do not write measurement scans against the live spine
+during trading hours either (the mirror-cohort scan cost 45min of degraded
+operation; kill the server first for heavy analytics).
+
+**Parasite pattern to patrol** — the book archiver incident shape:
+a measurement process whose write path silently stalls while its logging
+continues (748MB `data/book_archiver.log`, writer at batch=0/ins=0.0,
+2.1M events queued, 24M dropped, DB untouched for >24h).  Killed
+2026-12-19; its data-preservation question (1GB unmerged WAL in
+`data/kalshi_book_archive_live3.db-wal`) is parked — decide before any
+restart of that collector whether orderbook archiving justifies its cost
+at all (last research use was a month prior).  Pattern generalizes:
+measurement infrastructure fails silent + parasitic; patrol with
+`Get-Process` plus file-growth deltas, not process existence.
+
+**RTI archiver continuous watchdog** (`merid/utils/archiver_watchdog.py`,
+wired into lifespan Step 7c): boot-time supervision in start_15m.ps1 cannot
+notice mid-session death — proven three times.  The watchdog is
+outcome-based (tick freshness in cf_rti_ticks.db, not process existence —
+catches zombie stalls), requires two consecutive stale readings (transient
+db locks can't false-trigger), then terminates all archiver processes and
+respawns exactly one with base-python resolution.  Verified end-to-end.
+`MERID_RTI_ARCHIVER_WATCHDOG=0` disables; scan/stale/grace knobs are
+env-tunable.  Note: duplicates write-dedupe cleanly but waste resources —
+the watchdog collapses them at the first staleness event.
