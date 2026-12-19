@@ -7455,3 +7455,47 @@ Commit 2d489c59, verified live on the 12:39 UTC restart:
   sub-Kelly, so the correct local rule is simply "sell iff executable bid >
   model continuation value net of costs" — the EV-gate design is right,
   continuation-value honesty was the defect the refit addresses.
+
+## 2026-12-19 (late) coinbase frozen-feed incident — all-asset veto halt + cross-venue failover repair
+
+**Incident**: at 16:04Z `api.exchange.coinbase.com` began serving HTTP 200
+with frozen content across BTC/ETH/SOL/XRP/DOGE simultaneously — ticker
+payload `time` stuck at 16:04:51Z for 110+ minutes, candles flat O=H=L=C
+with zero volume.  The unified_spot_service cascade is coinbase-only end
+to end, and its freshness tracking is fetch-time based — fetches
+succeeded, so the frozen price passed as "live".  The CF-RTI basis gate
+(`agent_grid_15m.validate` path, threshold 50bps) then measured a false
+76-141bps divergence of the live RTI vs the frozen reference and vetoed
+**every entry system-wide** (`trade_snapshot_validation_failed:
+SETTLEMENT_SOURCE_NOT_CFB_RTI_LIVE:cfb_rti_basis_too_wide`).  Cross-venue
+verification during the incident: kraken/bitstamp/gemini/binance.us all
+clustered with the RTI within a few bps — coinbase was the sole outlier;
+the veto was false protection on a dead reference.
+
+**Repairs (commit 51aaf082)**:
+
+1. `_fetch_ticker_public` validates the payload's exchange-provided
+   timestamp (`time` field); payloads older than
+   `MERID_COINBASE_TICKER_MAX_TS_AGE_S` (default 15s) are rejected so the
+   cascade falls through.  This is the only correct freshness primitive —
+   fetch-time cannot detect a 200-with-frozen-content failure.
+2. The BinanceUS oracle — in-repo, documented as the fallback spot source,
+   never wired in — is now the cross-venue failover when the coinbase
+   ticker fails.  Its pre-existing `SYMBOL_MAP` bug (referenced in 4
+   methods, never defined — dead code never exercised) fixed.
+   Verified live: rejection at 6905s staleness, failover at $46,840 while
+   coinbase stuck at $47,159, cache close carries the live price.
+
+**Design lessons**:
+
+- Any single-venue reference feeding a veto gate is a halt vector.
+  Venue redundancy must be *wired*, not just implemented — the oracle
+  sat unused in-repo through at least one prior incident.
+- Payload timestamps > fetch timestamps for freshness.  A venue can
+  fail while its API stays responsive; only the exchange clock reveals it.
+- The basis gate's semantics were NOT changed: when the reference is
+  live the gate is correct; when all venues are dead the veto is
+  correct.  The defect was the dead-reference path, now closed.
+- The /v2 retail fallback endpoint carries no timestamp and cannot be
+  freshness-validated; it remains last-resort only (fires only when
+  coinbase AND binance.us are both down, where a veto is correct anyway).
