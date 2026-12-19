@@ -1015,6 +1015,19 @@ async def lifespan(app: FastAPI):
             app.state.data_safety_coordinator = None
             # Non-fatal - continue without data safety features
         
+        # Step 7c: RTI archiver continuous watchdog (2026-12-19).  Boot-time
+        # supervision in start_15m.ps1 cannot notice mid-session archiver
+        # death (8-day silent outage 2026-12-11; two more deaths within hours
+        # on 2026-12-19).  Outcome-based: watches tick freshness in
+        # cf_rti_ticks.db, respawns exactly-one archiver on staleness.
+        # Measurement-only, must NEVER block or fail startup.
+        try:
+            from merid.utils.archiver_watchdog import start_archiver_watchdog
+            start_archiver_watchdog(logger)
+            logger.info("[LIFESPAN] Step 7c: RTI archiver watchdog started")
+        except Exception as e:
+            logger.warning(f"[LIFESPAN] Step 7c: archiver watchdog unavailable: {e} - continuing without it")
+
         logger.info("[LIFESPAN] Step 8: P2.x startup continuing; preflight already completed in Step 3b")
         logger.info("[LIFESPAN] Step 8: Startup complete, yielding to application")
         
