@@ -257,6 +257,7 @@ class PositionExitStateStore:
                 "[EXIT-STATE-STORE] Loaded %d durable exit-state record(s) from %s",
                 len(self._records), self._path,
             )
+            self._sweep_stale_active()
         except Exception as exc:
             # Corrupt durable state is a protection-integrity failure, not a
             # benign empty store: an armed trail or locked floor may exist
@@ -588,6 +589,54 @@ class PositionExitStateStore:
             self._last_saved_hash.pop(key, None)
         self._flush()
         return True
+
+    def _sweep_stale_active(self) -> int:
+        """Archive non-archived records whose ``updated_at`` is older than
+        ``MERID_EXIT_STATE_SWEEP_STALE_S`` (default 86400s; 0 disables).
+
+        Reconciliation sweep for leaked records (2026-12-19 zombie audit:
+        338 active records incl. 605 from October).  Archival otherwise only
+        fires inside the monitor's terminal-removal path, so positions that
+        expire during downtime, or whose removal events are missed across
+        restarts/generation churn, leak forever and the exit monitor cycles
+        on corpses every pass.
+
+        Safety argument: 15m markets live ~15 minutes, so no genuinely open
+        position can carry a record un-updated for 24h — a live position's
+        record is minutes old by construction.  The sweep therefore cannot
+        archive state a live position still needs, even at boot before the
+        monitor re-discovers open exposure.  Records are archived, never
+        deleted, preserving the audit/settlement-reconciliation contract.
+        """
+        try:
+            horizon = float(os.environ.get("MERID_EXIT_STATE_SWEEP_STALE_S", "86400"))
+        except (TypeError, ValueError):
+            horizon = 86400.0
+        if horizon <= 0 or not self._records:
+            return 0
+        now = time.time()
+        swept = 0
+        with self._io_lock:
+            for key, rec in self._records.items():
+                if rec.get("archived"):
+                    continue
+                try:
+                    age = now - float(rec.get("updated_at") or 0.0)
+                except (TypeError, ValueError):
+                    age = now  # unparseable/missing timestamps are definitionally stale
+                if age >= horizon:
+                    rec["archived"] = True
+                    rec["archived_by"] = "stale_sweep"
+                    rec["swept_at"] = now  # updated_at preserved as forensic evidence of last live activity
+                    swept += 1
+                    self._last_saved_hash.pop(key, None)
+        if swept:
+            logger.info(
+                "[EXIT-STATE-STORE] stale-sweep archived %d zombie record(s) (horizon %.0fs)",
+                swept, horizon,
+            )
+            self._flush()
+        return swept
 
     def archive(self, position: Any) -> None:
         """Mark the position's record terminal — kept for audit, skipped by

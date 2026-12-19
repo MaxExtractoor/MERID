@@ -477,6 +477,29 @@ if (Test-Path $venvPython) {
         Write-Host "[start_15m] WARN: base executable unresolved; falling back to venv redirector" -ForegroundColor Yellow
     }
 }
+# 2026-12-19: RTI tick archiver supervision.  The standalone collector
+# (scripts/rti_archiver.py -> data/cf_rti_ticks.db) feeds settlement-replay
+# and parameter-sweep measurement (doom-salvage etc.).  It died silently on
+# 2026-12-11 and stayed dead 8 days because nothing restarted it — no
+# trading impact (the live path reads RTI fresh), but measurement coverage
+# silently stopped.  Relaunch it here whenever it is not running; use the
+# same base-python resolution as uvicorn so it does not inherit the venv
+# redirector job-object kill chain either.
+$archiverRunning = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -match 'rti_archiver\.py' } |
+    Select-Object -First 1
+if ($archiverRunning) {
+    Write-Host "[start_15m] rti_archiver already running (PID $($archiverRunning.ProcessId))" -ForegroundColor DarkGreen
+} else {
+    try {
+        $archiverLog = Join-Path "logs" "rti_archiver_console.log"
+        $archiverProc = Start-Process -FilePath $python -ArgumentList @("scripts\rti_archiver.py") -NoNewWindow -PassThru `
+            -RedirectStandardOutput $archiverLog -RedirectStandardError "$archiverLog.err"
+        Write-Host "[start_15m] rti_archiver launched: pid=$($archiverProc.Id) -> $archiverLog" -ForegroundColor Green
+    } catch {
+        Write-Host "[start_15m] WARN: rti_archiver launch failed: $_" -ForegroundColor Yellow
+    }
+}
 # Launch via Start-Process -PassThru so the serving PID is recorded in the
 # fingerprint trail (previously the blocking call gave us no PID until exit).
 $uvicornArgs = @("-m","uvicorn","web.main_15m_lean:app","--host","$ServerHost","--port","$Port","--log-level","info")
