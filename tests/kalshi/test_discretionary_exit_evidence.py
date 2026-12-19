@@ -31,6 +31,7 @@ import subprocess
 import sys
 from decimal import Decimal, ROUND_CEILING
 from pathlib import Path
+import time
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
@@ -258,6 +259,17 @@ def _run_corpus(policy: EvGatePolicy = _POLICY) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for spec in _corpus():
         for i in range(spec["repeat"]):
+            # 2026-12-14 freshness-contract repair: model_inputs_ok requires a
+            # continuation value from a fresh model source (settlement_fair_prob
+            # et al. within the freshness bound).  The corpus predates that
+            # hardening — inject the provenance the production publisher would
+            # have stamped so the economics corpus exercises the gate rather
+            # than dying at HOLD_DATA_INSUFFICIENT.  fair_value_cents=None
+            # (no_model_valuation) deliberately skips injection.
+            injected = spec["fair_value_cents"] is not None
+            if injected:
+                spec["state"].settlement_fair_prob = spec["fair_value_cents"] / 100.0
+                spec["state"].settlement_fair_prob_ts = time.time()
             ev = evaluator.evaluate(
                 spec["position"],
                 market_key=spec["position"].market_id,
@@ -266,7 +278,10 @@ def _run_corpus(policy: EvGatePolicy = _POLICY) -> List[Dict[str, Any]]:
                 quantity_contracts=Decimal(spec["quantity"]),
                 kalshi_state=spec["state"],
                 unified_state=None,
-                fair_value_cents=spec["fair_value_cents"],
+                # Pass None when the state carries the publication so the
+                # production provenance walk resolves it (caller-supplied
+                # continuation can never satisfy the fresh-source contract).
+                fair_value_cents=None if injected else spec["fair_value_cents"],
                 executable_bid_cents=spec["executable_bid_cents"],
                 book_age_ms=spec["book_age_ms"],
                 seconds_to_expiry=spec["seconds_to_expiry"],
@@ -285,6 +300,13 @@ def _fingerprint(name: str, iteration: int, ev: Any) -> Dict[str, Any]:
     d = ev.to_dict()
     d.pop("evaluation_id", None)
     d.pop("ts", None)
+    # Wall-clock provenance metadata — freshness SATISFACTION is decision
+    # logic, but the timestamp/age values are replay noise across processes.
+    d.pop("model_asof_ts", None)
+    d.pop("continuation_value_asof_ts", None)
+    d.pop("model_age_ms", None)
+    d.pop("eval_ts", None)
+    d.pop("evaluation_ts", None)
     d["corpus_name"] = name
     d["corpus_iteration"] = iteration
     return d

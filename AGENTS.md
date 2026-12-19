@@ -7168,3 +7168,68 @@ Tests: `tests/test_cascade_confidence_fixes_2026_12_19.py` (11) —
 sole-veto naming for each guard family, terminal-code canonicalization,
 confidence unresolved-config legacy equivalence, widened-bound binding,
 explicit-override precedence, skew widening.
+
+## 2026-12-19 cheap-no kill + evidence calibration refit + favorite-middle measurement audit
+
+Operator-reported persistent losses concentrated in NO/down 36-38c entries;
+end-to-end sign audit (upstream intent -> wire -> venue fill -> canonical
+ledger) found NO inversion anywhere: Kalshi single YES-denominated book,
+`sell no` == `buy yes`, fills ledger `action` is inverted by documented
+legacy convention (never infer direction from it — `book_side`/
+`canonical_yes_delta_cc` only).  The trades really are intentional long-NO
+cheap-side bets, and the economics really are inverted-vs-claimed:
+
+- `cheap_no_settle` realized -2.90c/ct (n=29) against +4.35c claimed at
+  submission; cheap-NO eval states TTE500+ (n=4361): model P(NO)=39.3%
+  vs realized 34.3% (~5pp overestimate), SOL worst at 10.2pp.
+- The lane's own .env documentation already declared the cohort falsified
+  2026-12-03 — it ran as a deliberate 1ct probe up to 48/day bleeding
+  steadily.  `MERID_CHEAP_NO_LANE_ENABLED=0` now set; conftest already
+  pins the lane off (tests/prediction/test_drift_lane.py 28/28).
+- `late_taker`/`drift_fav` NO-only restrictions REVIEWED and KEPT: each
+  is backed by its own measured-negative YES cohort; blanket symmetry
+  would re-open measured-lossy cells.
+
+Calibration refit deployed (`data/probability_tail_calibration.json`,
+canonical `scripts/refit_tail_calibration_evidence.py`, dense evidence
+store, ~8.9k deduped market-level obs/side over the fresh window,
+per-asset curves ~3.5k each shrunk to pooled).  The replaced artifact was
+fit on a stale regime and materially wrong in the decision-critical
+region (YES@0.62 cap 0.539 vs fresh 0.625-0.653): it was itself a primary
+suppressor of favorite-side entries and of exit continuation values.
+Behavioral spot-check post-deploy: favorite-side model probabilities
+survive uncapped when agreeing with market; overconfidence caps honest
+both sides.  NOTE the loader is mtime-hot — the artifact binds the LIVE
+process immediately on replace, not just at restart.
+
+CRITICAL MEASUREMENT METHODOLOGY WARNING (evidence warehouse analysis):
+row-weighted win rates are uselessly inflated — favorite markets linger
+in-band generating more rows, all sharing one outcome.  The favorite-middle
+eval-edge row-weighted read +6..+10c/ct but MARKET-DEDUPED (one row per
+ticker/side, first entry into band) it is **+2.5c +/- 2.15c gross**
+(n=476 markets, 62-79c, TTE>=300) — barely 1-sigma, and ~+0.9c net of the
+entry fee before adverse selection.  Non-stationarity is severe:
+YES@60-67 win rate swung 0.385..0.818 across 3h windows within 21h.
+Any pooled calibration artifact is a regime-averaged loss-prevention cap,
+NOT an edge signal.  The four realized-fill falsifications of the 70-89.99
+band stand — the deduped eval evidence is far too thin to override them,
+so the moneyness block bands are UNCHANGED this cycle.  What the refit
+opens organically: 62-69.99c favorites (never band-blocked) now price
+honestly through the existing dual-side lanes (current_build_provisional
+et al.) when drift-aligned momentum gates pass — symmetry emerges from
+honest pricing, not new lane names.
+
+Open threads for next cycle (measurement-before-implementation):
+1. Favorite-middle probe verdict requires the drift-conditioning layer:
+   win rates are regime-conditional, and adverse selection on fills
+   correlates with the same drift states.  Needs spot/RTI archive
+   reconstruction keyed to decision ts (evidence rows carry no drift
+   fields; spine queries are spindle-contended — use rowid-descent or
+   indexed decision_id lookups only).
+2. Exit-asymmetry re-measure under the fresh calibration: the scalp-exit
+   asymmetry (winners +8..+13c vs losers riding to settlement death) was
+   measured under the STALE calibration that undervalued continuation;
+   honest caps should suppress premature discretionary exits.  Re-audit
+   the XRP-NO 75-80c cohort economics before any band reopening.
+3. `cheap_tail_canary`/`canary_taker` cohort thin-positive (n=16, +3.0c)
+   — left enabled, re-measure at n>=50.

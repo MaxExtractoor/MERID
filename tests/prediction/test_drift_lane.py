@@ -597,6 +597,14 @@ def test_tp_targets_carry_decision_lane(tmp_path, monkeypatch):
 
 def _cheap_redesign_env(monkeypatch):
     monkeypatch.setenv("MERID_CHEAP_NO_LANE_ENABLED", "1")
+    # Two-key enablement (2026-12-19): the lane was removed from the
+    # production minority-hold registry alongside the kill, so tests that
+    # exercise its admission logic must re-register it explicitly — the
+    # anti-directional veto otherwise fires exactly as designed.
+    monkeypatch.setenv(
+        "MERID_MINORITY_HOLD_LANES",
+        "drift_fav,cheap_no_settle",
+    )
     monkeypatch.setenv("MERID_CHEAP_NO_PRICE_LO", "37")
     monkeypatch.setenv("MERID_CHEAP_NO_PRICE_HI", "39")
     monkeypatch.setenv("MERID_CHEAP_NO_COMPLEMENT_MIN", "55")
