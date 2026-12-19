@@ -305,6 +305,14 @@ class UnifiedSpotService:
         self._hb_log_interval_s = float(
             os.getenv("MERID_SPOT_LOG_THROTTLE_S", "60"))
 
+        # 2026-12-19: venue-independent frozen-content detection state.
+        # asset -> (last_price_decimal, unchanged_since_monotonic).  See
+        # _price_frozen — a byte-identical price at 1s cadence beyond the
+        # window is a venue serving frozen content, not a quiet market.
+        self._price_freeze_state: Dict[str, tuple] = {}
+        self._freeze_window_s = float(
+            os.getenv("MERID_SPOT_FREEZE_WINDOW_S", "90"))
+
         # Per-asset last successful fetch timestamp (legacy tests/health compatibility)
         self._asset_success_ts: Dict[str, float] = {}
 
@@ -437,6 +445,51 @@ class UnifiedSpotService:
                      "[UNIFIED-SPOT] Refresh complete: %d/%d successful",
                      success_count, len(self.SUPPORTED_ASSETS))
     
+    def _price_frozen(self, asset: str, price: Any) -> bool:
+        """Venue-independent frozen-content detection.
+
+        The 2026-12-19 coinbase incident class: the venue API stays
+        responsive (HTTP 200) but serves content frozen hours in the past.
+        Payload timestamps catch venues that provide them (coinbase
+        ticker); for venues that don't (binance.us ticker/price), a
+        byte-identical price at ~1s fetch cadence beyond the freeze window
+        is itself the signature — liquid crypto ticks every second even in
+        quiet tape, so 90+ identical consecutive seconds cannot be a live
+        market.  State updates only on price change so the freeze timer
+        measures true invariance.
+        """
+        try:
+            now = time.monotonic()
+            key = asset.upper()
+            prior = self._price_freeze_state.get(key)
+            if prior is None or prior[0] != price:
+                self._price_freeze_state[key] = (price, now)
+                return False
+            return (now - prior[1]) > self._freeze_window_s
+        except Exception:
+            return False
+
+    async def _fetch_binanceus_price(self, asset: str) -> Optional[dict]:
+        """Fetch real-time price from the BinanceUS cross-venue oracle.
+
+        Returns the same {'price': Decimal} shape as the coinbase ticker
+        fetch so either venue slots into the hybrid OHLC path unchanged.
+        BinanceUS uses USDT pairs; the residual USDT/USD basis (~1-3bps)
+        is far inside the 50bps CF-RTI gate tolerance.
+        """
+        try:
+            from data.binanceus_oracle import get_binanceus_oracle
+            oracle = get_binanceus_oracle()
+            oracle_symbol = f"{asset.upper()}/USD"
+            if not oracle.is_asset_supported(oracle_symbol):
+                return None
+            price = await oracle.get_price(oracle_symbol)
+            if price and price > 0:
+                return {'price': Decimal(str(price))}
+        except Exception as e:
+            logger.warning(f"[UNIFIED-SPOT] BinanceUS price fetch failed for {asset}: {e}")
+        return None
+
     async def _fetch_asset(self, asset: str) -> bool:
         """Fetch single asset data from Coinbase Exchange API.
 
@@ -471,47 +524,43 @@ class UnifiedSpotService:
             logger.info(f"[UNIFIED-SPOT] Replay mode: skipping live fetch for {asset}")
             return False
 
-        # CRITICAL FIX: Try ticker FIRST for real-time price (most reliable, no auth needed)
-        ticker_data = None
-        try:
-            ticker_data = await self._fetch_ticker_public(pair)
-            if ticker_data:
-                self._hb_log(f"fetched_{asset}", logging.DEBUG,
-                             "[UNIFIED-SPOT] Fetched %s ticker: $%s",
-                             asset, format_price(asset, ticker_data['price']))
-        except Exception as e:
-            logger.warning(f"[UNIFIED-SPOT] Ticker fetch failed for {asset}: {e}")
+        # 2026-12-19 (pm): operator-directed venue ordering.  BinanceUS is
+        # the PRIMARY public spot reference (prior research verdict +
+        # verified 2026-12-19 tracking the kraken/bitstamp/gemini/RTI
+        # cluster within a few bps through the coinbase freeze); coinbase
+        # is the payload-timestamp-validated fallback.  The frozen-feed
+        # incident proved fixed-order single-venue cascades are halt
+        # vectors; both venues now pass through content-level freeze
+        # detection regardless of order.  MERID_SPOT_PRIMARY=coinbase
+        # restores the legacy ordering as an escape hatch.
+        _primary = os.environ.get("MERID_SPOT_PRIMARY", "binanceus").strip().lower()
+        _venue_order = ("coinbase", "binanceus") if _primary == "coinbase" else ("binanceus", "coinbase")
 
-        # 2026-12-19: cross-venue failover.  The cascade above is
-        # coinbase-only end to end — a single failure domain.  When the
-        # coinbase ticker fails (now including frozen-content detection via
-        # payload timestamp), substitute a BinanceUS real-time price so the
-        # downstream cache carries live cross-venue data instead of going
-        # dark or falling through to the equally-frozen coinbase /v2
-        # endpoint.  Observed live 2026-12-19: coinbase froze for 100+
-        # minutes on all assets simultaneously while binance.us tracked the
-        # kraken/bitstamp/gemini cluster within a few bps.  BinanceUS uses
-        # USDT pairs; the residual USDT/USD basis (~1-3bps) is far inside
-        # the 50bps CF-RTI gate tolerance and acceptable for a degraded
-        # reference.  The oracle existed in-repo as the documented fallback
-        # but was never wired into this cascade.
-        if ticker_data is None and not is_replay_active():
+        ticker_data = None
+        ticker_venue = None
+        for _venue in _venue_order:
+            if ticker_data is not None:
+                break
             try:
-                from data.binanceus_oracle import get_binanceus_oracle
-                oracle = get_binanceus_oracle()
-                oracle_symbol = f"{asset}/USD"
-                if oracle.is_asset_supported(oracle_symbol):
-                    failover_price = await oracle.get_price(oracle_symbol)
-                    if failover_price and failover_price > 0:
-                        ticker_data = {'price': Decimal(str(failover_price))}
-                        self._hb_log(
-                            f"binanceus_failover_{asset}", logging.INFO,
-                            "[UNIFIED-SPOT] %s price via BinanceUS cross-venue "
-                            "failover: $%s (coinbase ticker unavailable/stale)",
-                            asset, format_price(asset, ticker_data['price']),
-                        )
+                if _venue == "binanceus":
+                    candidate = await self._fetch_binanceus_price(asset)
+                else:
+                    candidate = await self._fetch_ticker_public(pair)
+                if candidate and not self._price_frozen(asset, candidate['price']):
+                    ticker_data = candidate
+                    ticker_venue = _venue
+                    self._hb_log(f"fetched_{asset}", logging.DEBUG,
+                                 "[UNIFIED-SPOT] Fetched %s ticker (%s): $%s",
+                                 asset, _venue, format_price(asset, ticker_data['price']))
+                elif candidate is not None:
+                    self._hb_log(
+                        f"frozen_reject_{asset}_{_venue}", logging.WARNING,
+                        "[UNIFIED-SPOT] %s %s price unchanged beyond %ss — "
+                        "treating as frozen content, trying next venue",
+                        asset, _venue, self._freeze_window_s,
+                    )
             except Exception as e:
-                logger.warning(f"[UNIFIED-SPOT] BinanceUS failover failed for {asset}: {e}")
+                logger.warning(f"[UNIFIED-SPOT] Ticker fetch failed for {asset} ({_venue}): {e}")
 
         # Try public candles endpoint (no auth required) for OHLC data.
         # Throttled: the forming 60s candle has no signal value at 1s
@@ -557,7 +606,7 @@ class UnifiedSpotService:
                     'close': ticker_data['price'],  # Use ticker price for velocity calculation
                     'volume': ohlc_data.get('volume')
                 }
-                source = 'coinbase_ticker_hybrid'
+                source = f'{ticker_venue or "coinbase"}_ticker_hybrid'
             else:
                 # CRITICAL FIX: When OHLC is unavailable, construct valid OHLC from price history
                 # to avoid high=low invalid data that breaks volume extraction
@@ -573,7 +622,7 @@ class UnifiedSpotService:
                         'close': ticker_price,       # Current as close
                         'volume': None
                     }
-                    source = 'coinbase_ticker_ohlc_proxy'
+                    source = f'{ticker_venue or "coinbase"}_ticker_ohlc_proxy'
                 else:
                     # No price history available - add small spread to avoid high=low
                     spread = ticker_price * Decimal("0.0001")  # 0.01% spread
@@ -584,7 +633,7 @@ class UnifiedSpotService:
                         'close': ticker_price,
                         'volume': None
                     }
-                    source = 'coinbase_ticker_spread_proxy'
+                    source = f'{ticker_venue or "coinbase"}_ticker_spread_proxy'
             self._update_cache(asset, final_data, source=source)
             return True
         
