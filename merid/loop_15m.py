@@ -89,6 +89,11 @@ MERID_EXIT_ALLOWED_REASONS = frozenset({
     # here as exit_reason_not_allowed — the cap has been dead code since it
     # was added.
     "loss_cap",
+    # 2026-12-19: doom_salvage — the measured-doom mid-window salvage.  Same
+    # dead-code trap as hard_profit_lock/loss_cap before it: the reason was
+    # fully plumbed upstream (envelope, EV gate, breakeven floor) but died
+    # HERE, at the first gate of the order guard, on every single trigger.
+    "doom_salvage",
 })
 
 # Map internal ExitReason enum values to canonical audit reasons.  The
@@ -117,6 +122,15 @@ _MERID_EXIT_RISK_INVALIDATION_REASONS = frozenset({
     # 2026-10-07: the tail-loss floor salvages deep losers; bound by the
     # position's own cost basis (worst case = premium, same as settlement).
     "loss_cap",
+    # 2026-12-19: doom_salvage is a measured thesis-invalidation loss sale —
+    # the underlying is >=20bp through the strike against the held side at
+    # 99%+ measured precision, so the hold value is ~1c and ANY executable
+    # bid above the floor is profitable salvage vs settlement-at-zero.  It
+    # sells below entry BY DESIGN; the discretionary profit floor and the
+    # tight 3c default loss cap would reject 100% of salvages.  Bound by
+    # cost basis like loss_cap: worst case = premium forfeited, which is
+    # identical to the settlement outcome the sale replaces.
+    "doom_salvage",
 })
 
 # Single policy owner for "is a loss exit permitted?"  The guard layer decides
@@ -146,6 +160,11 @@ MERID_HARD_RISK_EXIT_REASONS = frozenset({
     # An EV-approved value switch may realize a bounded loss by design (sell
     # below entry when the model says holding is worse); still gated.
     "value_switch_exit",
+    # 2026-12-19: doom_salvage must never fall through to "unknown exit
+    # reason classification" — without this entry every measured-doom
+    # salvage dies at the price validator after passing the order guard,
+    # reproducing the exact XRP-2030 zero-settlement mode it exists to fix.
+    "doom_salvage",
 })
 MERID_PROFIT_EXIT_REASONS = frozenset({
     "take_profit",
@@ -3369,7 +3388,19 @@ def _run_exit_price_guard(
     elif canonical in _MERID_EXIT_RISK_INVALIDATION_REASONS:
         # Signal-reversal / model-invalidation exits may have to realize the full
         # position premium.  Bound the loss by the position's own cost basis.
-        max_loss = max(MERID_EXIT_MAX_LOSS_CENTS, entry_price) if entry_price > 0 else MERID_EXIT_MAX_LOSS_CENTS
+        # 2026-12-19: scale the bound by closed_count — net_worst is count-
+        # scaled, and the unscaled per-contract bound silently rejected every
+        # multi-contract salvage deeper than one contract's premium (a 6ct
+        # pinned NO@90 salvaged at 30c = -360c worst vs a 90c bound).  The
+        # cost basis of the position IS the correct worst case: identical to
+        # the settlement-at-zero outcome the salvage replaces.
+        if entry_price > 0:
+            max_loss = max(
+                MERID_EXIT_MAX_LOSS_CENTS * closed_count,
+                entry_price * closed_count,
+            ) + fees
+        else:
+            max_loss = MERID_EXIT_MAX_LOSS_CENTS
     elif canonical == "hard_profit_lock":
         # 2026-10-21: the lock's priced limit IS the loss bound.  A chase-
         # band IOC floored at the salvage bound legitimately prices below
@@ -3544,6 +3575,15 @@ def _run_exit_price_guard(
         # 12c <= 16c, 9c <= 12c — held straight into a 0 payout).  At the tail
         # the salvage bid is the only trustworthy value.
         and canonical != "loss_cap"
+        # 2026-12-19: doom_salvage is exempt for the same reason, amplified:
+        # the trigger fires precisely when the measured conditional win rate
+        # is 0-1% (>=20bp through strike persisted), and production evals show
+        # model inputs degraded (implied_prob_out_of_range) in exactly these
+        # windows.  The raw-cushion measurement IS the probability assessment
+        # — a stale or broken p_cal must not override it, and the veto's
+        # re-propose-next-eval assumption is false here because the salvage
+        # window (TTE 120-240) closes while the book thins.
+        and canonical != "doom_salvage"
     ):
         try:
             _hold = (

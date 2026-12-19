@@ -651,8 +651,20 @@ def _evaluate_doom_salvage(
         max_tte = float(os.environ.get("MERID_DOOM_SALVAGE_MAX_TTE_S", "240"))
         if not (min_tte < seconds_to_expiry <= max_tte):
             return None
-        if getattr(position, "_doom_salvage_fired", False):
-            return None
+        # 2026-12-19: re-fire throttle, NOT a one-shot latch.  The original
+        # one-shot permanently disabled salvage after any rejected or
+        # unfilled first attempt — the exact opposite of correct execution:
+        # the time-critical-exit literature (and measured Kalshi minute-14/15
+        # spread-widening) prescribes re-quoting every ~10-20s when an IOC
+        # misses, because resting bids evaporate rather than fill patiently.
+        # The re-fire loop IS the chase mechanism; the in-flight dedup in
+        # the emit path prevents concurrent duplicates, and the persistence
+        # state means re-fires while the cushion holds need no re-wait.
+        _last_fire = getattr(position, "_doom_salvage_last_fire_ts", None)
+        if _last_fire is not None:
+            refire_s = float(os.environ.get("MERID_DOOM_SALVAGE_REFIRE_S", "15"))
+            if (time.time() - float(_last_fire)) < refire_s:
+                return None
 
         asset = _doom_asset_from_market(position.market_id)
         if asset is None:
@@ -5409,7 +5421,7 @@ class PositionMonitor:
         # the envelope, the EV gate, nor the breakeven floor can re-gate it.
         _doom_ctx = _evaluate_doom_salvage(position, snapshot, remaining)
         if _doom_ctx is not None:
-            position._doom_salvage_fired = True
+            position._doom_salvage_last_fire_ts = time.time()
             logger.warning(
                 "[DOOM-SALVAGE] position=%s market=%s side=%s tte=%.1fs "
                 "cushion=%.1fbp strike=%s spot=%s bid=%sc breach_age=%.0fs - "

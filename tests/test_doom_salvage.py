@@ -223,10 +223,31 @@ class DoomSalvageTests(unittest.TestCase):
         # missing bid
         self.assertIsNone(self._drive(pos, _FakeSnapshot(bid=None), 240.0, spot, evals=1))
 
-    def test_one_shot(self):
+    def test_refire_throttle(self):
+        """2026-12-19: NOT one-shot.  A first fire that dies unfilled must not
+        permanently disable salvage — the re-fire loop is the chase mechanism
+        the time-critical-exit literature prescribes.  Inside the throttle
+        window the trigger is suppressed; past it the trigger re-fires."""
+        import time as _time
+        pos = _FakePosition(side="no")
+        # fired 5s ago — inside the 15s throttle: suppressed
+        pos._doom_salvage_last_fire_ts = _time.time() - 5
+        self.assertIsNone(self._drive(pos, _FakeSnapshot(bid=15), 240.0, _spot(30), evals=1))
+        # fired 20s ago — past the throttle: re-fires (the chase)
+        pos._doom_salvage_last_fire_ts = _time.time() - 20
+        # breach persistence state must already be established so the re-fire
+        # does not re-wait the persistence window
+        pos._doom_first_breach_ts = _time.time() - 20
+        self.assertIsNotNone(self._drive(pos, _FakeSnapshot(bid=15), 240.0, _spot(30), evals=1))
+
+    def test_legacy_one_shot_flag_ignored(self):
+        """The retired one-shot latch must not suppress the trigger — positions
+        carrying the old attribute (e.g. deserialized state) still salvage."""
+        import time as _time
         pos = _FakePosition(side="no")
         pos._doom_salvage_fired = True
-        self.assertIsNone(self._drive(pos, _FakeSnapshot(bid=15), 240.0, _spot(30), evals=1))
+        pos._doom_first_breach_ts = _time.time() - 20
+        self.assertIsNotNone(self._drive(pos, _FakeSnapshot(bid=15), 240.0, _spot(30), evals=1))
 
     def test_disabled_flag(self):
         with mock.patch.dict(os.environ, {"MERID_DOOM_SALVAGE_ENABLED": "0"}):
