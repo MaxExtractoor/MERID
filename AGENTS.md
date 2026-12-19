@@ -7499,3 +7499,36 @@ the veto was false protection on a dead reference.
 - The /v2 retail fallback endpoint carries no timestamp and cannot be
   freshness-validated; it remains last-resort only (fires only when
   coinbase AND binance.us are both down, where a veto is correct anyway).
+
+## 2026-12-19 (pm) venue-architecture correction + eval-latency unmasking
+
+**Feed architecture (commits 86a931fd, fe3deff7)**: binance.us is now the
+PRIMARY public spot venue (operator-directed per prior research verdict);
+coinbase is the payload-timestamp-validated fallback;
+`MERID_SPOT_PRIMARY=coinbase` restores legacy order.  Two hard-won lessons:
+
+- **Price-invariance freeze detection is a falsified primitive for thin
+  venues.**  It shipped in the morning fix and false-fired within hours:
+  binance.us DOGE/XRP/SOL last-trade prices are byte-identical for
+  minutes in genuinely live quiet tape (verified empirically, 12s+
+  invariant sampling during active trading).  The false positive cascaded
+  back to the frozen coinbase fallback and re-armed the basis vetoes the
+  reorder was designed to clear.  Correct primitives: payload-timestamp
+  validation where the venue provides one (coinbase), and the CF-RTI
+  basis gate itself as the divergence detector for the
+  frozen-while-market-moves case.  Do not reintroduce invariance gating.
+- **Venue health is not a freshness property, it is a corroboration
+  property** for venues without payload timestamps.
+
+**Eval-latency investigation (ongoing)**: post-incident the decision
+pipeline unmasked a chronic serialization bottleneck that the veto-storm
+hours had hidden (vetoed evals early-exit cheap; full evaluation is
+heavy).  `SIGNAL-EVAL-TIMING` post-restart: single-worker executor
+queue-wait p50 2.6s / p90 **71s**, per-eval run p50 266ms / p90 33.8s /
+max 71s.  All signal evals across all assets serialize through
+`_SIGNAL_EVAL_EXECUTOR` (max_workers=1, deliberate since 2026-11-04 for
+eval-order preservation).  Run-ms outliers of 33-71s are blocking waits,
+not compute — root cause under profiling.  Related structural fix shipped
+in fe3deff7: fills_ledger CSV auto-export throttled (was a full 7-day
+rewrite on every poll + every fill, synchronously on the uvicorn loop;
+`MERID_FILLS_CSV_EXPORT_MIN_INTERVAL_S` default 900).
