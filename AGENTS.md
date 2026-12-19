@@ -6917,7 +6917,7 @@ and loss_cap (2026-10-07).  FOUR independent layers each killed 100% of salvages
 Plus: the cost-basis loss bound was unscaled by contract count while
 `net_worst` is count-scaled — every multi-contract salvage deeper than one
 contract's premium was rejected.  Now `max(per_contract_cap, entry) *
-closed_count + fees`.  And the one-shot latch became a 20s re-fire throttle
+closed_count + fees`.  And the one-shot latch became a 15s re-fire throttle
 (`MERID_DOOM_SALVAGE_REFIRE_S`) — the re-fire loop IS the chase mechanism
 the execution literature prescribes (IOC through-bid first order, re-quote
 every 10-20s; spreads widen 2.5-4x in minutes 14-15 per Strike15 measurements,
@@ -7002,3 +7002,78 @@ the raw cushion; IOC through-the-bid pricing for doom exits rather than
 at-bid resting orders; ~3-4c floor below which salvage is not worth the
 taker fee; mid-window profit-capture remains unaddressed by design (the
 first-signal noise proof — BTC/XRP natural experiment — still stands).
+
+## 2026-12-19 (late-night) EV exit gate measured dead — root-caused to entry-coupled publication, fixed with dedicated publisher
+
+Post-deploy investigation of the terminal-window model degradation thread
+found the problem was not degradation but total death: across 2 days of
+production exit evals (1,071), ``model_inputs_satisfactory`` was true in
+**0.0% of evals at every TTE bucket** (1/1071 overall).  Consequences as
+deployed: every discretionary exit (take_profit, trailing_stop, time_exit,
+signal_reversal) was hard-blocked at ``uncalibrated_model_inputs``, and
+``_settlement_guard_sell_justified`` always failed toward settle — every
+position rode to settlement unconditionally regardless of what the market
+was paying.  The entire sell-vs-settle economics machinery was decorative.
+
+Measured evidence chain:
+
+- Continuation source distribution: ``implied_prob`` (book mid — tautolo-
+  gical, rejected by design) 964/1071, ``none`` 96, ``settlement_fair_prob``
+  **5** (never inside TTE 120).  Dominant fallback reason at every bucket:
+  ``settlement_fair_prob_stale``.
+- Median continuation age 248s vs the 15s freshness bound (itself tightened
+  2026-12-14 because stale models manufactured premature exits).
+- Entry-scan cadence is NOT the cause: grid evals run every ~5s/asset.
+  The cause is structural: ``settlement_fair_prob`` was published only as
+  a side effect of the deepest part of the entry decision path — behind
+  every entry pre-gate (cooldowns, caps, reentry guards, scope exclusions)
+  that rejects most ticks before signal generation, and stopping entirely
+  inside TTE 300s where ``MIN_TIME_TO_EXPIRY_FOR_ENTRY_MIN=5.0`` fails
+  market validation.  Exit consumers need fresh values for positioned
+  markets exactly when entry scanning refuses to evaluate them.
+- Value-at-stake measurement (terminal evals joined to settlement
+  outcomes): blind sell-everything vs settle-everything is a wash (-171c),
+  confirming the fail-toward-settle doctrine is approximately correct for
+  an uninformed trader — the gate's value is entirely discrimination.
+  Realistic loser salvage foregone: ~442c over the sample at coherent
+  bids <=50c (the phantom 90-100c "bids" on dead books invert from
+  degenerate one-sided quotes).  With an accurate physical model the
+  margin-geometry is correct: winners never sell (bid < fair), losers
+  sell only when the market overpays.
+
+Fix — architectural, not parametric
+(`MERID_SETTLEMENT_FAIR_PUBLISHER_ENABLED=1` default, `=0` rollback):
+
+- New ``merid/prediction/settlement_fair_publisher.py``:
+  ``publish_settlement_fair_value`` builds the same partially-fixed-Asian
+  settlement distribution as the entry path (same vol resolution, same
+  authoritative-window and fast-spot inputs) and stamps
+  ``settlement_fair_prob``/``_ts`` + vol provenance onto the canonical
+  market state — write semantics identical to the entry-path publication,
+  zero consumer changes.
+- Hooked into the position monitor's 5s poll loop per positioned market,
+  BEFORE exit evaluation so same-cycle evals consume fresh values.
+  Consumer-aligned scope: positions are the consumers.  Fail-quiet — a
+  missed publish is never worse than the status quo.
+- Certainty clamping: exact 0/1 (near-fully-banked terminal windows)
+  publishes as 0.01/0.99 rather than dropping — the consumer chain
+  represents [1,99]c and the guard needs the signal most in exactly
+  those states.
+- Whole-second expiry derivation: ``compute_settlement_distribution``
+  rejects microsecond-precision expiries.
+
+Tests: ``tests/test_settlement_fair_publisher.py`` (10 — publication
+semantics, authoritative-window in-window path, deep-ITM clamping,
+fail-quiet inputs, kill switch, and integration pins proving the published
+state satisfies the tightened trust-chain provenance walk incl. the
+untrusted-vol negative control).  In-window tests use the authoritative-
+accumulator path deliberately: per-second slot reconstruction is
+environment-sensitive by design (fails closed on incomplete density) and
+untestable on a contended shared-state host.
+
+Behavior-change notice: discretionary exits and the settlement-guard sell
+path are now actually live for the first time in this regime.  The margin
+geometry is protective by design (sells only when market overpays model
+value + margin; market-fair floor caps model-vs-market disagreement at
+15c) but this is a real regime change — watch the first
+``[SETTLEMENT-GUARD-SELL]`` and ``EV-EXIT`` decisions closely.

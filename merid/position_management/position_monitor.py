@@ -10210,6 +10210,33 @@ class PositionMonitor:
                                 pass
                             continue
 
+                        # 2026-12-19: continuous settlement-fair publication.
+                        # The EV exit gate's trust chain requires a fresh
+                        # (<=15s) model-derived continuation value, but the
+                        # entry-path publication behind every entry gate
+                        # delivered freshness in 0.0% of production terminal-
+                        # window evals (measured: settlement_fair_prob won
+                        # 5/1071 evals, never inside TTE 120 — every
+                        # discretionary exit hard-blocked, every terminal
+                        # position force-ridden to settlement).  Publication
+                        # is consumer-aligned here: positioned markets get a
+                        # fresh partially-fixed-Asian settlement probability
+                        # on every 5s poll, independent of entry scanning.
+                        # Fail-quiet — a missed publish is never worse than
+                        # the status quo the trust chain already produced.
+                        try:
+                            from config.kalshi_crypto_config import kalshi_ticker_to_asset
+                            from merid.prediction.settlement_fair_publisher import (
+                                publish_settlement_fair_value,
+                            )
+                            publish_settlement_fair_value(
+                                kalshi_ticker_to_asset(position.market_id) or "",
+                                position.market_id,
+                                state,
+                            )
+                        except Exception:
+                            pass
+
                         # CRITICAL FIX (2026-08-09): Use an executable same-side bid/ask snapshot.
                         # _get_exit_price_snapshot returns None for stale/non-executable books.
                         price_snapshot = self._get_exit_price_snapshot(state, position.side, position.market_id)
