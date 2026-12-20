@@ -7656,3 +7656,42 @@ respawns exactly one with base-python resolution.  Verified end-to-end.
 `MERID_RTI_ARCHIVER_WATCHDOG=0` disables; scan/stale/grace knobs are
 env-tunable.  Note: duplicates write-dedupe cleanly but waste resources —
 the watchdog collapses them at the first staleness event.
+
+## 2026-12-20 sub-penny invariant break — floor-division mids blocked the whole pipeline (FIXED e11ec043)
+
+**Defect class (binding): floor division and `int()` truncation are invalid
+anywhere a fractional-cent price flows.** Kalshi 15m crypto markets quote in
+0.1c/0.01c increments.  `_validate_yes_no_invariants` computed
+`yes_mid = (yes_bid + yes_ask) // 2`; for any tight sub-penny book
+(bid 98.6 / ask 98.7 → mid 98.0 < bid) the mid-within-range invariant failed
+on perfectly consistent books.  Cascading damage:
+
+- execution-time `ws_consistent=False` hard-blocked order submission with
+  instantaneously clean books (observed kill: DOGE NO@98 at 23:27 12-19)
+- `rest_consistent=False` starved the 2026-12-18 REST-first adjudication
+  override of a passing leg — the rescue path could never engage exactly on
+  the thin tail books that needed it
+- the same validator inside market-state inversion checking false-positive-fed
+  the resync crash loop (958 resyncs/hr measured), pinning tail books
+  non-executable and starving the pinned_fav/cheap-tail profit lanes of evals
+  while mid-band whole-cent books evaluated normally (selection bias in any
+  sampling of the rejection stream — the starved lanes never appear there)
+
+**Diagnostic signatures for recurrence:** fills dying across ALL lanes for
+hours while rejection volume stays normal; `[MARKET-STATE-QUOTE-INVALID]` /
+RESYNC churn rates in double digits per hour; EXECUTION-QUOTE-MODE BLOCKED
+with `ws_bid < ws_ask` (a "consistent" book blocked anyway).  Verification
+pattern: simultaneous capture of system yes/no vs venue REST truth — if they
+match within ~1c, the mirror is accurate and the blockage is internal.
+
+Fixed in e11ec043: float division in the invariant validator +
+dynamic_risk/maker_taker_policy mids + REST quote-health int() truncation.
+Post-fix measurement: zero QUOTE-INVALID / zero resyncs in first 11 minutes
+(vs 958/hr pre-fix).  Legacy paths (edge_computer/universal_agent mid
+fallbacks) retain ≤0.5c floor bias — non-hot, documented for future cleanup.
+
+**Secondary exposure (unfixed, watch item):** new-window bootstrap churn —
+thin early-window snapshots arrive one-sided/empty, get marked SUSPECT
+(`BOOTSTRAP_EMPTY`), and books cycle RESYNCING→UNTRADEABLE for the first
+minutes of each 15m window before recovering HEALTHY.  If fill starvation
+ever localizes to window-open minutes, that is the next investigation.
