@@ -7719,3 +7719,91 @@ ever localizes to window-open minutes, that is the next investigation.
   counterfactual validated against realized fills).  Broader blockers in
   the measured window remained honest economics (`no_positive_executable_edge`)
   and threshold misses, not hidden router failures.
+
+## 2026-12-20 execution-suppression audit — canary lane conflicts + probe restoration
+
+**Operator directive:** fill rate too low, positive edge visible on the UI
+meter while vetoes suppress execution; weed out conflicting/unnecessary
+blockers without excluding any asset (BTC/ETH/SOL/XRP/DOGE all eligible).
+
+### Suppression decomposition (measured, 5,778 recent evaluations)
+
+- `no_positive_executable_edge`: 83.7% — killed inside `compute_edge` by the
+  reserve stack (mean gross edge +1.30c vs mean reserves ~2.35c → mean net
+  −1.05c before the threshold is even consulted).
+- `*_edge_below_threshold`: 15.6% — positive net edge below the stacked
+  dynamic threshold. **Every one of the 586 sampled rejects had positive
+  net edge; 279 had ≥1c.** This is the marginal cohort.
+- All structural vetoes combined (coinflip, regime, orbiter, countertrend,
+  price caps, LCB): <1%. The "maze of vetoes" is NOT what suppresses
+  volume — candidates never survive long enough to reach it.
+
+### Conflicts found and weeded (this commit)
+
+1. **Canary selection-time circularity (FIXED).** The canary lanes exist to
+   measure marginal cohorts where evidence is missing, yet admission
+   required the evidence gate (plus regime/conviction/throttle/ct_lane/
+   bookflow/price_cap). Circular: requiring the measurement before the
+   measurement. Now core safety gates only (depth, directional veto,
+   tail-calibration guard, moneyness coin-flip, hi-price, cost-basis floor);
+   measurement gates bypassed with `canary_measurement_gates_bypassed`
+   telemetry. Coin-flip stays because its evidence base is realized money
+   (45–60c YES fills: −8.75c mean over 83 fills).
+2. **Anti-directional downstream nullification (FIXED).** Marginal-edge
+   candidates are minority-holds by construction (the edge claim exists
+   because the model disagrees with market pricing). `canary_taker`/
+   `canary_maker` were absent from `_minority_hold_lanes()`, so the
+   anti-directional veto stripped every sub-50c canary admission after
+   selection. Registered; the hard floor (p<0.10) still binds all lanes.
+3. **Cheap-tail canary was a dead letter (RE-FLOORED).** The only authorized
+   20–34c path demanded 8c net edge + 9c gross gap on 20–34c contracts —
+   stricter than the main path's 4c threshold, inverted for the highest-
+   variance zone. Zero admissions since 2026-09-14. Re-floored to
+   2c net / 3c gross, matching the measured marginal-cohort claim
+   distribution (mean +1.62c). Widened ETH-only → all five assets per the
+   no-exclusion directive. Bounds unchanged: 1 contract, YES-only, TTE
+   120–900s, 3/day/asset (~$4/day worst-case tuition).
+4. **Canary daily cap tightened 480 → 16.** 480 was the theoretical maximum
+   (one per asset-window), effectively uncapped — worst-case tuition
+   incompatible with the bankroll. 16/day at 1 contract is a bounded
+   measurement budget (~$6–8/day worst case).
+
+### Lane conflicts documented but NOT changed (accepted limitations)
+
+- **Tail LCB gate ≥80c vs canary admissions:** the generic path computes
+  `lcb = net_edge − model_risk_reserve` (the reserve is already inside
+  net_edge — charged twice, as the lane-specific single-charge comments
+  themselves acknowledge) against the FULL formula threshold. A canary
+  admission at ≥80c is below that threshold by construction → dead lane
+  above 80c. Accepted: the marginal cohort concentrates at low prices;
+  pinned_fav owns the deep-tail band anyway.
+- **Cheap-tail TTE 840–900s sliver:** `MERID_LIVE_ENTRY_MAX_TTE_S=840`
+  clips the cheap-tail lane's 900s ceiling for the first 60s of the window.
+- **Market-anchor shrinkage (25%→85% logit weight ramp)** mechanically
+  collapses edge claims toward zero as expiry approaches — theoretically
+  justified IF the market is efficient at these horizons. Whether it is
+  over-aggressive is exactly what the restored probe cohorts now measure
+  with real fills. Do NOT tune the anchor weights without that evidence.
+
+### What was deliberately NOT done
+
+- **No blanket threshold reduction.** The counterfactual evidence (87
+  settled positive-edge threshold-blocked candidates: −5.2c mean realized,
+  −455c total) and the real-money anchors (25–35c YES −4.80c n=93; 45–60c
+  YES −8.75c n=83) say a blanket cut trades money for activity. The probe
+  lanes ARE the bounded form of threshold reduction: 0.25c floor
+  (canary_taker/maker) and 2c floor (cheap-tail) at 1-contract sizing with
+  daily caps. FLB slope stays 0.15; marginal relief stays off.
+- **No weakening of evidence-backed structural vetoes** on the main path:
+  coin-flip, strike-doom cushion, tail guard, anti-directional hard floor
+  all remain at full strength for full-size admissions.
+
+### Measurement plan (graduation/rollback)
+
+- Cohorts tagged `decision_lane=canary_taker/canary_maker/cheap_tail_canary`,
+  measured separately in the evidence-outcome store per cell
+  (asset×side×price-band×TTE).
+- Read at n≥30 fills/cell or 2 weeks: cells with realized net > 0 graduate
+  toward lane floors/caps; cells negative at CI get rolled back or
+  re-floored. `canary_measurement_gates_bypassed` telemetry separates
+  probe-measured cells from fully-gated ones.

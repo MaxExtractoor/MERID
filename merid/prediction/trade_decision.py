@@ -1150,11 +1150,18 @@ def _minority_hold_lanes() -> frozenset:
     # falsified on the ledger (-$9.08 0/5 cluster; -$5.75/18 since Nov 1).
     # Re-enabling it requires BOTH MERID_CHEAP_NO_LANE_ENABLED=1 and
     # re-registering it here — a two-key decision, not a one-flag flip.
+    # 2026-12-20: canary_taker/canary_maker registered.  The canary lanes admit
+    # marginal positive-edge candidates below the stacked threshold — a cohort
+    # that is minority-hold by construction (the edge claim exists precisely
+    # because the model disagrees with market pricing).  Without registration
+    # the downstream anti-directional veto stripped every canary admission at
+    # p_selected < 0.5 — a lane conflict that silently nullified the bounded
+    # probe.  The hard floor (p < 0.10) still binds all lanes.
     raw = os.environ.get(
         "MERID_MINORITY_HOLD_LANES",
         "drift_fav,reversal_scalp,threshold_cell,"
         "current_build_provisional,evidence_cell_escape,marginal_band,momentum_band,"
-        "late_edge_probe",
+        "late_edge_probe,canary_taker,canary_maker",
     )
     return frozenset(s.strip().lower() for s in raw.split(",") if s.strip())
 
@@ -9685,42 +9692,60 @@ def _compute_trade_decision_impl(
         _cb = _yes_edge_eff_bound if _cs == "yes" else _no_edge_eff_bound
         if _cb >= 0.0 and MERID_CANARY_MIN_EDGE <= _ce < _cb:
             if _cs == "yes":
-                _gates_ok = (
+                # 2026-12-20: canary gate weeding — the lane exists to measure
+                # marginal cohorts where evidence is missing. Requiring evidence
+                # before admission is circular and starves the lane. Core safety
+                # gates (depth, direction, tail, coinflip, cost-basis) are kept;
+                # measurement-redundant gates (evidence, regime, conviction,
+                # throttle, ct_lane, bookflow, price_cap) are bypassed for canary.
+                _core_gates_ok = (
                     yes_depth_ok
                     and _yes_dir_veto is None
                     and not tail_guard_violation_yes
-                    and yes_evidence_ok
-                    and _yes_regime_ok
-                    and _yes_conv_block is None
-                    and _yes_throttle_block is None
-                    and _yes_ct_lane_block is None
-                    and _yes_bookflow_block is None
                     and _yes_coinflip_eff is None
-                    and _yes_price_cap_block is None
                     and not _yes_hi_price
                     and (
                         _yes_cbp_neg_floor
                         or yes_breakdown.p_selected > yes_min_p
                     )
                 )
+                _measurement_gates_ok = (
+                    yes_evidence_ok
+                    and _yes_regime_ok
+                    and _yes_conv_block is None
+                    and _yes_throttle_block is None
+                    and _yes_ct_lane_block is None
+                    and _yes_bookflow_block is None
+                    and _yes_price_cap_block is None
+                )
+                # Canary admits when core gates pass; measurement gates are
+                # preferred but not required (the lane generates that evidence).
+                _gates_ok = _core_gates_ok
+                if not _measurement_gates_ok and _core_gates_ok:
+                    indicators["canary_measurement_gates_bypassed"] = True
             else:
-                _gates_ok = (
+                _core_gates_ok = (
                     no_depth_ok
                     and _no_dir_veto is None
                     and not tail_guard_violation_no
-                    and no_evidence_ok
-                    and _no_regime_ok
-                    and _no_conv_block is None
-                    and _no_throttle_block is None
-                    and _no_ct_lane_block is None
-                    and _no_bookflow_block is None
                     and _no_coinflip_eff is None
-                    and _no_price_cap_block is None
                     and (
                         _no_cbp_neg_floor
                         or no_breakdown.p_selected > no_min_p
                     )
                 )
+                _measurement_gates_ok = (
+                    no_evidence_ok
+                    and _no_regime_ok
+                    and _no_conv_block is None
+                    and _no_throttle_block is None
+                    and _no_ct_lane_block is None
+                    and _no_bookflow_block is None
+                    and _no_price_cap_block is None
+                )
+                _gates_ok = _core_gates_ok
+                if not _measurement_gates_ok and _core_gates_ok:
+                    indicators["canary_measurement_gates_bypassed"] = True
             if _gates_ok:
                 _canary_side = _cs
                 _canary_edge = _ce
