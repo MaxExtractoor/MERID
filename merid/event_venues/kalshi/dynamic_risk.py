@@ -855,7 +855,7 @@ class DynamicRiskEngine:
         t0 = time.time()
         
         spread_cents = best_ask_cents - best_bid_cents
-        mid_cents = (best_bid_cents + best_ask_cents) // 2
+        mid_cents = (best_bid_cents + best_ask_cents) / 2  # float division: sub-penny books
         
         # Skip if spread is too wide
         if spread_cents >= self.SPREAD_EXTREME:

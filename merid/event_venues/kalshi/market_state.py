@@ -4245,8 +4245,15 @@ class KalshiMarketStateStore:
 
         # Invariant 5: Mid-price computation consistency
         # Calculate mids using standard formula: (bid + ask) / 2
-        yes_mid = (yes_bid + yes_ask) // 2  # Integer division for cents
-        no_mid = (no_bid + no_ask) // 2
+        # 2026-12-20: float division — floor division is invalid on sub-penny
+        # books.  Kalshi 15m crypto markets quote in 0.1c/0.01c increments;
+        # (98.6 + 98.7) // 2 = 98.0 < yes_bid=98.6, so every tight fractional
+        # book failed the mid-within-range invariant below even when perfectly
+        # consistent.  That false negative hard-blocked the execution pipeline
+        # on exactly the tight-spread tail books the entry lanes live on, and
+        # starved REST-first adjudication of a passing rest_consistent leg.
+        yes_mid = (yes_bid + yes_ask) / 2
+        no_mid = (no_bid + no_ask) / 2
 
         # Check YES mid + NO mid ≈ 100¢ (within ±2¢ tolerance)
         mid_sum = yes_mid + no_mid
@@ -6703,11 +6710,11 @@ class KalshiMarketStateStore:
                 mid = None
 
                 if hasattr(market, 'yes_bid'):
-                    best_bid = int(market.yes_bid * 100) if market.yes_bid else None
+                    best_bid = round(float(market.yes_bid) * 100, 4) if market.yes_bid else None
                 if hasattr(market, 'yes_ask'):
-                    best_ask = int(market.yes_ask * 100) if market.yes_ask else None
+                    best_ask = round(float(market.yes_ask) * 100, 4) if market.yes_ask else None
                 if hasattr(market, 'last_price'):
-                    mid = int(market.last_price * 100) if market.last_price else None
+                    mid = round(float(market.last_price) * 100, 4) if market.last_price else None
 
                 # Determine market status
                 status = "open"

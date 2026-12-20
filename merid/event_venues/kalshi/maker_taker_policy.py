@@ -117,7 +117,7 @@ class MarketContext:
 
     def __post_init__(self):
         if self.mid_cents is None:
-            self.mid_cents = (self.best_bid_cents + self.best_ask_cents) // 2
+            self.mid_cents = (self.best_bid_cents + self.best_ask_cents) / 2  # float division: sub-penny books
         if self.spread_cents is None:
             self.spread_cents = self.best_ask_cents - self.best_bid_cents
 
