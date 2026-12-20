@@ -2911,6 +2911,20 @@ def apply_bounded_live_domain_gate(
             required_cents = (
                 settlement_lane_min_edge(price_cents, sel) * 100.0
             )
+    _is_canary_lane = _entry_lane in ("canary_taker", "canary_maker")
+    if _is_canary_lane:
+        # 2026-12-20: same single-charge rule as the other probe lanes.
+        # The canary admits against its own positive-edge floor
+        # (MERID_CANARY_MIN_EDGE, default 0.25c) with model_risk_reserve
+        # already charged once inside net_edge.  The generic path was both
+        # mis-floored (required = the full formula threshold the candidate
+        # under-cleared by construction) and double-charging (model risk
+        # subtracted twice) — a mathematical guarantee of killing every
+        # marginal-tail admission, confirmed live: XRP YES@94.8 net+1.84c
+        # died at lcb<required=2.60c within minutes of the weeding deploy.
+        # Lane floor is the honest bound; the probe stays bounded at
+        # 1-contract sizing + the lane daily cap.
+        required_cents = MERID_CANARY_MIN_EDGE * 100.0
     if _is_pinned_fav:
         # 2026-10-17: same single-charge rule as the settlement lane — the
         # pinned-favorite lane was admitted against its own 2c net-edge
@@ -2951,13 +2965,14 @@ def apply_bounded_live_domain_gate(
         _probe_floor_c is not None
         and not _is_settlement_lane
         and not _is_pinned_fav
+        and not _is_canary_lane
     )
     if _is_ev_probe:
         try:
             required_cents = float(_probe_floor_c)
         except (TypeError, ValueError):
             pass
-    if _is_settlement_lane or _is_pinned_fav or _is_ev_probe:
+    if _is_settlement_lane or _is_pinned_fav or _is_ev_probe or _is_canary_lane:
         # 2026-10-12: in-lane the probability claim is the banked-sample
         # settlement distribution — its remaining-window variance is already
         # priced into p_sel, and model_risk_reserve was already charged once
@@ -9690,7 +9705,23 @@ def _compute_trade_decision_impl(
         _cs = best_side
         _ce = _yes_eff_edge if _cs == "yes" else _no_eff_edge
         _cb = _yes_edge_eff_bound if _cs == "yes" else _no_edge_eff_bound
-        if _cb >= 0.0 and MERID_CANARY_MIN_EDGE <= _ce < _cb:
+        # 2026-12-20: skip sub-floor-price candidates — the held-price
+        # floor (MERID_MIN_HELD_PRICE_CENTS) vetoes sub-30c entries
+        # downstream regardless of lane (the cheap-tail overlay owns that
+        # range with its own stricter bars), so evaluating them here only
+        # consumes the per-window canary slot with guaranteed-dead
+        # admissions.  Live evidence: 14 of the first 18 post-weeding
+        # canary admissions were deep-longshot NO picks at 1-3c that the
+        # floor vetoed before emission.
+        _centry_px_c = _dollar_price_to_decimal_cents(
+            yes_breakdown.executable_entry_price
+            if _cs == "yes" else no_breakdown.executable_entry_price
+        )
+        if (
+            _centry_px_c >= MERID_MIN_HELD_PRICE_CENTS
+            and _cb >= 0.0
+            and MERID_CANARY_MIN_EDGE <= _ce < _cb
+        ):
             if _cs == "yes":
                 # 2026-12-20: canary gate weeding — the lane exists to measure
                 # marginal cohorts where evidence is missing. Requiring evidence
@@ -9843,6 +9874,13 @@ def _compute_trade_decision_impl(
             yes_breakdown if _canary_side == "yes" else no_breakdown
         )
         indicators["decision_lane"] = _canary_route_lane
+        # 2026-12-20: entry_lane must be stamped alongside decision_lane —
+        # the bounded-domain tail-LCB gate and the canonical-range check
+        # resolve lane ownership through entry_lane, and the canary lane
+        # was invisible to them without it (the tail-LCB gate then applied
+        # the generic double-charge + formula-floor path guaranteed to
+        # kill every marginal admission).
+        indicators["entry_lane"] = _canary_route_lane
         # 2026-10-06: a canary admission is enforced against the lane's own
         # floor, not the route bound it under-cleared.  Restamp the admission
         # bound so the allocator's lane-bound re-check and the loop's
