@@ -3007,6 +3007,7 @@ def apply_bounded_live_domain_gate(
         "lcb_basis": (
             "settlement_lane_net_edge" if _is_settlement_lane
             else "pinned_fav_net_edge" if _is_pinned_fav
+            else "canary_lane_net_edge" if _is_canary_lane
             else "net_edge_minus_model_risk_reserve"
         ),
         "would_enter_at_prior": True,

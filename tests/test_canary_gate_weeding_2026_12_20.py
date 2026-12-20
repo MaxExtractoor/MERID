@@ -156,3 +156,102 @@ def test_minority_hold_canary_not_stripped_downstream(monkeypatch):
     assert not d.indicators.get("anti_directional_veto"), (
         "canary minority-hold admission must survive the anti-directional veto"
     )
+
+
+# ---------------------------------------------------------------------------
+# Tail-LCB lane-scoped treatment (2026-12-20, mechanical regression)
+# ---------------------------------------------------------------------------
+# These tests exercise apply_bounded_live_domain_gate directly with synthetic
+# decision objects — unlike the full compute_trade_decision fixture (which
+# cannot reproduce production reserve/calibration conditions in isolation),
+# the gate mechanics are hermetically testable and these are the exact code
+# paths the 2026-12-20 downstream weeding changed.
+
+
+def _mech_decision(entry_lane=None):
+    import dataclasses
+    from decimal import Decimal
+    from merid.prediction.trade_decision import TradeDecision, EdgeBreakdown
+
+    D = Decimal
+    bd = EdgeBreakdown(
+        p_yes=D("0.80"), p_no=D("0.20"), selected_side="yes",
+        p_selected=D("0.80"), p_opposite=D("0.20"),
+        executable_entry_price=D("0.85"), entry_fee=D("0.01"),
+        exit_cost_reserve=D("0"), model_risk_reserve=D("0.008"),
+        gross_edge=D("0.03"), net_edge=D("0.012"),
+        adverse_selection_reserve=D("0"),
+    )
+    kwargs = {}
+    for f in dataclasses.fields(TradeDecision):
+        if f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING:
+            if 'Decimal' in str(f.type):
+                kwargs[f.name] = D("0")
+            elif 'str' in str(f.type):
+                kwargs[f.name] = ""
+            elif 'bool' in str(f.type):
+                kwargs[f.name] = False
+            elif 'int' in str(f.type):
+                kwargs[f.name] = 0
+            elif 'float' in str(f.type):
+                kwargs[f.name] = 0.0
+            else:
+                kwargs[f.name] = None
+    ind = {}
+    if entry_lane:
+        ind = {'entry_lane': entry_lane, 'decision_lane': entry_lane}
+    kwargs.update({
+        'selected_outcome': 'yes',
+        'selected_action': 'buy',
+        'selected_outcome_price': D("0.85"),
+        'p_selected': D("0.80"),
+        'edge_breakdown': bd,
+        'yes_edge_breakdown': bd,
+        'seconds_to_expiry': D("600"),
+        'data_state': 'healthy',
+        'decision_id': 'mechtest',
+        'run_id': 'mechtest',
+        'ticker': 'KXBTC15M-T-00',
+        'asset': 'BTC',
+        'regime_label': 'normal',
+        'regime_probability': D("0.9"),
+        'indicators': ind,
+    })
+    return TradeDecision(**kwargs)
+
+
+class _Thr:
+    total = 0.04  # 4c formula threshold
+
+
+def test_tail_lcb_canary_lane_single_charge_and_lane_floor():
+    """85c canary admission with net edge +1.2c: the gate must enforce the
+    canary floor (0.25c) against single-charged lcb (= net_edge), not the
+    formula threshold against double-charged lcb.  Pre-fix this candidate
+    died: required was the 4c formula floor the candidate under-cleared by
+    construction, and model_risk was subtracted twice."""
+    from merid.prediction.trade_decision import apply_bounded_live_domain_gate
+    d = _mech_decision(entry_lane='canary_taker')
+    out = apply_bounded_live_domain_gate(d, yes_threshold=_Thr(), no_threshold=_Thr())
+    rec = (out.indicators or {}).get('bounded_domain_gate')
+    assert rec is not None, "85c selection must be evaluated by the tail gate"
+    assert abs(float(rec['required_cents']) - 0.25) < 0.01, rec
+    assert abs(float(rec['lcb_cents']) - 1.2) < 0.01, rec  # single charge
+    assert rec['lcb_basis'] == 'canary_lane_net_edge'
+    assert rec.get('passed') is True
+    assert out.selected_outcome == 'yes'
+
+
+def test_tail_lcb_generic_path_unchanged_strict():
+    """The identical candidate without a lane stamp must still face the
+    double-charged lcb and the full formula floor — the weeding is strictly
+    lane-scoped and must not loosen the main path."""
+    from merid.prediction.trade_decision import apply_bounded_live_domain_gate
+    d = _mech_decision(entry_lane=None)
+    out = apply_bounded_live_domain_gate(d, yes_threshold=_Thr(), no_threshold=_Thr())
+    rec = (out.indicators or {}).get('bounded_domain_gate')
+    assert rec is not None
+    assert abs(float(rec['required_cents']) - 4.0) < 0.01, rec
+    assert abs(float(rec['lcb_cents']) - 0.4) < 0.01, rec  # 1.2 - 0.8 double charge
+    assert rec['lcb_basis'] == 'net_edge_minus_model_risk_reserve'
+    assert out.selected_outcome is None  # downgraded
