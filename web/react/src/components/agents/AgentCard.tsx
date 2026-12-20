@@ -245,11 +245,11 @@ export const AgentCard = memo(function AgentCard({
       <WindowTrack secsToClose={m?.secs_to_close} priceC={priceC ?? undefined} cutoffSecs={agent.entry_cutoff_secs} />
 
       {/* moneyness context */}
-      <MoneynessGauge asset={agent.asset} priceC={priceC ?? undefined} compact />
+      <MoneynessGauge asset={agent.asset} band={agent.moneyness_band} priceC={priceC ?? undefined} compact />
 
       {/* edge meter + sparkline row */}
       <div className="flex items-center justify-between gap-2">
-        <EdgeMeter valueC={numOr(agent.edge?.net_ev_c)} thresholdC={numOr(agent.edge?.threshold_c)} width={104} />
+        <EdgeMeter valueC={numOr(agent.edge?.net_ev_c)} thresholdC={numOr(agent.edge?.threshold_c)} vetoReason={agent.edge?.veto_reason} width={104} />
         {spark && <Sparkline data={spark} width={72} height={22} threshold={numOr(agent.edge?.threshold_c)} />}
       </div>
 

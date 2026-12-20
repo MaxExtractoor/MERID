@@ -366,7 +366,7 @@ export default function AgentDetail({ asset, onBack }: AgentDetailProps) {
         <div className="space-y-3">
           <section className="card p-3" aria-label="moneyness">
             <h2 className="text-[10px] font-bold uppercase tracking-widest text-slate-400 mb-2">moneyness bands</h2>
-            <MoneynessGauge asset={agent.asset} priceC={midC ?? undefined} side={agent.last_decision?.side} />
+            <MoneynessGauge asset={agent.asset} band={agent.moneyness_band} priceC={midC ?? undefined} side={agent.last_decision?.side} />
           </section>
           <section className="card p-3" aria-label="last decision">
             <h2 className="text-[10px] font-bold uppercase tracking-widest text-slate-400 mb-2">last decision</h2>
@@ -460,4 +460,3 @@ export default function AgentDetail({ asset, onBack }: AgentDetailProps) {
     </div>
   );
 }
-

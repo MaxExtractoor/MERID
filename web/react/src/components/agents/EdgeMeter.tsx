@@ -10,6 +10,7 @@ import { clamp, fmtSignedCents, numOr } from '../../agents/format';
 interface EdgeMeterProps {
   valueC?: number;
   thresholdC?: number;
+  vetoReason?: string | null;
   /** Full-width value. */
   width?: number;
   height?: number;
@@ -19,6 +20,7 @@ interface EdgeMeterProps {
 export const EdgeMeter = memo(function EdgeMeter({
   valueC,
   thresholdC,
+  vetoReason,
   width = 120,
   height = 8,
   className = '',
@@ -36,13 +38,13 @@ export const EdgeMeter = memo(function EdgeMeter({
   }, [valueC, thresholdC, width]);
 
   const v = geom?.v;
-  const passing = v != null && geom?.t != null && v >= geom.t;
-  const valueCls = v == null ? 'text-slate-600' : passing ? 'text-emerald-400' : v < 0 ? 'text-red-400' : 'text-slate-300';
+  const passing = !vetoReason && v != null && geom?.t != null && v >= geom.t;
+  const valueCls = v == null ? 'text-slate-600' : vetoReason && v > 0 ? 'text-amber-400' : passing ? 'text-emerald-400' : v < 0 ? 'text-red-400' : 'text-slate-300';
 
   return (
     <div className={`inline-flex items-center gap-1.5 ${className}`} title={
       geom?.v != null
-        ? `net edge ${fmtSignedCents(geom.v)} vs threshold ${fmtSignedCents(geom.t)}`
+        ? `estimated net edge ${fmtSignedCents(geom.v)} vs threshold ${geom.t == null ? 'n/a' : fmtSignedCents(geom.t)}${vetoReason ? ` — entry vetoed: ${vetoReason}` : ''}`
         : 'edge data unavailable'
     }>
       <svg width={width} height={height + 6} className="overflow-visible" role="img"
@@ -61,7 +63,7 @@ export const EdgeMeter = memo(function EdgeMeter({
                 width={Math.max(1.5, Math.abs(geom.valueX - geom.zeroX))}
                 height={height - 2}
                 rx="1.5"
-                fill={(v ?? 0) >= 0 ? (passing ? '#10b981' : '#34d399') : '#ef4444'}
+                fill={vetoReason && (v ?? 0) > 0 ? '#f59e0b' : (v ?? 0) >= 0 ? (passing ? '#10b981' : '#34d399') : '#ef4444'}
                 opacity={passing ? 1 : 0.75}
               />
             )}

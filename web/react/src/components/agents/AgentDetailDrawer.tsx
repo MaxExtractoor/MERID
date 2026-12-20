@@ -175,7 +175,7 @@ export const AgentDetailDrawer = memo(function AgentDetailDrawer({
           {/* moneyness */}
           <section aria-label="moneyness">
             <h3 className="text-[10px] font-semibold uppercase tracking-widest text-slate-500 mb-1.5">moneyness</h3>
-            <MoneynessGauge asset={agent.asset} priceC={priceC ?? undefined} side={d?.side} />
+            <MoneynessGauge asset={agent.asset} band={agent.moneyness_band} priceC={priceC ?? undefined} side={d?.side} />
           </section>
 
           {/* gate funnel */}
@@ -295,7 +295,7 @@ export const AgentDetailDrawer = memo(function AgentDetailDrawer({
             <section aria-label="edge">
               <h3 className="text-[10px] font-semibold uppercase tracking-widest text-slate-500 mb-1.5">edge</h3>
               <div className="rounded-lg border border-slate-800 bg-slate-900/60 px-3 py-1">
-                <LedgerRow label="net ev" value={agent.edge.net_ev_c != null ? fmtSignedCents(agent.edge.net_ev_c) : 'n/a'} tone={agent.edge.net_ev_c != null && agent.edge.net_ev_c >= 0 ? 'pos' : 'neg'} />
+                <LedgerRow label={agent.edge.veto_reason ? 'estimated net ev (vetoed)' : 'net ev'} value={agent.edge.net_ev_c != null ? fmtSignedCents(agent.edge.net_ev_c) : 'n/a'} tone={agent.edge.veto_reason ? 'dim' : agent.edge.net_ev_c != null && agent.edge.net_ev_c >= 0 ? 'pos' : 'neg'} />
                 <LedgerRow label="threshold" value={agent.edge.threshold_c != null ? fmtCents(agent.edge.threshold_c, 1) : 'n/a'} />
                 <LedgerRow label="model p" value={agent.edge.model_p != null ? `${(agent.edge.model_p * 100).toFixed(1)}%` : 'n/a'} />
                 <LedgerRow label="market p" value={agent.edge.market_p != null ? `${(agent.edge.market_p * 100).toFixed(1)}%` : 'n/a'} />

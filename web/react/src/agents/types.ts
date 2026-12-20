@@ -40,26 +40,12 @@ export const LANE_LABELS: Record<LaneId, string> = {
 
 export type LaneStatus = 'active' | 'resting' | 'flat' | 'blocked' | 'suspended' | 'unknown';
 
-/** Per-asset moneyness rules from the audited bands in AGENTS.md. */
+/** Resolved server-side price-band policy; null means the restriction is off. */
 export interface MoneynessBand {
-  /** Max entry price (cents) for NO side; 1 = hard-blocked. */
-  noMaxC: number;
-  /** Blocked NO pocket [lo, hi] in cents, if any. */
+  noMaxC: number | null;
   noBlockedPocket: [number, number] | null;
-  /** Pinned-fav maker floor (cents). */
-  pinnedFavFloorC: number;
+  pinnedFavFloorC: number | null;
 }
-
-export const MONEYNESS_BANDS: Record<AssetSymbol, MoneynessBand> = {
-  // pinnedFavFloorC mirrors MERID_PINNED_FAV_MAKER_LO=92 (2026-10-28): the
-  // 90-91c floor pocket itself was falsified at maker fills — keep this in
-  // sync with the live env value or the gauge lies about the maker zone.
-  BTC:  { noMaxC: 79, noBlockedPocket: [51, 64], pinnedFavFloorC: 92 },
-  ETH:  { noMaxC: 89, noBlockedPocket: [51, 64], pinnedFavFloorC: 92 },
-  SOL:  { noMaxC: 75, noBlockedPocket: null,     pinnedFavFloorC: 92 },
-  XRP:  { noMaxC: 1,  noBlockedPocket: null,     pinnedFavFloorC: 92 },
-  DOGE: { noMaxC: 75, noBlockedPocket: null,     pinnedFavFloorC: 92 },
-};
 
 /** One gate step in a decision trace. */
 export interface GateStep {
@@ -132,6 +118,7 @@ export interface AssetAgent {
   current_task: string;        // one-line human description of what it's doing
   enabled: boolean;
   heartbeat: AgentHeartbeat;
+  moneyness_band?: MoneynessBand;
   market?: {
     ticker?: string;
     strike?: number;
@@ -169,6 +156,8 @@ export interface AssetAgent {
   edge?: {
     net_ev_c?: number;
     threshold_c?: number;
+    evaluated_side?: 'yes' | 'no';
+    veto_reason?: string | null;
     model_p?: number;
     market_p?: number;
     calibrated?: boolean;

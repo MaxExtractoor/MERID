@@ -491,6 +491,7 @@ def _positions_for_agent(
 
 def _edge_block(cycle: Dict[str, Any]) -> Dict[str, Any]:
     side = cycle.get("selected_side")
+    evaluated_side = side or cycle.get("best_executable_side")
     edge_pct = None
     if side == "yes":
         edge_pct = cycle.get("edge_yes_pct")
@@ -499,13 +500,21 @@ def _edge_block(cycle: Dict[str, Any]) -> Dict[str, Any]:
     # Thresholds/edges inside _cycle_decision are probability fractions
     # (0.0-1.0); *-cents keys are already cents.  No unit guessing.
     threshold_c = None
+    if evaluated_side in ("yes", "no"):
+        threshold_c = _f(cycle.get(f"{evaluated_side}_effective_gate_edge_cents"))
+        if threshold_c is None:
+            threshold_c = _f(cycle.get(f"required_edge_{evaluated_side}_cents"))
     for k in ("ev_threshold_cents", "required_edge_cents", "edge_threshold_cents"):
-        if _f(cycle.get(k)) is not None:
+        if threshold_c is None and _f(cycle.get(k)) is not None:
             threshold_c = _f(cycle[k])
             break
     if threshold_c is None and _f(cycle.get("edge_threshold")) is not None:
         threshold_c = _f(cycle["edge_threshold"]) * 100.0
     net_ev_c = _f(cycle.get("ev_net_cents"))
+    if net_ev_c is None and evaluated_side in ("yes", "no"):
+        net_ev_c = _f(cycle.get(f"{evaluated_side}_ev_net_cents"))
+    if net_ev_c is None:
+        net_ev_c = _f(cycle.get("best_executable_ev_cents"))
     if net_ev_c is None and _f(cycle.get("robust_ev_cents")) is not None:
         net_ev_c = _f(cycle["robust_ev_cents"])
     if net_ev_c is None and _f(cycle.get("net_edge")) is not None:
@@ -523,8 +532,22 @@ def _edge_block(cycle: Dict[str, Any]) -> Dict[str, Any]:
             or cycle.get("streaming_cal_applied")
         ) or None,
         "selected_side": side,
+        "evaluated_side": evaluated_side,
+        "veto_reason": cycle.get("rejection_reason") or None,
         "edge_pct": _f(edge_pct),
         "all_in_cost_c": _f(cycle.get("all_in_cost_cents")),
+    }
+
+
+def _moneyness_band(asset: Optional[str]) -> Dict[str, Any]:
+    from merid.prediction import directional_regime as regime
+
+    caps_enabled = regime.moneyness_gate_enabled() and regime._price_caps_master_enabled()
+    no_cap = regime.moneyness_max_entry_price_cents("no", asset) if caps_enabled else None
+    return {
+        "noMaxC": no_cap if no_cap is not None and no_cap > 0 else None,
+        "noBlockedPocket": regime.moneyness_blocked_band_cents("no", asset) if caps_enabled else None,
+        "pinnedFavFloorC": regime._pinned_fav_lo() if regime.pinned_fav_enabled() else None,
     }
 
 
@@ -769,6 +792,7 @@ def _server_agent(
         "market": market,
         "position": position_for_ticker,
         "edge": _edge_block(cycle),
+        "moneyness_band": _moneyness_band(asset),
         "pnl": _pnl_block(agent, asset, positions),
         "lanes": _lanes_block(agent, cycle, orders),
         "working_orders": [_order_dict(r) for r in orders],

@@ -7695,3 +7695,27 @@ thin early-window snapshots arrive one-sided/empty, get marked SUSPECT
 (`BOOTSTRAP_EMPTY`), and books cycle RESYNCING→UNTRADEABLE for the first
 minutes of each 15m window before recovering HEALTHY.  If fill starvation
 ever localizes to window-open minutes, that is the next investigation.
+
+## 2026-12-20 — positive-edge/veto instrumentation and UI measurement semantics
+
+- **Terminal attribution fix (commit 58669677):** `moneyness_coin_flip` is
+  a structural market-state veto, not an edge-threshold failure.  It now
+  canonicalizes to `STRUCTURAL_RISK_VETO` and the scorecard shows the raw
+  veto plus the selected side's effective gate bound.  Do not use the old
+  pre-fix telemetry (or invariant-warning counts) as evidence that positive
+  edge was economically viable.
+- **UI EdgeMeter is an estimate, not tradable readiness.**  The grid edge
+  payload now carries the evaluated side's own executable net EV, that
+  side's effective gate bound, and `veto_reason`; vetoed positive edge is
+  rendered as "estimated net edge — entry vetoed", never as a passing
+  green signal.  Moneyness bands are resolved server-side: blanket price
+  caps are disabled in production (`MERID_MONEYNESS_PRICE_CAPS_ENABLED=0`),
+  so historical XRP/asset-specific UI quarantines must never be assumed.
+- **Coin-flip veto is evidence-backed but unresolved as a fill-rate lever.**
+  The 2026-10-07 realized audit measured near-strike trades negative, and
+  the comparable YES 45-60c realized baseline remains negative.  For NO
+  50-60c there is insufficient realized evidence; do not weaken the veto
+  without a pre-registered bounded measurement cohort (probe or
+  counterfactual validated against realized fills).  Broader blockers in
+  the measured window remained honest economics (`no_positive_executable_edge`)
+  and threshold misses, not hidden router failures.

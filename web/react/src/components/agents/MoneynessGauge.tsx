@@ -2,18 +2,14 @@
  * MoneynessGauge — 0–100¢ own-side entry-price landscape for one asset.
  *
  * The track is always the price of the side being evaluated:
- *   green  = allowed NO-side band (1c .. noMaxC) — applies when side=no
- *   red    = blocked regions (noBlockedPocket + above noMaxC) — side=no
- *   indigo = pinned-fav lane maker zone (>= pinnedFavFloorC) — own-side
- *            price; a lane-scoped rule that can overlap the normal-path
- *            NO bands (e.g. NO@95c is normal-path-blocked but lane-allowed).
+ * Bands are provided by the server's resolved policy, not historical UI
+ * defaults. No cap means other entry gates still apply.
  * The live contract price is a marker on the track. All regions carry
  * title tooltips describing the underlying band rule.
  */
 
 import { memo, useMemo } from 'react';
-import type { AssetSymbol } from '../../agents/types';
-import { MONEYNESS_BANDS } from '../../agents/types';
+import type { AssetSymbol, MoneynessBand } from '../../agents/types';
 import { clamp, cx, fmtCents, numOr } from '../../agents/format';
 
 interface Zone {
@@ -25,6 +21,7 @@ interface Zone {
 
 interface MoneynessGaugeProps {
   asset: AssetSymbol;
+  band?: MoneynessBand;
   /** Live own-side price in cents (YES mid or held-side price). */
   priceC?: number;
   /** Side context for the marker tooltip. */
@@ -35,41 +32,41 @@ interface MoneynessGaugeProps {
 
 export const MoneynessGauge = memo(function MoneynessGauge({
   asset,
+  band,
   priceC,
   side,
   compact = false,
   className = '',
 }: MoneynessGaugeProps) {
-  const band = MONEYNESS_BANDS[asset];
-
   const zones = useMemo<Zone[]>(() => {
     const z: Zone[] = [];
-    const pocket = band.noBlockedPocket;
-    // Allowed NO band = (0, noMaxC] minus the blocked pocket.
-    const allowedSegments: Array<[number, number]> = pocket
-      ? [[0, Math.min(pocket[0], band.noMaxC)], [Math.min(pocket[1], band.noMaxC), band.noMaxC]]
-      : [[0, band.noMaxC]];
-    for (const [lo, hi] of allowedSegments) {
-      if (hi - lo > 0.4) {
-        z.push({ lo, hi, color: 'rgba(16,185,129,0.35)', label: `NO allowed ${lo}-${hi}c` });
+    const cap = band?.noMaxC;
+    const pocket = band?.noBlockedPocket;
+    if (cap != null) {
+      const allowedSegments: Array<[number, number]> = pocket
+        ? [[0, Math.min(pocket[0], cap)], [Math.min(pocket[1], cap), cap]]
+        : [[0, cap]];
+      for (const [lo, hi] of allowedSegments) {
+        if (hi - lo > 0.4) {
+          z.push({ lo, hi, color: 'rgba(16,185,129,0.35)', label: `NO cap permits ${lo}-${hi}c (other gates apply)` });
+        }
+      }
+      if (pocket) {
+        z.push({ lo: pocket[0], hi: pocket[1], color: 'rgba(239,68,68,0.4)', label: `NO blocked pocket ${pocket[0]}-${pocket[1]}c` });
+      }
+      if (cap < 100) {
+        z.push({ lo: cap, hi: 100, color: 'rgba(239,68,68,0.22)', label: `NO blocked >${cap}c` });
       }
     }
-    if (pocket) {
-      z.push({ lo: pocket[0], hi: pocket[1], color: 'rgba(239,68,68,0.4)', label: `NO blocked pocket ${pocket[0]}-${pocket[1]}c` });
+    if (band?.pinnedFavFloorC != null) {
+      z.push({ lo: band.pinnedFavFloorC, hi: 100, color: 'rgba(59,130,246,0.35)', label: `pinned-fav lane: own-side >=${band.pinnedFavFloorC}c (lane gates still apply)` });
     }
-    if (band.noMaxC < 100) {
-      z.push({ lo: band.noMaxC, hi: 100, color: 'rgba(239,68,68,0.22)', label: `NO blocked >${band.noMaxC}c` });
-    }
-    // Pinned-fav lane maker zone overlay — own-side price, lane-scoped rule;
-    // it deliberately overlaps the normal-path NO bands (lane cap wins
-    // inside the lane).
-    z.push({ lo: band.pinnedFavFloorC, hi: 100, color: 'rgba(59,130,246,0.35)', label: `pinned-fav lane: own-side >=${band.pinnedFavFloorC}c (overrides normal-path bands)` });
     return z;
   }, [band]);
 
   const price = numOr(priceC);
   const markerPct = price != null ? clamp(price, 0, 100) : null;
-  const pinnedZone = zones[zones.length - 1]; // last = pinned overlay
+  const pinnedZone = band?.pinnedFavFloorC != null ? zones[zones.length - 1] : null;
 
   return (
     <div className={cx('w-full', className)}>
@@ -77,7 +74,7 @@ export const MoneynessGauge = memo(function MoneynessGauge({
         className="relative w-full rounded border border-slate-700/60 bg-slate-900/80 overflow-visible"
         style={{ height: compact ? 10 : 14 }}
         role="img"
-        aria-label={`${asset} own-side moneyness bands: NO cap ${band.noMaxC}c${band.noBlockedPocket ? `, blocked pocket ${band.noBlockedPocket[0]}-${band.noBlockedPocket[1]}c` : ''}, pinned-fav lane >=${band.pinnedFavFloorC}c${price != null ? `, price ${price}c` : ''}`}
+        aria-label={`${asset} own-side moneyness bands: ${band ? band.noMaxC == null ? 'NO price cap off' : `NO cap ${band.noMaxC}c` : 'band data unavailable'}${band?.noBlockedPocket ? `, blocked pocket ${band.noBlockedPocket[0]}-${band.noBlockedPocket[1]}c` : ''}${band?.pinnedFavFloorC != null ? `, pinned-fav lane >=${band.pinnedFavFloorC}c` : ''}${price != null ? `, price ${price}c` : ''}`}
       >
         {/* base zones */}
         {zones.slice(0, -1).map((z) => (
@@ -103,7 +100,7 @@ export const MoneynessGauge = memo(function MoneynessGauge({
           />
         )}
         {/* tick marks at band edges */}
-        {[band.noMaxC, ...(band.noBlockedPocket ?? []), band.pinnedFavFloorC].map((x) => (
+        {[band?.noMaxC, ...(band?.noBlockedPocket ?? []), band?.pinnedFavFloorC].filter((x): x is number => x != null).map((x) => (
           <div
             key={`tick-${x}`}
             className="absolute top-0 bottom-0 w-px bg-slate-500/70"
@@ -129,11 +126,11 @@ export const MoneynessGauge = memo(function MoneynessGauge({
       </div>
       {!compact && (
         <div className="flex items-center justify-between mt-1 text-[9px] text-slate-500 tabular-nums">
-          <span className="text-emerald-400/80">NO&le;{band.noMaxC}c</span>
-          {band.noBlockedPocket && (
+          <span className="text-emerald-400/80">{!band ? 'bands unavailable' : band.noMaxC == null ? 'NO price cap off' : `NO cap \u2264${band.noMaxC}c`}</span>
+          {band?.noBlockedPocket && (
             <span className="text-red-400/80">{band.noBlockedPocket[0]}-{band.noBlockedPocket[1]}c blocked</span>
           )}
-          <span className="text-blue-400/80">pin-fav &ge;{band.pinnedFavFloorC}c</span>
+          {band?.pinnedFavFloorC != null && <span className="text-blue-400/80">pin-fav &ge;{band.pinnedFavFloorC}c</span>}
         </div>
       )}
       {compact && price != null && (

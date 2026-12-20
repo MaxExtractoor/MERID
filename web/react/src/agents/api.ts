@@ -14,7 +14,7 @@ import type {
   DecisionEvent, GridSummary, LaneInfo, LaneId, LiveRuntimeState,
   MarketState, RejectionWaterfallStage,
 } from './types';
-import { ASSETS, LANES, MONEYNESS_BANDS } from './types';
+import { ASSETS, LANES } from './types';
 import { numOr, parseTsMs } from './format';
 
 export function authHeaders(extra?: HeadersInit): HeadersInit {
@@ -497,4 +497,4 @@ export async function fetchAgentsWall(): Promise<AssetAgent[]> {
   return agents;
 }
 
-export { MONEYNESS_BANDS, ASSETS, LANES };
+export { ASSETS, LANES };
