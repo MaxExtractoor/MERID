@@ -7807,3 +7807,79 @@ blockers without excluding any asset (BTC/ETH/SOL/XRP/DOGE all eligible).
   toward lane floors/caps; cells negative at CI get rolled back or
   re-floored. `canary_measurement_gates_bypassed` telemetry separates
   probe-measured cells from fully-gated ones.
+
+## 2026-12-20 execution-restoration audit — canary-lane weeding and the circular-gate inventory
+
+Full-funnel forensic audit of the execution suppression chain, deploying
+three commits: `565811c4` (selection weeding + minority-hold registration),
+`52d61d41` (cost-basis + counter-model dedup), `31d19242` (downstream
+lane-consistent treatment).  Suppression hierarchy measured on ~5.8k
+evaluations: 83.7% `no_positive_executable_edge`, 15.6%
+`edge_below_threshold`, 0.7% all structural vetoes combined — the
+suppression was economic (reserve stack + dynamic threshold ≈4.26c total
+hurdle against a market offering 1-3c of typical edge), not structural.
+
+**Circular-gate inventory (the core architectural lesson).**  A gate is
+circular when it demands, as admission evidence, the very measurement the
+lane exists to produce.  Six instances were confirmed and weeded for the
+canary probe lane specifically:
+
+1. **evidence gate at selection** — the marginal-edge probe exists to
+   measure cohorts where evidence is missing/cold; requiring evidence
+   first starved the lane to zero lifetime admissions.
+2. **minority-hold registration** — marginal positive-edge candidates are
+   minority-holds by construction (the edge claim exists because the
+   model disagrees with market pricing); unregistered lanes were silently
+   stripped by the downstream anti-directional veto.  Canary lanes are
+   now in `_minority_hold_lanes()`; the hard floor (p<0.10) still binds.
+3. **cost-basis floor** — algebraically identical to positive net edge
+   within the same cost context (min_p = price + the exact reserve stack
+   net_edge subtracts; the gate's own docstring states the equivalence).
+   It failed 1136/1359 marginal-cohort decisions because it re-charges
+   the raw cost stack against p_selected while lanes admit on effective
+   edge — a second inconsistent edge check, not a safety gate.
+4. **counter-model veto** — demands eff_edge >= max(eff_bound, premium)
+   for any p<0.5 side; marginal canary candidates are below eff_bound by
+   construction, a mathematical guarantee of vetoing the entire underdog
+   cohort (including the real-money-positive 20-25c YES cell, +4.09c
+   n=46 — every fill was an underdog pick the veto would have blocked).
+5. **tail-LCB mis-flooring + double charge** — for unlisted lanes the
+   gate required the full formula threshold (which marginal candidates
+   under-clear by construction) AND subtracted model_risk_reserve a
+   second time (documented double charge).  Canary lanes now get the
+   established lane-consistent treatment: required = lane floor
+   (MERID_CANARY_MIN_EDGE), lcb = net_edge single charge, entry_lane
+   stamped at selection.
+6. **sub-30c slot consumption** — 14 of the first 18 post-weeding canary
+   admissions were deep-longshot NO picks at 1-3c the held-price floor
+   vetoes regardless of lane.  Canary evaluation now skips sub-floor-price
+   candidates; the cheap-tail overlay owns sub-30c with its own bars.
+
+**Gates deliberately kept (evidence-backed, non-circular):** depth,
+tail-calibration inflation guard, moneyness coin-flip (45-60c measured
+-8.75c real money — the strongest toxic zone), extreme-price cap,
+held-price floor, entry-trap adverse-selection veto at emission, strike
+doom cushion, negative-EV ride-to-settlement prevention.  Observed firing
+correctly post-deploy: `canary_taker_daily_cap_or_window` budget
+enforcement, `entry_trap_veto:stale_model_divergence`.
+
+**Zone ownership map (price of selected side):**
+- 0-20c: blocked everywhere (toxic tail evidence)
+- 20-30c: cheap_tail_canary overlay only (re-floored 2026-12-20 to
+  2c net / 3c gap / all five assets, 3/day/asset — was dead-letter at
+  8c/9c bars, zero admissions since 2026-09-14)
+- 30-70c: generic gate stack + canary marginal probe (coin-flip zone
+  veto binds near strike)
+- 70-90c: canary marginal probe with lane-consistent tail-LCB
+- 90-96c: pinned_fav band ownership (audited containment)
+- 96c+: settlement convergence lane
+
+**Probe budget:** MERID_CANARY_DAILY_MAX=16, 1-contract sizing, one
+canary per asset per 15m window.  Worst-case tuition bounded ~$8-15/day
+depending on fill price mix.
+
+**Measurement endpoint:** canary/probe fill cohort realized PnL per
+price cell, read at n>=20 fills or 2 weeks.  Graduation = cell-specific
+positive realized EV at 95% CI; rollback = cell-specific negative.
+Honest reporting requirement: negative measurements are the probe doing
+its job, not a defect.
