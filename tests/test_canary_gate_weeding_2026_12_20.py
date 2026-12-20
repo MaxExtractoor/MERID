@@ -8,9 +8,19 @@ because of two structural conflicts:
   1. Selection-time circularity: the lane exists to measure marginal cohorts
      where evidence is missing, yet the evidence gate (and other
      measurement-redundant gates: regime, conviction, throttle, ct_lane,
-     bookflow, price_cap) was required for admission.  Core safety gates
-     (depth, directional veto, tail-calibration guard, moneyness coin-flip,
-     cost-basis floor) remain binding.
+     bookflow, price_cap) was required for admission.  Two further gates
+     were removed from the core set the same day after database evidence
+     showed them redundant-by-construction for this lane: the cost-basis
+     floor (algebraically identical to positive net edge within the same
+     cost context — the gate's own docstring states the equivalence — yet
+     it failed 1136/1359 marginal-cohort decisions by re-charging the raw
+     cost stack against p_selected while the lane admits on effective
+     edge) and the counter-model directional veto (demands eff_edge >=
+     max(eff_bound, premium) for any p<0.5 side, which marginal below-
+     bound candidates fail by construction — a mathematical guarantee of
+     vetoing the entire underdog cohort the lane exists to measure).
+     Remaining core safety gates: depth, tail-calibration guard, moneyness
+     coin-flip, extreme-price cap.
   2. Downstream nullification: marginal-edge candidates are minority-holds
      by construction (the edge claim exists because the model disagrees with
      market pricing), but canary lanes were absent from

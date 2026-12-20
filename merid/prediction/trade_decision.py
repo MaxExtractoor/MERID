@@ -9698,16 +9698,31 @@ def _compute_trade_decision_impl(
                 # gates (depth, direction, tail, coinflip, cost-basis) are kept;
                 # measurement-redundant gates (evidence, regime, conviction,
                 # throttle, ct_lane, bookflow, price_cap) are bypassed for canary.
+                # 2026-12-20 (cost-basis dedup): the cost-basis floor is
+                # algebraically identical to positive net edge within the same
+                # cost context (min_p = price + the exact reserve stack that
+                # net_edge subtracts; the gate's own docstring states the
+                # equivalence).  It failed 1136/1359 marginal-cohort decisions
+                # in the first post-weeding hour because it re-charges the raw
+                # cost stack against p_selected while the lane admits on
+                # effective edge — a second inconsistent edge check, not a
+                # safety gate.  The canary window itself enforces positive
+                # edge (MERID_CANARY_MIN_EDGE floor); core gates are now the
+                # genuinely independent safety checks only.
+                # 2026-12-20 (counter-model dedup): _yes_dir_veto demands
+                # eff_edge >= max(eff_bound, premium) for any p<0.5 side —
+                # but canary candidates are below eff_bound by construction,
+                # so the veto is mathematically guaranteed to fire on the
+                # entire marginal underdog cohort the lane exists to measure
+                # (including the real-money-positive 20-25c YES cell, +4.09c
+                # n=46 — every one of those fills was an underdog pick the
+                # veto would have blocked).  The anti-directional HARD floor
+                # (p<0.10) still binds downstream for all lanes.
                 _core_gates_ok = (
                     yes_depth_ok
-                    and _yes_dir_veto is None
                     and not tail_guard_violation_yes
                     and _yes_coinflip_eff is None
                     and not _yes_hi_price
-                    and (
-                        _yes_cbp_neg_floor
-                        or yes_breakdown.p_selected > yes_min_p
-                    )
                 )
                 _measurement_gates_ok = (
                     yes_evidence_ok
@@ -9726,13 +9741,8 @@ def _compute_trade_decision_impl(
             else:
                 _core_gates_ok = (
                     no_depth_ok
-                    and _no_dir_veto is None
                     and not tail_guard_violation_no
                     and _no_coinflip_eff is None
-                    and (
-                        _no_cbp_neg_floor
-                        or no_breakdown.p_selected > no_min_p
-                    )
                 )
                 _measurement_gates_ok = (
                     no_evidence_ok
