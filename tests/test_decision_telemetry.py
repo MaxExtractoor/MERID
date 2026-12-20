@@ -203,6 +203,31 @@ def test_missing_market_generates_precise_rejection_code():
     assert "no_market_data" in scorecard
 
 
+def test_scorecard_shows_structural_veto_and_selected_side_gate():
+    rec = {
+        "asset": "BTC",
+        "market_available": True,
+        "best_executable_side": "no",
+        "best_executable_ev_cents": 2.11,
+        "best_required_edge_cents": 0.0,
+        "no_effective_gate_edge_cents": 0.0,
+        "no_effective_required_edge_cents": 2.0,
+        "terminal_code": "STRUCTURAL_RISK_VETO",
+        "rejection_reason": "moneyness_coin_flip_no",
+    }
+    scorecard = dt.format_scorecard(1, [rec])
+    assert "best=NO ev=+2.11c thr=+0.00c short=0.00c" in scorecard
+    assert "STRUCTURAL_RISK_VETO (moneyness_coin_flip_no)" in scorecard
+
+    rec.update({
+        "no_effective_gate_edge_cents": 4.0,
+        "terminal_code": "EDGE_BELOW_DYNAMIC_THRESHOLD",
+        "rejection_reason": "no_edge_below_threshold",
+    })
+    scorecard = dt.format_scorecard(2, [rec])
+    assert "best=NO ev=+2.11c thr=+4.00c short=1.89c" in scorecard
+
+
 def test_telemetry_write_failure_is_nonfatal(telemetry_tmp_path, monkeypatch):
     writer = dt._get_writer()
     monkeypatch.setattr(writer, "append", lambda record: False)

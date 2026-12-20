@@ -339,6 +339,7 @@ def canonical_terminal_code(
         # registration gap.  Structural vetoes, not edge failures; without
         # these prefixes they fell into the evaluated-economics fallback
         # and mislabeled as EDGE_BELOW_DYNAMIC_THRESHOLD.
+        or rl.startswith("moneyness_coin_flip")
         or rl.startswith("momentum_countertrend")
         or rl.startswith("spike_created_")
         or rl.startswith("strike_orbiter")

@@ -1163,20 +1163,31 @@ def format_scorecard(cycle_id: int, records: List[Dict[str, Any]]) -> str:
             best_ev = r.get("best_executable_ev_cents")
             if best_ev is None:
                 best_ev = r.get("ev_net_cents")
-            best_thr = r.get("best_required_edge_cents")
-            if best_thr is None:
-                sel = str(best_side).lower()
-                best_thr = r.get(f"required_edge_{sel}_cents")
-            shortfall = r.get("edge_shortfall_cents")
-            if shortfall is None and best_ev is not None and best_thr is not None:
-                shortfall = max(0.0, float(best_thr) - float(best_ev))
+            sel = str(best_side).lower()
+            best_thr = _first_float(
+                r.get(f"{sel}_effective_gate_edge_cents"),
+                r.get(f"{sel}_effective_required_edge_cents"),
+                r.get(f"required_edge_{sel}_cents"),
+                r.get("best_required_edge_cents"),
+            )
+            shortfall = _first_float(
+                r.get(f"{sel}_true_shortfall_cents"),
+                (
+                    max(0.0, best_thr - float(best_ev))
+                    if best_ev is not None and best_thr is not None
+                    else None
+                ),
+                r.get("edge_shortfall_cents"),
+            )
             code = r.get("terminal_code") or r.get("rejection_reason") or r.get("rejection_stage") or "no_candidate"
             ev_txt = "-" if best_ev is None else f"{float(best_ev):+.2f}c"
             thr_txt = "-" if best_thr is None else f"{float(best_thr):+.2f}c"
             short_txt = "-" if shortfall is None else f"{float(shortfall):.2f}c"
+            reason = r.get("rejection_reason")
+            detail = f" ({reason})" if reason and reason != code else ""
             status = (
                 f"REJECT | best={str(best_side).upper()} ev={ev_txt} "
-                f"thr={thr_txt} short={short_txt} -> {code}"
+                f"thr={thr_txt} short={short_txt} -> {code}{detail}"
             )
         parts.append(f"{asset}: {status}")
     return "\n".join(parts)

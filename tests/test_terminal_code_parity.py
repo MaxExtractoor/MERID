@@ -221,6 +221,7 @@ def test_structural_gate_reasons_map_to_structural_veto():
         "strip_same_side_open:no",
         "side_suspended:loss_streak",
         "trend_yes_hi_breadth",
+        "moneyness_coin_flip_no",
     ):
         assert canonical_terminal_code(raw, 5.0) == (
             TerminalCode.STRUCTURAL_RISK_VETO.value
