@@ -8046,3 +8046,52 @@ config-flip circularity: `apply_model_edge_floor_gate` now exempts canary
 lanes per the documented contract of the seven lanes already exempted —
 inert while `MERID_MODEL_EDGE_FLOOR_CENTS=0.0` but lands ahead of any
 future floor re-enable.
+
+## 2026-12-21 (late) coin-flip veto investigation — tuition-capped canary exemption (operator directive)
+
+**Operator report:** the moneyness coin-flip veto was blocking adequate
+edge.  Investigation verdict: structurally correct.
+
+**The veto is self-concealing for the marginal cohort.**  Vetoed
+candidates die pre-selection and never reach the evidence store — zero
+moneyness_coin_flip rows exist in `decision_audit_evidence_outcomes.db`
+despite the veto firing constantly.  Its evidence base (2026-10-07: 72
+positions, |dist|<2bp 59% wins at -2.5c) is pre-veto realized fills;
+since deployment the zone generates no measurement of itself.  Spine
+counterfactuals do cover it, but the join is operationally heavy.
+
+**The zone is mislabeled.**  |z|<0.5 spans true-probability 31-69%
+(Phi(-0.5)..Phi(0.5)) — entries at 35c/65c are blocked as "coin flips"
+though they are nothing like 50/50.  The marginal-edge cohort the canary
+exists to measure concentrates exactly in this zone (mid-prices live
+there), and for canary-admissible candidates the veto was the BINDING
+gate — the exact circular-suppression class as the other weeded gates.
+
+**The toxicity evidence is scoped, not general.**  The measured-negative
+cohort was entries paying 60c+ for directional edge; the system's own
+band containment (2026-12-15) keeps sub-50c open as measured-profitable
+while 51-64c is the toxic pocket.  Directional signal in-zone is real
+(61% wins even inside |z|<0.3) — the losses came from price efficiency,
+not missing direction.  And the fast-feed latency thesis (2026-12-01)
+predicts genuine transient edge exactly near strikes; taker-route
+fill-at-quote measurement is nearly unbiased for testing it.
+
+**Fix (`a804e900`): tuition-capped canary exemption.**  Below
+`MERID_CANARY_COINFLIP_EXEMPT_MAX_PRICE_C` (50c, matching the evidence
+boundary) the veto lifts for canary-lane evaluation only; at/above it
+binds — the measured-toxic expensive-favorite cohort stays blocked.
+Mirrors the production-proven provisional design (2026-10-12, incl. its
+own 2026-12-15 price cap after the XRP NO@60 knife-edge death).
+Lane-scoped by construction: exemption variables consumed only inside
+the canary core-gates expressions; the generic path is untouched.
+Kill switch `MERID_CANARY_COINFLIP_EXEMPT=0`.  Regression pinned in
+tests/test_canary_full_range_widening_2026_12_21.py (6 tests).
+
+**Measurement endpoint:** in-zone canary fills now accrue realized PnL
+tagged with `*_coinflip_canary_exempt` in the spine — the first-ever
+realized measurement of the cheap-side zone cohort.  Read with the rest
+of the canary cohort at n>=20 fills or ~2 weeks: positive realized EV
+graduates the zone-cheap cohort toward volume; negative closes it with
+real evidence (tuition bounded at 1-50c/contract at 1-ct sizing).
+The expensive side (50c+) can only be reconsidered AFTER the cheap side
+proves directional edge exists — sequential measurement ordering.
