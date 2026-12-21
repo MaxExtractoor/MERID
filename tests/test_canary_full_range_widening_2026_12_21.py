@@ -57,6 +57,21 @@ def test_held_floor_veto_exempts_canary_lanes():
     assert "not _epc_held_floor_exempt" in cond
 
 
+def test_canary_lane_floor_propagation_stamp():
+    """The canary admission must stamp _effective_required_source with the
+    lane_floor: prefix — the generic propagation at decision build keys on
+    it; without it the intent carries the full dynamic threshold and the
+    router rejects marginal canary orders as edge_pct_too_low (observed
+    live: ETH YES@90c at edge_pct=0.0072, minutes after the widening)."""
+    src = open(_SRC, encoding="utf-8").read()
+    sel_start = src.index("elif _canary_side is not None:")
+    sel_end = src.index("else:\n        # No side qualifies", sel_start)
+    sel = src[sel_start:sel_end]
+    assert "effective_required_edge_cents" in sel
+    assert "effective_required_source" in sel
+    assert "lane_floor:" in sel
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0

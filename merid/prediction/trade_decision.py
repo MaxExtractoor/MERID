@@ -9911,6 +9911,21 @@ def _compute_trade_decision_impl(
         indicators[f"{_canary_side}_effective_required_edge_cents"] = (
             MERID_CANARY_MIN_EDGE * 100.0
         )
+        # 2026-12-21: the source stamp is required for the floor to actually
+        # propagate — the generic lane-floor propagation at decision build
+        # (``_eff_src_mre.startswith("lane_floor:")``) keys on it, and
+        # without it ``selected_threshold`` stays at the full dynamic
+        # threshold the candidate under-cleared BY CONSTRUCTION.  The
+        # intent then carries that threshold into the router's signal-
+        # validation gate, which rejects every marginal canary order as
+        # edge_pct_too_low — confirmed live minutes after the full-range
+        # widening deploy: ETH YES@90c canary IOC rejected at
+        # edge_pct=0.0072 against the ~2-3c formula floor.  Deep-tail
+        # fills survived pre-fix only because the deep-band threshold
+        # (~0.3-0.75c) is coincidentally smaller than typical canary edge.
+        indicators[f"{_canary_side}_effective_required_source"] = (
+            f"lane_floor:{_canary_route_lane}"
+        )
     else:
         # No side qualifies.  Determine the most informative rejection reason.
         if best_side is None:
