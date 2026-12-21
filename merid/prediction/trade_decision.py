@@ -9706,21 +9706,26 @@ def _compute_trade_decision_impl(
         _cs = best_side
         _ce = _yes_eff_edge if _cs == "yes" else _no_eff_edge
         _cb = _yes_edge_eff_bound if _cs == "yes" else _no_edge_eff_bound
-        # 2026-12-20: skip sub-floor-price candidates — the held-price
-        # floor (MERID_MIN_HELD_PRICE_CENTS) vetoes sub-30c entries
-        # downstream regardless of lane (the cheap-tail overlay owns that
-        # range with its own stricter bars), so evaluating them here only
-        # consumes the per-window canary slot with guaranteed-dead
-        # admissions.  Live evidence: 14 of the first 18 post-weeding
-        # canary admissions were deep-longshot NO picks at 1-3c that the
-        # floor vetoed before emission.
+        # 2026-12-21 (operator directive): the canary measurement probe now
+        # spans the full 1-99c executable range — no price-floor pre-filter.
+        # The sub-floor skip added 2026-12-20 assumed the downstream
+        # held-price floor would veto every sub-30c admission anyway; the
+        # floor is now lane-exempt for canary lanes (see the held-floor
+        # veto), so marginal-edge candidates at any price evaluate here.
+        # The measurement economics differ by zone but the probe's job is
+        # the same everywhere: sub-25c is CF-measured-toxic yet cheap to
+        # re-measure (1-25c risk/contract) and the real-money 20-25c YES
+        # cell historically measured +4.09c against the CF prior — exactly
+        # the kind of disagreement only fills resolve.  Deep-tail tuition
+        # is bounded by the same 1-contract sizing.  The edge window,
+        # pristine-quote requirement, core safety gates, per-window dedupe,
+        # and daily cap are unchanged.
         _centry_px_c = _dollar_price_to_decimal_cents(
             yes_breakdown.executable_entry_price
             if _cs == "yes" else no_breakdown.executable_entry_price
         )
         if (
-            _centry_px_c >= MERID_MIN_HELD_PRICE_CENTS
-            and _cb >= 0.0
+            _cb >= 0.0
             and MERID_CANARY_MIN_EDGE <= _ce < _cb
         ):
             if _cs == "yes":
@@ -10422,10 +10427,32 @@ def _compute_trade_decision_impl(
                 "held_price_cents": round(held_price * 100.0, 6),
                 "floor_cents": min_held_price_cents,
             }
+        # 2026-12-21 (operator directive): canary-lane-owned admissions are
+        # exempt from the held-price floor.  The floor substitutes pooled
+        # model-claim evidence for measurement — but the canary probe IS the
+        # measurement, and its tuition in the sub-25c zone is the cheapest
+        # in the system (max loss 1-25c/contract at 1-contract sizing).
+        # The floor's evidence base (0/16 wins 0-19c; -2.4/-3.4c per trade
+        # 15-24c) is model-claim counterfactual, and the one real-money
+        # measurement in the zone (20-25c YES, +4.09c n=46) contradicts it —
+        # resolving that contradiction is the lane's purpose.  The floor
+        # still binds every non-canary path unchanged.  Kill switch:
+        # MERID_CANARY_HELD_FLOOR_EXEMPT=0 restores the floor for canaries.
+        _canary_held_floor_exempt = (
+            os.environ.get("MERID_CANARY_HELD_FLOOR_EXEMPT", "1").strip().lower()
+            in ("1", "true", "yes", "on")
+            and indicators.get("entry_lane") in ("canary_taker", "canary_maker")
+        )
+        if _canary_held_floor_exempt and held_price < min_held_price_dollars:
+            indicators["held_price_floor_canary_exempt"] = {
+                "held_price_cents": round(held_price * 100.0, 6),
+                "floor_cents": min_held_price_cents,
+            }
         if (
             held_price < min_held_price_dollars
             and edge_breakdown.p_selected < MERID_CHEAP_TAIL_P_EXCEPTION - 1e-9
             and not _epc_held_floor_exempt
+            and not _canary_held_floor_exempt
         ):
             _floor_p = edge_breakdown.p_selected
             _held_price_cents = round(held_price * 100.0, 6)

@@ -263,6 +263,19 @@ def _lane_entry_band_cents(decision_lane: Optional[str]) -> Optional[Tuple[int, 
                 max(1, int(domain_price_min_cents()) - _LANE_BID_SPREAD_ALLOWANCE_CENTS),
                 int(domain_price_max_cents()) - 1,
             )
+        if decision_lane in ("canary_taker", "canary_maker"):
+            # 2026-12-21 (operator directive): the canary measurement probe
+            # spans the full 1-99c executable range.  Without this entry the
+            # canonical side-aware collar (YES 10-95 / NO 25-95) re-vetoed
+            # lane-owned admissions at every enforcement layer — mid-window
+            # 75c+ and sub-floor admissions died pre-wire, which is why the
+            # lane's fills concentrated in the late-window deep tail (the
+            # objective settlement-zone clause was the only thing saving
+            # them).  The probe's edge window (net >= 0.25c after fees,
+            # below the dynamic threshold), core safety gates, per-window
+            # dedupe, 1-contract sizing, and the daily cap are the bounds —
+            # the price collar is not one of them.
+            return (1, 99)
         if decision_lane == "marginal_band":
             # 50-89c executable (ask) band per the rescue contract; the
             # emm route rests at the bid below it.
