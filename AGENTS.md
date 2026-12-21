@@ -7916,3 +7916,60 @@ silently starves the lane while telemetry at the other layers looks
 healthy.  The diagnostic sequence: selection stamps → lane-aware
 downstream survival → emission log → order style (post_only/tif) →
 ORDER-LIFECYCLE-TERMINAL state → fill promotion.
+
+## 2026-12-21 — lane-suppression inventory + toxic-cell staleness audit
+
+**Lane inventory (whole-day telemetry):** active lanes were canary_taker,
+settlement_convergence, current_build_provisional, evidence_cell_escape.
+Enabled-but-silent lanes are market-starved, not suppressed: drift_fav
+evaluated 4,137 times (blocked on genuine direction/EV/TTE/basis
+mismatches — flat tape rarely aligns), late_taker_ioc is narrow by design
+(NO 50-60c, TTE 120-240s), reversal_scalp/trend_yes_hi/momentum_band need
+trending tape, cheap_tail_canary's 20-34c band missed the cohort (sub-30c
+positive edge concentrates at 0-20c).  cheap_no_settle and window_quota
+stay disabled on measured-negative evidence (cheap_no: honest EV -4.35c/ct
+at ~7sigma; window_quota: telemetry free via shadow rows) — correct
+closures, not stale suppressions.
+
+**Toxic-cell staleness verdict — posteriors are NOT stale-regime artifacts.**
+The 50-74c both-sides hard blocks (MATCHING_TOXIC_CELL dominant, 596 in a
+few hours) rest on a posterior mass that is ~99.97% veto/ebias
+counterfactual rows, not realized fills (59 observed fills total vs
+~400k veto/ebias rows in the rolling store).  Veto counterfactuals measure
+settlement outcomes at vetoed executable prices — execution-regime
+INDEPENDENT — so the 2026-12-10 maker-sniping fix and other execution
+repairs do not invalidate them.  All rows are post-epoch
+(MERID_EVIDENCE_EPOCH_TS=2026-12-03) and rolling-recent by construction.
+CF-assumed fills at quoted prices make toxicity a lower bound (conservative
+— suppression direction correct).  Conclusion: no epoch bump warranted for
+execution-staleness reasons; the mid-band both-sides toxicity is the
+coin-flip mirage being measured continuously in the current regime.  The
+rehab probe (MERID_EVIDENCE_REHAB_PROBE=1, one bounded probe per cell per
+6h) remains the correct re-measurement arm.
+
+**Evidence-store reading rule (important for future audits):** src='fill'
+rows with fill_px_cents NULL are NOT real fills — the read path classifies
+them evidence_kind=counterfactual_taker / execution_observed=False
+(unfilled ENTER decisions measured at executable fallback prices).  Only
+fill_px-present rows are real money.  Naive aggregation of src='fill'
+overstates losses badly: the 2026-12-21 XRP-NO 75-79c "−456c cluster"
+(KXXRP15M-26DEC202115-15) was entirely unobserved-admission counterfactuals
+— no order-terminal lines exist for that window, no real money lost.  The
+cluster is still informative as measurement: the lane's admitted cohort
+would have lost -75..-79c/ct, re-confirming the historical XRP-NO toxicity
+verdict in the current regime.
+
+**Observed real fills W51 (the re-enabled lanes are working):** 57 fills,
++232c, +4.07c/ct — pinned_fav +155c/16 (+9.69c/ct), cbp +143c/7 (+20.4c/ct
+on deep-tail NO/YES), settlement_convergence positive; cheap_no_settle
+-57c/29 (consistent with its disabled status); evidence_cell_escape -11c/4.
+Observed-fill extraction appears to lag the newest canary fills — check
+extractor cadence before using the store for same-day fill accounting.
+
+**reversal_scalp taker-cross carve-out (53271c5b):** same circularity class
+as the canary fix — the lane's contract requires taker-evaluated bounces to
+cross as IOC, but the execution layer's probe restriction flipped them
+post-only.  Carve-out added with kill switch
+MERID_REVERSAL_SCALP_TAKER_CROSS=0; regression tests in
+tests/test_reversal_scalp_taker_cross_2026_12_21.py.  Inert in flat tape —
+lands ahead of trending tape.
