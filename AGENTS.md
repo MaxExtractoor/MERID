@@ -7973,3 +7973,76 @@ post-only.  Carve-out added with kill switch
 MERID_REVERSAL_SCALP_TAKER_CROSS=0; regression tests in
 tests/test_reversal_scalp_taker_cross_2026_12_21.py.  Inert in flat tape —
 lands ahead of trending tape.
+
+## 2026-12-21 canary full-range widening (operator directive) — 1-99c, cap 480, plus the lane-floor propagation circularity
+
+**Operator directive:** widen the canary measurement probe across the entire
+1-99c range; 96 windows x 5 assets = 480 asset-windows/day must all be
+executable; 16/day was far too low.  Deployed `a870de22` (widening) +
+`266761e1` (lane-floor propagation fix) + `319eeddf` (latent raw-edge-floor
+exemption, rides next natural restart).
+
+**Capacity math.**  Per-window dedupe (1 canary/asset/window) is the natural
+rate limiter — 480/day is the full opportunity space, so the cap never binds
+artificially.  Tuition asymmetry: sub-25c fills risk 1-25c/ct (cheapest
+measurement zone in the system), mid ~50c, deep tail ~95c.  Backstop
+governors unchanged: 1-contract probe sizing, $11 total-exposure cap,
+exchange collateral.  Fee drag at edge-neutral ~1c/fill; if the cohort
+measures -5c/ct toxic, tuition ~$5-10/day at realistic fill rates.
+Measurement payoff: n>=20-per-cell reads in days, not weeks.
+
+**Three suppression layers removed:**
+
+1.  **Selection-time price skip** (`trade_decision.py`): the sub-floor skip
+    added 2026-12-20 assumed the held-price floor would veto sub-30c
+    admissions anyway; circular once the floor is lane-exempt.  Removed —
+    all prices now evaluate.
+2.  **Held-price floor veto lane exemption**: canary-lane-owned decisions
+    are exempt (kill switch `MERID_CANARY_HELD_FLOOR_EXEMPT=0`).  The
+    floor's evidence base is model-claim counterfactual; the one real-money
+    measurement in the zone (20-25c YES, +4.09c n=46) contradicts it —
+    resolving that contradiction is the lane's purpose.  Floor unchanged
+    for all non-canary paths.
+3.  **Canonical collar / lane-band map** (`global_slot_allocator.py
+    _lane_entry_band_cents`): canary lanes had no entry, so the side-aware
+    canonical range (YES 10-95 / NO 25-95) re-vetoed lane-owned admissions
+    at every enforcement layer (allocator, order_gate, router deep-OTM,
+    client, agent_grid collar) — mid-window 75c+ and sub-floor admissions
+    died pre-wire, which is why fills concentrated in the late-window deep
+    tail (the objective settlement-zone clause was the only rescue).  Now
+    (1, 99).
+
+**The lane-floor propagation circularity (found live, fixed `266761e1`).**
+Minutes after the widening deploy, the first mid-price canary IOC (ETH
+YES@90c) died at the router as `signal_validation:edge_pct_too_low:0.0072`.
+Root cause: the canary admission stamped
+`{side}_effective_required_edge_cents` but not
+`{side}_effective_required_source`; the generic lane-floor propagation at
+decision build keys on the `lane_floor:` prefix, so `selected_threshold`
+stayed at the full dynamic threshold (2-4c) the candidate under-cleared
+BY CONSTRUCTION, and the router's signal-validation gate rejected every
+marginal canary order.  Deep-tail fills survived pre-fix only because
+deep-band thresholds (~0.3-0.75c) are coincidentally smaller than typical
+canary edge.  One-stamp fix; regression pinned in
+`tests/test_canary_full_range_widening_2026_12_21.py` (5 tests).
+
+**Post-fix live verification:** emissions across the full widened envelope
+within minutes (BTC yes@11-12c — the sub-25c zone measuring for the first
+time ever; NO@81-91c mid-price), zero `edge_pct_too_low` rejections, the
+edge-decay revalidation correctly propagating the canary floor
+(`req=0.2` vs pre-fix 2-3c).  Remaining rejection modes are race economics
+(`stale_decision_model_edge_decayed` — edge evaporated pre-wire;
+`reprice_would_cross` — book diverged past the cap), the inherent cost of
+measuring marginal edge in fast tape, not structural suppression.  Every
+episode is spine-recorded either way — emissions, terminals, and veto
+counterfactuals all accrue to the measurement.
+
+**What remains unchanged (deliberately):** the edge window itself (net >=
+0.25c after fees, below the dynamic threshold), pristine-quote requirement,
+core safety gates (depth, direction, coin-flip, entry-trap, tail-guard),
+anti-directional hard floor, 1-contract sizing, per-window dedupe.  The
+latent raw-edge-floor exemption (`319eeddf`) closes the last known
+config-flip circularity: `apply_model_edge_floor_gate` now exempts canary
+lanes per the documented contract of the seven lanes already exempted —
+inert while `MERID_MODEL_EDGE_FLOOR_CENTS=0.0` but lands ahead of any
+future floor re-enable.
