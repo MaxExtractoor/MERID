@@ -8095,3 +8095,56 @@ graduates the zone-cheap cohort toward volume; negative closes it with
 real evidence (tuition bounded at 1-50c/contract at 1-ct sizing).
 The expensive side (50c+) can only be reconsidered AFTER the cheap side
 proves directional edge exists — sequential measurement ordering.
+
+## 2026-12-21 (late) coin-flip vetoed-cohort counterfactual measurement -> cap widened 50->65c
+
+**Question (operator):** is the moneyness coin-flip veto blocking adequate edge —
+is the cheap-side in-zone cohort systematically real edge or calibration mirage?
+
+**Method (offline-copy scan — new ops capability):** with the server down by
+operator directive, copied `decision_audit.db`+`-wal` byte-wise to
+`reports/_audit_copy.db*` and scanned the copy read-only.  WAL-index recovery
+uncontended is seconds (the "tens of minutes per GB" figure in the 11-23 notes
+is contention-inflated).  The vetoed cohort lives in the spine:
+`exclusion_reason='moneyness_coin_flip_{yes,no}'` — side-suffixed, decision-level;
+it does NOT appear in `side_ev.exclusion_reason` nor as a `primary_reason_code`
+(those are only 5 coarse codes).  Scan: `scripts/_cf_cohort_v2.py`; results:
+`reports/_cf_cohort_v2.json` (+run log).
+
+**Results — vetoed adequate-edge cohort, realized CF at vetoed prices, settled
+n=21,641 (2026-12-03..21, concentrated in the z-primary era):**
+
+- Aggregate **+2.97c/ct mean, 59.6% win** — the veto blocks systematically
+  positive flow.  Edge-gate split is degenerate by construction (coin-flip
+  only records as exclusion when edge gates passed).
+- Price zone: **55–70c +4.23c (n=11,207, win 64.9%)**; 45–55c +2.05c (n=9,010);
+  sub-50c −0.56c (n=753, weakest); ≥70c −1.69c despite win 73.8%
+  (expensive-favorite toxicity CONFIRMED — win rate barely covers the price).
+  The mass of the zone concentrates at 45–70c by construction (price near
+  strike ≈ 50c).
+- Calibration-created edge is NOT a mirage: big-inflation rows (cal−raw ≥3pp,
+  n=20,061 — most of the cohort, since raw prob ≈ 50% in-zone) realize +3.07c
+  settlement-grounded.  Flat-inflation rows (tiny n=119) −16.1c.
+- Regime dependence is violent: trending days +14..+15c/ct (12-18 n=2198,
+  12-21 n=2502), chop days negative/flat (12-19 −1.17c n=6104, 12-20 +0.17c
+  n=10678).  TTE: ≥600s +3.51c, 300–600s +3.17c, <300s −0.26c.  Assets:
+  BTC +5.1c, SOL +4.3c, DOGE +3.8c positive; ETH −3.2c, XRP −7.7c negative.
+- Caveats: CFs assume fills at quoted prices (documented optimistic bias) —
+  the +2–4c margins exceed but do not escape that discount; graduation still
+  requires realized-fill canary evidence per cell.
+
+**Action:** `MERID_CANARY_COINFLIP_EXEMPT_MAX_PRICE_C` **50→65** in `.env` —
+the 50c cap measured the weakest end (sub-50c is the worst bucket); 65 covers
+the measured-positive mass while the measured-negative ≥70c cohort stays
+blocked.  Deployed 2026-12-21 ~07:00Z restart.  Lane-scoped, kill switch
+unchanged.  Fills carry `*_coinflip_canary_exempt` in the spine.
+
+**Copy-tearing lesson (ops):** the FIRST db+wal copy read `database disk image
+is malformed` on all high-rowid regions of every table — because a stalled
+checkpoint process (unkillable in kernel I/O wait) was still alive and wrote
+during the copy.  The corruption was copy-tearing, NOT in the live db — proven
+by a byte-wise recopy after all processes died reading clean everywhere.
+Rule: **never file-copy a sqlite db+wal while ANY process that has it open is
+alive, even if it appears stalled** — verify zero holders first.  Diagnose
+malformation by chunked rowid probes before assuming real corruption; chunk-
+probe methodology in `scripts/_cf_probe_corruption.py`.
