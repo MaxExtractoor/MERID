@@ -11494,6 +11494,30 @@ class LeanAgent15m:
                     "MERID_CANARY_TAKER_CROSS", "1"
                 ).strip().lower() in ("1", "true", "yes")
             )
+            # 2026-12-21 (reversal-scalp taker-cross): the lane's own
+            # contract documents that "a taker-evaluated bounce crosses as
+            # IOC — post-only would rest a countertrend bid that fills
+            # exactly when the flip fails", yet the lane was missing from
+            # this carve-out list.  Countertrend cells are inherently
+            # evidence-sparse (the lane monetizes the whipsaw the defense
+            # layer detects — few historical fills exist to evidence it),
+            # so _probe_restricted is the common case and every taker-
+            # evaluated reversal admission was flipped post-only: the
+            # worst possible fill distribution for a fade, resting into
+            # exactly the adverse continuation the thesis says is ending.
+            # The lane's EV gate (net_ev >= floor) is evaluated on the
+            # route basis — a taker-route admission cleared the floor
+            # AFTER taker fees, so the IOC cross is the economics the
+            # admission actually priced.  Maker-evaluated candidates
+            # (liquidity_role != "taker") are unaffected and still rest.
+            # Bounded sizing/caps unchanged.  Kill switch:
+            # MERID_REVERSAL_SCALP_TAKER_CROSS=0 restores the restriction.
+            _rs_taker = (
+                _decision_lane == "reversal_scalp"
+                and os.environ.get(
+                    "MERID_REVERSAL_SCALP_TAKER_CROSS", "1"
+                ).strip().lower() in ("1", "true", "yes")
+            )
             _cross_as_taker = (
                 _bounded_taker_cross
                 and liquidity_role == "taker"
@@ -11504,6 +11528,7 @@ class LeanAgent15m:
                     or _lt_taker
                     or _cn_taker
                     or _ct_taker
+                    or _rs_taker
                 )
             )
             if (
@@ -11515,6 +11540,7 @@ class LeanAgent15m:
                 and not _lt_taker
                 and not _cn_taker
                 and not _ct_taker
+                and not _rs_taker
             ):
                 logger.info(
                     "[PROBE-NO-TAKER] asset=%s side=%s lane=%s - taker cross "
