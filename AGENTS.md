@@ -7883,3 +7883,36 @@ price cell, read at n>=20 fills or 2 weeks.  Graduation = cell-specific
 positive realized EV at 95% CI; rollback = cell-specific negative.
 Honest reporting requirement: negative measurements are the probe doing
 its job, not a defect.
+
+## 2026-12-21 execution-layer circularity — the probe-restriction taker flip (RESOLVED)
+
+Final link in the execution-suppression chain, found after the decision-
+layer weeding produced admissions that emitted but never filled: the
+canary lane's candidates are evidence-missing BY DESIGN (the lane exists
+to generate that evidence), so `_probe_restricted_evidence()` is always
+true for them.  The execution layer's probe rule — evidence-refused cells
+don't justify taker cost — flipped every canary_taker emission to
+post-only GTC, where marginal-edge mid-price orders expire unfilled in
+fast 15m tape.  Live evidence: 10 submissions 2026-12-21 before the fix,
+all post-only, zero fills.  The lane measured nothing — the exact
+starvation the decision-layer weeding removed one layer up.
+
+Fix (`07daecd3`): canary_taker joins the taker-cross carve-outs
+(pinned_fav, window_quota, late_taker_ioc, cheap_no_settle) — its edge is
+evaluated at the ask on the taker fee basis (net >= 0.25c AFTER taker
+fees), so the IOC cross is the economics the admission priced.
+canary_maker unaffected (maker-evaluated, correctly rests post-only).
+Kill switch `MERID_CANARY_TAKER_CROSS=0`.  Verified within minutes of
+deploy: BTC YES@98.8c and XRP YES@98.2c filled live, 1 contract each,
+plus one correct pre-submit rejection (`fill_adjusted_edge_below_threshold`
+when price moved against the edge — last-mile protection working).
+
+**Cross-layer lesson (the pattern to check for any new probe lane):** a
+probe lane must be coherent at THREE layers simultaneously — (1) decision
+selection (gates), (2) downstream veto gauntlet (lane-aware LCB/floor
+treatment, minority-hold registration, entry_lane stamp), (3) execution
+styling (taker-cross carve-out if ask-evaluated).  A break at ANY layer
+silently starves the lane while telemetry at the other layers looks
+healthy.  The diagnostic sequence: selection stamps → lane-aware
+downstream survival → emission log → order style (post_only/tif) →
+ORDER-LIFECYCLE-TERMINAL state → fill promotion.
