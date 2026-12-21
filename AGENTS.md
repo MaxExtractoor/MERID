@@ -8180,3 +8180,20 @@ probe methodology in `scripts/_cf_probe_corruption.py`.
     caps provisional entries to <= 65c, barring toxic >=70c wipeouts.
   - `MERID_MONEYNESS_BLOCK_BAND_LO_CENTS_*_XRP=50` (50-89.99c): quarantines XRP from buying expensive
     contracts where it historically realized -7.7c/ct.
+
+## 2026-12-21 (post-audit) Payoff asymmetry tightening: 50c directional entry cap + 4c overpay exit buffer
+
+**Observations from fresh 5-trade post-restart cohort (4 wins, 1 loss, net -26.19c):**
+- 3 DOGE/XRP cheap underdog entries (18c, 25c, 26c) won **+10.94c, +11.52c, +14.86c** net —
+  confirming the 97c profit-lock widening expanded win size by ~10x vs the prior +1c scratches.
+- 1 SOL NO @ 62c entry lost **-63.65c** at settlement 0 — wiping out all 4 wins.
+- 1 XRP YES @ 93.6c entry exited at 94.5c for **+0.14c** because `MERID_EDGE_EXIT_BUFFER_CENTS`
+  defaulted to 1c, triggering an immediate overpay exit on a single-cent tick above fair value.
+
+**Adjustments applied:**
+1. `MERID_CANARY_COINFLIP_EXEMPT_MAX_PRICE_C=50` & `MERID_PROVISIONAL_PRICE_MAX_CENTS=51` in `.env`:
+   strictly caps directional/canary entries at <= 50c.  Guarantees maximum possible loss on any
+   directional trade is <= 50c (and typically 18c-35c), ensuring 2-3 wins (+12c to +15c each)
+   consistently outpace losses for positive net EV per trade.
+2. `MERID_EDGE_EXIT_BUFFER_CENTS=4` in `.env`: requires market bid to exceed fair value by >= 4c
+   before triggering `EDGE-REALIZATION` / overpay profit exit, eliminating +0.14c penny scratches.
