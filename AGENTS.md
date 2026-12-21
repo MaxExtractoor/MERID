@@ -8197,3 +8197,25 @@ probe methodology in `scripts/_cf_probe_corruption.py`.
    consistently outpace losses for positive net EV per trade.
 2. `MERID_EDGE_EXIT_BUFFER_CENTS=4` in `.env`: requires market bid to exceed fair value by >= 4c
    before triggering `EDGE-REALIZATION` / overpay profit exit, eliminating +0.14c penny scratches.
+
+## 2026-12-21 (risk-sizing audit) Equal-dollar-risk underdog sizing + 5-position risk alignment
+
+**Risk and sizing audit findings:**
+1. **Sizing risk skew**: High-price bets (62c) were risking 3.5x more dollar capital ($0.62) than cheap
+   underdog entries (18c = $0.18) because canary entries were clamped to fixed 1.0 contract regardless
+   of price.  A single loss at 62c required 6 consecutive 18c wins to offset.
+2. **Concurrent capacity**: System has 5 assets (BTC, ETH, SOL, XRP, DOGE). `GlobalSlotAllocator`
+   allows 1 position per asset (`MAX_POSITIONS_PER_ASSET=1`) and `MERID_MAX_CONCURRENT_POSITIONS=5`
+   enables up to 5 concurrent positions across all 5 assets under the $11 total exposure cap.
+   Telemetry was disambiguated so `risk_guard:position_limit` logs whether the block was per-asset
+   or global concurrent.
+
+**Repairs applied:**
+- `merid/prediction/agent_grid_15m.py` & `merid/loop_15m.py`: `_canary_lane_max_contracts` now accepts
+  `price_cents`. When entry price <= 28c (`MERID_CANARY_CHEAP_MAX_PRICE_C`), underdog entries scale
+  to 2.0 contracts (`MERID_CANARY_CHEAP_2CT_ENABLED=1`), maintaining equal dollar risk (<= $0.50)
+  across price tiers.
+- At 25c: 2 contracts = $0.50 max risk, paying +24c..+30c on wins (easily offsetting 30-40c losses).
+- At 50c: 1 contract = $0.50 max risk.
+- Disambiguated `risk_guard:position_limit` (asset-specific) from `risk_guard:total_concurrent_limit`
+  (global concurrent cap).

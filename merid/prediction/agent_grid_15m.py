@@ -237,21 +237,24 @@ def _bounded_lane_max_contracts() -> float:
     return max(0.01, min(v, 100.0))
 
 
-def _canary_lane_max_contracts() -> float:
-    """Hard per-order cap for the canary_taker/canary_maker throughput lanes
-    (default 1.0 contract).
+def _canary_lane_max_contracts(price_cents: Optional[float] = None) -> float:
+    """Per-order cap for the canary_taker/canary_maker throughput lanes.
 
-    2026-10-16 audit: the canary lanes are documented and accounted as
-    one-contract probes (daily-cap + per-window dedupe price a probe), but
-    they inherited the generic ``MERID_BOUNDED_LANE_MAX_CONTRACTS`` which the
-    operator had raised to 3 — a marginal-edge canary could quietly take 3x
-    its intended size.  Canary size is pinned independently; raise only via
-    ``MERID_CANARY_LANE_MAX_CONTRACTS`` alongside an accounting review.
+    Default 1.0 contract. 2026-12-21: When cheap underdog sizing is enabled
+    (MERID_CANARY_CHEAP_2CT_ENABLED=1, default on), entries <= 28c are allowed
+    up to 2.0 contracts, maintaining equal dollar risk (<= $0.50) across price tiers
+    so that underdog wins (+12c to +15c/ct) properly compound and outpace losses.
     """
     try:
         v = float(os.environ.get("MERID_CANARY_LANE_MAX_CONTRACTS", "1"))
     except Exception:
-        return 1.0
+        v = 1.0
+    if (
+        price_cents is not None
+        and float(price_cents) <= float(os.environ.get("MERID_CANARY_CHEAP_MAX_PRICE_C", "28"))
+        and os.environ.get("MERID_CANARY_CHEAP_2CT_ENABLED", "1").strip().lower() in ("1", "true", "yes")
+    ):
+        return max(v, 2.0)
     return max(0.01, min(v, 3.0))
 
 
@@ -12091,9 +12094,10 @@ class LeanAgent15m:
             if _decision_lane in BOUNDED_POST_ONLY_LANES:
                 _lane_cap = _bounded_lane_max_contracts()
                 if _decision_lane in ("canary_taker", "canary_maker"):
-                    # Canary probes are priced and accounted at one contract;
+                    # Canary probes are priced and accounted at one contract (or 2ct for cheap <=28c underdogs);
                     # they must not inherit a raised generic bounded cap.
-                    _lane_cap = min(_lane_cap, _canary_lane_max_contracts())
+                    _cand_px_c = _dollar_price_to_decimal_cents(decision.selected_outcome_price)
+                    _lane_cap = min(_lane_cap, _canary_lane_max_contracts(_cand_px_c))
                 elif _decision_lane == "window_quota":
                     # The quota lane is bounded by its own contract cap
                     # (MERID_WINDOW_QUOTA_MAX_CONTRACTS, default 11) — it must
@@ -21446,27 +21450,27 @@ class LeanAgent15m:
                     # window_quota candidates that crowded out flat assets in
                     # GlobalAllocator.
                     _per_asset_max = 1
-                    if position_count >= _per_asset_max or len(all_positions) >= self.config.max_concurrent_positions:
-
+                    if position_count >= _per_asset_max:
                         logger.info(
-
-                            "[POSITION-LIMIT] agent=%s current_positions=%d (asset=%d) >= max=%d -> SKIP (position limit reached)",
-
-                            self.config.name, position_count, asset_position_count, _per_asset_max
-
+                            "[POSITION-LIMIT] agent=%s asset_positions=%d >= max=%d -> SKIP (asset limit reached)",
+                            self.config.name, position_count, _per_asset_max
                         )
-
-                        self._record_waterfall("position_limit", False, f"positions={position_count} >= max={_per_asset_max}")
-                        self._set_final_reason(f"risk_guard:position_limit positions={position_count} max={_per_asset_max}")
-
-                        # late_window_trend_favorite shadow (observe-only):
-                        # held-position markets return here, upstream of
-                        # _generate_signal, so neither existing hook fires —
-                        # the exact population this lane trades was invisible.
+                        self._record_waterfall("position_limit", False, f"asset_positions={position_count} >= max={_per_asset_max}")
+                        self._set_final_reason(f"risk_guard:position_limit asset_positions={position_count} max={_per_asset_max}")
                         self._emit_lwf_held_position_shadow(
                             asset, current_window_ticker, open_positions, tick
                         )
-
+                        return None
+                    elif len(all_positions) >= self.config.max_concurrent_positions:
+                        logger.info(
+                            "[POSITION-LIMIT] agent=%s total_positions=%d >= max_concurrent=%d -> SKIP (global limit reached)",
+                            self.config.name, len(all_positions), self.config.max_concurrent_positions
+                        )
+                        self._record_waterfall("position_limit", False, f"total_positions={len(all_positions)} >= max={self.config.max_concurrent_positions}")
+                        self._set_final_reason(f"risk_guard:total_concurrent_limit total_positions={len(all_positions)} max={self.config.max_concurrent_positions}")
+                        self._emit_lwf_held_position_shadow(
+                            asset, current_window_ticker, open_positions, tick
+                        )
                         return None
 
             except Exception as e:

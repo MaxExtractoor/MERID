@@ -12445,7 +12445,13 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
                 _lane_cap = float(_bounded_lane_max_contracts())
             except Exception:
                 _lane_cap = 1.0
-            if candidate.get("decision_lane") == "window_quota":
+            if candidate.get("decision_lane") in ("canary_taker", "canary_maker"):
+                try:
+                    from merid.prediction.agent_grid_15m import _canary_lane_max_contracts
+                    _lane_cap = min(_lane_cap, _canary_lane_max_contracts(price_cents))
+                except Exception:
+                    pass
+            elif candidate.get("decision_lane") == "window_quota":
                 # Quota orders are budgeted at MERID_WINDOW_QUOTA_MAX_CONTRACTS
                 # (default 11) — they must not inherit a raised generic cap.
                 try:

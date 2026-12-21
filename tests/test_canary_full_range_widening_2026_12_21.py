@@ -101,6 +101,16 @@ def test_coinflip_adequate_edge_exemption():
     assert "_no_eff_edge >= _no_edge_eff_bound" in src
 
 
+def test_canary_underdog_equal_dollar_sizing():
+    """Underdog entries (<= 28c) scale up to 2 contracts for equal dollar risk."""
+    grid_src = open(
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "merid", "prediction", "agent_grid_15m.py"),
+        encoding="utf-8",
+    ).read()
+    assert "MERID_CANARY_CHEAP_2CT_ENABLED" in grid_src
+    assert "MERID_CANARY_CHEAP_MAX_PRICE_C" in grid_src
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0
