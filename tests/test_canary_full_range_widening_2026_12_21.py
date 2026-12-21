@@ -72,6 +72,25 @@ def test_canary_lane_floor_propagation_stamp():
     assert "lane_floor:" in sel
 
 
+def test_coinflip_canary_exemption_tuition_capped():
+    """Canary core-gates exempt the coin-flip veto below the tuition cap
+    (lane-scoped: the generic path's _yes/_no_coinflip_eff enforcement is
+    untouched).  Kill switch + cap env knobs must be present."""
+    src = open(_SRC, encoding="utf-8").read()
+    assert "MERID_CANARY_COINFLIP_EXEMPT" in src
+    assert "MERID_CANARY_COINFLIP_EXEMPT_MAX_PRICE_C" in src
+    for side in ("yes", "no"):
+        assert f"_{side}_coinflip_canary = _{side}_coinflip_eff" in src
+        assert f"{side}_coinflip_canary_exempt" in src
+    # core gates consume the lane-scoped variable, not the shared one
+    yes_core = src.index("_yes_coinflip_canary is None")
+    no_core = src.index("_no_coinflip_canary is None")
+    assert yes_core > 0 and no_core > 0
+    # generic-path enforcement untouched: the shared vars must still gate elsewhere
+    assert src.count("_yes_coinflip_eff") >= 3
+    assert src.count("_no_coinflip_eff") >= 3
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0

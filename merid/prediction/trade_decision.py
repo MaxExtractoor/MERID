@@ -632,6 +632,25 @@ MERID_CANARY_MIN_EDGE = float(
 MERID_CANARY_DAILY_MAX = int(
     os.environ.get("MERID_CANARY_DAILY_MAX", "8")
 )
+# 2026-12-21: tuition-capped coin-flip exemption for the canary lane.  The
+# moneyness veto is self-concealing for the marginal cohort — vetoed
+# candidates die pre-selection and never reach the evidence store, so no
+# measurement of the zone can ever accrue while the canary core-gates
+# enforce it.  The veto zone (|z|<0.5) spans probability 31-69% — far
+# wider than a true coin flip — and the marginal-edge cohort the canary
+# exists to measure concentrates exactly there.  The exemption mirrors the
+# provisional lane's tuition cap: below 50c the information is cheap
+# (1-50c risk/contract at 1-ct sizing); above it the veto binds because
+# the measured-toxic cohort (2026-10-07: negative despite 59-61% win
+# rates) was entries paying 60c+ for directional edge — and directional
+# existence is answered cheaply before the expensive-side question is
+# even worth asking.  Kill switch: MERID_CANARY_COINFLIP_EXEMPT=0.
+MERID_CANARY_COINFLIP_EXEMPT = os.environ.get(
+    "MERID_CANARY_COINFLIP_EXEMPT", "1"
+).strip().lower() in ("1", "true", "yes")
+MERID_CANARY_COINFLIP_EXEMPT_MAX_PRICE_C = float(
+    os.environ.get("MERID_CANARY_COINFLIP_EXEMPT_MAX_PRICE_C", "50")
+)
 
 # 2026-09-23: Market-anchor shrinkage.  Kalshi short-dated crypto binaries are
 # arbitraged tick-for-tick against spot and are essentially perfectly
@@ -9766,10 +9785,24 @@ def _compute_trade_decision_impl(
                 # n=46 — every one of those fills was an underdog pick the
                 # veto would have blocked).  The anti-directional HARD floor
                 # (p<0.10) still binds downstream for all lanes.
+                # 2026-12-21: tuition-capped coin-flip exemption, lane-
+                # scoped by construction — this variable is consumed only
+                # by the canary core-gates expression; the generic path's
+                # ``_yes_coinflip_eff`` enforcement is untouched.  See the
+                # module constants for the rationale.
+                _yes_coinflip_canary = _yes_coinflip_eff
+                if (
+                    _yes_coinflip_eff is not None
+                    and MERID_CANARY_COINFLIP_EXEMPT
+                    and yes_price_cents is not None
+                    and float(yes_price_cents) < MERID_CANARY_COINFLIP_EXEMPT_MAX_PRICE_C
+                ):
+                    indicators["yes_coinflip_canary_exempt"] = _yes_coinflip_eff
+                    _yes_coinflip_canary = None
                 _core_gates_ok = (
                     yes_depth_ok
                     and not tail_guard_violation_yes
-                    and _yes_coinflip_eff is None
+                    and _yes_coinflip_canary is None
                     and not _yes_hi_price
                 )
                 _measurement_gates_ok = (
@@ -9787,10 +9820,21 @@ def _compute_trade_decision_impl(
                 if not _measurement_gates_ok and _core_gates_ok:
                     indicators["canary_measurement_gates_bypassed"] = True
             else:
+                # 2026-12-21: same tuition-capped exemption as the yes side —
+                # lane-scoped by construction (see module constants).
+                _no_coinflip_canary = _no_coinflip_eff
+                if (
+                    _no_coinflip_eff is not None
+                    and MERID_CANARY_COINFLIP_EXEMPT
+                    and no_price_cents is not None
+                    and float(no_price_cents) < MERID_CANARY_COINFLIP_EXEMPT_MAX_PRICE_C
+                ):
+                    indicators["no_coinflip_canary_exempt"] = _no_coinflip_eff
+                    _no_coinflip_canary = None
                 _core_gates_ok = (
                     no_depth_ok
                     and not tail_guard_violation_no
-                    and _no_coinflip_eff is None
+                    and _no_coinflip_canary is None
                 )
                 _measurement_gates_ok = (
                     no_evidence_ok
