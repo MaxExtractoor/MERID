@@ -2665,6 +2665,17 @@ def apply_model_edge_floor_gate(decision: TradeDecision) -> TradeDecision:
         # below the universal 4c floor by construction).  Same exemption
         # contract as pinned_fav.
         return decision
+    if _floor_lane in ("canary_taker", "canary_maker"):
+        # 2026-12-21: same circularity class as the lanes below — the
+        # canary's admission window is marginal edge BELOW the dynamic
+        # threshold by construction, so a universal raw-edge floor is an
+        # effective ban on the exact cohort the lane exists to measure,
+        # not an information check.  The lane's own edge window (net >=
+        # MERID_CANARY_MIN_EDGE after fees) is the admission bound.
+        # Currently latent (MERID_MODEL_EDGE_FLOOR_CENTS=0.0 in .env) —
+        # lands so a future floor re-enable cannot silently re-starve
+        # the lane.
+        return decision
     if _floor_lane in (
         "threshold_cell",
         "current_build_provisional",
