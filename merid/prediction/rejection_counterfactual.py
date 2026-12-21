@@ -85,6 +85,19 @@ _COUNTERFACTUAL_REASON_PREFIXES = (
     # carry the shadow verdict (qualified_ex_cap + other_failures) so the
     # marginal >75c cohort is measurable without submitting anything.
     "entry_price_cap_",
+    # 2026-12-21 censorship repair: the structural-veto cascade wired
+    # 2026-12-19 fires *after* the edge gate and emits reasons that were
+    # never whitelisted here — zero moneyness_coin_flip / strike_orbiter /
+    # momentum_countertrend / spike_pin / cheap_longshot rows appear in
+    # 725k scanned lines (Dec 18-21) despite coinflip alone accounting for
+    # 61.7% of adequate positive-edge suppressions in the same window.
+    # Without these stems the counterfactual stream structurally cannot
+    # measure the vetoes that bind hardest on positive-edge opportunities.
+    "moneyness_coin_flip",
+    "strike_orbiter",
+    "momentum_countertrend",
+    "spike_created",
+    "cheap_longshot",
 )
 
 

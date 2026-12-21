@@ -14686,6 +14686,15 @@ class LeanAgent15m:
                 "no_effective_gate_edge_cents": _ind.get("no_effective_gate_edge_cents"),
                 "yes_gate_ev_cents": _ind.get("yes_gate_ev_cents"),
                 "no_gate_ev_cents": _ind.get("no_gate_ev_cents"),
+                # 2026-12-21: coinflip exemption cohort attribution.  Without
+                # these stamps, fills/rejections inside the adequate-edge or
+                # canary exemption cohorts are indistinguishable from organic
+                # flow in the spine — relaxation experiments become
+                # unattributable.
+                "yes_coinflip_adequate_edge_exempt": _ind.get("yes_coinflip_adequate_edge_exempt"),
+                "no_coinflip_adequate_edge_exempt": _ind.get("no_coinflip_adequate_edge_exempt"),
+                "yes_coinflip_canary_exempt": _ind.get("yes_coinflip_canary_exempt"),
+                "no_coinflip_canary_exempt": _ind.get("no_coinflip_canary_exempt"),
                 "yes_true_shortfall_cents": _ind.get("yes_true_shortfall_cents"),
                 "no_true_shortfall_cents": _ind.get("no_true_shortfall_cents"),
                 "yes_fee_reserve_cents": _ind.get("yes_fee_reserve_cents"),

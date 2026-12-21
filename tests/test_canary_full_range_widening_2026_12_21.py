@@ -101,6 +101,61 @@ def test_coinflip_adequate_edge_exemption():
     assert "_no_eff_edge >= _no_edge_eff_bound" in src
 
 
+def test_coinflip_adequate_edge_probe_gates():
+    """2026-12-21 bounded probe: the adequate-edge exemption is decoupled
+    from the canary cap and gated by asset + TTE floor knobs, both
+    default-permissive so unresolved deployments keep prior behavior."""
+    src = open(_SRC, encoding="utf-8").read()
+    assert "MERID_COINFLIP_ADEQUATE_EDGE_EXEMPT_MAX_PRICE_C" in src
+    assert "MERID_COINFLIP_ADEQUATE_EDGE_EXEMPT_ASSETS" in src
+    assert "MERID_COINFLIP_ADEQUATE_EDGE_EXEMPT_MIN_TTE_S" in src
+    # decoupled fallback chain: dedicated var -> canary var -> 65 default
+    assert 'os.environ.get("MERID_CANARY_COINFLIP_EXEMPT_MAX_PRICE_C", "65")' in src
+    # the probe gate binds both side exemptions
+    assert "_cf_probe_ok" in src
+    # asset gate defaults permissive only when the env list is empty
+    assert "not _cf_adequate_assets" in src
+    # TTE gate fails closed when the floor is positive and TTE is unknown
+    assert "seconds_to_expiry is not None" in src
+
+
+def test_rejection_stream_censorship_repair():
+    """2026-12-21: the structural-veto cascade reasons must be whitelisted
+    in the counterfactual stream — behaviorally verified."""
+    from merid.prediction.rejection_counterfactual import should_log
+    for reason in (
+        "moneyness_coin_flip(yes@55c,strike_dist=0.12%)",
+        "strike_orbiter_near(dist=0.04%)",
+        "strike_orbiter_unverified",
+        "momentum_countertrend_yes_dump(mom=-0.004)",
+        "momentum_countertrend_no_rip(mom=+0.005)",
+        "spike_created_yes_pin(mom=+0.004,regime=none,tier=asym)",
+        "cheap_longshot_hard_floor(px=8c<12c)",
+        "cheap_longshot_flb_premium(px=30c)",
+    ):
+        assert should_log(reason), f"still censored: {reason}"
+    # infrastructure noise stays excluded
+    assert not should_log("reconciliation_halted")
+    assert not should_log(None)
+    assert not should_log("")
+
+
+def test_coinflip_exemption_stamps_exported():
+    """The exemption cohort stamps must reach both telemetry surfaces —
+    without them relaxation experiments are unattributable."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    grid_src = open(os.path.join(root, "merid", "prediction", "agent_grid_15m.py"), encoding="utf-8").read()
+    tele_src = open(os.path.join(root, "merid", "prediction", "decision_telemetry.py"), encoding="utf-8").read()
+    for stamp in (
+        "yes_coinflip_adequate_edge_exempt",
+        "no_coinflip_adequate_edge_exempt",
+        "yes_coinflip_canary_exempt",
+        "no_coinflip_canary_exempt",
+    ):
+        assert stamp in grid_src, f"ctx missing {stamp}"
+        assert stamp in tele_src, f"telemetry record missing {stamp}"
+
+
 def test_canary_underdog_equal_dollar_sizing():
     """Underdog entries (<= 28c) scale up to 2 contracts for equal dollar risk."""
     grid_src = open(

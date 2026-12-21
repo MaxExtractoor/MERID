@@ -630,6 +630,20 @@ def build_asset_record(
         "no_gate_ev_cents": _first_float(
             _resolve(candidate, decision, ["no_gate_ev_cents"], ["no_gate_ev_cents"])
         ),
+        # 2026-12-21: coinflip exemption cohort stamps (the value is the
+        # original veto reason string when the exemption fired, else absent).
+        "yes_coinflip_adequate_edge_exempt": _resolve(
+            candidate, decision, ["yes_coinflip_adequate_edge_exempt"], ["yes_coinflip_adequate_edge_exempt"]
+        ),
+        "no_coinflip_adequate_edge_exempt": _resolve(
+            candidate, decision, ["no_coinflip_adequate_edge_exempt"], ["no_coinflip_adequate_edge_exempt"]
+        ),
+        "yes_coinflip_canary_exempt": _resolve(
+            candidate, decision, ["yes_coinflip_canary_exempt"], ["yes_coinflip_canary_exempt"]
+        ),
+        "no_coinflip_canary_exempt": _resolve(
+            candidate, decision, ["no_coinflip_canary_exempt"], ["no_coinflip_canary_exempt"]
+        ),
         "yes_true_shortfall_cents": _first_float(
             _resolve(candidate, decision, ["yes_true_shortfall_cents"], ["yes_true_shortfall_cents"])
         ),

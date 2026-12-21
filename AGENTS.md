@@ -8198,24 +8198,316 @@ probe methodology in `scripts/_cf_probe_corruption.py`.
 2. `MERID_EDGE_EXIT_BUFFER_CENTS=4` in `.env`: requires market bid to exceed fair value by >= 4c
    before triggering `EDGE-REALIZATION` / overpay profit exit, eliminating +0.14c penny scratches.
 
-## 2026-12-21 (risk-sizing audit) Equal-dollar-risk underdog sizing + 5-position risk alignment
+## 2026-12-21 (risk-sizing audit) Equal-dollar-risk sizing, 5-position cardinality, correlated-exposure caps
 
-**Risk and sizing audit findings:**
-1. **Sizing risk skew**: High-price bets (62c) were risking 3.5x more dollar capital ($0.62) than cheap
-   underdog entries (18c = $0.18) because canary entries were clamped to fixed 1.0 contract regardless
-   of price.  A single loss at 62c required 6 consecutive 18c wins to offset.
-2. **Concurrent capacity**: System has 5 assets (BTC, ETH, SOL, XRP, DOGE). `GlobalSlotAllocator`
-   allows 1 position per asset (`MAX_POSITIONS_PER_ASSET=1`) and `MERID_MAX_CONCURRENT_POSITIONS=5`
-   enables up to 5 concurrent positions across all 5 assets under the $11 total exposure cap.
-   Telemetry was disambiguated so `risk_guard:position_limit` logs whether the block was per-asset
-   or global concurrent.
+**Authoritative current risk contract.**  The prior fixed-contract sizing model was economically
+inverted: one contract at 18c risked $0.18 while one contract at 94c risked $0.94+, so the same
+"1ct" lane size concentrated 5x more loss capacity in the worst payoff-asymmetry cohort.  The
+correct sizing primitive for a fully collateralized binary is worst-case upfront cost:
 
-**Repairs applied:**
-- `merid/prediction/agent_grid_15m.py` & `merid/loop_15m.py`: `_canary_lane_max_contracts` now accepts
-  `price_cents`. When entry price <= 28c (`MERID_CANARY_CHEAP_MAX_PRICE_C`), underdog entries scale
-  to 2.0 contracts (`MERID_CANARY_CHEAP_2CT_ENABLED=1`), maintaining equal dollar risk (<= $0.50)
-  across price tiers.
-- At 25c: 2 contracts = $0.50 max risk, paying +24c..+30c on wins (easily offsetting 30-40c losses).
-- At 50c: 1 contract = $0.50 max risk.
-- Disambiguated `risk_guard:position_limit` (asset-specific) from `risk_guard:total_concurrent_limit`
-  (global concurrent cap).
+```text
+risk_cap_contracts = per_trade_loss_budget_cents / (entry_price_cents + entry_fee_cents)
+final_contracts   = min(requested, lane_cap, fractional_Kelly, risk_cap,
+                        cash_fit, exposure_fit, strip_correlation_fit, window_plan_fit)
+```
+
+All contract quantities are centi-contract precise (0.01ct grid).  Entry fee is included because
+it is non-refundable upfront cost; for KX*15M taker orders use the quadratic fee
+`0.07*C*P*(1-P)`.  The active crypto 15m series is taker-fee-only (`fee_type=quadratic`), so maker
+fee reserve is zero, but the router rechecks the effective role at the final wire price.
+
+### Resolved production values (`.env`, git-ignored but required on the production box)
+
+```text
+MERID_RISK_SCALED_SIZING_ENABLED=1
+MERID_PER_TRADE_LOSS_BUDGET_CENTS=50       # ~=2.4% of current ~$20.64 equity
+MERID_MAX_STAKE_PCT_SHARD_CASH=0.025       # dynamic 2.5% per-idea backstop
+MERID_FIXED_EXPOSURE_CAP_USD=2.50          # 5 assets x 1 position x 50c budget
+MERID_WINDOW_PLAN_BUDGET_USD=2.50
+MERID_WINDOW_PLAN_ORDER_CAP_USD=0.50
+MERID_WINDOW_PLAN_PER_ASSET_CAP_USD=0.50
+MERID_WINDOW_PLAN_CORR_CAP_PCT=0.75        # same-side committed <= $1.875/window
+MERID_STRIP_CONC_MAX_SAME_SIDE_FRAC=0.10   # same-side strip <=10% of total equity
+MERID_STRIP_CONC_MAX_SAME_SIDE_USD=0.10    # legacy alias; despite name, also a fraction
+MERID_MAX_POSITIONS_PER_ASSET=1
+MERID_MAX_CONCURRENT_POSITIONS=5
+MERID_MAX_CONTRACTS_PER_ORDER=6
+MERID_KELLY_SIZING_MAX_CONTRACTS=6
+MERID_MAX_STAKE_PCT_EQUITY=0.025            # ~=51c at current equity; entry-fee-inclusive stake cap
+MERID_KS_TRAILING_EQUITY_HALT_PCT=0.40
+MERID_KS_CONSECUTIVE_LOSS_HALT=12
+MERID_CANARY_CHEAP_MAX_PRICE_C=28
+MERID_CANARY_CHEAP_MAX_CONTRACTS=2
+```
+
+### Repairs implemented in this audit
+
+- `merid/prediction/unified_sizing.py`: added `risk_scaled_contracts_for_price()` and enforced the
+  per-trade loss budget inside `compute_order_size()` itself.  This is deliberately centralized:
+  direct router submissions and lane resubmissions cannot bypass a decision-layer-only clamp.
+  Failure of this control rejects size fail-closed.
+- `merid/prediction/trade_decision.py`: approved decision size is now price/fee-aware before the
+  candidate is stamped, so upstream approval, window-plan admission, and router final sizing see
+  the same economic ceiling.
+- `merid/loop_15m.py` + `merid/event_venues/kalshi/order_router.py`: bounded-lane probe floors are
+  no longer a fixed 1ct at every price.  A 94c probe now floors near 0.52ct (~50c all-in risk)
+  instead of risking ~95c; a 25c cheap probe can carry ~1.89ct (~47c premium + fee risk).
+- `merid/prediction/agent_grid_15m.py`: fixed-size probe lanes normalize to the equal-dollar probe
+  size, never above the decision-approved size.  Cheap canary entries <=28c use a separate 2ct
+  ceiling (`MERID_CANARY_CHEAP_MAX_CONTRACTS`), but fractional Kelly and the 50c risk budget can
+  still size lower.  Probe-helper failure returns zero rather than silently reverting to the
+  legacy fixed-contract cap.
+- `merid/risk/global_slot_allocator.py` + `merid/config/live_config.py`:
+  `MERID_MAX_POSITIONS_PER_ASSET` and `MERID_MAX_CONCURRENT_POSITIONS` are now first-class
+  live-config safety keys.  `MERID_PER_TRADE_LOSS_BUDGET_CENTS` and
+  `MERID_RISK_SCALED_SIZING_ENABLED` are likewise schema-declared, with the budget resolved as a
+  one-way cap (50c profile ceiling, which production explicitly confirms).  Resolution verified:
+  per-asset=1, global=5, contracts/order=6, aggregate exposure=$2.50.  Env may lower but not
+  raise these caps.  The unresolved
+  `ResolvedLiveConfig` fallback is fail-closed at the same $2.50/6ct/1-per-asset posture rather
+  than the legacy $11/11ct profile ceiling, so pre-resolution consumers cannot fail open.
+- `merid/prediction/agent_grid_15m.py`: position-count enforcement now counts live exposure only.
+  Zero-contract cache rows and positions past the settlement expiry buffer no longer consume the
+  per-asset or global position budget.  Per-asset counting includes overlapping windows; the slot
+  allocator remains the pre-fill/working-order backstop.
+- `merid/prediction/unified_sizing.py`: Kelly fractions and the same-side strip budget now use
+  total account equity as their bankroll base, while free trading-shard cash remains a separate
+  collateral-feasibility cap.  Using free cash as the risk-budget base double-counted already-open
+  positions: every fill reduced cash and recursively shrunk later Kelly/correlation capacity even
+  when account wealth was unchanged.  Regression coverage pins the split (`$20 equity / $10 free
+  cash` must not halve Kelly size or reject a strip-compliant order).
+- `merid/risk/global_slot_allocator.py`: the allocator/router chokepoint now enforces
+  `max_concurrent_positions` itself instead of relying solely on upstream agent-grid counting.
+  Agent-grid policy can be bypassed by future direct router callers; the fixed-cap reservation
+  layer cannot.
+- `merid/risk/unified_risk_manager.py`: total/category/correlated exposure checks now use
+  `max(process-local exposure, exact position-cache acquisition cost)`.  The manager's internal
+  ledger is process-local, so without this cache floor a restart could forget already-open risk
+  even though the position cache correctly rehydrated it.  The snapshot is read outside the
+  risk-manager lock to avoid lock inversion with position-cache realized-PnL callbacks.
+- `merid/prediction/agent_grid_15m.py`: the cheap-canary contract ceiling is now independently
+  lowerable.  The previous `max(base_cap, cheap_cap)` expression masked any cheap-tier cap below
+  the ordinary lane cap.
+- `merid/risk/kill_switches.py`: removed hard-coded production logic that rejected a real $105
+  daily loss as "test data".  Risk controls must never encode fixture values as market truth.
+- `MERID_SLOT_EXPIRY_BUFFER_SECONDS` default lowered 120s -> 15s.  Expiry fixes the settlement
+  outcome and ends market risk; keeping the slot for two minutes consumed 13% of the next 15m
+  window without reducing downside.  The remaining 15s covers clock/boundary skew only, while
+  locked settlement cash is handled by collateral feasibility checks rather than risk cardinality.
+- `merid/prediction/directional_regime.py`: same-side strip entries now carry their market ticker,
+  and terminal flat positions release that strip exposure immediately.  Previously only settlement
+  attribution cleared the entry, so an early full exit could keep the correlated same-side budget
+  occupied for the rest of the 15m strip even though market risk was already zero.
+- Same-side strip cost is now explicitly **directional premium exposure** (`price x contracts`) in
+  both recording and sizing.  Non-refundable entry fees are excluded from this correlation measure;
+  the independent 50c per-trade loss budget remains the premium-plus-fee worst-case cash control.
+  The sizing clamp previously mixed fee-inclusive candidate cost with fee-exclusive open cost.
+- The `$2.50` allocator/fixed-exposure cap is likewise **premium exposure**, not a fee-inclusive
+  cash-loss invariant.  That is coherent because the cardinality cap is five positions and every
+  automated entry is independently bounded to at most 50c premium-plus-entry-fee; five maximum-risk
+  entries therefore remain at or below roughly $2.50 all-in even though the allocator's own unit is
+  premium-only.  Do not mix fee-inclusive open cost into either exposure ledger without changing
+  the cap semantics deliberately.
+- `merid/risk/kill_switches.py`: daily-loss kill now honors `daily_loss_enabled` (it previously
+  could fire even when disabled).  The already-armed consecutive-loss brake is now actually fed:
+  settlement PnL in `fills_ledger.py` and realized exit deltas in `position_cache.py` call
+  `risk_controller.record_pnl()`.  Realized-PnL events carry idempotency keys (fill id or
+  settlement market key) persisted in `risk_kill_switch.json`, so settlement-poller replay after
+  a restart cannot advance the same loss twice.  Partial exits aggregate by market into one
+  economic episode and update the streak only at terminal close/settlement; a partial win can no
+  longer erase the streak before the position outcome is known, and multiple partial losses cannot
+  count as multiple independent losing trades.  `MERID_KS_CONSECUTIVE_LOSS_HALT=12` is a
+  deliberately loose tail brake, not a normal-regime trading rule.
+- `tests/conftest.py`: unrelated legacy sizing tests pin `MERID_RISK_SCALED_SIZING_ENABLED=0`;
+  production behavior is explicitly covered by `tests/test_risk_sizing_position_limits_2026_12_21.py`.
+  Legacy fixed-dollar Kelly tests were updated to current fractional-Kelly + hard-ceiling doctrine.
+- Stake-at-risk now uses **total account equity**, not declining free shard cash.  The legacy
+  `MERID_MAX_STAKE_PCT_SHARD_CASH` spelling remains only as an alias; canonical production config is
+  `MERID_MAX_STAKE_PCT_EQUITY=0.025`.  On a $2.50 trading shard the old denominator made 2.5% a
+  ~6c cap and recursively strangled later independent asset slots as positions consumed collateral.
+  The cap is evaluated on upfront premium + entry fee; shard cash remains a separate collateral
+  feasibility check.
+- `merid/event_venues/kalshi/order_router.py`: sync and async per-asset entry-window enforcement
+  now agree.  The sync path no longer clears the current-window marker while rejecting a duplicate
+  entry (which silently disabled the defense for the rest of that window), and cleanup/rebuild both
+  ignore expired-market cache rows through the same live-position filter used by risk cardinality.
+- `merid/event_venues/kalshi/order_router.py`: late wire mutations now revalidate the independent
+  50c loss budget at final price/count/fee role before the wire is built or sent.  Passivity
+  repricing, pinned-fav taker enforcement, and maker-to-taker conversion can no longer turn an
+  admission-time valid size into an over-budget final order while merely passing the aggregate
+  slot-cap check; invalid mutations leave the prior atomic slot reservation untouched.
+- `merid/event_venues/kalshi/order_router.py`: slot exposure uses held-outcome acquisition cost.
+  Normal BUY_YES/BUY_NO entries are unchanged, but cross-leg entries such as SELL_YES opening long
+  NO now reserve the complement cost (`100 - traded_price`) rather than the traded leg's price.
+- `merid/risk/unified_risk_manager.py`: if daily/weekly loss brakes are ever re-enabled, their
+  3x-per-trade anchor is the 50c equal-loss entry budget, not the aggregate $2.50 portfolio cap.
+  The legacy anchor made the dormant brake ~15x looser than designed.
+- Dormant stop-loss posture in `config/profiles/kalshi_crypto_15m_v2.yaml` was aligned with the
+  same budget (`hard_unrealized_loss_cap_usd: 0.50`).  Loss stops remain disabled; this only keeps
+  the dormant configuration economically coherent.
+
+### Portfolio interpretation
+
+Five assets means five possible independent position slots, **not permission to carry five full
+same-direction crypto bets**.  BTC/ETH/SOL/XRP/DOGE share a large common crypto factor; external
+Kelly/portfolio guidance treats correlated positions as one effective position.  Therefore the
+same-side window cap (75% of $2.50) and strip cap (10% of total equity) can clamp the fourth/fifth
+same-side entry even though the cardinality limit is five.  Mixed-side or uncorrelated flow can
+still use all five asset slots.  This is intended risk behavior, not a flow bug.
+
+### Verification commands
+
+Use the durable-scan opt-out on the production spindle or pytest can spend minutes fingerprinting
+`data/` before tests start:
+
+```bash
+MERID_TEST_SKIP_DURABLE_SCAN=1 python -m pytest   tests/test_risk_sizing_position_limits_2026_12_21.py   tests/test_unified_sizing.py tests/test_kelly_criterion.py   tests/test_kelly_dollar_alignment.py tests/test_layered_risk_caps.py -q
+
+MERID_TEST_SKIP_DURABLE_SCAN=1 python -m pytest   tests/test_global_slot_allocator.py tests/test_position_limit_fix_2026_07_14.py   tests/test_asset_level_position_limit_fix_2026_07_18.py   tests/test_order_router_depth_sizing_slot_limit.py -q
+```
+
+### Residual risk / non-goals
+
+- Fractional Kelly remains estimate-dependent.  DR-Kelly (`MERID_KELLY_DR_*`) subtracts probability
+  uncertainty, but if calibration is badly wrong no sizing rule can manufacture positive EV.
+- Many lane-specific env vars remain outside the live-config hash schema; they still apply through
+  direct `os.environ` reads.  The core cardinality, exposure, risk-scaled-sizing, window-plan,
+  shard-stake, and same-side strip controls are schema-managed, but a full schema migration for every lane cap
+  remains future work.
+- The consecutive-loss brake is intentionally loose and can never capture all correlated downside;
+  the primary portfolio controls are per-trade dollar risk, aggregate exposure, and same-side caps.
+
+## 2026-12-21 (late) positive-executable-edge veto map — coinflip dominant, unlock evidence still thin
+
+**Audit artifacts:** `scripts/positive_executable_edge_veto_audit.py` writes
+`reports/positive_executable_edge_veto_audit_2026-12-21.{json,md}` plus
+`reports/positive_executable_edge_veto_audit_2026-12-21_cells.csv`.  Input is
+`logs/decision_telemetry.jsonl*` joined to `logs/settlement_outcomes.jsonl`;
+the rotating telemetry coverage is only ~2-3h, so this is a current-tape
+opportunity map, not a standalone promotion study.
+
+**Measured slice (2026-12-21 18:30:51Z -> 21:16:30Z):**
+2,645 positive executable-edge evals, 1,152 adequate/gate-clearing evals across
+51 markets.  `moneyness_coin_flip` is the dominant structural suppressor:
+711/1,152 adequate-positive evals (61.7%), 44 unique markets, all 11 window
+starts.  The coinflip cohort is concentrated exactly where the current cap
+binds: 96.3% at 50-65c, zero observed <=50c adequate coinflip rows, 92.4% NO,
+66.1% at TTE 600-900s.  Asset eval frequency: DOGE 326, XRP 145, BTC 142,
+SOL 87, ETH 11; unique-market coverage: BTC 11, DOGE 10, SOL 10, XRP 9, ETH 4.
+572/711 coinflip evals (80.5%) clear even the unrelieved route-required edge;
+the rest are marginal/rescue-bound positives.  Positive edge outside this
+cohort is a different population: sub-threshold positives concentrate in cheap
+0-20c tails and do not justify a blanket threshold reduction.
+
+**Outcome humility:** frequency-weighted settled CF for the coinflip rows was
++21.63c (151 evals), but the first-opportunity market/side dedup had only 8
+settled market-sides (+18.52c) and full-route-clear only 7 (+15.13c); the
+frequency-weighted cluster bootstrap over only 7 settled markets was
+[-8.53c, +40.14c].  Asset-level signs in this tiny sample are regime noise, not
+asset proof.  The older 21,641-row spine scan remains a strong prior (55-70c
++4.23c, TTE>=300 positive, BTC/SOL/DOGE positive, ETH/XRP negative), but it is
+also evaluation-frequency-weighted, violently day/regime dependent, and its
+saved detail rows omit ticker, preventing market-level dedup.  Treat both
+sources as priors/hypotheses, not independent promotion evidence.
+
+**Implementation pitfalls found (must fix before any experiment is trusted):**
+- `MERID_COINFLIP_ADEQUATE_EDGE_EXEMPT` inherits its ceiling from
+  `MERID_CANARY_COINFLIP_EXEMPT_MAX_PRICE_C`.  Raising that one variable would
+  widen both the adequate-edge exemption and the marginal canary probe cohort,
+  confounding the measurement.  Add a separate adequate-edge cap env before
+  any reopen.
+- The `*_coinflip_adequate_edge_exempt` / `*_coinflip_canary_exempt` indicator
+  stamps are not explicitly whitelisted into the decision-telemetry/spine
+  export surfaces.  Do not assume the cohort is independently measurable until
+  those stamps are exported and verified in a emitted/filled record.
+
+**Recommended posture:** no blanket coinflip-veto removal and no broad
+threshold reduction.  If the operator elects to challenge the cap, use a
+pre-registered, risk-sized measurement cohort rather than fixed contracts:
+50<price<=65c, TTE>=300s, preferably full-route-edge-clearing, BTC/SOL/DOGE
+first (positive long-run priors); keep XRP/ETH blocked or probe-only because
+their long-run priors are negative.  The current 50c cap was imposed for
+payoff asymmetry, but equal-dollar-risk sizing now controls worst-case upfront
+cost by price, so loss size is no longer a sufficient reason by itself to
+sacrifice the entire 50-65c measurement pocket.  Graduation/rollback must use
+realized fills by asset x side x price x TTE cell, not quoted-price CF alone.
+## 2026-12-21 (night) veto-relaxation counterfactual verdicts — full rejection-stream scan + coinflip bounded probe
+
+**Question (operator):** when positive executable edge appeared but a veto
+killed it, would the entry have won — and which vetoes earn relaxation?
+
+**Dataset:** full-scan of the rotated rejection-counterfactual stream —
+725,700 rejection rows Dec-18 15:13Z -> Dec-21 ~22:00Z (3.07d), 137,345
+positive-executable-edge rows joined to 69,656 settlements -> 114,411
+settled rows -> 4,888 per-veto first-opportunity market-sides (one
+hypothetical entry per market+side *within each veto cohort* — the honest
+relaxation unit).  CF = ride-to-settlement at logged executable price net
+of taker entry fee.  Scripts: `scripts/scan_rejected_candidates_veto_cf.py`,
+`scripts/analyze_veto_cf_rejected.py`; report:
+`reports/veto_relaxation_verdicts_2026-12-21.md`; machine-readable:
+`reports/veto_cf_verdicts_2026-12-21.json`.
+
+**Negative control validates method + thresholds:** sub-threshold positive
+edges realize +0.17c NO (n=1,366) / -0.20c YES (n=1,219) — breakeven.  The
+dynamic edge thresholds are calibrated; lowering them is not worth it.
+
+**Verdicts (adequate-edge subset, first-opportunity, entry-fee CF):**
+
+- **Validated vetoes (KEEP at full strength):** countertrend_no_rally
+  n=326 -4.10c (20-40c band CI-clean: winrate 0.22, -7.91c, p=0.997),
+  bookflow_yes_pressure n=403 -2.72c, countertrend_yes_selloff n=312
+  -1.25c, bookflow_no_pressure -0.89c, market_fade -1.67c, bounded_domain
+  -2.96c.  The structural cascade is anti-predictive exactly where it
+  fires — it is protecting, not killing, positive edge.
+- **tail_lcb_gate n=144 +2.01c, win 0.89, CI [-3.1,+7.0] — HOLD/MEASURE.**
+  Broadest positive cohort (4d, 49 hour-buckets, both sides, all assets)
+  but CI straddles zero and realized-fill priors in the 85-95c zone are
+  the worst in the system (pf maker adverse selection).  Stream now
+  measures it; revisit when the sample doubles.
+- **100%-win high-price cohorts are degenerate, not proof:**
+  trend_yes_hi_btc_r120 15/15 and regime_not_confirmed 13/13 wins at
+  91-94c — but 15/15 occurs with ~33% probability at exactly-breakeven
+  winrate (93c entries), the bootstrap cannot express the -92c pin-break
+  tail the veto exists for, and cross-asset simultaneity cuts independent
+  episodes to ~6-8.  KEEP; measure.
+- evidence_soft_penalty (11/11) is a single-day cluster;
+  entry_price_cap n=21 single-day; evidence_empty n=15 +9c interesting
+  but small — all MEASURE, none relax.
+
+**Critical measurement defect found + fixed:** `moneyness_coin_flip` —
+61.7% of adequate positive-edge suppressions — was **structurally censored
+from the rejection stream** (zero rows in 725,700): the 2026-12-19
+structural cascade fires after the edge gate but its reasons were never
+whitelisted in `rejection_counterfactual.py`.  Also censored:
+strike_orbiter, momentum_countertrend, spike_created, cheap_longshot.
+Fixed in this commit; these vetoes become CF-measurable going forward.
+
+**The relaxation that IS earned (bounded probe, deployed via .env):**
+
+```text
+MERID_COINFLIP_ADEQUATE_EDGE_EXEMPT_MAX_PRICE_C=65   # decoupled from canary cap
+MERID_COINFLIP_ADEQUATE_EDGE_EXEMPT_ASSETS=BTC,SOL,DOGE
+MERID_COINFLIP_ADEQUATE_EDGE_EXEMPT_MIN_TTE_S=300
+```
+
+Evidence basis: the n=21,641 scan strata (+4.23c at 55-70c, positive only
+TTE>=300s and BTC/SOL/DOGE; ETH/XRP negative).  This does not contradict
+the session-close payoff-asymmetry cap: that rationale holds for
+unfiltered entries, the exemption requires edge >= full dynamic
+requirement, and equal-dollar-risk sizing (risk-sizing audit section)
+now controls worst-case loss by price — loss size is no longer a reason
+to sacrifice the measured-positive pocket.  Canary cap untouched (the two
+caps are decoupled in code; the adequate-edge cap falls back to the canary
+var only when the dedicated var is unset).
+
+**Measurement instrumentation shipped (prerequisite for attribution):**
+`*_coinflip_adequate_edge_exempt` / `*_coinflip_canary_exempt` stamps now
+exported through agent_grid ctx -> decision telemetry record -> spine.
+Pre-registered endpoint: realized fills + CF of the stamped cohort at
+n>=30 market-sides or 2 weeks, stratified asset x side x price
+(50-55/55-65) x TTE (300-600/600-900).  Rollback: cohort CF CI upper < 0,
+or >= 3 same-episode losses in 24h -> cap back to 50 / narrow assets.
+Graduation: CI lower > 0 at n>=60 -> consider ETH/XRP as separate probe.
+
+Regression coverage: `tests/test_canary_full_range_widening_2026_12_21.py`
+(probe gates, censorship repair behavioral pins, stamp export pins).

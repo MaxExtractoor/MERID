@@ -9098,13 +9098,53 @@ def _compute_trade_decision_impl(
     # When a candidate clears its dynamic edge threshold and entry price is <= 65c,
     # lift the coin-flip veto so adequate-edge candidates are not vetoed on standard lanes.
     if os.environ.get("MERID_COINFLIP_ADEQUATE_EDGE_EXEMPT", "1").strip().lower() in ("1", "true", "yes"):
-        _cf_adequate_cap = float(os.environ.get("MERID_CANARY_COINFLIP_EXEMPT_MAX_PRICE_C", "65"))
+        # 2026-12-21: decoupled from the canary probe cap.  The adequate-edge
+        # exemption is evidence-backed (n=21,641 settled CF scan) while the
+        # canary cap governs the *marginal* probe cohort — widening one must
+        # not silently widen the other.  Falls back to the canary var so
+        # existing deployments keep their resolved behavior unless the
+        # dedicated var is set explicitly.
+        _cf_adequate_cap = float(os.environ.get(
+            "MERID_COINFLIP_ADEQUATE_EDGE_EXEMPT_MAX_PRICE_C",
+            os.environ.get("MERID_CANARY_COINFLIP_EXEMPT_MAX_PRICE_C", "65"),
+        ))
+        # 2026-12-21 bounded-probe gates (verdict report
+        # reports/veto_relaxation_verdicts_2026-12-21.md): the positive CF
+        # evidence for reopening the 50-65c pocket is asset- and TTE-
+        # stratified — BTC/SOL/DOGE and TTE>=300s positive in the long-run
+        # scan, ETH/XRP and sub-300s negative.  Both filters default
+        # permissive (empty asset set = all assets; floor 0 = no TTE gate)
+        # so existing resolved behavior is unchanged unless .env narrows
+        # them deliberately.
+        _cf_adequate_assets = {
+            a.strip().upper()
+            for a in os.environ.get(
+                "MERID_COINFLIP_ADEQUATE_EDGE_EXEMPT_ASSETS", ""
+            ).split(",")
+            if a.strip()
+        }
+        _cf_adequate_min_tte = float(os.environ.get(
+            "MERID_COINFLIP_ADEQUATE_EDGE_EXEMPT_MIN_TTE_S", "0"
+        ) or 0)
+        _cf_asset_ok = (
+            not _cf_adequate_assets
+            or str(asset or "").upper() in _cf_adequate_assets
+        )
+        try:
+            _cf_tte_ok = _cf_adequate_min_tte <= 0 or (
+                seconds_to_expiry is not None
+                and float(seconds_to_expiry) >= _cf_adequate_min_tte
+            )
+        except (TypeError, ValueError):
+            _cf_tte_ok = False
+        _cf_probe_ok = _cf_asset_ok and _cf_tte_ok
         if (
             _yes_coinflip_eff is not None
             and _yes_eff_edge is not None
             and _yes_edge_eff_bound is not None
             and _yes_eff_edge >= _yes_edge_eff_bound
             and (yes_price_cents is None or float(yes_price_cents) <= _cf_adequate_cap)
+            and _cf_probe_ok
         ):
             _yes_coinflip_eff = None
             indicators["yes_coinflip_adequate_edge_exempt"] = _coinflip_block
@@ -9114,6 +9154,7 @@ def _compute_trade_decision_impl(
             and _no_edge_eff_bound is not None
             and _no_eff_edge >= _no_edge_eff_bound
             and (no_price_cents is None or float(no_price_cents) <= _cf_adequate_cap)
+            and _cf_probe_ok
         ):
             _no_coinflip_eff = None
             indicators["no_coinflip_adequate_edge_exempt"] = _coinflip_block
