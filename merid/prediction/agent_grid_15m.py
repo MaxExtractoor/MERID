@@ -11472,6 +11472,28 @@ class LeanAgent15m:
                     _cn_taker = _dl_route.cheap_no_entry_basis() == "ask"
                 except Exception:
                     _cn_taker = False
+            # 2026-12-21 (canary taker-cross): the canary_taker lane is the
+            # bounded marginal-edge probe — its candidates are evidence-
+            # missing BY DESIGN (the lane exists to generate that evidence),
+            # so _probe_restricted is always true for it and the generic
+            # probe restriction flipped every emission post-only.  Live
+            # evidence: 10 canary submissions on 2026-12-21, all post-only,
+            # zero fills — the lane measured nothing, re-creating the exact
+            # starvation the 2026-12-20 weeding removed at the decision
+            # layer.  The lane's edge is evaluated at the ask on the taker
+            # fee basis (net edge >= 0.25c AFTER taker fees), so the IOC
+            # cross is the economics the admission actually priced — the
+            # same justification as the four lane carve-outs above.  Tuition
+            # stays bounded: 1 contract, MERID_CANARY_DAILY_MAX cap.
+            # canary_maker is unaffected — its edge is maker-evaluated and
+            # it correctly rests post-only.  Kill switch:
+            # MERID_CANARY_TAKER_CROSS=0 restores the post-only restriction.
+            _ct_taker = (
+                _decision_lane == "canary_taker"
+                and os.environ.get(
+                    "MERID_CANARY_TAKER_CROSS", "1"
+                ).strip().lower() in ("1", "true", "yes")
+            )
             _cross_as_taker = (
                 _bounded_taker_cross
                 and liquidity_role == "taker"
@@ -11481,6 +11503,7 @@ class LeanAgent15m:
                     or _wq_taker
                     or _lt_taker
                     or _cn_taker
+                    or _ct_taker
                 )
             )
             if (
@@ -11491,6 +11514,7 @@ class LeanAgent15m:
                 and not _wq_taker
                 and not _lt_taker
                 and not _cn_taker
+                and not _ct_taker
             ):
                 logger.info(
                     "[PROBE-NO-TAKER] asset=%s side=%s lane=%s - taker cross "
