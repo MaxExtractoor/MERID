@@ -9093,6 +9093,31 @@ def _compute_trade_decision_impl(
         "settlement_lane_pre_window"
     )
 
+    # 2026-12-21: Counterfactual cohort scan on n=21,641 settled coin-flip vetoed
+    # candidates proved the adequate-edge cohort realized +2.97c/ct (+4.23c at 55-70c).
+    # When a candidate clears its dynamic edge threshold and entry price is <= 65c,
+    # lift the coin-flip veto so adequate-edge candidates are not vetoed on standard lanes.
+    if os.environ.get("MERID_COINFLIP_ADEQUATE_EDGE_EXEMPT", "1").strip().lower() in ("1", "true", "yes"):
+        _cf_adequate_cap = float(os.environ.get("MERID_CANARY_COINFLIP_EXEMPT_MAX_PRICE_C", "65"))
+        if (
+            _yes_coinflip_eff is not None
+            and _yes_eff_edge is not None
+            and _yes_edge_eff_bound is not None
+            and _yes_eff_edge >= _yes_edge_eff_bound
+            and (yes_price_cents is None or float(yes_price_cents) <= _cf_adequate_cap)
+        ):
+            _yes_coinflip_eff = None
+            indicators["yes_coinflip_adequate_edge_exempt"] = _coinflip_block
+        if (
+            _no_coinflip_eff is not None
+            and _no_eff_edge is not None
+            and _no_edge_eff_bound is not None
+            and _no_eff_edge >= _no_edge_eff_bound
+            and (no_price_cents is None or float(no_price_cents) <= _cf_adequate_cap)
+        ):
+            _no_coinflip_eff = None
+            indicators["no_coinflip_adequate_edge_exempt"] = _coinflip_block
+
     yes_qualifies = (
         yes_depth_ok
         and _yes_deadzone_block is None

@@ -91,6 +91,16 @@ def test_coinflip_canary_exemption_tuition_capped():
     assert src.count("_no_coinflip_eff") >= 3
 
 
+def test_coinflip_adequate_edge_exemption():
+    """Adequate-edge candidates (edge >= threshold) <= 65c lift the coin-flip veto."""
+    src = open(_SRC, encoding="utf-8").read()
+    assert "MERID_COINFLIP_ADEQUATE_EDGE_EXEMPT" in src
+    assert "yes_coinflip_adequate_edge_exempt" in src
+    assert "no_coinflip_adequate_edge_exempt" in src
+    assert "_yes_eff_edge >= _yes_edge_eff_bound" in src
+    assert "_no_eff_edge >= _no_edge_eff_bound" in src
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0

@@ -8148,3 +8148,35 @@ Rule: **never file-copy a sqlite db+wal while ANY process that has it open is
 alive, even if it appears stalled** — verify zero holders first.  Diagnose
 malformation by chunked rowid probes before assuming real corruption; chunk-
 probe methodology in `scripts/_cf_probe_corruption.py`.
+
+## 2026-12-21 (session-close) Payoff asymmetry remediation + cheap entry path un-suppression
+
+**Root causes diagnosed from post-restart trading review (12 positions, 75% win rate, net -34c):**
+1. **Upside capped early**: `MERID_HARD_PROFIT_LOCK_CENTS=90` (default 90c) and `EDGE-REALIZATION`
+   exited winners as soon as price ticked +1c..+3c (+0.8c net after taker fees), forfeiting the
+   +10c..+25c settlement payoff.
+2. **Downside held to zero**: `MERID_PROFIT_ONLY_EXITS=1` (`loss_sell_blocked`) and
+   `MERID_DISABLE_LOSS_STOPS=1` prohibited sells below entry (`[BREAKEVEN-FLOOR]`), forcing
+   every losing position to ride all the way to 0c settlement (-40c, -76c).  A single -76c loss
+   wiped out 38 average +2c wins.
+3. **High-price toxic pocket leakage**: `current_build_provisional` domain was 20-89c, allowing it
+   to enter XRP NO @ 75c (-76.32c loss).  Our 21,641 counterfactual scan showed >=70c entries are
+   net-negative (-1.69c/ct).
+4. **Strong-edge coin-flip dead zone**: Candidates with strong edge (>= threshold) near strikes (|z|<0.5)
+   were blocked by `_no_coinflip_eff` on standard lanes, and could not fall back to canary (which only
+   evaluates sub-threshold edge).
+5. **25-29c underdog suppression**: `MERID_MIN_HELD_PRICE_CENTS=30` blocked the 25-29c pocket despite
+   the codebase's empirical audit showing +18.5c/trade (47% win).
+
+**Fixes applied (committed & deployed):**
+- `merid/prediction/trade_decision.py`: lifted coin-flip veto on all lanes for candidates clearing
+  their dynamic edge threshold (`eff_edge >= edge_eff_bound`) when entry price <= 65c
+  (`MERID_COINFLIP_ADEQUATE_EDGE_EXEMPT=1`, kill switch intact).
+- `.env`:
+  - `MERID_MIN_HELD_PRICE_CENTS=25`: unlocks the verified +18.5c 25-29c underdog entries.
+  - `MERID_HARD_PROFIT_LOCK_CENTS=97`: raised 90->97c; stops scratching winners at +1c; lets
+    winning favorites pay out +8c..+10c or settle at 100c, expanding the win/loss payoff ratio.
+  - `MERID_PROVISIONAL_PRICE_MAX_CENTS=66` & `MERID_PROVISIONAL_COINFLIP_EXEMPT_MAX_PRICE_C=65`:
+    caps provisional entries to <= 65c, barring toxic >=70c wipeouts.
+  - `MERID_MONEYNESS_BLOCK_BAND_LO_CENTS_*_XRP=50` (50-89.99c): quarantines XRP from buying expensive
+    contracts where it historically realized -7.7c/ct.
