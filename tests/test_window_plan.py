@@ -14,6 +14,7 @@ import os
 import sys
 import threading
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -402,6 +403,118 @@ def test_record_submission_durable_and_release(tmp_path):
         wp.release_reservation("d2")
         st3 = wp._get_state("26OCT251445")
         assert "d2" not in st3.pending
+
+
+def test_terminal_zero_fill_release_and_wire_attempt_detection():
+    """Router-side terminal zero-fill outcomes free budget immediately.
+
+    The 2026-12-22 live replay showed a pre-submit router veto leave a 0.5ct
+    reservation in place for the 45s pending TTL, blocking three later valid
+    retries as window_plan_no_size.  Terminal zero-fill is certain — no
+    resting order or fill can materialize — so it must not wait for the TTL.
+    """
+    p1, p2, p3 = _patches()
+    with p1, p2, p3:
+        ok, _, _, _ = wp.admit(
+            ticker="KXBTC15M-26OCT251445-45", asset="BTC", side="yes",
+            price_cents=90, requested_count=1.0, tte_s=500, decision_id="dz",
+        )
+        assert ok
+        st = wp._get_state("26OCT251445")
+        assert "dz" in st.pending
+
+        terminal_zero = SimpleNamespace(
+            is_terminal=True,
+            has_execution=False,
+            requires_recovery=False,
+            submission_attempted=False,
+            exchange_request_sent=False,
+        )
+        assert wp.order_result_wire_attempted(terminal_zero) is False
+        assert wp.release_terminal_zero_fill_reservation("dz", terminal_zero) is True
+        assert "dz" not in st.pending
+
+        wire_ioc = SimpleNamespace(
+            is_terminal=True,
+            has_execution=False,
+            requires_recovery=False,
+            submission_attempted=True,
+            exchange_request_sent=True,
+        )
+        assert wp.order_result_wire_attempted(wire_ioc) is True
+
+        intent = SimpleNamespace(
+            _final_wire_client_order_id="wire_final",
+            _wire_client_order_id="wire_retry",
+            client_order_id="wire_intent",
+        )
+        assert wp.order_result_wire_client_order_id(wire_ioc, intent) == "wire_final"
+        result_with_wire = SimpleNamespace(wire_client_order_id="wire_result")
+        assert wp.order_result_wire_client_order_id(result_with_wire, intent) == "wire_result"
+        assert wp.order_result_wire_client_order_id(None, None) is None
+
+
+def test_terminal_zero_fill_release_protects_live_or_unknown_exposure():
+    p1, p2, p3 = _patches()
+    with p1, p2, p3:
+        ok, _, _, _ = wp.admit(
+            ticker="KXBTC15M-26OCT251445-45", asset="BTC", side="yes",
+            price_cents=90, requested_count=1.0, tte_s=500, decision_id="dlive",
+        )
+        assert ok
+        st = wp._get_state("26OCT251445")
+
+        resting = SimpleNamespace(is_terminal=False, has_execution=False, requires_recovery=False)
+        assert wp.release_terminal_zero_fill_reservation("dlive", resting) is False
+        assert "dlive" in st.pending
+
+        partial = SimpleNamespace(is_terminal=True, has_execution=True, requires_recovery=False)
+        assert wp.release_terminal_zero_fill_reservation("dlive", partial) is False
+        assert "dlive" in st.pending
+
+        unknown = SimpleNamespace(is_terminal=False, has_execution=False, requires_recovery=True)
+        assert wp.release_terminal_zero_fill_reservation("dlive", unknown) is False
+        assert "dlive" in st.pending
+
+        unacked_wire = SimpleNamespace(
+            is_terminal=True,
+            has_execution=False,
+            requires_recovery=False,
+            submission_attempted=True,
+            exchange_request_sent=True,
+            exchange_ack_received=False,
+        )
+        assert wp.release_terminal_zero_fill_reservation("dlive", unacked_wire) is False
+        assert "dlive" in st.pending
+
+        acked_zero_fill = SimpleNamespace(
+            is_terminal=True,
+            has_execution=False,
+            requires_recovery=False,
+            submission_attempted=True,
+            exchange_request_sent=True,
+            exchange_ack_received=True,
+        )
+        assert wp.release_terminal_zero_fill_reservation("dlive", acked_zero_fill) is True
+        assert "dlive" not in st.pending
+
+        ok, _, _, _ = wp.admit(
+            ticker="KXBTC15M-26OCT251445-45", asset="BTC", side="yes",
+            price_cents=90, requested_count=1.0, tte_s=500, decision_id="dprewire",
+        )
+        assert ok
+        st = wp._get_state("26OCT251445")
+        prewire_not_submitted = SimpleNamespace(
+            status="not_submitted",
+            is_terminal=False,
+            has_execution=False,
+            requires_recovery=False,
+            submission_attempted=False,
+            exchange_request_sent=False,
+            exchange_ack_received=False,
+        )
+        assert wp.release_terminal_zero_fill_reservation("dprewire", prewire_not_submitted) is True
+        assert "dprewire" not in st.pending
 
 
 def test_sort_deterministic():

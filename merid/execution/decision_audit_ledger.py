@@ -3084,10 +3084,6 @@ class DecisionAuditLedger:
         _fill = float(orow["actual_fill_price_cents"])
         _fee = float(orow["actual_entry_fee_cents"] or 0.0)
         _settle_leg = float(settle_val if _held == "yes" else (100 - settle_val))
-        # Thesis P&L: entry vs settlement, as if held.  Persisted in
-        # realized_net_pnl_cents (legacy name) — evidence keeps learning from
-        # this; it says whether the entry thesis was right.
-        _net_pnl_cents = _settle_leg - _fill - _fee
 
         # Capital-realized P&L: what the account actually booked for this
         # lot (exit proceeds for exited qty + settlement for the residual).
@@ -3103,9 +3099,21 @@ class DecisionAuditLedger:
             if pre_capital is _PRECOMPUTE_UNSET
             else pre_capital
         )
-        if _cap is not None and _cap["attribution"] == "held_to_settlement":
-            # Held lots realize exactly the thesis value; keep one number.
-            _cap["realized_pnl_cents"] = _net_pnl_cents
+
+        # Thesis P&L: entry vs settlement as if the whole target lot had been
+        # held.  Quantities are contracts (quantity_cc/100), while fill prices
+        # are cents/contract and entry costs already include aggregate fees.
+        # The fills ledger is authoritative for multi-contract/fractional
+        # sizing; the legacy one-contract fallback is retained only when the
+        # lot cannot be resolved there.
+        if _cap is not None and float(_cap.get("entry_qty") or 0.0) > 1e-9:
+            _net_pnl_cents = (
+                float(_cap["entry_qty"]) * _settle_leg
+                - float(_cap["entry_cost_cents"])
+            )
+        else:
+            _net_pnl_cents = _settle_leg - _fill - _fee
+
         _capital_pnl = _cap["realized_pnl_cents"] if _cap is not None else None
         _attribution = _cap["attribution"] if _cap is not None else "unresolved"
         conn.execute(
@@ -6869,7 +6877,10 @@ def compute_capital_realized_pnl(
     exit_qty = sum(t["exit_qty"] for t in targets)
     exit_value = sum(t["exit_value"] for t in targets)
     exit_fee = sum(t["exit_fee"] for t in targets)
-    entry_cost = sum(t["px"] * t["qty"] + t["fee"] for t in targets)
+    entry_qty = sum(t["qty"] for t in targets)
+    entry_notional = sum(t["px"] * t["qty"] for t in targets)
+    entry_fee = sum(t["fee"] for t in targets)
+    entry_cost = entry_notional + entry_fee
     settle_leg = 0.0
     if residual > 1e-9:
         if settle_value_yes_cents is None:
@@ -6887,6 +6898,10 @@ def compute_capital_realized_pnl(
         "realized_pnl_cents": pnl,
         "exited_qty": exit_qty,
         "held_qty": residual,
+        "entry_qty": entry_qty,
+        "entry_notional_cents": entry_notional,
+        "entry_fee_cents": entry_fee,
+        "entry_cost_cents": entry_cost,
         "exit_vwap_cents": (exit_value / exit_qty if exit_qty > 1e-9 else None),
         "attribution": attribution,
     }

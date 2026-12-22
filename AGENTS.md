@@ -64,6 +64,63 @@ deployment must set these explicitly.
   `audit_writer_unhealthy` still gates entries — readiness is earned by
   draining, never by relaxing the gate.
 
+### Audit DB hot rotation (2026-12-22)
+
+The post-2026-12-02 hot `decision_audit.db` grew to ~20GB on the production
+spindle and the writer backlog pinned near the shed ceiling, blocking entries
+with `audit_writer_unhealthy`.  A two-day hot-tail rebuild was attempted, but
+the parent-row copy measured only ~129KB/s: wide JSON rows are overflow-page
+chains scattered across the multi-GB file, so the copy is random-read-bound
+rather than sequential.  That rebuild shape is **not operationally viable**
+when the goal is restoring entries promptly.
+
+Recovery used a non-destructive rotation instead: with the server stopped,
+`decision_audit.db`, `-wal`, and `-shm` were renamed together to
+`data/archive/decision_audit_legacy_20261222.db*` (no checkpoint, no rows
+deleted, WAL preserved for later offline recovery), and a fresh hot DB was
+created at the canonical path.  `decision_audit_gaps` row
+`audit_db_rotation_2026_12_22_1911_1926` marks the hot-DB continuity boundary.
+The live evidence artifact survived the rotation because
+`data/decision_audit_evidence_outcomes.db` is the incremental source: the
+first post-rotation refresh succeeded in ~2s with coverage_fraction=1.0.
+
+Operational rules:
+
+- Rotate `db`, `db-wal`, and `db-shm` **together** under a shared archived
+  basename; never delete or truncate the archived WAL before an offline
+  integrity/recovery pass.
+- Treat rotation as a recovery action, not routine retention.  Prefer the
+  scheduled prune/writer batching in normal operation; rotate when the hot
+  store is structurally too large to drain and the companion evidence store
+  is healthy enough to preserve admission evidence.
+- Rebuild/analyze archived DBs offline.  Do not run a tail-copy rebuild
+  against the production path while entries are down unless measured copy
+  throughput proves the downtime acceptable.
+
+### Window-plan and settlement-PnL accounting repairs (2026-12-22)
+
+Live post-rotation replay exposed two accounting defects that are now part of
+the executable contract:
+
+- **Window-plan reservations are exposure reservations, not submission
+  quota.**  A certain zero-exposure router outcome (pre-submit reject,
+  `not_submitted` with no wire bytes, or an acknowledged terminal zero-fill)
+  releases budget immediately; an unacknowledged wire send remains reserved
+  because the venue may still have accepted it.  Real wire attempts consume
+  durable submission quota keyed by the exact wire `client_order_id`
+  propagated from `OrderResult` or the normalized intent request.  The
+  2026-12-22 pre-fix replay showed one pre-wire stale-decision veto blocking
+  three later candidates as `window_plan_no_size`.
+- **Settlement outcome PnL is quantity aggregate.**  `realized_net_pnl_cents`
+  remains the thesis value (whole entry lot held to settlement) and
+  `capital_realized_pnl_cents` the account-realized value, but both must use
+  `quantity_cc` and aggregate fees from the fills ledger.  Example from live:
+  2ct NO@14 with $0.0169 total entry fee settling losing is **−29.69c**, not
+  −15.69c (the old one-contract-price-plus-aggregate-fee formula).
+- Canary telemetry invariants compare emitted canary probes against the
+  canary lane floor in `*_effective_required_edge_cents`; the route/formula
+  bound remains diagnostic only for those lanes.
+
 ### Audit DB corruption event + WAL ops rules (2026-11-23)
 
 `decision_audit.db` suffered main-file page corruption after a manual
@@ -1620,6 +1677,14 @@ lower bounds > 0). YES-side cells fail OOS and are excluded.
   the ~19GB decision_audit.db, so `MERID_LIVE_EVIDENCE_EXPORT=0` stays.
   `scripts/live_evidence_refresh.py` runs it on a query_only connection;
   scheduled task `MERID live evidence refresh` runs every 12h.
+- **Calibration refits are cross-process singleton maintenance**
+  (2026-12-22): `calibration_health` now writes `<artifact>.refit.lock`
+  before spawning and adopts/retires that lock across server restarts.
+  Refit children may outlive the trading process; do not start a second
+  manual refit while a lock whose pid/cmdline matches the script exists.
+  Completed orphan outputs are promoted only if the tmp file is complete
+  valid JSON.  Windows spawns run at idle priority because the evidence
+  scan reads hundreds of MB on the production spindle.
 - **Bounded-lane sizing**: `MERID_BOUNDED_LANE_MAX_CONTRACTS` (default 1)
   caps BOUNDED_POST_ONLY_LANES per-order contracts; set to 6 in .env —
   lane-specific caps subordinate it where present (pinned-fav enforces 2,

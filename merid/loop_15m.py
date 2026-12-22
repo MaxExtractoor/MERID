@@ -8774,17 +8774,22 @@ async def _run_loop(self) -> None:
                             # Execute candidate and check if order was actually submitted
                             order_submitted = await self._execute_candidate(candidate, tick_id)
 
-                            # 2026-10-25: window plan — the wire attempt is real
-                            # only when the order was actually submitted; consume
-                            # a durable submission slot and bind the coid so the
-                            # pending reservation reconciles against monitor/ledger.
-                            if order_submitted:
+                            # 2026-10-25: window plan — consume a durable slot
+                            # for every exchange-bound wire attempt (including
+                            # terminal zero-fill IOCs/exchange rejects) and bind
+                            # the coid so the pending reservation reconciles
+                            # against monitor/ledger.  Pre-wire router vetoes do
+                            # not consume quota.
+                            if order_submitted or candidate.get("_window_plan_wire_attempt"):
                                 try:
                                     from merid.prediction import window_plan as _wp_rec
                                     if _wp_rec.plan_enabled():
                                         _wp_rec.record_submission(
                                             str(candidate.get("decision_id") or candidate_id),
-                                            client_order_id=candidate.get("client_order_id"),
+                                            client_order_id=(
+                                                candidate.get("_window_plan_wire_client_order_id")
+                                                or candidate.get("client_order_id")
+                                            ),
                                             ticker=ticker,
                                         )
                                 except Exception as _wp_rec_err:
@@ -14612,13 +14617,36 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
             ticker, kalshi_side, edge_yes, edge_no, min_edge
         )
 
-        # Route order — mark the candidate router-engaged so a pre-wire drop
-        # upstream can release its lane submission reservation; once the
-        # router runs it owns the attempt accounting (pre-wire release or
-        # consumed reject) and the caller must not release again.
+        # Route order — mark the candidate router-engaged so upstream pre-wire
+        # drops do not double-release lane reservations.  Router outcomes are
+        # reconciled here: terminal zero-fill orders release their window-plan
+        # budget immediately, while real wire attempts consume the plan quota.
         candidate["_router_engaged"] = True
         candidate["_reject_detail"] = {"stage": "router_call"}
         result = await route_order_async(intent)
+
+        try:
+            from merid.prediction import window_plan as _wp_result
+            if _wp_result.order_result_wire_attempted(result):
+                candidate["_window_plan_wire_attempt"] = True
+                # Durable submission accounting must key the wire identity,
+                # not merely the decision/candidate id.  Timeout results can
+                # omit result.wire_client_order_id even though the normalized
+                # request builder already stamped the exact coid on the intent.
+                _wire_coid = _wp_result.order_result_wire_client_order_id(result, intent)
+                if _wire_coid:
+                    candidate["_window_plan_wire_client_order_id"] = _wire_coid
+            if _wp_result.plan_enabled():
+                _wp_result.release_terminal_zero_fill_reservation(
+                    str(
+                        candidate.get("decision_id")
+                        or candidate.get("candidate_id")
+                        or ""
+                    ),
+                    result,
+                )
+        except Exception as _wp_result_err:
+            logger.debug("[WINDOW-PLAN] router-result reconciliation failed: %s", _wp_result_err)
 
         # Post-result accounting and audit log.  Risk/position exposure is recorded
         # in the single canonical path inside order_router (_route_live) using the

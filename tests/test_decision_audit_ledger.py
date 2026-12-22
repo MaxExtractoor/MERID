@@ -1060,8 +1060,11 @@ def _settle_no_position(
     dec_id: str,
     exit_rows: List[Dict[str, Any]],
     settled_yes: bool,
+    entry_qty_cc: int = 100,
+    entry_price: int = 46,
+    entry_fee_cost: float = 0.0,
 ) -> Dict[str, Any]:
-    """NO entry at 54 (venue sell-YES@46), optional exits, then settlement.
+    """NO entry (venue sell-YES at ``entry_price``), optional exits, then settlement.
 
     Returns the persisted outcome row plus what the safety consumers saw.
     """
@@ -1074,7 +1077,8 @@ def _settle_no_position(
         dec.ticker,
         [
             {"fill_id": f"{dec_id}_entry", "decision_trace_id": dec_id,
-             "side": "yes", "action": "sell", "price": 46,
+             "side": "yes", "action": "sell", "price": entry_price,
+             "qty_cc": entry_qty_cc, "fee_cost": entry_fee_cost,
              "created_time": "2026-10-13T10:00:00+00:00"},
             *exit_rows,
         ],
@@ -1102,8 +1106,8 @@ def _settle_no_position(
         fill_id=f"{dec_id}_entry",
         execution_outcome_side="yes",
         execution_action="sell",
-        execution_price_cents=46,
-        entry_fee_cents=0.0,
+        execution_price_cents=entry_price,
+        entry_fee_cents=entry_fee_cost * 100.0,
     )
     close_ts = dec.timestamp_utc.timestamp() + float(dec.seconds_to_expiry)
     ledger.record_settlement(
@@ -1181,6 +1185,28 @@ def test_held_to_settlement_capital_equals_thesis(
     assert row["capital_realized_pnl_cents"] == pytest.approx(-54.0)
     assert row["exit_attribution"] == "held_to_settlement"
     assert row["side_throttle"] == ("no", pytest.approx(-54.0))
+
+
+def test_multi_contract_held_settlement_scales_thesis_and_capital(
+    tmp_db: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """2026-12-22 live replay: 2ct NO@14 with $0.0169 aggregate fee settled
+    losing.  The outcome row must book the whole lot (-29.69c), not the
+    one-contract price plus aggregate fee (-15.69c)."""
+    monkeypatch.delenv("MERID_SAFETY_PNL_SOURCE", raising=False)
+    row = _settle_no_position(
+        tmp_db, tmp_path, monkeypatch,
+        dec_id="dec_cap_2ct",
+        exit_rows=[],
+        settled_yes=True,
+        entry_qty_cc=200,
+        entry_price=86,
+        entry_fee_cost=0.0169,
+    )
+    assert row["realized_net_pnl_cents"] == pytest.approx(-29.69)
+    assert row["capital_realized_pnl_cents"] == pytest.approx(-29.69)
+    assert row["exit_attribution"] == "held_to_settlement"
+    assert row["side_throttle"] == ("no", pytest.approx(-29.69))
 
 
 def test_safety_pnl_source_thesis_rollback(

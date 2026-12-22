@@ -28,8 +28,8 @@ Design:
     (net signed delta ~ 0 -> not committed).
   * Submissions are counted durably (consume-then-suppress sidecar JSON,
     same discipline as window_quota) so the wire quota survives restarts.
-    A submission slot is consumed only when the loop reports the order
-    actually reached execution (order_submitted=True); pre-wire deaths
+    A submission slot is consumed for any exchange-bound wire attempt,
+    including a terminal zero-fill IOC or exchange reject; pre-wire deaths
     release the budget reservation without consuming a slot.
   * Pacing: the submission quota is partitioned across TTE cells by
     configured shares of measured +EV density; allowance is cumulative so
@@ -63,7 +63,7 @@ import logging
 import os
 import time
 from decimal import Decimal, ROUND_DOWN
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -722,8 +722,7 @@ async def admit_async(**kwargs):
 
 def record_submission(decision_id: str, *, client_order_id: Optional[str] = None,
                       ticker: str = "") -> None:
-    """Called when the loop reports order_submitted=True — the wire attempt
-    is real, so consume a durable submission slot and bind the coid."""
+    """Consume a durable submission slot for a real exchange-bound wire attempt."""
     if not decision_id:
         return
     suffix = window_suffix(ticker) or (_state.suffix if _state else None)
@@ -751,12 +750,83 @@ def record_submission(decision_id: str, *, client_order_id: Optional[str] = None
 
 
 def release_reservation(decision_id: str) -> None:
-    """Release the budget reservation for a candidate that died pre-wire
-    (never consumed a submission slot).  Idempotent."""
+    """Release a budget reservation that cannot convert into live exposure."""
     if not decision_id or _state is None:
         return
     if _state.pending.pop(decision_id, None) is not None:
-        logger.info("[WINDOW-PLAN] released pre-wire reservation decision_id=%s", decision_id)
+        logger.info("[WINDOW-PLAN] released reservation decision_id=%s", decision_id)
+
+
+def order_result_wire_attempted(result: Any) -> bool:
+    """True when the router outcome represents an exchange-bound wire attempt."""
+    return bool(
+        result is not None
+        and (
+            bool(getattr(result, "submission_attempted", False))
+            or bool(getattr(result, "exchange_request_sent", False))
+        )
+    )
+
+
+def order_result_wire_client_order_id(result: Any, intent: Any = None) -> Optional[str]:
+    """Best-effort exact client_order_id dispatched on the wire.
+
+    Timeout/ambiguous results may omit ``result.wire_client_order_id`` even
+    though the request builder stamped the normalized coid on the intent.
+    Durable submission accounting needs that exact identity so a retry with a
+    replacement coid consumes a new submission while a duplicate of the same
+    wire attempt remains idempotent.
+    """
+    values = [getattr(result, "wire_client_order_id", None)]
+    if intent is not None:
+        values.extend((
+            getattr(intent, "_final_wire_client_order_id", None),
+            getattr(intent, "_wire_client_order_id", None),
+            getattr(intent, "client_order_id", None),
+        ))
+    for value in values:
+        if value:
+            return str(value)
+    return None
+
+
+def release_terminal_zero_fill_reservation(decision_id: str, result: Any) -> bool:
+    """Release a reservation whose order is terminally complete with zero fills.
+
+    Unknown/in-flight outcomes — including a terminal-looking local result
+    after an unacknowledged wire send — keep the TTL-protected reservation
+    because the venue may still acknowledge or fill the order; partial/filled
+    outcomes keep it until the authoritative fills ledger converts it to
+    committed exposure.
+    """
+    if not decision_id or result is None or _state is None:
+        return False
+    if bool(getattr(result, "requires_recovery", False)):
+        return False
+    # A terminal-looking result after an unacknowledged wire send is not proof
+    # of zero exposure: the venue may have accepted/filled it.  Only an acked
+    # terminal outcome (or a pre-submit/local rejection) may release budget.
+    if order_result_wire_attempted(result) and not bool(
+        getattr(result, "exchange_ack_received", False)
+    ):
+        return False
+    _terminal = bool(getattr(result, "is_terminal", False))
+    if not _terminal:
+        # ``not_submitted`` is deliberately outside OrderResult.is_terminal
+        # (no venue request completed), but when no wire bytes were sent it is
+        # still a certain zero-exposure terminal outcome for window budget.
+        _status = str(getattr(result, "status", "") or "")
+        _prewire_not_submitted = (
+            _status == "not_submitted" and not order_result_wire_attempted(result)
+        )
+        if not _prewire_not_submitted:
+            return False
+    if bool(getattr(result, "has_execution", False)):
+        return False
+    if decision_id not in _state.pending:
+        return False
+    release_reservation(decision_id)
+    return True
 
 
 def sort_candidates(candidates) -> list:

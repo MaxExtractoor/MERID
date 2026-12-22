@@ -424,6 +424,7 @@ data/fade_gate_state.json
 data/paper_positions.json
 data/probability_tail_calibration.json.bak-*
 data/probability_tail_calibration.json.refit-*.tmp.json
+data/probability_tail_calibration.json.refit.lock
 data/probability_tail_calibration.refit_full.json
 data/probability_tail_calibration_v*.json
 data/quarantine_sweep_*.json
@@ -534,6 +535,8 @@ web/react/nul
 *.db-wal
 *.smoke_artifact
 data/kalshi_book_archiver.lock
+data/kalshi_book_archiver.heartbeat.json.tmp
+data/live_entry_evidence.pre_rotation_backup_*.json
 data/preserved_book_archive_*/
 data/quarantine_test_artifacts_*/
 tools/*.exe

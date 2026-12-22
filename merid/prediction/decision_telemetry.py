@@ -1311,13 +1311,24 @@ def _validate_record_invariants(record: Dict[str, Any]) -> List[str]:
                     f"{best_side}_true_shortfall={true_short} != "
                     f"enforced_bound({enforced_bound}) - gate_ev({gate_ev})"
                 )
-            if code == "CANDIDATE_EMITTED" and (
-                float(gate_ev) < float(enforced_bound) - 0.51
-            ):
-                violations.append(
-                    f"CANDIDATE_EMITTED but gate_ev={gate_ev} < "
-                    f"enforced_bound={enforced_bound} (side={best_side})"
-                )
+            if code == "CANDIDATE_EMITTED":
+                # Canary lanes intentionally admit positive-edge probes below
+                # the route/formula bound; their enforced admission authority
+                # is the lane floor stamped in effective_required_edge.  The
+                # route-comparison bound remains in effective_gate_edge for
+                # shortfall diagnostics, so using it here false-flags every
+                # valid canary emit (observed live 2026-12-22, DOGE NO@14).
+                emission_bound = enforced_bound
+                lane = str(record.get("decision_lane") or record.get("entry_lane") or "")
+                if lane in ("canary_taker", "canary_maker"):
+                    lane_floor = record.get(f"{best_side}_effective_required_edge_cents")
+                    if lane_floor is not None:
+                        emission_bound = lane_floor
+                if float(gate_ev) < float(emission_bound) - 0.51:
+                    violations.append(
+                        f"CANDIDATE_EMITTED but gate_ev={gate_ev} < "
+                        f"enforced_bound={emission_bound} (side={best_side})"
+                    )
         elif best_ev is not None and bound is not None and shortfall is not None:
             if abs(float(shortfall) - max(0.0, bound - float(best_ev))) > 0.51:
                 violations.append(

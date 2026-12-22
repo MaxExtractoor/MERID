@@ -462,3 +462,28 @@ def test_invariant_candidate_emitted_uses_enforced_bound():
     )
     violations = dt._validate_record_invariants(record)
     assert not any("CANDIDATE_EMITTED" in v for v in violations), violations
+
+
+def test_invariant_canary_emit_uses_lane_floor_not_route_bound():
+    """2026-12-22 live replay: DOGE NO@14 canary emitted with gate_ev=1.586c
+    below the 4.0c route bound but above the 0.25c canary floor."""
+    record = _econ_record(
+        terminal_code="CANDIDATE_EMITTED",
+        decision_lane="canary_taker",
+        best_executable_ev_cents=1.586,
+        yes_ev_net_cents=-13.353,
+        no_ev_net_cents=1.586,
+        no_gate_ev_cents=1.586,
+        no_effective_gate_edge_cents=4.0,
+        no_effective_required_edge_cents=0.25,
+        no_route_required_edge_cents=4.0,
+        no_true_shortfall_cents=2.414,
+        edge_shortfall_cents=0.0,
+    )
+    violations = dt._validate_record_invariants(record)
+    assert not any("CANDIDATE_EMITTED" in v for v in violations), violations
+
+    record["no_gate_ev_cents"] = -0.5
+    record["no_true_shortfall_cents"] = 4.5
+    violations = dt._validate_record_invariants(record)
+    assert any("CANDIDATE_EMITTED" in v for v in violations), violations

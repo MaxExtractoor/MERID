@@ -33,6 +33,11 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+try:  # psutil is a production dependency; keep import tolerant for tooling.
+    import psutil  # type: ignore
+except Exception:  # pragma: no cover - defensive fallback only
+    psutil = None  # type: ignore
+
 logger = logging.getLogger(__name__)
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -188,6 +193,116 @@ def _check_interval_s() -> float:
         return 300.0
 
 
+def _refit_lock_path(artifact: Path) -> Path:
+    return artifact.with_name(f"{artifact.name}.refit.lock")
+
+
+def _read_refit_lock(lock_path: Path) -> Dict[str, Any]:
+    try:
+        payload = json.loads(lock_path.read_text(encoding="utf-8"))
+        return payload if isinstance(payload, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_refit_lock(lock_path: Path, payload: Dict[str, Any]) -> None:
+    tmp = lock_path.with_name(lock_path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=1), encoding="utf-8")
+    os.replace(tmp, lock_path)
+
+
+def _pid_matches_script(pid: Any, script: Path) -> bool:
+    """True when ``pid`` is alive and its command line is this refit script."""
+    try:
+        pid_i = int(pid)
+    except Exception:
+        return False
+    if pid_i <= 0:
+        return False
+    if psutil is not None:
+        try:
+            proc = psutil.Process(pid_i)
+            if not proc.is_running():
+                return False
+            cmdline = " ".join(str(part) for part in (proc.cmdline() or []))
+            return str(script) in cmdline or script.name in cmdline
+        except Exception:
+            return False
+    try:  # pragma: no cover - psutil is present in production/tests.
+        os.kill(pid_i, 0)
+        return True
+    except Exception:
+        return False
+
+
+def _lock_payload_active(payload: Dict[str, Any], script: Path, now_ts: float) -> bool:
+    if not payload:
+        return False
+    pid = payload.get("pid")
+    if pid is None:
+        # Between atomic acquisition and the post-spawn pid update there is a
+        # short window with no pid.  Treat only a very fresh payload as active.
+        try:
+            return now_ts - float(payload.get("started_at") or 0.0) < 30.0
+        except Exception:
+            return False
+    return _pid_matches_script(pid, script)
+
+
+def _promote_or_clear_dead_refit_lock(spec: Dict[str, Any], now_ts: float) -> bool:
+    """Return True when the refit is active or an orphaned result was promoted.
+
+    Refit children intentionally outlive a server restart.  The in-memory
+    ``_state['refit_procs']`` map cannot see them in the next process, so the
+    lock file is the cross-process authority.  If the child is dead, promote a
+    complete JSON tmp artifact it left behind (the writer emits json.dump only
+    at the end) or clear the stale lock so a later tick can retry.
+    """
+    artifact = _ROOT / spec["path"]
+    script = _ROOT / (spec.get("refit") or {}).get("script", "")
+    lock_path = _refit_lock_path(artifact)
+    if not lock_path.exists():
+        return False
+    payload = _read_refit_lock(lock_path)
+    if _lock_payload_active(payload, script, now_ts):
+        return True
+    if not payload:
+        try:
+            # O_EXCL acquisition is visible before the spawning process finishes
+            # writing the initial payload.  A fresh unreadable/empty lock is a
+            # spawn in progress, not a stale lock to delete.
+            if now_ts - lock_path.stat().st_mtime < 30.0:
+                return True
+        except Exception:
+            pass
+
+    tmp_out = Path(str(payload.get("tmp") or "")) if payload.get("tmp") else None
+    promoted = False
+    if tmp_out is not None and tmp_out.exists():
+        try:
+            data = json.loads(tmp_out.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data:
+                os.replace(tmp_out, artifact)
+                promoted = True
+                logger.info(
+                    "[CALIB-HEALTH] promoted orphaned refit artifact %s -> %s",
+                    spec.get("name"),
+                    artifact.name,
+                )
+        except Exception:
+            pass
+    if not promoted and tmp_out is not None:
+        try:
+            tmp_out.unlink(missing_ok=True)
+        except Exception:
+            pass
+    try:
+        lock_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return bool(promoted)
+
+
 def _poll_refit_procs() -> None:
     """Reap finished refit subprocesses; promote their output atomically.
 
@@ -231,6 +346,10 @@ def _poll_refit_procs() -> None:
             except Exception:
                 pass
         procs.pop(name, None)
+        try:
+            _refit_lock_path(artifact).unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 def _spawn_refit(spec: Dict[str, Any]) -> bool:
@@ -247,9 +366,31 @@ def _spawn_refit(spec: Dict[str, Any]) -> bool:
         logger.warning("[CALIB-HEALTH] refit script missing: %s", script)
         return False
     artifact = _ROOT / spec["path"]
+    lock_path = _refit_lock_path(artifact)
+    started_at = time.time()
     tmp_out = artifact.with_name(
-        f"{artifact.name}.refit-{os.getpid()}-{int(time.time())}.tmp.json"
+        f"{artifact.name}.refit-{os.getpid()}-{int(started_at)}.tmp.json"
     )
+    lock_payload: Dict[str, Any] = {
+        "pid": None,
+        "started_at": started_at,
+        "tmp": str(tmp_out),
+        "artifact": str(artifact),
+        "script": str(script),
+    }
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as lock_f:
+            json.dump(lock_payload, lock_f)
+    except Exception:
+        try:
+            lock_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return False
     # Both refit scripts take the output path via --out (the walk-forward
     # builder gained the flag with this scheduler); extra args come first.
     cmd = (
@@ -261,13 +402,20 @@ def _spawn_refit(spec: Dict[str, Any]) -> bool:
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log_f = open(log_path, "ab", buffering=0)
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(_ROOT),
-            stdout=log_f,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-        )
+        popen_kwargs: Dict[str, Any] = {
+            "cwd": str(_ROOT),
+            "stdout": log_f,
+            "stderr": subprocess.STDOUT,
+            "stdin": subprocess.DEVNULL,
+        }
+        if os.name == "nt":
+            # Refits scan hundreds of MB on the production spindle.  They are
+            # useful background maintenance, never latency-critical trading
+            # work; idle priority keeps orderbook/audit IO ahead of the scan.
+            popen_kwargs["creationflags"] = getattr(subprocess, "IDLE_PRIORITY_CLASS", 0)
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        lock_payload["pid"] = proc.pid
+        _write_refit_lock(lock_path, lock_payload)
         _state.setdefault("refit_procs", {})[spec["name"]] = {
             "proc": proc,
             "tmp": str(tmp_out),
@@ -282,6 +430,10 @@ def _spawn_refit(spec: Dict[str, Any]) -> bool:
         return True
     except Exception as exc:
         logger.warning("[CALIB-HEALTH] refit spawn failed for %s: %s", spec["name"], exc)
+        try:
+            lock_path.unlink(missing_ok=True)
+        except Exception:
+            pass
         return False
 
 
@@ -338,6 +490,11 @@ def maybe_run_scheduled_refits(now: Optional[float] = None) -> Dict[str, Any]:
             entry = report[spec["name"]]
             if not entry.get("stale"):
                 continue
+            if _promote_or_clear_dead_refit_lock(spec, now_ts):
+                # An external refit is already consuming the spindle (or one
+                # just finished and was promoted).  Preserve the scheduler's
+                # one-heavy-job-at-a-time contract across process restarts.
+                return report
             last_attempt = float(
                 (_state.get("last_refit_attempt") or {}).get(spec["name"]) or 0.0
             )
