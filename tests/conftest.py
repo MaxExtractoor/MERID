@@ -98,6 +98,12 @@ _os.environ["MERID_DRIFT_LANE_ENABLED"] = "0"
 _os.environ["MERID_CHEAP_NO_LANE_ENABLED"] = "0"
 _os.environ["MERID_DISABLE_LOSS_STOPS"] = "0"
 _os.environ["MERID_SCOPE_PROBE_ENABLED"] = "0"
+# Equal-dollar-loss sizing is a production risk layer whose exact contract
+# counts would make unrelated legacy cap/Kelly tests order-dependent.  Pin it
+# off globally; tests/test_risk_sizing_position_limits_2026_12_21.py opts in
+# explicitly and verifies the production behavior.
+_os.environ["MERID_RISK_SCALED_SIZING_ENABLED"] = "0"
+_os.environ["MERID_PER_TRADE_LOSS_BUDGET_CENTS"] = "50"
 # 2026-12-19: the strike-doom entry cushion veto alters terminal reasons for
 # legacy decision tests built on adverse spot/strike geometry.  Pin it off
 # globally; exercised explicitly in tests/test_strike_doom_entry_veto.py.

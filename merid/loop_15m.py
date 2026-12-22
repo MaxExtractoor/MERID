@@ -487,7 +487,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone, timedelta
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN
 from typing import Any, Dict, List, Optional, Tuple
 from collections import Counter
 from enum import Enum
@@ -597,16 +597,18 @@ from merid.prediction.trade_decision import BOUNDED_POST_ONLY_LANES, LANE_STAMPE
 
 
 def _get_max_contracts_per_order() -> int:
-    """Return the authoritative per-order contract cap (canary = 1)."""
+    """Return the authoritative per-order contract cap."""
     try:
-        from merid.risk.global_slot_allocator import get_global_slot_allocator
+        from merid.risk.global_slot_allocator import (
+            get_max_contracts_per_order as _resolved_max_contracts_per_order,
+        )
 
-        return get_global_slot_allocator().max_contracts_per_order
+        return int(_resolved_max_contracts_per_order())
     except Exception:
         try:
-            return int(os.environ.get("MERID_MAX_CONTRACTS_PER_ORDER", "11"))
+            return min(int(os.environ.get("MERID_MAX_CONTRACTS_PER_ORDER", "6")), 6)
         except Exception:
-            return 11
+            return 6
 
 logger = get_logger("merid.loop_15m")
 
@@ -2455,6 +2457,45 @@ def apply_risk_size_ceiling_cc(requested_count, sizing_cap_count) -> float:
     return min(requested_cc, cap_cc) / 100.0
 
 
+def _held_outcome_fill_price_cents(fill: dict, fallback_price_cents) -> float:
+    """Convert a traded-leg fill price into held-outcome acquisition cost.
+
+    Router fill prices are in the traded outcome's price space.  Direct buys
+    hold that outcome, but cross-leg entries invert it: SELL_YES acquires NO
+    and SELL_NO acquires YES at the complement cost.  Using the traded leg here
+    can badly understate strip exposure (for example SELL_YES@10c is a 90c NO
+    position, not a 10c position).
+    """
+    try:
+        price = float(fallback_price_cents or 0.0)
+        if not (0.0 < price < 100.0):
+            return price
+        from merid.event_venues.kalshi.binary_price_space import (
+            parse_kalshi_side,
+            to_kalshi_side,
+        )
+
+        side_text = str((fill or {}).get("side") or "")
+        action_text = str((fill or {}).get("action") or "").lower()
+        try:
+            outcome, traded_action = parse_kalshi_side(side_text)
+        except Exception:
+            outcome, traded_action = parse_kalshi_side(
+                to_kalshi_side(side_text.lower(), action_text)
+            )
+        held_outcome = (
+            "yes" if outcome == "no" else "no"
+        ) if traded_action == "sell" else outcome
+        if held_outcome != outcome:
+            return 100.0 - price
+        return price
+    except Exception:
+        try:
+            return float(fallback_price_cents or 0.0)
+        except Exception:
+            return 0.0
+
+
 def _terminal_executed_cost_usd_from_result(result, fallback_cost_usd) -> float:
     """Return exact terminal executed cost when the router preserved it.
 
@@ -2503,12 +2544,13 @@ def _strip_cost_usd_from_result(result, fallback_price_cents, fallback_count) ->
         except Exception:
             wire_count_fp = Decimal("0")
     try:
-        wire_price_cents = float(fill.get("price_cents") or fallback_price_cents or 0)
+        traded_wire_price_cents = float(fill.get("price_cents") or fallback_price_cents or 0)
     except Exception:
-        wire_price_cents = float(fallback_price_cents or 0)
+        traded_wire_price_cents = float(fallback_price_cents or 0)
+    wire_price_cents = _held_outcome_fill_price_cents(fill, traded_wire_price_cents)
     if wire_count_fp <= 0 or wire_price_cents <= 0:
         return 0.0
-    return float((Decimal(wire_price_cents) * wire_count_fp) / Decimal("100"))
+    return float((Decimal(str(wire_price_cents)) * wire_count_fp) / Decimal("100"))
 
 
 def check_cf_rti_settlement_lock(
@@ -8281,13 +8323,21 @@ async def _run_loop(self) -> None:
 
                             # Use dynamic position sizing if enabled
                             try:
-                                from merid.prediction.unified_sizing import compute_order_size, shard_stake_cap_usd
-                                from merid.event_venues.kalshi.bankroll_service_v2 import get_equity_for_risk_calc_async
+                                from merid.prediction.unified_sizing import (
+                                    compute_fee_cents,
+                                    compute_order_size,
+                                    risk_scaled_contracts_for_price,
+                                )
+                                from merid.event_venues.kalshi.bankroll_service_v2 import (
+                                    get_available_cash_for_risk_calc_async,
+                                    get_equity_for_risk_calc_async,
+                                )
                                 from decimal import Decimal
                                 
-                                # Async cache-only read; never blocks the event loop on a balance fetch.
+                                # Async cache-only reads; never block the event loop on a balance fetch.
                                 bankroll_usd = await get_equity_for_risk_calc_async()
-                                if bankroll_usd is None:
+                                available_cash_usd = await get_available_cash_for_risk_calc_async()
+                                if bankroll_usd is None or available_cash_usd is None:
                                     # 2026-11-XX: No trustworthy bankroll state
                                     # (never fetched, ERROR, or outside the
                                     # documented staleness window).  Sizing
@@ -8304,7 +8354,7 @@ async def _run_loop(self) -> None:
                                         context={"ticker": ticker, "asset": asset},
                                     )
                                     logger.warning(
-                                        "[15m-LOOP] Bankroll unavailable for sizing ticker=%s - rejecting entry (fail-closed)",
+                                        "[15m-LOOP] Bankroll/available-cash unavailable for sizing ticker=%s - rejecting entry (fail-closed)",
                                         ticker,
                                     )
                                     continue
@@ -8376,80 +8426,23 @@ async def _run_loop(self) -> None:
                                 time_of_day_multiplier = candidate.get("time_of_day_multiplier", 1.0)
                                 _fee_cents = candidate.get("fee_cents")
                                 _tte_seconds = candidate.get("time_to_expiry_seconds")
-                                # Only use fresh cash for the market's actual shard.
-                                # The router independently rechecks its own stake gate.
+                                # Stake-at-risk uses TOTAL ACCOUNT EQUITY, not
+                                # declining free shard cash.  Open positions consume
+                                # shard collateral but do not reduce account wealth;
+                                # a free-cash denominator recursively strangled the
+                                # later independent asset slots.  The router performs
+                                # the same equity-based final check while shard cash
+                                # remains the separate collateral-feasibility bound.
                                 _stake_cap_usd = None
                                 try:
-                                    from merid.event_venues.kalshi.shard_funding import (
-                                        fresh_cached_shard_cash,
-                                        last_result as _shard_last_result,
+                                    from merid.event_venues.kalshi.order_router import (
+                                        _stake_at_risk_cap_fraction,
                                     )
-                                    _shard = candidate.get("exchange_index")
-                                    if _shard is None and getattr(self, "_catalog", None):
-                                        _cm = self._catalog.get_market(ticker)
-                                        _shard = getattr(_cm, "exchange_index", None)
-                                    if _shard is None:
-                                        # 2026-11-05: when neither candidate nor
-                                        # catalog carries exchange_index, fall
-                                        # back to the configured trading shard
-                                        # (15m crypto markets are single-shard).
-                                        # Previously _shard=None skipped the
-                                        # stake cap entirely, letting uncapped
-                                        # count_fp=6 intents reach the router
-                                        # to be rejected instead of resized.
-                                        try:
-                                            from merid.event_venues.kalshi.shard_funding import (
-                                                resolve_trading_shard as _resolve_trading_shard,
-                                            )
-                                            _shard = _resolve_trading_shard(getattr(self, "_catalog", None))
-                                        except Exception:
-                                            _shard = None
-                                    if _shard is not None and not isinstance(_shard, bool):
-                                        _cash = fresh_cached_shard_cash(int(_shard))
-                                        if _cash is None:
-                                            # 2026-11-02: the 15s-fresh read is
-                                            # blind between the 60s funding
-                                            # rechecks, so the cap silently
-                                            # disabled ~75% of the time and
-                                            # over-cap intents reached the
-                                            # router to be rejected instead of
-                                            # resized.  Fall back to the
-                                            # last-known-good funding result —
-                                            # the same unbounded staleness the
-                                            # sizer already accepts for
-                                            # spendable_usd.  The router's own
-                                            # gate re-checks fresh cash at
-                                            # submit and remains authoritative.
-                                            _lr = _shard_last_result()
-                                            if _lr is not None and _lr.shard_balances:
-                                                _cash = _lr.shard_balances.get(int(_shard))
-                                        if _cash is None:
-                                            # 2026-11-05: last resort — read the
-                                            # router's own throttled shard-balance
-                                            # cache so the sizer and the submit
-                                            # gate see the SAME spendable number.
-                                            # get_shard_balances_cached shares the
-                                            # module-level _bal_cache; at most one
-                                            # REST call per max_age_s across all
-                                            # callers, so this is not a hot-path
-                                            # network read.
-                                            try:
-                                                from merid.event_venues.kalshi.shard_funding import (
-                                                    get_shard_balances_cached as _gsbc,
-                                                )
-                                                from merid.event_venues.kalshi.client import (
-                                                    get_kalshi_client as _gkc,
-                                                )
-                                                _bal = await _gsbc(_gkc(), max_age_s=15.0)
-                                                if _bal:
-                                                    _cash = _bal.get(int(_shard))
-                                            except Exception:
-                                                _cash = None
-                                        if _cash is not None:
-                                            _stake_cap_usd = shard_stake_cap_usd(
-                                                _cash,
-                                                Decimal(os.getenv("MERID_MAX_STAKE_PCT_SHARD_CASH", "0.35") or "0.35"),
-                                            )
+                                    _stake_frac = _stake_at_risk_cap_fraction()
+                                    if _stake_frac > 0 and bankroll_usd is not None and float(bankroll_usd) > 0:
+                                        _stake_cap_usd = (
+                                            Decimal(str(bankroll_usd)) * Decimal(str(_stake_frac))
+                                        ).quantize(Decimal("0.0001"), rounding=ROUND_DOWN)
                                 except (ValueError, TypeError, ArithmeticError) as _stake_err:
                                     logger.warning("[15M-LOOP] stake sizing unavailable for %s: %s", ticker, _stake_err)
                                 # 2026-12-03: when fractional-Kelly sizing is
@@ -8462,8 +8455,31 @@ async def _run_loop(self) -> None:
                                     "MERID_KELLY_SIZING_ENABLED", "0"
                                 ).strip().lower() in ("1", "true", "yes", "on")
                                 _approved_count_before_sizing = float(candidate.get("count") or 0.0)
+                                _sizing_decision_lane = (
+                                    candidate.get("decision_lane")
+                                    or candidate.get("entry_lane")
+                                )
+                                _is_stamped_sizing_lane = (
+                                    _sizing_decision_lane in LANE_STAMPED_ECONOMICS_LANES
+                                )
+                                _probe_floor_contracts = None
+                                if _kelly_sizing_on and _is_stamped_sizing_lane:
+                                    _floor_fee_cents = (
+                                        float(_fee_cents)
+                                        if _fee_cents is not None
+                                        else float(compute_fee_cents(
+                                            float(price_cents),
+                                            "maker" if str(candidate.get("liquidity_role") or "").strip().lower() == "maker" else "taker",
+                                        ))
+                                    )
+                                    _probe_floor_contracts = risk_scaled_contracts_for_price(
+                                        float(price_cents),
+                                        fee_cents=_floor_fee_cents,
+                                        max_contracts=_approved_count_before_sizing,
+                                    )
                                 count, notional, metadata = compute_order_size(
                                     bankroll_usd=Decimal(str(bankroll_usd)),
+                                    available_cash_usd=Decimal(str(available_cash_usd)),
                                     price_cents=float(price_cents),
                                     asset=asset,
                                     edge_pct=edge_pct,
@@ -8495,28 +8511,17 @@ async def _run_loop(self) -> None:
                                     model_prob=(
                                         model_prob
                                         if (
-                                            (
-                                                candidate.get("decision_lane")
-                                                or candidate.get("entry_lane")
-                                            )
-                                            not in LANE_STAMPED_ECONOMICS_LANES
+                                            (not _is_stamped_sizing_lane)
                                             or _kelly_sizing_on
                                         )
                                         else None
                                     ),  # 2026-07-12: Kelly Criterion
                                     # 2026-12-03: stamped lanes run Kelly
-                                    # sizing-only — non-positive edge floors
-                                    # at 1ct rather than rejecting the probe.
-                                    kelly_reject_on_no_edge=(
-                                        (
-                                            candidate.get("decision_lane")
-                                            or candidate.get("entry_lane")
-                                        )
-                                        not in LANE_STAMPED_ECONOMICS_LANES
-                                    ),
-                                    kelly_no_edge_floor_contracts=(
-                                        1.0 if _kelly_sizing_on else None
-                                    ),
+                                    # sizing-only — non-positive edge uses the
+                                    # lane's price-aware equal-dollar probe size
+                                    # rather than rejecting the probe.
+                                    kelly_reject_on_no_edge=not _is_stamped_sizing_lane,
+                                    kelly_no_edge_floor_contracts=_probe_floor_contracts,
                                     # 2026-12-04: lane-scoped Kelly fraction
                                     # (e.g. MERID_KELLY_SIZING_FRACTION_
                                     # SETTLEMENT_CONVERGENCE=0.5) — calibrated
@@ -12138,11 +12143,7 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
         # price.  That price is the single source of truth for the order limit.
         # If it is missing or stale, fall back to the candidate price or market
         # state, and re-gate the final price before submission.
-        from merid.event_venues.kalshi.binary_price_space import (
-            is_price_in_canonical_range,
-            get_canonical_price_range,
-            _try_parse_side,
-        )
+        from merid.event_venues.kalshi.binary_price_space import _try_parse_side
 
         # Side was already required non-empty up-front; here it must also parse
         # to a canonical outcome (yes/no or buy_*/sell_* alias).  An unparsable
@@ -12158,65 +12159,23 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
                 candidate, "candidate_validation", "side_unparsable",
                 observed=candidate.get("side"))
         _candidate_price_cents = int(candidate.get("price_cents", 0) or 0)
-        min_price_cents, max_price_cents = get_canonical_price_range(_candidate_side)
-        # 2026-10-17: window-quota candidates span the lane's own band —
-        # the canonical side-aware range predates it and would silently
-        # substitute a market-mid price for the evaluated ask.
-        _wq_lane_cand = candidate.get("decision_lane") == "window_quota"
-        if _wq_lane_cand:
-            # 2026-10-18: the lane's 5–97c band (validated at emit) is wider
-            # than the canonical side-aware range (YES 10–75 / NO 25–95).
-            # Both the mid-price clamp fallbacks below and the pre-send
-            # assert further down must use the lane band — otherwise bounded
-            # probes (e.g. NO@11c, YES@88c) are silently clamped to a price
-            # that was never evaluated or rejected outright.
-            try:
-                from merid.prediction import window_quota as _wq_loop_bounds
-                min_price_cents = max(1, int(_wq_loop_bounds.quota_price_lo()))
-                max_price_cents = min(99, int(_wq_loop_bounds.quota_price_hi()))
-            except Exception:
-                pass
-        _pf_lane_cand = candidate.get("decision_lane") == "pinned_fav"
-        if _pf_lane_cand:
-            # 2026-10-20: the lane's 92-98c band (validated at emit) exceeds
-            # the canonical side-aware ceiling (YES/NO 95c).  Same clamp /
-            # assert argument as the window_quota branch above — a YES@97
-            # pin must not be repriced to 95c mid-fallback or assert-killed.
-            try:
-                from merid.prediction import directional_regime as _dr_loop_bounds
-                min_price_cents = max(1, int(_dr_loop_bounds._pinned_fav_lo()))
-                max_price_cents = min(99, int(_dr_loop_bounds._pinned_fav_hi()))
-            except Exception:
-                pass
+        # Lane-owned candidates are valid only inside their own band; ordinary
+        # candidates use the resolved generic profile collar.  The outer 1-99c
+        # venue envelope is deliberately not the admission rule here.
+        try:
+            from merid.risk.global_slot_allocator import entry_price_band_cents
+            min_price_cents, max_price_cents = entry_price_band_cents(
+                candidate.get("decision_lane") or candidate.get("entry_lane")
+            )
+        except Exception:
+            min_price_cents, max_price_cents = 1, 0
+
         def _cand_in_range(_px: int) -> bool:
-            if is_price_in_canonical_range(_px, _candidate_side):
-                return True
-            if _wq_lane_cand:
-                try:
-                    from merid.prediction import window_quota as _wq_loop
-                    return _wq_loop.quota_band_match(_px)
-                except Exception:
-                    return False
-            if _pf_lane_cand:
-                try:
-                    from merid.prediction import directional_regime as _dr_loop
-                    return _dr_loop.pinned_fav_band_match(_px)
-                except Exception:
-                    return False
-            # 2026-11-08: remaining bounded lanes resolve through the shared
-            # lane-band map (threshold_cell, current_build_provisional,
-            # evidence_cell_escape, marginal_band, trend_yes_hi,
-            # settlement_convergence, drift_fav, cheap_no_settle).
             try:
-                from merid.risk.global_slot_allocator import (
-                    _lane_entry_band_cents as _loop_lane_band,
-                )
-                _loop_band = _loop_lane_band(candidate.get("decision_lane"))
-                if _loop_band is not None:
-                    return int(_loop_band[0]) <= int(_px) <= int(_loop_band[1])
-            except Exception:
-                pass
-            return False
+                return float(min_price_cents) <= float(_px) <= float(max_price_cents)
+            except (TypeError, ValueError):
+                return False
+
         if (
             approved_price_cents is not None
             and _cand_in_range(approved_price_cents)
@@ -12257,14 +12216,18 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
                         if market_state.best_bid_cents and market_state.best_ask_cents:
                             yes_mid = (market_state.best_bid_cents + market_state.best_ask_cents) // 2
                             raw_price_cents = 100 - yes_mid
-                            # RESEARCH-ALIGNED: Clamp to dynamic price band (5-90c late, 10-75c early/mid)
-                            price_cents = max(min_price_cents, min(max_price_cents, raw_price_cents))
-                            logger.info("[15M-LOOP] ticker=%s NO order: YES_mid=%d -> NO_mid=%d (raw=%d, clamped=%d)", ticker, yes_mid, price_cents, raw_price_cents, price_cents)
+                            # Preserve the actual market-derived coordinate; the
+                            # admission-band check below rejects rather than
+                            # silently repricing the candidate into different economics.
+                            price_cents = raw_price_cents
+                            logger.info("[15M-LOOP] ticker=%s NO order: YES_mid=%d -> NO_mid=%d", ticker, yes_mid, price_cents)
                         elif market_state.mid_cents:
                             raw_price_cents = 100 - int(market_state.mid_cents)
-                            # RESEARCH-ALIGNED: Clamp to dynamic price band (5-90c late, 10-75c early/mid)
-                            price_cents = max(min_price_cents, min(max_price_cents, raw_price_cents))
-                            logger.info("[15M-LOOP] ticker=%s NO order: YES_mid_cents=%.2f -> NO_mid=%d (raw=%d, clamped=%d)", ticker, market_state.mid_cents, price_cents, raw_price_cents, price_cents)
+                            # Preserve the actual market-derived coordinate; the
+                            # admission-band check below rejects rather than
+                            # silently repricing the candidate into different economics.
+                            price_cents = raw_price_cents
+                            logger.info("[15M-LOOP] ticker=%s NO order: YES_mid_cents=%.2f -> NO_mid=%d", ticker, market_state.mid_cents, price_cents)
                         else:
                             # CRITICAL FIX (2026-09-21): missing executable NO price must
                             # fail closed; the old 42c default fabricated an economic
@@ -12278,18 +12241,22 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
                             # BUG #39 FIX: Convert mid_cents to integer
                             # mid_cents is a float from unified_market_state.py but order router requires integer
                             raw_price_cents = int(market_state.mid_cents)
-                            # RESEARCH-ALIGNED: Clamp to dynamic price band (5-90c late, 10-75c early/mid)
-                            price_cents = max(min_price_cents, min(max_price_cents, raw_price_cents))
-                            logger.info("[15M-LOOP] ticker=%s YES order: price_cents from mid_cents=%d (raw=%.2f, clamped=%d)", ticker, price_cents, market_state.mid_cents, price_cents)
+                            # Preserve the actual market-derived coordinate; the
+                            # admission-band check below rejects rather than
+                            # silently repricing the candidate into different economics.
+                            price_cents = raw_price_cents
+                            logger.info("[15M-LOOP] ticker=%s YES order: price_cents from mid_cents=%d", ticker, price_cents, market_state.mid_cents)
                         elif market_state.best_bid_cents and market_state.best_ask_cents:
                             # Use mid of bid/ask if mid not available
                             raw_price_cents = float(
                                 quantize_cents_noise((market_state.best_bid_cents + market_state.best_ask_cents) / 2.0)
                                 or ((market_state.best_bid_cents + market_state.best_ask_cents) / 2.0)
                             )
-                            # RESEARCH-ALIGNED: Clamp to dynamic price band (5-90c late, 10-75c early/mid)
-                            price_cents = max(min_price_cents, min(max_price_cents, raw_price_cents))
-                            logger.info("[15M-LOOP] ticker=%s YES order: price_cents from bid/ask mid=%d (raw=%d, clamped=%d) (bid=%d, ask=%d)", ticker, price_cents, raw_price_cents, price_cents, market_state.best_bid_cents, market_state.best_ask_cents)
+                            # Preserve the actual market-derived coordinate; the
+                            # admission-band check below rejects rather than
+                            # silently repricing the candidate into different economics.
+                            price_cents = raw_price_cents
+                            logger.info("[15M-LOOP] ticker=%s YES order: price_cents from bid/ask mid=%d (bid=%d, ask=%d)", ticker, price_cents, market_state.best_bid_cents, market_state.best_ask_cents)
                         else:
                             # CRITICAL FIX (2026-09-21): missing executable YES price
                             # must fail closed; never fabricate a price.
@@ -12308,6 +12275,19 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
                 return self._mark_reject(
                     candidate, "price_resolution", "market_state_error",
                     exception=str(e))
+
+        # A market-derived fallback outside the authoritative admission band is
+        # a reject, not a clamp candidate.  Clamping would silently replace the
+        # evaluated market coordinate with different economics (for example an
+        # ordinary 90c YES becoming an 80c order) before the router ever saw it.
+        if not _cand_in_range(price_cents):
+            logger.warning(
+                "[15M-LOOP] ticker=%s price_cents=%s outside admission band [%s,%s] lane=%s - REJECTING",
+                ticker, price_cents, min_price_cents, max_price_cents,
+                candidate.get("decision_lane") or candidate.get("entry_lane"),
+            )
+            return self._mark_reject(
+                candidate, "price_resolution", "price_outside_admission_band")
 
         # Kalshi prices are whole cents; normalize any float/numpy scalar that may
         # have leaked through from market-state arithmetic before building the intent.
@@ -12427,7 +12407,7 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
 
         # 2026-09-30: bounded lanes (threshold-cell, provisional, canary, escape,
         # marginal/maker routes) are capped-size instruments.  2026-10-14: the
-        # cap is MERID_BOUNDED_LANE_MAX_CONTRACTS (default 11.0) — the previous
+        # cap is MERID_BOUNDED_LANE_MAX_CONTRACTS (default 3.0) — the previous
         # hardcode normalized every cell-tagged candidate to exactly 1.0 and
         # silently overrode the configured cap after the operator raised it.
         # The cap is a ceiling only: it never inflates a smaller unified_sizing
@@ -12439,6 +12419,7 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
         # settlement_convergence), so those fields must not trigger the clamp.
         if (
             candidate.get("decision_lane") in BOUNDED_POST_ONLY_LANES
+            or candidate.get("decision_lane") == "pinned_fav"
         ) and count >= 0.01:
             try:
                 from merid.prediction.agent_grid_15m import _bounded_lane_max_contracts
@@ -12453,7 +12434,7 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
                     pass
             elif candidate.get("decision_lane") == "window_quota":
                 # Quota orders are budgeted at MERID_WINDOW_QUOTA_MAX_CONTRACTS
-                # (default 11) — they must not inherit a raised generic cap.
+                # (default 2) — they must not inherit a raised generic cap.
                 try:
                     from merid.prediction import window_quota as _wq_lc
                     _lane_cap = min(_lane_cap, _wq_lc.quota_max_contracts())
@@ -14645,7 +14626,11 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
         # tracking and emits a per-intent audit line.
         executed_quantity_cc = int(result.executed_quantity_cc) if result else 0
         fill_price_cents = float(result.fill.get("price_cents", price_cents)) if (result and result.fill) else price_cents
-        executed_notional_usd = (executed_quantity_cc * fill_price_cents) / 10000.0
+        held_fill_price_cents = _held_outcome_fill_price_cents(
+            result.fill if (result and result.fill) else {},
+            fill_price_cents,
+        )
+        executed_notional_usd = (executed_quantity_cc * held_fill_price_cents) / 10000.0
         remaining_quantity_cc = int(result.remaining_quantity_cc) if result else 0
         executed_count = executed_quantity_cc // 100
         remaining_count = remaining_quantity_cc // 100
@@ -14745,9 +14730,12 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
         if result and result.has_execution and asset:
             position_notional_usd = executed_notional_usd
             executed_notional_d = Decimal(str(position_notional_usd))
-            if action_raw and action_raw.lower() == "sell":
+            if entry_or_exit == "exit":
                 self._asset_positions[asset] = self._asset_positions.get(asset, Decimal('0.0')) - executed_notional_d
             else:
+                # Cross-leg SELL_YES/SELL_NO entries acquire inventory even
+                # though their wire action is sell.  Loop-level exposure must
+                # key on entry/exit semantics, not the traded leg.
                 self._asset_positions[asset] = self._asset_positions.get(asset, Decimal('0.0')) + executed_notional_d
             self._active_trades[ticker] = self._active_trades.get(ticker, 0) + 1
             logger.info(
@@ -14770,6 +14758,7 @@ async def _execute_candidate(self, candidate: Dict, tick: int) -> bool:
                         candidate.get("ev_net_cents"),
                         ts=time.time(),
                         decision_id=intent.decision_id,
+                        ticker=ticker,
                         # 2026-12-05: strip cost is the economically real
                         # exposure at the final wire.  Terminal exposure uses
                         # executed notional only; a working order reserves the

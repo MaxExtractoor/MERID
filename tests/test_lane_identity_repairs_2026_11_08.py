@@ -262,10 +262,14 @@ def test_drift_rescue_keeps_admitting_owner_over_provisional(monkeypatch, side):
     monkeypatch.setattr(dl, "drift_block", lambda **kwargs: None)
     monkeypatch.setattr(dl, "drift_min_ev_cents", lambda: -6.0)
     monkeypatch.setattr(dl, "cheap_no_enabled", lambda: False)
+    # Arm the high-price YES lane explicitly: its out-of-band defensive
+    # sentinel must not dead-zone ordinary-price YES candidates (the production
+    # regression this test also guards when the drift side is YES).
+    monkeypatch.setenv("MERID_TREND_YES_HI_ENABLED", "1")
     d = _cell_decision(
         asset="DOGE",
         ticker="KXDOGE15M-TEST",
-        spot_price=100.01 if side == "yes" else 99.7,
+        spot_price=100.01 if side == "yes" else 99.99,
         strike_price=100.0,
         yes_bid_cents=50.0,
         yes_ask_cents=52.0,
@@ -274,9 +278,16 @@ def test_drift_rescue_keeps_admitting_owner_over_provisional(monkeypatch, side):
         entry_price_basis="bid",
         adverse_selection_reserve=0.0,
         model_uncertainty=0.0,
+        # This regression is about lane ownership, not hybrid-p admission.
+        # The global decision-test fixture force-enables hybrid p inputs; a
+        # fixed 0.50 hybrid probability makes YES/NO exactly tied and masks
+        # the lane-rescue path entirely.  Use a directional marginal-positive
+        # hybrid probability: positive enough to pass the executable-EV floor,
+        # but below the ordinary dynamic threshold so drift_fav owns admission.
+        p_yes_model=0.55 if side == "yes" else 0.45,
     )
     assert d.selected_outcome == side, d.no_trade_reason
-    assert d.indicators[f"{side}_effective_required_source"] == "lane_floor:drift_fav"
+    assert d.indicators[f"{side}_effective_required_source"] == "canonical_plus_lane_floor:drift_fav"
     assert d.indicators["decision_lane"] == "drift_fav"
     assert d.indicators["entry_lane"] == "drift_fav"
     assert d.indicators.get("provisional_cell_id") is None
@@ -332,21 +343,54 @@ def test_realized_vol_provenance_is_not_silently_dropped(monkeypatch):
 
 
 def test_lane_entry_band_cents_covers_bounded_lanes():
-    """Bounded/bid-basis lanes resolve their own verified price band; ordinary
-    unowned candidates return None (profile band applies)."""
-    band = _lane_entry_band_cents("current_build_provisional")
-    assert band is not None and band[0] <= 20 and band[1] >= 89
-    band = _lane_entry_band_cents("threshold_cell")
-    assert band is not None and band[0] <= 20 and band[1] >= 89
-    band = _lane_entry_band_cents("evidence_cell_escape")
-    assert band is not None and band[0] <= 20 and band[1] >= 89
-    band = _lane_entry_band_cents("marginal_band")
-    assert band is not None and band[0] <= 50 and band[1] >= 89
-    band = _lane_entry_band_cents("empirical_marginal_maker")
-    assert band is not None and band[0] <= 50 and band[1] >= 89
-    band = _lane_entry_band_cents("maker_bid")
-    assert band is not None and band[0] <= 25 and band[1] >= 89
-    band = _lane_entry_band_cents("settlement_convergence")
-    assert band is not None and band[1] >= 97
-    for lane in (None, "", "drift_fav", "cheap_no_settle", "formula"):
+    """Registered lanes resolve lane-owned bands inside the venue envelope.
+
+    The exact bounds are operator configuration and have changed repeatedly;
+    this regression must not fossilize a particular 20-89c/25-89c posture.
+    What is invariant is the ownership contract: every registered lane has a
+    coherent lane-exclusive band inside 1-99c, ordinary unowned candidates
+    return None, and unknown non-empty lane labels do not silently inherit the
+    ordinary band.
+    """
+    from merid.risk.global_slot_allocator import entry_price_band_cents
+
+    bounded_lanes = (
+        "current_build_provisional",
+        "threshold_cell",
+        "evidence_cell_escape",
+        "marginal_band",
+        "empirical_marginal_maker",
+        "maker_bid",
+        "settlement_convergence",
+        "pinned_fav",
+        "window_quota",
+        "canary_taker",
+        "canary_maker",
+        "late_edge_probe",
+        "trend_yes_hi",
+        "cheap_tail_canary",
+        "drift_fav",
+        "cheap_no_settle",
+        "late_taker_ioc",
+        "reversal_scalp",
+        "momentum_band",
+    )
+    for lane in bounded_lanes:
+        band = _lane_entry_band_cents(lane)
+        assert band is not None, lane
+        lo, hi = float(band[0]), float(band[1])
+        assert 1.0 <= lo <= hi <= 99.0, (lane, band)
+        assert entry_price_band_cents(lane) == band, lane
+
+    # The canary measurement lane is the explicit full-envelope exception.
+    assert entry_price_band_cents("canary_taker") == (1, 99)
+
+    # Empty/ordinary labels mean "use the generic resolved band".  ``formula``
+    # is the legacy provenance label for ordinary unlaned flow, while unknown
+    # non-empty labels are not lane registrations and fail closed in the
+    # authoritative resolver instead of receiving ordinary 25-80c access.
+    for lane in (None, "", "formula"):
         assert _lane_entry_band_cents(lane) is None, lane
+    assert entry_price_band_cents("formula") == entry_price_band_cents(None)
+    assert _lane_entry_band_cents("typo_or_unknown_lane") is None
+    assert entry_price_band_cents("typo_or_unknown_lane") == (1, 0)

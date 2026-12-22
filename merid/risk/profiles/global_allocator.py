@@ -6,7 +6,7 @@ Replaces per-asset caps with a top-N edge knapsack allocator under venue cap.
 Core idea:
 - Collect all candidates from all agents in a cycle
 - Sort by edge (descending)
-- Optimal knapsack fill under the venue cap (resolved fixed_exposure_cap_usd, currently $11.00)
+- Optimal knapsack fill under the venue cap (resolved fixed_exposure_cap_usd, currently $2.50)
 - Only submit orders that fit under the cap
 
 This ensures:
@@ -15,7 +15,7 @@ This ensures:
 - No artificial per-asset limits
 - Concentration on highest expected returns
 - Up to the configured per-order contract max per asset per window
-- Entry prices must fall within [min_price_cents, max_price_cents] (default 10-75c)
+- Entry prices must fall within the lane-owned or resolved generic admission band
 - Confidence ≥ 50% (matches agent grid: 0.5 + edge/100), edge ≥ 2.5% (industry standard)
 """
 
@@ -42,12 +42,12 @@ def _default_venue_cap_usd() -> float:
     """Resolved fixed exposure cap for the shared venue pool (USD).
 
     Single authority: the resolved live config's ``fixed_exposure_cap_usd``
-    (currently $11.00).  Falls back to the env value, then a conservative $11.00.
+    (currently $2.50).  Falls back fail-closed to $2.50 if the resolver itself is unavailable.
     """
     try:
         return float(get_fixed_exposure_cap_usd())
     except Exception:
-        return 11.00
+        return 2.50
 
 
 def _to_edge_fraction(edge: float) -> float:
@@ -74,20 +74,17 @@ def _to_edge_percent(edge: float) -> float:
 def _effective_decision_lane(c) -> Optional[str]:
     """Resolve the lane identity the allocator should enforce for ``c``.
 
-    ``decision_lane`` is the primary stamp but is route-gated: settlement
-    admissions routed through the bid-priced ``maker_bid`` pass lose it
-    (trade_decision only stamps decision_lane for taker-IOC lanes), while
-    ``entry_lane`` keeps "settlement_convergence" on every route.  Without
-    this fallback a 95-99c settlement admission dies on the generic
-    canonical price collar and the generic edge floor instead of its
-    lane-aware bounds.  The upgrade is settlement-scoped on purpose —
-    other lanes already carry decision_lane through the routes they use.
+    ``decision_lane`` is primary.  ``entry_lane`` is the provenance fallback
+    when lane routes drop the mutable decision stamp.  Unknown non-empty
+    labels are preserved so the shared band resolver fails them closed rather
+    than silently reclassifying the order as ordinary flow.
     """
     lane = getattr(c, "decision_lane", None)
     if lane:
         return lane
-    if getattr(c, "entry_lane", None) == "settlement_convergence":
-        return "settlement_convergence"
+    entry_lane = getattr(c, "entry_lane", None)
+    if entry_lane:
+        return entry_lane
     return lane
 
 
@@ -338,9 +335,11 @@ class GlobalAllocator:
 
     CRITICAL RULES:
     - Fixed total exposure cap across ALL assets (shared pool, not per-asset;
-      venue_cap_usd comes from the resolved live config, currently $3.00)
+      venue_cap_usd comes from the resolved live config, currently $2.50)
     - Up to MAX_CONTRACTS_PER_ORDER contracts per order within the cap
-    - Entry price must fall within [min_price_cents, max_price_cents] (default 10-75c)
+    - Entry price must fall within the authoritative lane/generic admission band
+      resolved by entry_price_band_cents(); constructor min/max price fields are
+      compatibility metadata only, not the admission authority
     - Confidence must be ≥ 50% (matches signal generation range: 0.5 + edge)
     - Edge must be ≥ 2.5% (matches profile edge_bands - industry standard)
     - Assets compete for capital (no per-asset budgets)
@@ -354,8 +353,8 @@ class GlobalAllocator:
                                       # Display multiplies by 100 for logging, but internal comparison uses fraction
         min_confidence: float = 0.50,  # 2026-07-28: CRITICAL FIX - Lowered from 0.65 to 0.50 to match signal generation range
                                       # Signal generation produces confidence = 0.5 + edge (edge is 0.02-0.08), resulting in 52-58%
-        min_price_cents: int = 25,  # 2026-10-19: 25c floor (prevents longshot bleed)
-        max_price_cents: int = 80,  # 2026-10-19: 80c ceiling (prevents 85c+ asymmetric traps)
+        min_price_cents: int = 25,  # compatibility metadata; generic floor is resolved centrally
+        max_price_cents: int = 80,  # compatibility metadata; generic ceiling is resolved centrally
         max_single_asset_fraction: float = 1.00,  # Max 100% of cap per asset (allows single order to use full venue cap)
         enable_correlation_control: bool = False,
         # 2026-07-14: Per-asset edge thresholds aligned with profile edge_bands (2.5% unified - industry standard)
@@ -557,6 +556,23 @@ class GlobalAllocator:
             )
         available_venue_cap = max(0.0, float(self.venue_cap_usd) - existing_total_exposure)
 
+        # Global cardinality is an allocator constraint too, not only a router
+        # downstream veto.  Pending entry orders count as reserved positions.
+        try:
+            from merid.risk.global_slot_allocator import get_max_concurrent_positions
+            max_concurrent_positions = int(get_max_concurrent_positions())
+        except Exception:
+            max_concurrent_positions = 5
+        if use_canonical:
+            existing_open_position_count = len({
+                p.ticker for p in canonical_live_positions if p.is_open and p.ticker
+            })
+        else:
+            existing_open_position_count = sum(
+                1 for v in current_positions.values() if v is not None and float(v or 0.0) > 0.0
+            )
+        max_new_positions = max(0, max_concurrent_positions - existing_open_position_count)
+
         # CRITICAL FIX (2026-07-31): Clear pending orders for assets that already have positions
         # This handles the case where fills occurred but global_allocator wasn't notified
         # (e.g., before the fills_ledger fix was applied)
@@ -749,49 +765,22 @@ class GlobalAllocator:
                     c.asset, c.confidence * 100, self.min_confidence * 100
                 )
 
-        # STAGE: PRICE — canonical side-aware band.  The stale symmetric
-        # [min,max] band rejected canonical-valid candidates (e.g. NO at 77c
-        # dies under [10,75] while the canonical NO range is [25,95]); the
-        # binary_price_space module is the single price-band authority.
+        # STAGE: PRICE — authoritative admission band.  Lane-owned candidates
+        # use their lane band exclusively; ordinary candidates use the resolved
+        # generic profile collar.  The binary_price_space 1-99c envelope is a
+        # venue-validity bound only, not the admission authority.
         price_passed: List[Tuple[OrderCandidate, AllocationDecision]] = []
         for c, d in conf_passed:
             _pmin = _pmax = None
             try:
-                # 2026-12-09: resolve via _effective_decision_lane — settlement
-                # admissions on the bid-priced maker_bid route keep entry_lane
-                # but lose decision_lane; without the fallback a 95-99c lane
-                # admission dies on the generic canonical collar.
+                # Lane ownership is exclusive: a lane order inside the generic
+                # collar is still invalid when outside its own band.  Ordinary
+                # candidates use the resolved generic profile collar.  The
+                # binary-price-space 1-99c envelope is only a venue-validity
+                # bound, not the admission rule.
+                from merid.risk.global_slot_allocator import entry_price_band_cents
                 _cand_lane = _effective_decision_lane(c)
-                if _cand_lane == "window_quota":
-                    # 2026-10-17: window-quota spans the lane's own band —
-                    # the canonical side-aware range predates it and would
-                    # re-veto e.g. a YES@80 quota the lane admitted.
-                    from merid.prediction import window_quota as _wq_alloc
-                    _pmin = int(_wq_alloc.quota_price_lo())
-                    _pmax = int(_wq_alloc.quota_price_hi())
-                elif _cand_lane == "pinned_fav":
-                    # 2026-10-20: the lane's 92-98c band exceeds the
-                    # canonical 95c ceiling — a YES@97 pin must not die at
-                    # PRICE after clearing its own admission gate.
-                    from merid.prediction import directional_regime as _dr_alloc
-                    _pmin = int(_dr_alloc._pinned_fav_lo())
-                    _pmax = int(_dr_alloc._pinned_fav_hi())
-                elif _cand_lane == "settlement_convergence":
-                    # Same class of gap: the lane admits up to its own cap
-                    # (default 97c) while the canonical ceiling is 95c.
-                    from merid.prediction.trade_decision import (
-                        MERID_SETTLEMENT_LANE_MAX_PRICE_CENTS,
-                    )
-                    from merid.event_venues.kalshi.binary_price_space import (
-                        get_canonical_price_range,
-                    )
-                    _pmin, _pmax = get_canonical_price_range(c.side)
-                    _pmax = max(_pmax, int(MERID_SETTLEMENT_LANE_MAX_PRICE_CENTS))
-                else:
-                    from merid.event_venues.kalshi.binary_price_space import (
-                        get_canonical_price_range,
-                    )
-                    _pmin, _pmax = get_canonical_price_range(c.side)
+                _pmin, _pmax = entry_price_band_cents(_cand_lane)
             except Exception:
                 _pmin, _pmax = None, None
             if _pmin is not None and _pmin <= c.price_cents <= _pmax:
@@ -860,13 +849,18 @@ class GlobalAllocator:
                 )
 
             if use_canonical:
-                if self._has_live_exposure_for_ticker(c, canonical_live_positions):
-                    current_notional = self._current_notional_for_ticker(c, canonical_live_positions)
+                live_asset_positions = [
+                    p for p in canonical_live_positions
+                    if p.asset == c.asset and p.is_open
+                ]
+                if live_asset_positions:
+                    current_notional = sum(float(p.position_value_usd) for p in live_asset_positions)
+                    live_tickers = sorted({p.ticker for p in live_asset_positions if p.ticker})
                     d.stage_results["EXISTING_POSITION"] = "FAIL"
                     _mark_terminal(d, "EXISTING_POSITION", REASON_EXISTING_POSITION)
                     logger.info(
-                        "[GLOBAL-ALLOCATOR] SKIP %s: exchange-confirmed exposure on same ticker %s ($%.2f)",
-                        c.asset, c.ticker, current_notional
+                        "[GLOBAL-ALLOCATOR] SKIP %s: live exposure already open for asset %s tickers=%s ($%.2f)",
+                        c.asset, c.asset, live_tickers, current_notional
                     )
                     continue
             else:
@@ -944,7 +938,7 @@ class GlobalAllocator:
         best_total_edge = 0.0
         best_total_notional = float('inf')
 
-        for r in range(1, n + 1):
+        for r in range(1, min(n, max_new_positions) + 1):
             for combo in combinations(unique_candidates, r):
                 total_notional = sum(c.position_value_usd for c in combo)
                 if total_notional > available_venue_cap:
@@ -989,7 +983,8 @@ class GlobalAllocator:
                 continue
             _wq_cur = float(self._asset_positions.get(c.asset, 0.0) or 0.0)
             _wq_fits = (
-                c.position_value_usd <= _wq_residual
+                len(chosen) < max_new_positions
+                and c.position_value_usd <= _wq_residual
                 and (_wq_cur + c.position_value_usd) <= _wq_asset_max
             )
             if not _wq_fits and c.count > 0.0 and c.price_cents > 0:
@@ -998,7 +993,8 @@ class GlobalAllocator:
                 if _fit_count >= 0.01:
                     c.count = float(min(float(c.count), _fit_count))
                     _wq_fits = (
-                        c.position_value_usd <= _wq_residual
+                        len(chosen) < max_new_positions
+                        and c.position_value_usd <= _wq_residual
                         and (_wq_cur + c.position_value_usd) <= _wq_asset_max
                     )
             if _wq_fits:
@@ -1010,7 +1006,7 @@ class GlobalAllocator:
         feasible_by_candidate: Dict[str, bool] = {c.candidate_id or f"oc-{id(c)}": False for c in unique_candidates}
         asset_cap_violation: Dict[str, bool] = {c.candidate_id or f"oc-{id(c)}": False for c in unique_candidates}
 
-        for r in range(1, n + 1):
+        for r in range(1, min(n, max_new_positions) + 1):
             for combo in combinations(unique_candidates, r):
                 total_notional = sum(c.position_value_usd for c in combo)
                 if total_notional > available_venue_cap:

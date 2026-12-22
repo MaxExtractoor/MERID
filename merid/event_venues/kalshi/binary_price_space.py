@@ -1128,27 +1128,23 @@ def book_side_from_outcome_action(held_side: str, action: str) -> str:
 
 # ── Canonical Price Range Checking ─────────────────────────────────────────────
 
-# Canonical price ranges (NON-NEGOTIABLE invariants)
-# CRITICAL FIX (2026-09-03): Side-aware canonical range.  YES contracts were
-# bounded at 75c because buying YES above 75c offered little upside, while NO
-# contracts traded up to 95c under the FLB study's positive-EV 88c-95c band.
-# 2026-09-24: The 75c YES ceiling proved to be the dominant live entry blocker
-# (it banned every favorite-side buy, including the settlement-convergence
-# lane's high-probability entries).  The executable EV gate and the
-# edge-preserving budget cap already bound entry prices by model fair value;
-# the blunt 75c collar added nothing except rejections.  Ceilings are now
-# symmetric at 95c on both sides — above ~93c the corrected-fee EV gate cannot
-# pass anyway (p_yes is calibration-capped at 0.95), so the gate remains the
-# real arbiter.
-CANONICAL_MIN_CENTS = 10  # Legacy symmetric minimum (kept for backward compat)
-CANONICAL_MAX_CENTS = 95  # Legacy symmetric maximum (kept for backward compat)
-CANONICAL_YES_MIN_CENTS = 10
-CANONICAL_YES_MAX_CENTS = 95
-CANONICAL_NO_MIN_CENTS = 25
-CANONICAL_NO_MAX_CENTS = 95
+# Venue-valid price envelope (NON-NEGOTIABLE invariant)
+# 2026-12-22: these constants are the outer binary-contract validity envelope
+# only.  They are deliberately NOT the trading admission band.  Generic entries
+# are bounded by the resolved profile/allocator band (25-80c); bounded lanes
+# such as pinned_fav, settlement_convergence, window_quota, and canary_* carry
+# their own lane-specific bands through global_slot_allocator.  Keeping a stale
+# 10-95/25-95 collar here re-vetoes lane-owned measurement flow before those
+# lane gates can evaluate it.
+CANONICAL_MIN_CENTS = 1  # Venue-valid lower envelope (not an admission floor)
+CANONICAL_MAX_CENTS = 99  # Venue-valid upper envelope (not an admission ceiling)
+CANONICAL_YES_MIN_CENTS = 1
+CANONICAL_YES_MAX_CENTS = 99
+CANONICAL_NO_MIN_CENTS = 1
+CANONICAL_NO_MAX_CENTS = 99
 SIDE_AWARE_YES_MIN_CENTS = 1
-SIDE_AWARE_YES_MAX_CENTS = 95
-SIDE_AWARE_NO_MIN_CENTS = 25
+SIDE_AWARE_YES_MAX_CENTS = 99
+SIDE_AWARE_NO_MIN_CENTS = 1
 SIDE_AWARE_NO_MAX_CENTS = 99
 CRISIS_MIN_CENTS = 5
 CRISIS_MAX_CENTS = 99
@@ -1168,23 +1164,18 @@ FLB_NO_EDGE_BAND_MAX = 95  # NO edge band end
 
 
 def is_price_in_canonical_range(price_cents: int, side: str) -> bool:
-    """Check if price is in the production side-aware canonical entry range.
+    """Check whether a price is inside the venue-valid binary envelope.
 
-    CRITICAL FIX (2026-09-03): Side-aware canonical range.  YES contracts are
-    bounded 10c-95c (ceiling raised from 75c on 2026-10-31 alongside the
-    edge-budget repricing).  NO
-    contracts are bounded 25c-95c because the 88c-95c NO band showed
-    systematic positive EV (inverse favorite-longshot bias) and because a high
-    NO price simply reflects a high probability of the event NOT occurring.
-    This is the single source of truth for order eligibility across
-    agent_grid, order_router, order_gate, loop_15m, and Kalshi client.
+    This is deliberately only the 1-99c outer validity check.  It is NOT the
+    trading admission band: ordinary entries use the resolved 25-80c profile
+    band, while lane-owned orders use their explicit allocator lane bands.
 
     Args:
         price_cents: Price in cents (0-99)
         side: "yes" or "no" (for logging/context)
 
     Returns:
-        True if price is in canonical entry range for the given side
+        True if price is inside the venue-valid envelope for the given side
 
     Example:
         >>> is_price_in_canonical_range(25, "yes")
@@ -1196,6 +1187,8 @@ def is_price_in_canonical_range(price_cents: int, side: str) -> bool:
         >>> is_price_in_canonical_range(78, "no")
         True
         >>> is_price_in_canonical_range(97, "no")
+        True
+        >>> is_price_in_canonical_range(100, "no")
         False
     """
     _s = _try_parse_side(side)
@@ -1209,7 +1202,7 @@ def is_price_in_canonical_range(price_cents: int, side: str) -> bool:
 
 
 def get_canonical_price_range(side: str) -> Tuple[int, int]:
-    """Return the (min, max) canonical entry price range for a side.
+    """Return the (min, max) venue-valid price envelope for a side.
 
     Args:
         side: "yes" or "no"
@@ -1385,56 +1378,56 @@ def classify_tail_band_shadow_state(price_cents: int, side: str) -> str:
 
 
 def is_price_in_side_aware_range(price_cents: int, side: str) -> bool:
-    """Check if price is in side-aware range (accounts for YES/NO duality).
+    """Check if price is in the side-aware venue-valid envelope.
 
-    CRITICAL FIX (2026-07-30): Use side-aware ranges to prevent systematic bias.
-    - YES: 1c-75c (expanded low end for late-expiry markets)
-    - NO: 25c-99c (expanded high end for late-expiry markets)
-
-    This prevents systematic rejection of NO orders in late-expiry markets where
-    YES prices are low (1c-6c) and NO prices are high (94c-99c).
+    Kept for backwards compatibility with older call sites.  As of the
+    lane-banded admission architecture this is the same 1-99c outer envelope
+    on both sides, not a trading admission band.
 
     Args:
         price_cents: Price in cents (0-99)
         side: "yes" or "no"
 
     Returns:
-        True if price is in side-aware range for the given side
+        True if price is in the side-aware venue-valid envelope
 
     Example:
         >>> is_price_in_side_aware_range(6, "yes")  # YES in late-expiry
         True
         >>> is_price_in_side_aware_range(94, "no")  # NO in late-expiry
         True
-        >>> is_price_in_side_aware_range(94, "yes")  # YES too high
-        False
-        >>> is_price_in_side_aware_range(6, "no")   # NO too low
+        >>> is_price_in_side_aware_range(94, "yes")
+        True
+        >>> is_price_in_side_aware_range(6, "no")
+        True
+        >>> is_price_in_side_aware_range(100, "yes")
         False
     """
-    if side == "no":
+    _s = _try_parse_side(side)
+    if _s is None:
+        return False
+    if _s == "no":
         return SIDE_AWARE_NO_MIN_CENTS <= price_cents <= SIDE_AWARE_NO_MAX_CENTS
-    else:  # side == "yes"
-        return SIDE_AWARE_YES_MIN_CENTS <= price_cents <= SIDE_AWARE_YES_MAX_CENTS
+    return SIDE_AWARE_YES_MIN_CENTS <= price_cents <= SIDE_AWARE_YES_MAX_CENTS
 
 
 def clamp_to_canonical_range(price_cents: int) -> int:
-    """Clamp price to canonical entry range (10c-95c).
+    """Clamp price to the venue-valid 1-99c envelope.
 
-    CRITICAL FIX (2026-08-14): Aligned with the symmetric production
-    entry range (ceiling raised 75c -> 95c on 2026-10-31).
-    DEPRECATED: prefer is_price_in_canonical_range() with side.
+    DEPRECATED: this is not an admission control; prefer explicit profile or
+    lane-band validation for order eligibility.
 
     Args:
         price_cents: Price in cents (0-99)
 
     Returns:
-        Price clamped to canonical range
+        Price clamped to the venue-valid envelope
 
     Example:
-        >>> clamp_to_canonical_range(5)
-        10
-        >>> clamp_to_canonical_range(96)
-        95
+        >>> clamp_to_canonical_range(0)
+        1
+        >>> clamp_to_canonical_range(100)
+        99
     """
     return max(CANONICAL_MIN_CENTS, min(CANONICAL_MAX_CENTS, price_cents))
 
@@ -1497,7 +1490,7 @@ def get_price_range_for_condition(is_extreme: bool) -> Tuple[int, int]:
 
     Example:
         >>> get_price_range_for_condition(False)
-        (10, 75)
+        (1, 99)
         >>> get_price_range_for_condition(True)
         (5, 99)
     """

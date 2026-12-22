@@ -79,16 +79,19 @@ class ResolvedLiveConfig:
     resolved_at: float = 0.0
 
     # Exposure and sizing
-    fixed_exposure_cap_usd: Decimal = Decimal("11.00")
-    max_total_notional_usd: Decimal = Decimal("11.00")
-    max_single_order_notional_usd: Decimal = Decimal("11.00")
-    max_contracts_per_order: int = 11
-    max_positions_per_asset: int = 11
+    fixed_exposure_cap_usd: Decimal = Decimal("2.50")
+    max_total_notional_usd: Decimal = Decimal("2.50")
+    max_single_order_notional_usd: Decimal = Decimal("2.50")
+    max_contracts_per_order: int = 6
+    max_positions_per_asset: int = 1
+    max_concurrent_positions: int = 5
+    per_trade_loss_budget_cents: Decimal = Decimal("50")
+    strip_same_side_cap_frac: Decimal = Decimal("0.10")
 
     # Price collar (execution; router must be a subset of this)
     min_entry_cents: int = 25
     max_entry_cents: int = 80
-    valid_price_cents_min: int = 10
+    valid_price_cents_min: int = 1
     valid_price_cents_max: int = 99
 
     # Loss and drawdown
@@ -167,10 +170,12 @@ class _EnvOverride:
     maximum: Optional[Decimal] = None
 
 
-# 2026-11-19: Audited global exposure bound. The resolved
+# 2026-12-21: Audited global exposure bound. The resolved
 # fixed_exposure_cap_usd may only exceed this when the profile's
 # correlation-aware sizing stack is live (see _apply_correlation_cap_guard).
-_AUDITED_EXPOSURE_CAP_USD = Decimal("11.00")
+# The current audited book is five assets x one position x the 50c
+# premium-plus-fee loss budget, so the premium-exposure bound is $2.50.
+_AUDITED_EXPOSURE_CAP_USD = Decimal("2.50")
 
 
 def _apply_correlation_cap_guard(
@@ -181,8 +186,8 @@ def _apply_correlation_cap_guard(
 ) -> Decimal:
     """Enforce the correlation-mode precondition on exposure-cap lifts.
 
-    The audited $11 cap is sized for a book where one position is effectively
-    the whole portfolio. Above it, correlated crypto underlyings share a
+    The audited $2.50 cap is sized for a five-asset book with at most one
+    50c-worst-case-loss position per asset. Above it, correlated crypto underlyings share a
     single risk factor, so a cap lift is only safe when correlation-aware
     sizing is actually live — the profile's ``correlation_tracking.enabled``
     AND ``correlation_tracking.real_time_monitoring`` (the flag the 0.80 /
@@ -246,7 +251,7 @@ _ENV_OVERRIDES: Dict[str, _EnvOverride] = {
         description="Fixed USD exposure cap; env may only lower this limit.",
     ),
     "MERID_MAX_EXPOSURE_USD": _EnvOverride(
-        name="MERID_MAX_EXPOSURE_CAP_USD",
+        name="MERID_MAX_EXPOSURE_USD",
         type="decimal",
         is_safety_limit=True,
         safety_kind="cap",
@@ -279,6 +284,48 @@ _ENV_OVERRIDES: Dict[str, _EnvOverride] = {
         is_safety_limit=True,
         safety_kind="cap",
         description="Maximum simultaneous positions per asset.",
+    ),
+    "MERID_MAX_CONCURRENT_POSITIONS": _EnvOverride(
+        name="MERID_MAX_CONCURRENT_POSITIONS",
+        type="int",
+        is_safety_limit=True,
+        safety_kind="cap",
+        description="Maximum simultaneous open positions across all assets; env may only lower this limit.",
+    ),
+    "MERID_PER_TRADE_LOSS_BUDGET_CENTS": _EnvOverride(
+        name="MERID_PER_TRADE_LOSS_BUDGET_CENTS",
+        type="decimal",
+        is_safety_limit=True,
+        safety_kind="cap",
+        minimum=Decimal("1"),
+        maximum=Decimal("100"),
+        description="Maximum upfront loss budget per entry in cents; env may only lower this limit.",
+    ),
+    "MERID_RISK_SCALED_SIZING_ENABLED": _EnvOverride(
+        name="MERID_RISK_SCALED_SIZING_ENABLED",
+        type="bool",
+        is_safety_limit=True,
+        safety_kind="bool_safe",
+        default=True,
+        description="Whether equal-worst-case-dollar-loss entry sizing is enabled.",
+    ),
+    "MERID_STRIP_CONC_MAX_SAME_SIDE_FRAC": _EnvOverride(
+        name="MERID_STRIP_CONC_MAX_SAME_SIDE_FRAC",
+        type="decimal",
+        is_safety_limit=True,
+        safety_kind="cap",
+        minimum=Decimal("0"),
+        maximum=Decimal("1"),
+        description="Maximum same-side strip exposure as a fraction of total account equity; env may only lower this cap.",
+    ),
+    "MERID_STRIP_CONC_MAX_SAME_SIDE_USD": _EnvOverride(
+        name="MERID_STRIP_CONC_MAX_SAME_SIDE_USD",
+        type="decimal",
+        is_safety_limit=True,
+        safety_kind="cap",
+        minimum=Decimal("0"),
+        maximum=Decimal("1"),
+        description="Legacy alias for MERID_STRIP_CONC_MAX_SAME_SIDE_FRAC; despite the USD suffix it is interpreted as a fraction.",
     ),
     "MERID_VALID_PRICE_CENTS_MIN": _EnvOverride(
         name="MERID_VALID_PRICE_CENTS_MIN",
@@ -635,7 +682,6 @@ _ENV_OVERRIDES.update({
         ("MERID_FIXED_SIZE_PROBE_CONTRACTS", "float", 0.01, 100),
         ("MERID_FAV_LOCK_GAIN_CENTS", "int", 1, 98),
         ("MERID_EXIT_ENVELOPE_PROFIT_LOCK_C", "float", 0.1, 99),
-        ("MERID_PER_TRADE_LOSS_BUDGET_CENTS", "float", 1, 5000),
         # 2026-10-25: deterministic per-window trade plan knobs — one shared
         # budget/contract/submission bound across all five series per window.
         # Bounds here are the safety envelope; merid.prediction.window_plan
@@ -664,8 +710,11 @@ _ENV_OVERRIDES.update({
         # attribution, not safety).  0 restores the strict gate.
         ("MERID_EXIT_PARENTAGE_EXCHANGE_POSITION_OK", "int", 0, 1),
         # 2026-10-30: global stake-at-risk cap — a binary entry's max loss is
-        # price x count; bound it to this fraction of trading-shard cash across
-        # all lanes (0 disables; default 0.35 set at the read site).
+        # price x count; bound it to this fraction of total account equity
+        # across all lanes (0 disables; default 0.35 set at the read site).
+        # The legacy shard-cash spelling remains a backwards-compatible alias;
+        # free shard cash is collateral, not the risk-budget bankroll base.
+        ("MERID_MAX_STAKE_PCT_EQUITY", "float", 0, 1),
         ("MERID_MAX_STAKE_PCT_SHARD_CASH", "float", 0, 1),
         # 2026-10-30: session-wide book-degradation ladder.  Sustained
         # continuous untrusted state on >= MIN_TICKERS books for HALT_S
@@ -1181,6 +1230,127 @@ class LiveConfigResolver:
             f"resolved={max_contracts}"
         )
 
+        # ── Positions per asset ───────────────────────────────────────────────
+        # The env override is declared in the safety schema and, like the other
+        # caps, may only lower the profile ceiling.  It previously parsed but was
+        # never applied here, so the allocator silently used the profile value.
+        profile_positions_per_asset = int(
+            getattr(profile, "agent_max_positions_per_asset", None) or 1
+        )
+        env_positions_per_asset = env.get("MERID_MAX_POSITIONS_PER_ASSET")
+        if (
+            env_positions_per_asset is not None
+            and env_positions_per_asset > profile_positions_per_asset
+        ):
+            self._conflicts.append(
+                f"Max positions-per-asset override rejected: env={env_positions_per_asset} "
+                f"is higher than profile={profile_positions_per_asset}; resolved to the safer profile value"
+            )
+            env_positions_per_asset = None
+        max_positions_per_asset = (
+            env_positions_per_asset
+            if env_positions_per_asset is not None
+            else profile_positions_per_asset
+        )
+        self._invariants_checked.append(
+            f"Max positions per asset: profile={profile_positions_per_asset}; "
+            f"env={env_positions_per_asset if env_positions_per_asset is not None else 'none'}; "
+            f"resolved={max_positions_per_asset}"
+        )
+
+        # ── Global concurrent positions ───────────────────────────────────────
+        # Five 15m crypto series means the useful portfolio cardinality ceiling
+        # is 5 when each asset is limited to one live position.  Treat the
+        # global count as a first-class safety cap rather than an unschema'd
+        # agent-only env var.
+        profile_concurrent_positions = int(
+            getattr(profile, "agent_max_concurrent_positions", None) or 5
+        )
+        env_concurrent_positions = env.get("MERID_MAX_CONCURRENT_POSITIONS")
+        if (
+            env_concurrent_positions is not None
+            and env_concurrent_positions > profile_concurrent_positions
+        ):
+            self._conflicts.append(
+                f"Max concurrent-positions override rejected: env={env_concurrent_positions} "
+                f"is higher than profile={profile_concurrent_positions}; resolved to the safer profile value"
+            )
+            env_concurrent_positions = None
+        max_concurrent_positions = (
+            env_concurrent_positions
+            if env_concurrent_positions is not None
+            else profile_concurrent_positions
+        )
+        self._invariants_checked.append(
+            f"Max concurrent positions: profile={profile_concurrent_positions}; "
+            f"env={env_concurrent_positions if env_concurrent_positions is not None else 'none'}; "
+            f"resolved={max_concurrent_positions}"
+        )
+
+        # ── Per-trade loss budget ─────────────────────────────────────────────
+        # 50c is the current bounded-tuition/profile ceiling.  Attempts to
+        # raise it are rejected like every other cap.
+        profile_loss_budget_cents = Decimal("50")
+        env_loss_budget_cents = env.get("MERID_PER_TRADE_LOSS_BUDGET_CENTS")
+        if (
+            env_loss_budget_cents is not None
+            and env_loss_budget_cents > profile_loss_budget_cents
+        ):
+            self._conflicts.append(
+                f"Per-trade loss-budget override rejected: env={env_loss_budget_cents}c "
+                f"is higher than profile={profile_loss_budget_cents}c; resolved to the safer profile value"
+            )
+            env_loss_budget_cents = None
+        per_trade_loss_budget_cents = (
+            env_loss_budget_cents
+            if env_loss_budget_cents is not None
+            else profile_loss_budget_cents
+        )
+        self._invariants_checked.append(
+            f"Per-trade loss budget: profile={profile_loss_budget_cents}c; "
+            f"env={env_loss_budget_cents if env_loss_budget_cents is not None else 'none'}; "
+            f"resolved={per_trade_loss_budget_cents}c"
+        )
+
+        # ── Same-side strip correlation cap ──────────────────────────────────
+        # The legacy env name ends in USD but the control is a fraction of
+        # total account equity.  If both aliases are present, choose the lower value
+        # fail-closed; either alias may lower but never raise the current 10%
+        # ceiling.
+        profile_strip_same_side_cap = Decimal("0.10")
+        strip_candidates = [
+            v for v in (
+                env.get("MERID_STRIP_CONC_MAX_SAME_SIDE_FRAC"),
+                env.get("MERID_STRIP_CONC_MAX_SAME_SIDE_USD"),
+            )
+            if v is not None
+        ]
+        requested_strip_cap = min(strip_candidates) if strip_candidates else None
+        if len(strip_candidates) > 1 and strip_candidates[0] != strip_candidates[1]:
+            self._conflicts.append(
+                "Conflicting same-side strip caps: "
+                f"FRAC={strip_candidates[0]} USD_alias={strip_candidates[1]}; resolved to lower value"
+            )
+        if (
+            requested_strip_cap is not None
+            and requested_strip_cap > profile_strip_same_side_cap
+        ):
+            self._conflicts.append(
+                f"Same-side strip-cap override rejected: env={requested_strip_cap} "
+                f"is higher than profile={profile_strip_same_side_cap}; resolved to the safer profile value"
+            )
+            requested_strip_cap = None
+        strip_same_side_cap_frac = (
+            requested_strip_cap
+            if requested_strip_cap is not None
+            else profile_strip_same_side_cap
+        )
+        self._invariants_checked.append(
+            f"Same-side strip cap: profile={profile_strip_same_side_cap}; "
+            f"env={requested_strip_cap if requested_strip_cap is not None else 'none'}; "
+            f"resolved={strip_same_side_cap_frac}"
+        )
+
         # ── Price collar ──────────────────────────────────────────────────────
         # Resolve the tightest execution range from all profile sources.
         # Fail-closed: if sources disagree, take the most restrictive values and
@@ -1550,10 +1720,10 @@ class LiveConfigResolver:
             max_total_notional_usd=fixed_exposure_cap,
             max_single_order_notional_usd=fixed_exposure_cap,
             max_contracts_per_order=max_contracts,
-            max_positions_per_asset=int(
-                getattr(profile, "agent_max_positions_per_asset", None)
-                or profile.agent_max_yes_position
-            ),
+            max_positions_per_asset=max_positions_per_asset,
+            max_concurrent_positions=max_concurrent_positions,
+            per_trade_loss_budget_cents=per_trade_loss_budget_cents,
+            strip_same_side_cap_frac=strip_same_side_cap_frac,
             min_entry_cents=min_entry,
             max_entry_cents=max_entry,
             valid_price_cents_min=valid_min,

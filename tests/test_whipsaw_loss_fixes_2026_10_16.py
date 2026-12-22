@@ -228,13 +228,12 @@ def test_probe_not_restricted_on_clean_evidence() -> None:
     assert not restricted
 
 
-def test_probe_max_contracts_default_six(monkeypatch) -> None:
-    # 2026-11-14: probe cap default tracks MERID_MAX_CONTRACTS_PER_ORDER=11
-    # under the $11.00 global exposure cap.  Production may still pin
-    # MERID_PROBE_LANE_MAX_CONTRACTS lower.
+def test_probe_max_contracts_default_two(monkeypatch) -> None:
+    # 2026-12-21: evidence-refused probes default to the production 2ct
+    # measurement ceiling, not the legacy 11-contract exposure-era cap.
     monkeypatch.delenv("MERID_PROBE_LANE_MAX_CONTRACTS", raising=False)
     from merid.prediction.agent_grid_15m import _probe_lane_max_contracts
-    assert _probe_lane_max_contracts() == 11.0
+    assert _probe_lane_max_contracts() == 2.0
 
 
 # ---------------------------------------------------------------- C --------

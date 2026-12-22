@@ -2155,7 +2155,7 @@ def open_same_side_cost_usd(
     carry an independent Kelly stake, so the strip silently holds ~N x
     Kelly on one correlated crypto factor (BTC/DOGE/SOL/ETH/XRP share
     ~0.7-0.9 beta).  Sizing reads this total and caps the aggregate at
-    ``MERID_STRIP_CONC_MAX_SAME_SIDE_USD`` x spendable so the cluster
+    ``MERID_STRIP_CONC_MAX_SAME_SIDE_FRAC`` x total equity so the cluster
     counts as ~one Kelly unit.  Entries recorded before cost tracking
     carry ``cost_usd=None`` and contribute 0 — the count cap still bounds
     them and they age out within one strip.
@@ -2173,19 +2173,40 @@ def open_same_side_cost_usd(
                 if c is not None:
                     total += float(c)
         return total
-    except Exception:
-        return 0.0
+    except Exception as exc:
+        # Correlation exposure is a portfolio-risk control.  If the throttle
+        # state cannot be read, "unknown" must not be treated as zero open
+        # same-side cost; return an unbounded value so sizing rejects new
+        # same-side entries fail-closed until state is readable again.
+        logger.warning(
+            "[SIDE-THROTTLE] open same-side cost unreadable; failing closed: %s",
+            exc,
+        )
+        return float("inf")
 
 
 def strip_same_side_cap_frac() -> float:
-    """Aggregate same-side notional cap as a fraction of spendable cash.
+    """Aggregate same-side notional cap as a fraction of total account equity.
 
-    ``MERID_STRIP_CONC_MAX_SAME_SIDE_USD`` <= 0 disables the dollar cap
-    (count cap still applies).  Default 0.25 — roughly 1.5-2.5 Kelly
-    units at current lane fractions, matching the ~1.3-1.6 effective-bet
-    count of a 5-asset correlated cluster at rho~0.7-0.8.
+    ``MERID_STRIP_CONC_MAX_SAME_SIDE_FRAC`` is the canonical name.  The legacy
+    ``MERID_STRIP_CONC_MAX_SAME_SIDE_USD`` spelling remains as a backwards-
+    compatible alias, but despite its name it has always been interpreted as a
+    fraction rather than a fixed dollar amount.  Values <= 0 disable the cap
+    (count cap still applies).  The unresolved fallback is fail-closed at
+    0.10; before resolution an env value may lower but cannot raise that
+    posture.
     """
-    return _env_float("MERID_STRIP_CONC_MAX_SAME_SIDE_USD", 0.25)
+    try:
+        from merid.config.live_config import get_resolved_live_config
+
+        resolved = get_resolved_live_config(allow_unresolved=True)
+        if getattr(resolved, "resolved", False):
+            return float(resolved.strip_same_side_cap_frac)
+    except Exception:
+        pass
+    legacy = _env_float("MERID_STRIP_CONC_MAX_SAME_SIDE_USD", 0.10)
+    canonical = _env_float("MERID_STRIP_CONC_MAX_SAME_SIDE_FRAC", legacy)
+    return min(0.10, legacy, canonical)
 
 
 def record_strip_entry(
@@ -2194,6 +2215,7 @@ def record_strip_entry(
     ts: Optional[float] = None,
     decision_id: Optional[str] = None,
     cost_usd: Optional[float] = None,
+    ticker: Optional[str] = None,
 ) -> None:
     """Record a submitted entry's strip for the concentration cap."""
     if not throttle_enabled() or side not in ("yes", "no"):
@@ -2209,6 +2231,7 @@ def record_strip_entry(
                 "ev": float(ev_cents) if ev_cents is not None else None,
                 "decision_id": decision_id,
                 "cost_usd": float(cost_usd) if cost_usd is not None else None,
+                "ticker": str(ticker) if ticker else None,
                 "open": True,
             }
         )
@@ -2290,6 +2313,41 @@ def release_strip_entry(
         logger.info(
             "[SIDE-THROTTLE] strip slot released decision_id=%s "
             "(terminal-nonfill order)", decision_id,
+        )
+    return released
+
+
+def release_strip_entries_for_ticker(
+    ticker: Optional[str],
+    ts: Optional[float] = None,
+) -> int:
+    """Release open strip exposure for a market whose position is flat.
+
+    Settlement attribution clears entries by decision id, but an early full
+    exit also ends market risk before settlement.  Position-cache terminal
+    closes call this ticker-scoped release so the correlated same-side budget
+    reflects live exposure rather than blocking the remainder of the strip.
+    Returns the number of entries released.
+    """
+    if not ticker:
+        return 0
+    _ticker = str(ticker)
+    ts = float(ts or time.time())
+    released = 0
+    with _THROTTLE_LOCK:
+        st = _load_throttle_state(force=True)
+        for entries in (st.get("strip_entries") or {}).values():
+            for e in entries:
+                if e.get("ticker") == _ticker and e.get("open", True):
+                    e["open"] = False
+                    released += 1
+        if released:
+            _save_throttle_state(st)
+    if released:
+        logger.info(
+            "[SIDE-THROTTLE] strip slots released ticker=%s count=%d "
+            "(terminal flat position)",
+            _ticker, released,
         )
     return released
 

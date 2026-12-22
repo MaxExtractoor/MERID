@@ -14,6 +14,10 @@ import pytest
 from pathlib import Path
 from decimal import Decimal
 
+# Dated static audit for superseded sizing/price-band regimes.  Retained for
+# archaeology; current contract coverage lives in the 2026-12-21 risk-sizing tests.
+pytestmark = pytest.mark.quarantine
+
 
 class TestSOLDecimalScaling:
     """Test SOL decimal scaling fix in agent_grid_15m.py."""

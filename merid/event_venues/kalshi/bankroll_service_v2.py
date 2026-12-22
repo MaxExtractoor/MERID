@@ -1263,6 +1263,36 @@ class BankrollServiceV2:
                 self._current.state.value,
             )
             return None
+
+    async def get_available_cash_for_risk_calc(self) -> Optional[Decimal]:
+        """Get spendable cash for collateral-feasibility sizing.
+
+        Equity is the correct denominator for account-fraction risk limits, but
+        it includes the mark-to-market value of open positions.  Entry collateral
+        must instead fit inside ``available_cash_usd``; otherwise each open
+        position can be reused as imaginary cash for the next one.  Freshness
+        semantics exactly match ``get_equity_for_risk_calc``.
+        """
+        async with self._get_lock():
+            if self._current is None:
+                return None
+            if self._current.state == BalanceState.ERROR:
+                return None
+            if self._current.state == BalanceState.FRESH or self.is_bankroll_fresh():
+                return self._current.available_cash_usd
+            return None
+
+    def get_available_cash_for_risk_calc_sync_cached(self) -> Optional[float]:
+        """Synchronous cached spendable-cash accessor for order-path sizing."""
+        with self._get_sync_lock():
+            if self._current is None:
+                return None
+            if self._current.state == BalanceState.ERROR:
+                return None
+            if self._current.state == BalanceState.FRESH or self.is_bankroll_fresh():
+                if self._current.available_cash_usd is not None:
+                    return float(self._current.available_cash_usd)
+            return None
     
     def get_equity_for_risk_calc_sync_cached(self) -> Optional[float]:
         """Synchronous wrapper to get cached equity without async overhead.
@@ -1760,4 +1790,17 @@ async def get_equity_for_risk_calc_async() -> Optional[float]:
         return float(equity) if equity is not None else None
     except Exception as exc:
         logger.warning("[EQUITY-FETCH-ASYNC] Failed to read cached equity: %s", exc)
+        return None
+
+
+async def get_available_cash_for_risk_calc_async() -> Optional[float]:
+    """Async, cache-only spendable-cash accessor for entry collateral sizing."""
+    try:
+        service = await get_bankroll_service()
+        if service is None:
+            return None
+        cash = await service.get_available_cash_for_risk_calc()
+        return float(cash) if cash is not None else None
+    except Exception as exc:
+        logger.warning("[CASH-FETCH-ASYNC] Failed to read cached available cash: %s", exc)
         return None

@@ -76,3 +76,34 @@ Key changes:
   - Skipped tests for retired HYBRID and AUTONOMOUS modes (Season 5)
   - Fixed assertions to expect MOCK instead of HYBRID/AUTONOMOUS in TradingMode enum
   - Updated legacy block_index API calls to use new market_id-based API (market_id="block:100")
+
+2026-12-22 obsolete fixed-contract-cap audits
+---------------------------------------------
+Quarantined as historical migration/static-audit artifacts because they assert
+superseded $1/$2/$10/$11 fixed-contract regimes rather than the active
+2026-12-21 $2.50 aggregate exposure / 6ct hard ceiling / 50c equal-dollar-loss
+sizing contract:
+  - tests/test_1dollar_cap_single_source_of_truth.py
+  - tests/test_audit_fixes_2026_07_09.py
+  - tests/test_comprehensive_1dollar_cap_enforcement.py
+  - tests/test_max_contracts_limit_fix.py
+
+Current contract coverage lives in:
+  - tests/test_risk_sizing_position_limits_2026_12_21.py
+  - tests/test_global_slot_allocator.py
+  - tests/config/test_live_config.py
+
+2026-12-22 obsolete fixed-price-collar audits
+---------------------------------------------
+Quarantined as historical migration/static-audit artifacts because they assert a
+uniform 10-75c admission collar superseded by the lane/profile admission-band
+architecture.  The binary-price-space canonical range is now only the venue-valid
+1-99c envelope; entry admission is owned by entry_price_band_cents():
+  - tests/test_canonical_range_fixes_2026_07_14.py
+  - tests/test_price_filtering_consistency.py
+
+Current semantic coverage lives in:
+  - tests/test_binary_price_space.py
+  - tests/test_price_range_log_message_fix.py
+  - tests/test_price_adjustment_allocator_bounds.py
+  - tests/test_risk_sizing_position_limits_2026_12_21.py

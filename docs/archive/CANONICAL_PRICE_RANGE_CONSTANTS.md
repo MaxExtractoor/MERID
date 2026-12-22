@@ -3,6 +3,15 @@
 **Document Version**: 2026-07-16  
 **Purpose**: Define the single source of truth for price range constants in the 15m Kalshi crypto trading system.
 
+> **Superseded semantics — 2026-12-22.** This document is retained as migration
+> history. The 10-75c collar described below is **not an admission band** in the
+> current system. Admission bands are lane-aware and resolve through
+> `merid.risk.global_slot_allocator.entry_price_band_cents()`: lane-owned orders
+> use their own lane band exclusively, while ordinary entries use the resolved
+> generic profile collar (25-80c in production). The legacy constants in
+> `risk_parameters.py` are compatibility aliases for the venue-valid 1-99c outer
+> envelope only and must not be used to authorize entries.
+
 ## Overview
 
 The 15m Kalshi crypto trading system uses a canonical price range of 10-75c for order execution. All price range constants must be defined in a single location: `merid/event_venues/kalshi/risk_parameters.py`.

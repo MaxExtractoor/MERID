@@ -489,6 +489,14 @@ data/threshold_cell_*.json
 data/window_funnel_*.json
 data/window_plan_state.json
 data/window_quota_fills.json
+data/marginal_band_lane.json
+data/scope_probe_state.json
+
+# Root-level profiling / accidental runtime artifacts (never commit)
+/DevMERIDdatapyspy_profile.txt
+/profan.py
+/profile_eval.txt
+/kalshi_crypto_15m_v2*
 
 # Local operator investigation scratch (never commit)
 scripts/_*

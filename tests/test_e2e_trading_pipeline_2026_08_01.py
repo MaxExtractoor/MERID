@@ -45,64 +45,57 @@ class TestPriceRangeE2E:
         assert is_price_in_crisis_range(1, "yes") == True
 
     def test_boundary_price_10c(self):
-        """Test that 10c is the canonical minimum for both sides."""
+        """Test that 1c is the canonical venue-valid minimum for both sides."""
         from merid.event_venues.kalshi.binary_price_space import is_price_in_canonical_range
 
-        # 10c should be valid for both YES and NO
-        assert is_price_in_canonical_range(10, "yes") == True
-        assert is_price_in_canonical_range(10, "no") == True
-        # 9c should be invalid
-        assert is_price_in_canonical_range(9, "yes") == False
-        assert is_price_in_canonical_range(9, "no") == False
+        assert is_price_in_canonical_range(1, "yes") is True
+        assert is_price_in_canonical_range(1, "no") is True
+        assert is_price_in_canonical_range(10, "yes") is True
+        assert is_price_in_canonical_range(10, "no") is True
+        assert is_price_in_canonical_range(0, "yes") is False
+        assert is_price_in_canonical_range(0, "no") is False
 
     def test_boundary_price_75c(self):
-        """Test that 75c is the canonical maximum for both sides."""
+        """Test that 75c is inside the canonical venue-valid envelope."""
         from merid.event_venues.kalshi.binary_price_space import is_price_in_canonical_range
 
-        # 75c should be valid for both YES and NO
-        assert is_price_in_canonical_range(75, "yes") == True
-        assert is_price_in_canonical_range(75, "no") == True
-        # 76c should be invalid
-        assert is_price_in_canonical_range(76, "yes") == False
-        assert is_price_in_canonical_range(76, "no") == False
+        assert is_price_in_canonical_range(75, "yes") is True
+        assert is_price_in_canonical_range(75, "no") is True
+        assert is_price_in_canonical_range(76, "yes") is True
+        assert is_price_in_canonical_range(76, "no") is True
 
-    def test_boundary_price_85c_rejected(self):
-        """Test that 85c is now above the canonical maximum."""
+    def test_boundary_price_85c_is_outer_envelope_valid_not_admission(self):
+        """Test that 85c is venue-valid but not generic-entry admissible."""
+        from merid.event_venues.kalshi.binary_price_space import is_price_in_canonical_range
+        from merid.risk.global_slot_allocator import entry_price_band_cents
+
+        assert is_price_in_canonical_range(85, "yes") is True
+        assert is_price_in_canonical_range(85, "no") is True
+        lo, hi = entry_price_band_cents(None)
+        assert not (lo <= 85 <= hi)
+
+    def test_boundary_price_99c_outer_envelope(self):
+        """Test that 99c is the venue-valid upper boundary."""
         from merid.event_venues.kalshi.binary_price_space import is_price_in_canonical_range
 
-        # 85c should now be rejected (canonical max lowered from 85c to 75c)
-        assert is_price_in_canonical_range(85, "yes") == False
-        assert is_price_in_canonical_range(85, "no") == False
-
-    def test_boundary_price_99c_rejected(self):
-        """Test that 99c is now above the canonical maximum."""
-        from merid.event_venues.kalshi.binary_price_space import is_price_in_canonical_range
-
-        # 99c should now be rejected (canonical max lowered from 99c to 75c)
-        assert is_price_in_canonical_range(99, "yes") == False
-        assert is_price_in_canonical_range(99, "no") == False
+        assert is_price_in_canonical_range(99, "yes") is True
+        assert is_price_in_canonical_range(99, "no") is True
+        assert is_price_in_canonical_range(100, "yes") is False
+        assert is_price_in_canonical_range(100, "no") is False
 
 
 class TestPriceAdjustmentE2E:
     """Test price adjustment at allocator boundaries."""
 
-    def test_price_adjustment_clamped_at_75c(self):
-        """Test that price adjustment is clamped at 75c upper bound."""
+    def test_price_adjustment_uses_shared_allocator_band(self):
+        """Test that price adjustment uses the shared admission-band authority."""
         import inspect
         from merid.event_venues.kalshi.order_router import _adjust_order_price_for_fill_rate
 
-        # Verify clamping logic exists in the function
         source = inspect.getsource(_adjust_order_price_for_fill_rate)
-        assert "75" in source or "ALLOCATOR_MAX_PRICE" in source
-
-    def test_price_adjustment_clamped_at_10c(self):
-        """Test that price adjustment is clamped at 10c lower bound."""
-        import inspect
-        from merid.event_venues.kalshi.order_router import _adjust_order_price_for_fill_rate
-
-        # Verify clamping logic exists in the function
-        source = inspect.getsource(_adjust_order_price_for_fill_rate)
-        assert "10" in source or "ALLOCATOR_MIN_PRICE" in source
+        assert "entry_price_band_cents" in source
+        assert "ALLOCATOR_MAX_PRICE" in source
+        assert "ALLOCATOR_MIN_PRICE" in source
 
 
 class TestZeroDepthE2E:
@@ -242,16 +235,18 @@ class TestCanonicalRangeConsistencyE2E:
             is_price_in_crisis_range
         )
 
-        # Canonical entry range: 10c-75c (symmetric YES/NO)
-        assert is_price_in_canonical_range(10, "yes") == True
-        assert is_price_in_canonical_range(75, "yes") == True
-        assert is_price_in_canonical_range(9, "yes") == False
-        assert is_price_in_canonical_range(76, "yes") == False
+        # Canonical range: 1c-99c venue validity for both YES and NO.
+        assert is_price_in_canonical_range(1, "yes") is True
+        assert is_price_in_canonical_range(75, "yes") is True
+        assert is_price_in_canonical_range(99, "yes") is True
+        assert is_price_in_canonical_range(0, "yes") is False
+        assert is_price_in_canonical_range(100, "yes") is False
 
-        assert is_price_in_canonical_range(10, "no") == True
-        assert is_price_in_canonical_range(75, "no") == True
-        assert is_price_in_canonical_range(9, "no") == False
-        assert is_price_in_canonical_range(76, "no") == False
+        assert is_price_in_canonical_range(1, "no") is True
+        assert is_price_in_canonical_range(75, "no") is True
+        assert is_price_in_canonical_range(99, "no") is True
+        assert is_price_in_canonical_range(0, "no") is False
+        assert is_price_in_canonical_range(100, "no") is False
 
         # YES crisis range: 1c-99c
         assert is_price_in_crisis_range(1, "yes") == True

@@ -271,11 +271,14 @@ class MarketMaker15m:
         no_bid_price = (100 - center) - spread
         no_ask_price = (100 - center) + spread
         
-        # Clamp to valid range (10-75c)
-        yes_bid_price = max(10, min(75, yes_bid_price))
-        yes_ask_price = max(10, min(75, yes_ask_price))
-        no_bid_price = max(10, min(75, no_bid_price))
-        no_ask_price = max(10, min(75, no_ask_price))
+        # Clamp to the ordinary generic admission band.  Market-maker quotes
+        # are unlaned entries; lane-owned price domains do not apply here.
+        from merid.risk.global_slot_allocator import entry_price_band_cents
+        _mm_lo, _mm_hi = entry_price_band_cents(None)
+        yes_bid_price = max(_mm_lo, min(_mm_hi, yes_bid_price))
+        yes_ask_price = max(_mm_lo, min(_mm_hi, yes_ask_price))
+        no_bid_price = max(_mm_lo, min(_mm_hi, no_bid_price))
+        no_ask_price = max(_mm_lo, min(_mm_hi, no_ask_price))
         
         # CRITICAL FIX (2026-08-08): Market maker only generates BUY entries
         # SELL actions are reserved for exit trades only per exit policy
@@ -334,8 +337,10 @@ class MarketMaker15m:
             )
             return quotes
 
-        # Clamp to valid range
-        price = max(10, min(75, price))
+        # Clamp to the ordinary generic admission band.
+        from merid.risk.global_slot_allocator import entry_price_band_cents
+        _mm_lo, _mm_hi = entry_price_band_cents(None)
+        price = max(_mm_lo, min(_mm_hi, price))
 
         quotes.append(Quote(ticker, side, "buy", price, size, MarketMakingPhase.PHASE2_DIRECTIONAL))
         

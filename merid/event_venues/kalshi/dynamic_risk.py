@@ -947,8 +947,10 @@ class DynamicRiskEngine:
             # Sell: go down from mid towards bid
             limit_price_cents = max(best_bid_cents, mid_cents - ticks_from_mid)
         
-        # CRITICAL FIX: 2026-07-12 - Clamp to canonical 10-75c range (expanded for market conditions)
-        limit_price_cents = max(10, min(75, limit_price_cents))
+        # Clamp only to the venue-valid executable envelope.  Admission-band
+        # enforcement is lane/profile-owned downstream; this pricing helper
+        # must not reimpose the superseded 10-75c collar.
+        limit_price_cents = max(1, min(99, limit_price_cents))
         
         computation_time_ms = (time.time() - t0) * 1000
         

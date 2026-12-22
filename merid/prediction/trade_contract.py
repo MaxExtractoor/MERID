@@ -247,11 +247,13 @@ class TradeContract:
             if order_action and order_action.lower() not in ("buy", "sell"):
                 errors.append(f"ORDER layer invalid kalshi_action: {order_action}")
         
-        # Check price consistency
+        # Check venue-valid price consistency.  Admission-band validation is
+        # lane-aware and owned by the allocator/router; this cross-layer contract
+        # does not carry enough lane context to apply that narrower policy here.
         if order_data:
             order_price = order_data.data.get("price_cents")
-            if order_price and (order_price < 10 or order_price > 75):
-                errors.append(f"ORDER layer price out of canonical range: {order_price}c (must be 10-75c)")
+            if order_price is not None and (order_price < 1 or order_price > 99):
+                errors.append(f"ORDER layer price outside venue-valid envelope: {order_price}c (must be 1-99c)")
         
         return len(errors) == 0, errors
     
@@ -464,7 +466,7 @@ Unified Trade Contract Invariants (2026-07-23)
 2. Cross-Layer Consistency:
    - Intent → thesis_side mapping consistent across SIGNAL, INTENT, ORDER
    - Kalshi side/action consistent across ORDER, EXECUTION
-   - Price consistent across ORDER, EXECUTION (10-75c canonical range)
+   - Price consistent across ORDER, EXECUTION (venue-valid 1-99c envelope)
    - Contracts consistent across ORDER, LEDGER
    - Exit plans consistent with position state
 
@@ -479,7 +481,7 @@ Unified Trade Contract Invariants (2026-07-23)
    - BEARISH_EVENT → thesis_side=no (never inverted)
    - Entry orders use BUY action (never SELL)
    - Exit orders use position-based sizing (never bankroll-based)
-   - Price in canonical range (10-75c)
+   - Price inside the venue-valid 1-99c envelope; narrower admission is lane/profile-owned
 
 5. Asset Coverage:
    - All 5 assets (BTC, ETH, SOL, XRP, DOGE) supported

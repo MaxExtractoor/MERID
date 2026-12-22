@@ -102,25 +102,25 @@ class TestOrderRoutingCanonicalPaths:
 
     def test_global_slot_allocator_exists(self):
         """Verify GlobalSlotAllocator exists with the configured exposure cap."""
-        import os as _os
-        from merid.risk.global_slot_allocator import GlobalSlotAllocator
+        from merid.risk.global_slot_allocator import GlobalSlotAllocator, get_fixed_exposure_cap_usd
 
-        # The class attribute is bound at import from MERID_MAX_EXPOSURE_USD
-        # (default 11.00; .env may raise/lower it on the trade-every-window profile).
-        expected = float(_os.getenv("MERID_MAX_EXPOSURE_USD", "11.00"))
+        expected = float(get_fixed_exposure_cap_usd())
         allocator = GlobalSlotAllocator()
         assert allocator is not None
         assert allocator.MAX_EXPOSURE_USD == expected
+        assert allocator.MAX_EXPOSURE_USD <= 2.50
 
     def test_price_range_constants_exist(self):
-        """Verify canonical price range constants exist."""
+        """Verify legacy price constants now denote only the venue-valid envelope."""
         from merid.event_venues.kalshi.risk_parameters import (
             CANONICAL_MIN_PRICE_CENTS,
             CANONICAL_MAX_PRICE_CENTS,
+            MIN_KALSHI_PRICE_CENTS,
+            MAX_KALSHI_PRICE_CENTS,
         )
-        
-        assert CANONICAL_MIN_PRICE_CENTS == 10
-        assert CANONICAL_MAX_PRICE_CENTS == 75
+
+        assert CANONICAL_MIN_PRICE_CENTS == MIN_KALSHI_PRICE_CENTS == 1
+        assert CANONICAL_MAX_PRICE_CENTS == MAX_KALSHI_PRICE_CENTS == 99
 
     def test_legacy_order_router_15m_removed(self):
         """Verify legacy order_router_15m.py has been removed."""
@@ -143,12 +143,13 @@ class TestOrderRoutingCanonicalPaths:
         assert "Single Source of Truth" in content
 
     def test_canonical_price_range_constants_documented(self):
-        """Verify canonical price range constants are documented."""
+        """Verify the archived constants document carries the current semantic warning."""
         doc_path = Path("docs/archive/CANONICAL_PRICE_RANGE_CONSTANTS.md")
         assert doc_path.exists(), "Canonical price range constants documentation should exist"
-        
+
         content = doc_path.read_text(encoding='utf-8')
-        assert "10-75c" in content
+        assert "not an admission band" in content
+        assert "entry_price_band_cents" in content
         assert "risk_parameters.py" in content
 
     def test_order_intent_required_fields(self):

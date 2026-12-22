@@ -531,35 +531,43 @@ class PortfolioRiskAgent:
             bankroll_usd = 0.0
 
         # Total notional
-        # 2026-07-08 UPDATE: Fixed $1 exposure model - disable percentage-based portfolio limits
-        # The $1 fixed exposure cap is enforced at the order sizing level (unified_sizing.py)
-        # Portfolio-level percentage limits are DISABLED to prevent conflicts with fixed $1 model
-        # Check fixed $1 exposure cap instead
-        from core.settings import FIXED_EXPOSURE_CAP_USD
-        if snapshot.total_notional_usd > Decimal(str(FIXED_EXPOSURE_CAP_USD)):
+        # 2026-12-21 UPDATE: fixed aggregate premium exposure is enforced at
+        # the order sizing level (unified_sizing.py) and atomically reserved by
+        # the global slot allocator.  This portfolio monitor is defense in
+        # depth and must use that same resolved cap, not the stale legacy
+        # core.settings fallback.
+        try:
+            from merid.risk.global_slot_allocator import get_fixed_exposure_cap_usd
+
+            fixed_exposure_cap_usd = float(get_fixed_exposure_cap_usd())
+        except Exception:
+            try:
+                from core.settings import FIXED_EXPOSURE_CAP_USD
+
+                fixed_exposure_cap_usd = float(FIXED_EXPOSURE_CAP_USD)
+            except Exception:
+                fixed_exposure_cap_usd = 2.50
+        fixed_exposure_cap = Decimal(str(fixed_exposure_cap_usd))
+        if snapshot.total_notional_usd > fixed_exposure_cap:
             breaches.append(
                 f"Total notional ${snapshot.total_notional_usd} > "
-                f"fixed exposure cap ${FIXED_EXPOSURE_CAP_USD}"
+                f"fixed exposure cap ${fixed_exposure_cap_usd}"
             )
 
         # Per-asset notional (with correlation-adjusted caps)
-        # 2026-07-08 UPDATE: Fixed $1 exposure model - disable percentage-based per-asset limits
-        # The $1 fixed exposure cap is enforced at the order sizing level (unified_sizing.py)
-        # Per-asset percentage limits are DISABLED to prevent conflicts with fixed $1 model
-        # Check fixed $1 exposure cap instead (applies to total across all assets)
+        # Per-asset percentage limits are DISABLED to prevent conflicts with
+        # the fixed-exposure model.  The aggregate cap is checked per asset as
+        # a visibility backstop because no single asset may exceed the total.
         for asset, notional in snapshot.notional_per_asset.items():
-            # Per-asset check is now redundant with total $1 cap, but kept for visibility
-            if notional > Decimal(str(FIXED_EXPOSURE_CAP_USD)):
+            if notional > fixed_exposure_cap:
                 breaches.append(
                     f"{asset} notional ${notional} > "
-                    f"fixed exposure cap ${FIXED_EXPOSURE_CAP_USD}"
+                    f"fixed exposure cap ${fixed_exposure_cap_usd}"
                 )
 
-        # Sprint D: Correlation-adjusted combined exposure check
-        # 2026-07-08 UPDATE: Fixed $1 exposure model - disable correlation-adjusted caps
-        # The $1 fixed exposure cap is enforced at the order sizing level (unified_sizing.py)
-        # Correlation-adjusted percentage limits are DISABLED to prevent conflicts with fixed $1 model
-        # Check fixed $1 exposure cap instead (applies to total across all assets)
+        # Sprint D: Correlation-adjusted combined exposure check.
+        # Correlated percentage limits are DISABLED; no correlated cluster may
+        # exceed the same aggregate premium-exposure authority.
         try:
             from merid.risk.correlation import get_correlation_tracker, ASSET_CLUSTERS
             corr_tracker = get_correlation_tracker()
@@ -570,11 +578,10 @@ class PortfolioRiskAgent:
                 )
                 if cluster_notional <= 0:
                     continue
-                # Check against fixed $1 exposure cap
-                if cluster_notional > Decimal(str(FIXED_EXPOSURE_CAP_USD)):
+                if cluster_notional > fixed_exposure_cap:
                     breaches.append(
                         f"Correlated cluster {cluster_name} notional ${cluster_notional} > "
-                        f"fixed exposure cap ${FIXED_EXPOSURE_CAP_USD}"
+                        f"fixed exposure cap ${fixed_exposure_cap_usd}"
                     )
         except Exception as exc:
             logger.debug(f"Correlation check skipped: {exc}")

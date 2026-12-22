@@ -376,6 +376,11 @@ def test_kelly_contract_conversion_uses_all_in_cost_not_price_only(monkeypatch):
     monkeypatch.setenv("MERID_MAX_CONTRACTS_PER_ORDER", "11")
     monkeypatch.setenv("MERID_KELLY_DR_KELLY_ENABLED", "0")
     monkeypatch.setenv("MERID_DISABLE_LOSS_CAP", "1")
+    # Isolate the Kelly conversion identity from independent cash/exposure
+    # backstops; those caps are covered by their own regression tests.
+    monkeypatch.setenv("MERID_MAX_STAKE_PCT_SHARD_CASH", "1.0")
+    monkeypatch.setenv("MERID_FIXED_EXPOSURE_CAP_USD", "20.0")
+    monkeypatch.setenv("MERID_STRIP_CONC_MAX_SAME_SIDE_USD", "0")
     reset_resolved_live_config()
     try:
         count, notional, metadata = compute_order_size(

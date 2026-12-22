@@ -466,10 +466,10 @@ class KalshiCrypto15mRiskEnvelope:
     # ── Cycle Risk Cap ───────────────────────────────────────────────────────
     max_cycle_risk_pct: float  # Maximum risk per cycle as percentage of capital
     
-    # ── Window-Based Risk Tracking REMOVED (2026-07-08: Fixed $11 exposure cap) ─────────────────
-    # CRITICAL: Uses fixed $11.00 exposure cap (MERID_FIXED_EXPOSURE_CAP_USD)
+    # ── Window-Based Risk Tracking REMOVED (2026-07-08: Fixed $2.50 exposure cap) ─────────────────
+    # CRITICAL: Uses fixed $2.50 exposure cap (MERID_FIXED_EXPOSURE_CAP_USD)
     # Percentage-based limits (3% per-agent, 5% total venue) REMOVED
-    # Global slot allocator enforces $11.00 total cap across all 5 assets
+    # Global slot allocator enforces $2.50 total cap across all 5 assets
     # Window tracking fields retained for monitoring only, not enforcement
     
     # Window tracking state
@@ -508,17 +508,17 @@ class KalshiCrypto15mRiskEnvelope:
     
     # ── Legacy / Deprecated fields (Retained for backward compatibility, not enforced) ─
     # 2026-07-12: Added these fields to prevent AttributeError when code accesses them
-    # These are set to the fixed $11.00 cap but are NOT used for enforcement
+    # These are set to the fixed $2.50 cap but are NOT used for enforcement
     # MUST be at the end of dataclass to avoid "non-default argument follows default argument" error
     guardrails_per_window_risk_pct: float = 0.0  # Deprecated; percentage windows removed
     guardrails_total_venue_risk_pct: float = 0.0  # Deprecated; percentage venue cap removed
-    per_agent_window_limit_usd: float = 11.00  # Deprecated: Fixed $11 global cap (not per-agent)
-    total_venue_window_limit_usd: float = 11.00  # Deprecated: Fixed $11 global cap (not per-agent)
+    per_agent_window_limit_usd: float = 2.50  # Deprecated: Fixed $2.50 global cap (not per-agent)
+    total_venue_window_limit_usd: float = 2.50  # Deprecated: Fixed $2.50 global cap (not per-agent)
 
     # 2026-08-29: Absolute fixed exposure cap from resolved live config.
     # This is the single source of truth for the global slot allocator and
     # all window/total exposure hard stops.
-    fixed_exposure_cap_usd: float = 11.00
+    fixed_exposure_cap_usd: float = 2.50
 
     # 2026-08-29: Stop-loss/daily-loss policy from the resolved live config.
     stop_loss_enabled: bool = False
@@ -656,10 +656,10 @@ class KalshiCrypto15mRiskEnvelope:
         2026-07-08 UPDATE: DISABLED in favor of fixed $2 exposure model.
         Per-trade risk is now enforced via slot-based position management:
         - Total exposure across all positions must be ≤ $2
-        - Each contract consumes its price in USD from the $1 cap
+        - Each contract consumes its price in USD from the $2.50 aggregate cap
         - Sequential trading blocks new entries until positions exit
         """
-        # 2026-07-08: DISABLED - using fixed $2 exposure cap instead
+        # 2026-07-08: DISABLED - using fixed $2.50 exposure cap instead
         # Return 0.0 to indicate percentage-based sizing is disabled
         return 0.0
     
@@ -685,18 +685,25 @@ class KalshiCrypto15mRiskEnvelope:
         2026-07-08 UPDATE: DISABLED percentage-based calculation in favor of fixed $2 exposure model.
         Per-trade risk is now enforced via slot-based position management:
         - Total exposure across all positions must be ≤ $2
-        - Each contract consumes its price in USD from the $1 cap
+        - Each contract consumes its price in USD from the $2.50 aggregate cap
         - Sequential trading blocks new entries until positions exit
         
-        Returns fixed $2 exposure cap (or override from environment variable), clamped to live bankroll.
+        Returns fixed $2.50 exposure cap (or override from environment variable), clamped to live bankroll.
         """
-        # 2026-07-08: DISABLED percentage-based calculation - using fixed $2 exposure cap
+        # 2026-07-08: DISABLED percentage-based calculation - using fixed exposure cap
         # 2026-08-16: Clamped to live bankroll so an underfunded account cannot overallocate.
-        # 2026-08-31: Env override wins so tests and runtime can pin the absolute cap.
-        env_cap = os.getenv('MERID_FIXED_EXPOSURE_CAP_USD')
-        fixed_exposure_cap_usd = (
-            float(env_cap) if env_cap is not None else self.fixed_exposure_cap_usd
-        )
+        # 2026-12-21: use the allocator's one-way resolver; a stale env value may
+        # lower but never raise the production ceiling before live-config resolution.
+        try:
+            from merid.risk.global_slot_allocator import get_fixed_exposure_cap_usd
+
+            runtime_cap_usd = float(get_fixed_exposure_cap_usd())
+        except Exception:
+            try:
+                runtime_cap_usd = float(os.getenv('MERID_FIXED_EXPOSURE_CAP_USD', '2.50'))
+            except (TypeError, ValueError):
+                runtime_cap_usd = 2.50
+        fixed_exposure_cap_usd = min(runtime_cap_usd, float(self.fixed_exposure_cap_usd), 2.50)
         return min(fixed_exposure_cap_usd, self.live_bankroll_usd)
     
     def distance_to_halt_pct(self) -> float:
@@ -774,7 +781,7 @@ class KalshiCrypto15mRiskEnvelope:
         """Check if order would exceed window-based risk limits (HARD STOP).
         
         CRITICAL FIX (2026-07-23): Removed percentage-based parameters.
-        This function now enforces ONLY absolute-dollar limits based on the fixed $2.00 exposure cap.
+        This function now enforces ONLY absolute-dollar limits based on the fixed $2.50 exposure cap.
         No percentage-based overrides are allowed to prevent drift above the fixed cap.
         
         If actual_position_exposure_usd is provided, a discrepancy blocks
@@ -801,7 +808,7 @@ class KalshiCrypto15mRiskEnvelope:
         # CRITICAL FIX (2026-07-23): Allow zero notional in check_window_limit for zero-fill orders
         # Zero notional orders are valid (e.g., IOC orders that don't fill)
         # 2026-07-08: DISABLED percentage-based assertions - using fixed $2 exposure model
-        # Percentage-based limits are obsolete; system uses MERID_FIXED_EXPOSURE_CAP_USD=$2.00
+        # Percentage-based limits are obsolete; system uses MERID_FIXED_EXPOSURE_CAP_USD=$2.50
         order_notional_usd = _to_decimal(order_notional_usd)
         assert order_notional_usd >= 0, "Order notional must be non-negative"
         assert agent_id, "Agent ID must be provided"
@@ -831,32 +838,39 @@ class KalshiCrypto15mRiskEnvelope:
             peak_bankroll_usd = _to_decimal(
                 _WINDOW_TRACKING_STATE["peak_bankroll_usd"] or self.live_bankroll_usd
             )
-            # Track per-asset exposure for monitoring (not enforcement - fixed $1 cap used instead)
+            # Track per-asset exposure for monitoring (not enforcement - fixed $2.50 aggregate cap used instead)
             current_asset_exposure = Decimal("0")
             if asset:
                 current_asset_exposure = _WINDOW_TRACKING_STATE["asset_exposure_usd"].get(asset, Decimal("0"))
 
         # CRITICAL: System uses the fixed exposure cap.  Percentage-based limits
-        # (3% per-agent, 5% total venue) are DISABLED.  An explicit
-        # MERID_FIXED_EXPOSURE_CAP_USD env override takes precedence (it has
-        # already been validated by the live-config resolver), clamped to
+        # (3% per-agent, 5% total venue) are DISABLED.  Resolve through the same
+        # one-way allocator helper as the rest of the risk stack, then clamp to
         # peak/live bankroll for underfunded account protection.
-        env_cap = os.getenv('MERID_FIXED_EXPOSURE_CAP_USD')
+        try:
+            from merid.risk.global_slot_allocator import get_fixed_exposure_cap_usd
+
+            runtime_cap_usd = float(get_fixed_exposure_cap_usd())
+        except Exception:
+            try:
+                runtime_cap_usd = float(os.getenv('MERID_FIXED_EXPOSURE_CAP_USD', '2.50'))
+            except (TypeError, ValueError):
+                runtime_cap_usd = 2.50
         fixed_exposure_cap_usd = _to_decimal(
-            env_cap if env_cap is not None else self.fixed_exposure_cap_usd
+            min(runtime_cap_usd, float(self.fixed_exposure_cap_usd), 2.50)
         )
         effective_cap_usd = min(fixed_exposure_cap_usd, peak_bankroll_usd)
         total_venue_limit_usd = effective_cap_usd  # No percentage overrides allowed
 
         # Per-agent and per-asset limit checks are DISABLED
-        # The global slot allocator (global_slot_allocator.py) enforces $2.00 total cap
+        # The global slot allocator (global_slot_allocator.py) enforces $2.50 total cap
         # across all 5 assets (BTC+ETH+SOL+XRP+DOGE) based on edge quality competition
         if asset:
             # Per-asset limit check DISABLED - slot allocator handles this
             pass
 
         # Calculate total venue window limit (including resting orders)
-        # CRITICAL: Uses fixed $2.00 exposure cap (MERID_FIXED_EXPOSURE_CAP_USD)
+        # CRITICAL: Uses fixed $2.50 exposure cap (MERID_FIXED_EXPOSURE_CAP_USD)
         new_total_exposure = current_total_exposure + order_notional_usd
         new_total_venue = new_total_exposure + current_total_resting  # Executed + Resting
 
@@ -873,7 +887,7 @@ class KalshiCrypto15mRiskEnvelope:
         logger.info(
             f"[WINDOW-TRACKING] Window check OK: agent={agent_id} asset={asset or 'N/A'} "
             f"venue_exposure=${current_total_exposure:.2f}+${order_notional_usd:.2f} <= ${total_venue_limit_usd:.2f} "
-            f"(fixed $1 cap enforced by slot allocator across all 5 assets)"
+            f"(fixed $2.50 aggregate cap enforced by slot allocator across all 5 assets)"
         )
         return True, ""
     
@@ -909,7 +923,7 @@ class KalshiCrypto15mRiskEnvelope:
 
         # CRITICAL (2026-07-06): Write to module-level shared state so the
         # recorded exposure survives envelope recomputation and is visible to
-        # subsequent check_window_limit() calls (fixed $1 cap enforcement).
+        # subsequent check_window_limit() calls (fixed $2.50 aggregate cap enforcement).
         import time as _time_mod
         with _WINDOW_TRACKING_LOCK:
             _roll_window_if_needed_locked(_time_mod.time(), self.live_bankroll_usd)
@@ -1151,7 +1165,12 @@ def compute_kalshi_crypto_15m_risk_envelope(
     def _fixed_exposure_cap() -> float:
         if resolved_config is not None and resolved_config.resolved:
             return min(float(resolved_config.fixed_exposure_cap_usd), live_bankroll_usd)
-        return min(float(os.getenv('MERID_FIXED_EXPOSURE_CAP_USD', '11.00')), live_bankroll_usd)
+        try:
+            from merid.risk.global_slot_allocator import get_fixed_exposure_cap_usd
+
+            return min(float(get_fixed_exposure_cap_usd()), live_bankroll_usd)
+        except Exception:
+            return min(2.50, live_bankroll_usd)
 
     # CRITICAL FIX 2026-07-08: Initialize peak bankroll on envelope creation
     # This ensures peak bankroll is set even before first check_window_limit call
@@ -1587,7 +1606,7 @@ def compute_kalshi_crypto_15m_risk_envelope(
     # ── Log Envelope Snapshot ───────────────────────────────────────────────────
     # CRITICAL FIX: 2026-07-10 - Removed profile_capital and sum_caps from snapshot
     # profile_capital is only used in validation mode, not production
-    # sum_caps is no longer relevant since global allocator enforces $2.00 total cap
+    # sum_caps is no longer relevant since global allocator enforces $2.50 total cap
     logger.debug(
         "[RISK-ENVELOPE-SNAPSHOT] "
         f"live_bankroll=${live_bankroll_usd:.2f} "

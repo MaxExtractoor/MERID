@@ -423,9 +423,9 @@ $env:MERID_DISABLE_SHARED_RISK_GUARD = "true"
 Write-Host "[start_15m] MERID_DISABLE_SHARED_RISK_GUARD=$($env:MERID_DISABLE_SHARED_RISK_GUARD) - using risk envelope only" -ForegroundColor Cyan
 
 # 2026-07-16: MAX_CYCLE_RISK_PCT REMOVED (percentage-based allocation PRUNED)
-# The $2 global slot allocator (MERID_FIXED_EXPOSURE_CAP_USD, default 2.00) is the
+# The $2.50 global slot allocator (MERID_FIXED_EXPOSURE_CAP_USD, default 2.50) is the
 # single source of truth for exposure. GlobalExecutionGuard is deprecated (import-blocked).
-Write-Host "[start_15m] Exposure model: fixed `$2 global slot allocator (percentage caps disabled)" -ForegroundColor Cyan
+Write-Host "[start_15m] Exposure model: fixed `$2.50 global slot allocator (percentage caps disabled)" -ForegroundColor Cyan
 
 # Market making and correlation tracking are controlled by profile config (kalshi_crypto_15m_v2.yaml)
 # These are already enabled in the profile config

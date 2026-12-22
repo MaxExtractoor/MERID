@@ -11,6 +11,10 @@ All layers should enforce a 10c minimum entry price.
 """
 
 import pytest
+
+# Historical fixed-price-collar audit superseded by the lane/profile
+# admission-band contract; current coverage lives in test_risk_sizing_position_limits_2026_12_21.py.
+pytestmark = pytest.mark.quarantine
 import yaml
 import re
 

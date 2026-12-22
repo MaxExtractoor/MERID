@@ -1,13 +1,15 @@
 """Unified order sizing for Kalshi 15m crypto trading.
 
 This module provides a single source of truth for order size computation
-under the fixed-exposure-cap model (global slot allocator).  The cap is the
-resolved live config ``fixed_exposure_cap_usd`` (currently $11.00).
+under the fixed-exposure-cap model (global slot allocator).  The production cap
+is the resolved live config ``fixed_exposure_cap_usd`` ($2.50).
 
 The sizing function:
 - Applies Kelly-criterion edge filtering (rejects no-edge trades)
 - Reads existing exposure from the global slot allocator (cap authority)
-- Allows up to the configured per-asset max (3 in production) while staying inside the cap
+- Allows up to the configured per-order max (6 in production) while staying inside the cap
+- Applies the 50c equal-worst-case-dollar-loss budget, so cheaper entries may
+  use more contracts and expensive entries fewer contracts
 - Returns fractional contract count (centi-contract precision) and notional
 
 2026-07-16: All percentage-based sizing (bankroll_cap_pct, per-asset
@@ -24,7 +26,7 @@ from __future__ import annotations
 import math
 import os
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple, Union
 
 from utils.logger import get_logger
 
@@ -417,13 +419,14 @@ def _get_max_contracts_per_asset(asset: str) -> int:
     Returns:
         Max contracts for this asset
     
-    Fallback: returns 11 if profile is unavailable; production must activate the profile.
+    Fallback: returns the conservative 6-contract production ceiling if the
+    profile is unavailable; production must activate the profile.
     """
     if not _PROFILE_AVAILABLE:
         logger.warning(
-            "[UNIFIED-SIZING] Profile adapter not available - using default max_contracts=11"
+            "[UNIFIED-SIZING] Profile adapter not available - using default max_contracts=6"
         )
-        return 11
+        return 6
     
     try:
         if is_profile_active():
@@ -440,13 +443,13 @@ def _get_max_contracts_per_asset(asset: str) -> int:
             if asset_config:
                 return asset_config.max_contracts
             # If asset not in profile, use a conservative default
-            logger.warning("[UNIFIED-SIZING] Asset %s (normalized to %s) not in profile config, using default max_contracts=11", asset, asset_normalized)
-            return 11  # Slot model: 11 contracts per order ($11 global slot allocator)
+            logger.warning("[UNIFIED-SIZING] Asset %s (normalized to %s) not in profile config, using default max_contracts=6", asset, asset_normalized)
+            return 6  # Slot model: 6 contracts per order ($2.50 global slot allocator)
         else:
             logger.warning(
-                "[UNIFIED-SIZING] Profile not active - using default max_contracts=11"
+                "[UNIFIED-SIZING] Profile not active - using default max_contracts=6"
             )
-            return 11  # Slot model default; production must activate profile for real values
+            return 6  # Slot model default; production must activate profile for real values
     except Exception as e:
         logger.error(
             "[UNIFIED-SIZING] Failed to read max_contracts from profile: %s - "
@@ -593,9 +596,117 @@ def compute_ev_net(
     return (model_prob * 100.0) - all_in_cost_cents
 
 
+def risk_scaled_sizing_enabled() -> bool:
+    """Whether equal-worst-case-dollar-loss sizing is enabled."""
+    return os.environ.get("MERID_RISK_SCALED_SIZING_ENABLED", "1").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def per_trade_loss_budget_cents() -> float:
+    """Maximum worst-case cash loss budget for one entry, in cents.
+
+    This is the operator-facing dollar-risk budget behind
+    ``MERID_RISK_SCALED_SIZING_ENABLED``.  It is intentionally independent of
+    the portfolio exposure cap: the exposure cap bounds aggregate inventory,
+    while this budget bounds one position's loss if it settles at zero.
+    """
+    try:
+        from merid.config.live_config import get_resolved_live_config
+
+        resolved = get_resolved_live_config(allow_unresolved=True)
+        if getattr(resolved, "resolved", False):
+            return float(resolved.per_trade_loss_budget_cents)
+    except Exception:
+        pass
+    try:
+        # Before startup resolution, env may lower the conservative 50c
+        # fallback but must not raise it merely because the resolver has not
+        # run yet.  The resolved production ceiling is 50c.
+        return min(50.0, float(os.environ.get("MERID_PER_TRADE_LOSS_BUDGET_CENTS", "50")))
+    except Exception:
+        return 50.0
+
+
+def risk_scaled_contracts_for_price(
+    price_cents: float,
+    *,
+    fee_cents: Optional[float] = 0.0,
+    max_contracts: Optional[float] = None,
+    loss_budget_cents: Optional[float] = None,
+) -> float:
+    """Return the centi-contract count whose entry cost consumes the loss budget.
+
+    Binary worst case for a buy-to-open position is the upfront premium plus
+    the entry fee.  Consequently equal-dollar-risk sizing is
+
+        contracts = loss_budget_cents / (price_cents + fee_cents)
+
+    rounded down to the executable 0.01-contract grid.  ``max_contracts`` is
+    an additional ceiling (lane cap, approval cap, or requested count); the
+    helper never lifts size above it.  Invalid/non-positive economics return
+    zero rather than falling back to an unbounded contract count.
+    """
+    try:
+        budget = Decimal(str(
+            per_trade_loss_budget_cents()
+            if loss_budget_cents is None
+            else loss_budget_cents
+        ))
+        cost_cents = Decimal(str(price_cents)) + Decimal(str(fee_cents or 0.0))
+        if not budget.is_finite() or not cost_cents.is_finite() or budget <= 0 or cost_cents <= 0:
+            return 0.0
+        count = (budget / cost_cents).quantize(CONTRACT_COUNT_QUANTUM, rounding=ROUND_DOWN)
+        if max_contracts is not None:
+            cap = Decimal(str(max_contracts))
+            if not cap.is_finite() or cap <= 0:
+                return 0.0
+            count = min(count, cap).quantize(CONTRACT_COUNT_QUANTUM, rounding=ROUND_DOWN)
+
+        # ``fee_cents`` is a per-contract estimate, while Kalshi rounds the
+        # aggregate order fee to centi-cents.  On fractional centi-contract
+        # sizes that rounding residual can add up to almost 0.01c to the real
+        # entry cost.  Walk the already-conservative grid estimate down until
+        # premium + exact aggregate fee is inside the loss budget.  Maker fee
+        # is zero on the active crypto schedule; when a nonzero custom maker
+        # fee is supplied, using the taker schedule here remains conservative.
+        if count > 0 and Decimal(str(fee_cents or 0.0)) > 0:
+            try:
+                from merid.event_venues.kalshi.parabolic_fees import kalshi_fee_cents_exact
+
+                price_dollars = Decimal(str(price_cents)) / Decimal("100")
+                # At most 600 iterations under the production 6-contract cap;
+                # the loop normally needs zero or one decrement.
+                for _ in range(1000):
+                    aggregate_fee_cents = kalshi_fee_cents_exact(
+                        price_dollars,
+                        count,
+                        "taker",
+                    )
+                    exact_cost_cents = (
+                        Decimal(str(price_cents)) * count + aggregate_fee_cents
+                    )
+                    if exact_cost_cents <= budget:
+                        break
+                    count = (count - CONTRACT_COUNT_QUANTUM).quantize(
+                        CONTRACT_COUNT_QUANTUM,
+                        rounding=ROUND_DOWN,
+                    )
+                    if count <= 0:
+                        count = Decimal("0")
+                        break
+            except Exception:
+                # The linear estimate is already rounded down and remains the
+                # best available bound if exact fee machinery is unavailable.
+                pass
+        return float(max(count, Decimal("0")))
+    except Exception:
+        return 0.0
+
+
 # 2026-07-16: _get_per_trade_risk_pct REMOVED (percentage-based sizing PRUNED).
 # The global slot allocator enforces per-trade exposure under the resolved
-# fixed_exposure_cap_usd (currently $11.00, up to 11 contracts, 10c-75c).
+# fixed_exposure_cap_usd (production $2.50, up to 6 contracts per order).
 
 
 def _is_dynamic_sizing_enabled() -> bool:
@@ -629,7 +740,7 @@ def _get_dynamic_sizing_base_contracts() -> int:
         Base contracts as int.
     """
     if not _PROFILE_AVAILABLE:
-        return 11  # Default
+        return 6  # Default
     
     try:
         if is_profile_active():
@@ -639,7 +750,7 @@ def _get_dynamic_sizing_base_contracts() -> int:
     except Exception as e:
         logger.warning("[UNIFIED-SIZING] Failed to read dynamic_sizing_base_contracts: %s", e)
     
-    return 11  # Default
+    return 6  # Default
 
 
 def _get_dynamic_sizing_edge_multiplier() -> float:
@@ -695,7 +806,7 @@ def _get_dynamic_sizing_max_contracts() -> int:
         Max contracts as int.
     """
     if not _PROFILE_AVAILABLE:
-        return 11  # Slot model: 11 contracts per order ($11 global slot allocator)
+        return 6  # Slot model: 6 contracts per order ($2.50 global slot allocator)
     
     try:
         if is_profile_active():
@@ -705,7 +816,7 @@ def _get_dynamic_sizing_max_contracts() -> int:
     except Exception as e:
         logger.warning("[UNIFIED-SIZING] Failed to read dynamic_sizing_max_contracts: %s", e)
     
-    return 11  # Slot model: 11 contracts per order ($11 global slot allocator)
+    return 6  # Slot model: 6 contracts per order ($2.50 global slot allocator)
 
 
 def _get_dynamic_sizing_min_contracts() -> int:
@@ -861,9 +972,10 @@ def _kelly_sizing_enabled() -> bool:
 
     ``MERID_KELLY_SIZING_ENABLED`` (default 0 — fail-closed legacy sizing).
     When enabled, the Kelly fraction computed in ``compute_order_size``
-    becomes an additional contract-count ceiling: spend = fraction *
-    spendable cash, contracts = spend / contract_cost.  Every existing cap
-    (lane cap, resolved per-order cap, exposure, bankroll, cash) still binds.
+    becomes an additional contract-count ceiling: spend = fraction * total
+    account equity, contracts = spend / contract_cost.  Free shard cash remains
+    a separate collateral feasibility cap.  Every existing cap (lane cap,
+    resolved per-order cap, exposure, bankroll, cash) still binds.
     """
     return os.environ.get("MERID_KELLY_SIZING_ENABLED", "0").strip().lower() in (
         "1", "true", "yes", "on",
@@ -944,13 +1056,13 @@ def _kelly_sizing_fraction_for_lane(
 def _kelly_sizing_max_contracts() -> float:
     """Hard ceiling on Kelly-sized contract count.
 
-    ``MERID_KELLY_SIZING_MAX_CONTRACTS`` (default 100 — effectively uncapped;
-    the lane/resolved/exposure caps remain the real bound).
+    ``MERID_KELLY_SIZING_MAX_CONTRACTS`` defaults to the production 6-contract
+    ceiling; lane/resolved/exposure caps may still bind lower.
     """
     try:
-        return float(os.environ.get("MERID_KELLY_SIZING_MAX_CONTRACTS", "100"))
+        return max(0.0, min(float(os.environ.get("MERID_KELLY_SIZING_MAX_CONTRACTS", "6")), 6.0))
     except (TypeError, ValueError):
-        return 100.0
+        return 6.0
 
 
 def _kelly_dr_kelly_enabled() -> bool:
@@ -1134,12 +1246,13 @@ def compute_order_size(
     kelly_no_edge_floor_contracts: Optional[float] = None,
     decision_lane: Optional[str] = None,  # 2026-12-04: lane-scoped Kelly fraction
     liquidity_role: Optional[str] = None,  # maker/taker for exact cash-fit fees
+    available_cash_usd: Optional[Union[Decimal, float, int]] = None,  # spendable collateral cash
 ) -> Tuple[float, Decimal, dict]:
     """Compute order size under the fixed-exposure-cap model with Kelly filtering.
 
     This is the SINGLE SOURCE OF TRUTH for order sizing in 15m agents.
     All percentage-based sizing has been removed in favor of the resolved
-    fixed exposure cap (``fixed_exposure_cap_usd``, currently $11.00).
+    fixed exposure cap (``fixed_exposure_cap_usd``, production $2.50).
 
     NEW (2026-07-12): Kelly Criterion integration
     - Uses Kelly fraction to filter trades with no edge
@@ -1153,13 +1266,14 @@ def compute_order_size(
         4. Check existing total exposure from slot allocator
         5. Available exposure = cap - existing_exposure
         6. If available_exposure >= contract_cost, allow up to the configured
-           per-order contract max (3 in production)
-        7. Otherwise, reject (no slots available)
+           per-order contract max (6 in production)
+        7. Clamp to the 50c equal-worst-case-loss budget for the entry price
+        8. Otherwise, reject (no slots available)
 
-    Example with existing_exposure=$0.65, price_cents=35, cap=$11.00:
-        available_exposure = $11.00 - $0.65 = $10.35
+    Example with existing_exposure=$0.65, price_cents=35, cap=$2.50:
+        available_exposure = $2.50 - $0.65 = $1.85
         contract_cost = $0.35
-        max_by_exposure = 29.6 -> capped by per-order max to 11 contracts
+        max_by_exposure = 5.28 -> then risk-scaled budget caps near 1.4 contracts
     
     Args:
         bankroll_usd: Current bankroll in USD (from Kalshi API) - kept for compatibility
@@ -1181,7 +1295,18 @@ def compute_order_size(
             price_cents, asset
         )
         raise ValueError(f"Invalid price_cents={price_cents} for asset={asset} - must be > 0")
-    
+
+    # ``side`` is the model/held outcome, not the wire action.  Legacy producers
+    # sometimes spell it buy_yes/buy_no; normalize those forms so Kelly and the
+    # correlated same-side strip cap cannot be bypassed by vocabulary drift.
+    _raw_side = str(side or "").strip().lower()
+    if _raw_side in ("yes", "no"):
+        side = _raw_side
+    elif _raw_side.endswith("_yes"):
+        side = "yes"
+    elif _raw_side.endswith("_no"):
+        side = "no"
+
     # 2026-07-12: Kelly Criterion filtering
     # CRITICAL FIX 2026-08-08: Always re-run Kelly/sizing against the final repriced
     # price. Previously SWEET-SPOT-EXECUTION set a flag that bypassed Kelly, letting
@@ -1265,13 +1390,13 @@ def compute_order_size(
                 asset, model_prob, price_cents, kelly_fraction
             )
     
-    # 2026-10-06 UPDATE: Fixed $11 total exposure model - slot-based position management
-    # All percentage-based sizing has been removed
-    # New model: sum of all contract prices must be ≤ $11
+    # Fixed-dollar total exposure model - slot-based position management.
+    # All percentage-based sizing has been removed; production cash exposure
+    # across all positions is bounded by the resolved $2.50 cap.
 
     # Step 1: Get fixed exposure cap from the resolved live config.
     # The resolved config is the single source of truth for the cap.
-    fixed_exposure_cap_usd = Decimal("11.00")  # Fallback default; runtime resolver overrides
+    fixed_exposure_cap_usd = Decimal("2.50")  # Conservative fallback; runtime resolver overrides
     try:
         from merid.risk.global_slot_allocator import get_fixed_exposure_cap_usd
 
@@ -1301,13 +1426,23 @@ def compute_order_size(
         
         existing_exposure_usd = Decimal(str(slot_allocator.get_total_exposure()))
     except Exception as e:
-        logger.warning("[UNIFIED-SIZING] Failed to get existing exposure from slot allocator: %s", e)
+        logger.error(
+            "[UNIFIED-SIZING] Failed to get existing exposure from slot allocator — rejecting fail-closed: %s",
+            e,
+        )
+        return 0.0, Decimal("0"), {
+            "bankroll_usd": float(bankroll_usd),
+            "price_cents": price_cents,
+            "asset": asset,
+            "reason": "exposure_state_untrusted",
+            "error": str(e),
+        }
     
     # Step 3: Calculate available exposure (cash notional at risk)
     available_exposure_usd = fixed_exposure_cap_usd - existing_exposure_usd
     
     # Step 4: Calculate contract cost and contract par value
-    contract_cost_usd = Decimal(price_cents) / Decimal("100")
+    contract_cost_usd = Decimal(str(price_cents)) / Decimal("100")
     contract_par_value_usd = KALSHI_CONTRACT_PAR_VALUE_USD
 
     # Step 4a: Compute the maximum fractional count that fits under any explicit
@@ -1367,7 +1502,7 @@ def compute_order_size(
 
     # Step 6: Compute target contract count (fractional allowed, 2 decimals)
     # 2026-08-22: Size up to the configured per-asset max while staying inside the
-    # fixed global exposure cap (resolved fixed_exposure_cap_usd, currently $11).
+    # fixed global exposure cap (resolved fixed_exposure_cap_usd, production $2.50).
     if _is_dynamic_sizing_enabled():
         target_contracts = Decimal(str(_get_dynamic_sizing_base_contracts()))
         if target_contracts < CONTRACT_COUNT_QUANTUM:
@@ -1408,18 +1543,27 @@ def compute_order_size(
     max_by_exposure = available_exposure_usd / contract_cost_usd
     max_by_bankroll = bankroll_usd / contract_cost_usd
 
-    # Kalshi collateralizes on the market's exchange shard, so the spendable
-    # cash is the trading-shard balance, not total account equity.  Read the
-    # cached per-shard breakdown (no network call); fall back to bankroll_usd
-    # when the cache is empty.
-    spendable_usd = bankroll_usd
+    # Kalshi collateralizes entries with spendable cash, not total account
+    # equity.  Equity includes open-position value and cannot be recycled as
+    # collateral for a new entry.  Callers that have the venue breakdown pass
+    # available_cash_usd explicitly; legacy/test callers omit it, in which
+    # case bankroll_usd is retained as the backward-compatible conservative
+    # input.  The exchange-shard cache can only tighten this bound further.
+    try:
+        spendable_usd = (
+            Decimal(str(available_cash_usd))
+            if available_cash_usd is not None
+            else bankroll_usd
+        )
+    except Exception:
+        spendable_usd = Decimal("0")
     try:
         from merid.event_venues.kalshi.shard_funding import last_result as _shard_last_result
 
         _sf = _shard_last_result()
         if _sf is not None and _sf.shard_balances:
             _shard_cash = _sf.shard_balances.get(_sf.trading_shard, Decimal("0"))
-            spendable_usd = min(bankroll_usd, _shard_cash)
+            spendable_usd = min(spendable_usd, _shard_cash)
     except Exception:
         pass
 
@@ -1429,18 +1573,23 @@ def compute_order_size(
     if max_by_notional is not None:
         contract_count = min(contract_count, max_by_notional)
     # 2026-12-03 (operator directive): fractional-Kelly sizing ceiling.
-    # kelly_fraction is a fraction of deployable cash (spendable_usd =
-    # min(bankroll, trading-shard cash)); contracts = spend / contract_cost.
-    # Applies strictly as an additional ceiling — lane caps, the resolved
-    # per-order cap, exposure, bankroll and cash fits all still bind.
+    # Kelly fractions apply to total account equity, not declining free
+    # collateral.  Using spendable cash here double-counts positions already
+    # open: each filled entry consumes cash and would mechanically shrink the
+    # next Kelly bet even though total wealth is unchanged.  The separate
+    # spendable-cash fit below still ensures the order is collateralizable on
+    # the correct exchange shard.  Applies strictly as an additional ceiling —
+    # lane caps, the resolved per-order cap, exposure, bankroll and cash fits
+    # all still bind.
     # Stamped-economics lanes run this sizing-only (kelly_reject_on_no_edge
     # False): positive edge sizes down to Kelly, non-positive edge floors at
-    # kelly_no_edge_floor_contracts so deliberate weak probes stay 1-contract.
+    # kelly_no_edge_floor_contracts so deliberate weak probes keep their
+    # price-aware equal-dollar validation size.
     kelly_sizing_applied = False
     kelly_contracts_sized: Optional[float] = None
     if _kelly_sizing_enabled() and _kelly_frac is not None:
         if _kelly_frac > 0:
-            kelly_spend_usd = Decimal(str(_kelly_frac)) * spendable_usd
+            kelly_spend_usd = Decimal(str(_kelly_frac)) * bankroll_usd
             # The binary-Kelly fraction is defined on TOTAL upfront cost.
             # When fee impact is part of the Kelly cost basis, the contract
             # conversion must divide by that same all-in per-contract cost;
@@ -1480,9 +1629,66 @@ def compute_order_size(
         stake_cap = Decimal(str(stake_cap_usd))
         if not stake_cap.is_finite() or stake_cap < 0:
             raise ValueError("invalid stake cap")
-        stake_max_count = stake_cap / contract_cost_usd
+        stake_cost_usd = contract_cost_usd
+        _stake_fee_cents = estimated_fee_cents
+        if _stake_fee_cents is None:
+            try:
+                from merid.event_venues.kalshi.parabolic_fees import kalshi_fee_cents_exact
+
+                _stake_role = "maker" if str(liquidity_role or "").strip().lower() == "maker" else "taker"
+                _stake_fee_cents = float(
+                    kalshi_fee_cents_exact(price_cents / 100.0, Decimal("1.0"), _stake_role)
+                )
+            except Exception:
+                _stake_fee_cents = 0.0
+        stake_cost_usd += Decimal(str(_stake_fee_cents or 0.0)) / Decimal("100")
+        stake_max_count = stake_cap / stake_cost_usd if stake_cost_usd > 0 else Decimal("0")
         stake_cap_applied = stake_max_count < contract_count
         contract_count = min(contract_count, stake_max_count)
+
+    # 2026-12-21: enforce the equal-worst-case-dollar-loss budget in the
+    # single sizing authority, not only in the upstream decision layer.  This
+    # keeps direct/router-resubmitted lane orders from bypassing the budget.
+    # Fee units are cents per contract and role-aware (maker=0 on the active
+    # crypto schedule); the final router pass recomputes at the final mode.
+    risk_scaled_applied = False
+    risk_scaled_max_contracts: Optional[float] = None
+    if risk_scaled_sizing_enabled():
+        try:
+            _budget_fee_cents = (
+                float(estimated_fee_cents)
+                if estimated_fee_cents is not None
+                else None
+            )
+            if _budget_fee_cents is None:
+                from merid.event_venues.kalshi.parabolic_fees import kalshi_fee_cents_exact
+
+                _budget_role = "maker" if str(liquidity_role or "").strip().lower() == "maker" else "taker"
+                _budget_fee_cents = float(
+                    kalshi_fee_cents_exact(price_cents / 100.0, Decimal("1.0"), _budget_role)
+                )
+            risk_scaled_max_contracts = risk_scaled_contracts_for_price(
+                float(price_cents),
+                fee_cents=_budget_fee_cents,
+            )
+            _risk_scaled_count = Decimal(str(risk_scaled_max_contracts))
+            if _risk_scaled_count < contract_count:
+                contract_count = _risk_scaled_count
+                risk_scaled_applied = True
+        except Exception as _rs_exc:
+            # This is a loss-containment control.  If its economics cannot be
+            # established, fail closed rather than silently restoring the
+            # legacy fixed-contract bias.
+            logger.warning(
+                "[UNIFIED-SIZING] risk-scaled sizing failed for asset=%s price=%dc: %s — rejecting entry",
+                asset, price_cents, _rs_exc,
+            )
+            return 0.0, Decimal("0"), {
+                "bankroll_usd": float(bankroll_usd),
+                "price_cents": price_cents,
+                "asset": asset,
+                "reason": "risk_scaled_sizing_error",
+            }
 
     # Exact fee reserve: Kalshi charges rate*C*P*(1-P) rounded up to $0.0001
     # (verified against V2 fill records; NOT ceil'd to a whole cent).  Shrink
@@ -1491,46 +1697,80 @@ def compute_order_size(
     try:
         from merid.event_venues.kalshi.parabolic_fees import kalshi_fee_cents_exact
 
-        # 2026-12-07: exact fee-bounded initialization followed by a while-loop
-        # ensures notional + the effective-role fee is strictly <= spendable
-        # cash without brittle fixed iteration caps.  Using taker economics
-        # for a post-only maker order is not a conservative approximation;
-        # it is the wrong economic contract and needlessly shrinks viable
-        # fractional size.
+        # 2026-12-07: using taker economics for a post-only maker order is not
+        # a conservative approximation; it is the wrong economic contract and
+        # needlessly shrinks viable fractional size.  Solve the exact centi-
+        # contract maximum by binary search.  A linear per-one-contract fee
+        # estimate is not sufficient here because Kalshi rounds the *aggregate*
+        # fee to centi-cents: it can incorrectly reject the boundary size even
+        # when premium + exact aggregate fee equals spendable cash.
         _fee_role = "maker" if str(liquidity_role or "").strip().lower() == "maker" else "taker"
         _q = contract_count.quantize(CONTRACT_COUNT_QUANTUM, rounding=ROUND_DOWN)
-        _fee_per_ct_usd = kalshi_fee_cents_exact(price_cents / 100.0, Decimal("1.0"), _fee_role) / 100
-        _est_cost_per_ct = contract_cost_usd + _fee_per_ct_usd
-        if _est_cost_per_ct > 0 and spendable_usd > 0:
-            _max_fit_cash = (spendable_usd / _est_cost_per_ct).quantize(CONTRACT_COUNT_QUANTUM, rounding=ROUND_DOWN)
-            _q = min(_q, _max_fit_cash)
-        while _q >= CONTRACT_COUNT_QUANTUM:
-            _fee_usd = kalshi_fee_cents_exact(price_cents / 100.0, _q, _fee_role) / 100
-            if _q * contract_cost_usd + _fee_usd <= spendable_usd:
-                break
-            _q = (_q - CONTRACT_COUNT_QUANTUM).quantize(CONTRACT_COUNT_QUANTUM, rounding=ROUND_DOWN)
-        contract_count = min(contract_count, _q)
+
+        def _cash_cost_units(_units: int) -> Decimal:
+            _contracts = Decimal(_units) * CONTRACT_COUNT_QUANTUM
+            _fee_usd = kalshi_fee_cents_exact(price_cents / 100.0, _contracts, _fee_role) / 100
+            return _contracts * contract_cost_usd + _fee_usd
+
+        _cap_units = int((_q / CONTRACT_COUNT_QUANTUM).to_integral_value(rounding=ROUND_DOWN))
+        if spendable_usd > 0 and contract_cost_usd > 0:
+            # Fees are non-negative, so the premium-only count is a safe upper
+            # bound for the exact monotonic premium+fee cost function.
+            _premium_units = int(
+                ((spendable_usd / contract_cost_usd) / CONTRACT_COUNT_QUANTUM)
+                .to_integral_value(rounding=ROUND_DOWN)
+            )
+            _hi = max(0, min(_cap_units, _premium_units))
+        else:
+            _hi = 0
+        _lo = 0
+        while _lo < _hi:
+            _mid = (_lo + _hi + 1) // 2
+            if _cash_cost_units(_mid) <= spendable_usd:
+                _lo = _mid
+            else:
+                _hi = _mid - 1
+        contract_count = min(contract_count, Decimal(_lo) * CONTRACT_COUNT_QUANTUM)
     except Exception as exc:
-        logger.warning("[UNIFIED-SIZING] fee-aware cash fit skipped: %s", exc)
+        logger.warning(
+            "[UNIFIED-SIZING] fee-aware cash fit failed for asset=%s price=%dc: %s — rejecting entry",
+            asset, price_cents, exc,
+        )
+        return 0.0, Decimal("0"), {
+            "bankroll_usd": float(bankroll_usd),
+            "price_cents": price_cents,
+            "asset": asset,
+            "reason": "fee_cash_fit_error",
+        }
 
     # 2026-12-05 (correlation fix): aggregate same-side strip dollar cap.
     # The strip count cap bounds *positions*; with fractional-Kelly sizing
     # each same-side entry can carry an independent Kelly stake, so the
     # cluster silently holds ~N x Kelly on one correlated crypto factor.
     # Cap this order's notional so open_same_side_cost + this_cost stays
-    # within MERID_STRIP_CONC_MAX_SAME_SIDE_USD x spendable — the cluster
-    # counts as ~one Kelly unit.  Applies to the final count (post Kelly,
-    # stake-cap and fee fit) so floors cannot bypass it.  Fails open on
-    # state errors: the count cap still bounds positions.
+    # within MERID_STRIP_CONC_MAX_SAME_SIDE_FRAC x total equity — the cluster
+    # counts as ~one Kelly unit.  Free shard cash is the wrong base because it
+    # declines as entries consume collateral and recursively tightens the cap
+    # without any change in account wealth.  Strip cost is directional premium
+    # exposure (price x contracts), deliberately excluding non-refundable
+    # entry fees; the independent per-trade loss budget owns premium+fee
+    # worst-case cash loss.  Applies to the final count (post Kelly,
+    # stake-cap and fee fit) so floors cannot bypass it.  State errors reject
+    # fail-closed: unknown correlated exposure is not zero exposure.
     try:
         from merid.prediction import directional_regime as _dr_ss
 
         _ss_frac = _dr_ss.strip_same_side_cap_frac()
         if _ss_frac > 0 and side in ("yes", "no") and contract_count > 0:
             _ss_open = _dr_ss.open_same_side_cost_usd(side)
-            _ss_cap_usd = Decimal(str(_ss_frac)) * spendable_usd
+            _ss_cap_usd = Decimal(str(_ss_frac)) * bankroll_usd
             _ss_room_usd = _ss_cap_usd - Decimal(str(_ss_open))
-            _ss_max_count = _ss_room_usd / contract_cost_usd
+            _ss_premium_cost_usd = Decimal(str(price_cents)) / Decimal("100")
+            _ss_max_count = (
+                _ss_room_usd / _ss_premium_cost_usd
+                if _ss_premium_cost_usd > 0
+                else Decimal("0")
+            )
             if _ss_max_count < contract_count:
                 if _ss_max_count < CONTRACT_COUNT_QUANTUM:
                     logger.info(
@@ -1571,7 +1811,17 @@ def compute_order_size(
                     float(contract_count),
                 )
     except Exception as _ss_exc:
-        logger.warning("[UNIFIED-SIZING] same-side strip cap skipped: %s", _ss_exc)
+        logger.warning(
+            "[UNIFIED-SIZING] same-side strip cap failed for asset=%s side=%s: %s — rejecting entry fail-closed",
+            asset, side, _ss_exc,
+        )
+        return 0.0, Decimal("0"), {
+            "bankroll_usd": float(bankroll_usd),
+            "price_cents": price_cents,
+            "asset": asset,
+            "side": side,
+            "reason": "strip_same_side_cap_error",
+        }
 
     # 2026-08-28: Half-Kelly / daily-weekly cap sizing.  The UnifiedRiskManager
     # tracks realized PnL and throttles or blocks new size when the daily or
@@ -1699,10 +1949,10 @@ def compute_order_size(
     # the correct action is to NOT TRADE — flooring up would overbet a
     # noise-level edge estimate.  When Kelly sizing is enabled and the
     # caller did not specify a floor, arm the guard at
-    # MERID_KELLY_SIZING_MIN_CONTRACTS (default 0.25; the stamped-lane
-    # sizing-only floor is exactly 1.0 so it passes, while positive-but-
-    # tiny ceilings below the viable fractional minimum are correctly
-    # rejected).
+    # MERID_KELLY_SIZING_MIN_CONTRACTS (default 0.25; stamped-lane
+    # sizing-only floors are their price-aware equal-dollar probe sizes, while
+    # positive-but-tiny ceilings below the viable fractional minimum are
+    # correctly rejected).
     if min_contracts is None and _kelly_sizing_enabled():
         try:
             min_contracts = float(os.environ.get(
@@ -1758,10 +2008,19 @@ def compute_order_size(
         "estimated_fee_cents": float(estimated_fee_cents) if estimated_fee_cents is not None else None,
         "stake_cap_applied": stake_cap_applied,
         "stake_cap_usd": str(stake_cap_usd) if stake_cap_usd is not None else None,
+        "risk_scaled_sizing_enabled": risk_scaled_sizing_enabled(),
+        "risk_scaled_applied": bool(risk_scaled_applied),
+        "risk_scaled_max_contracts": risk_scaled_max_contracts,
+        "per_trade_loss_budget_cents": per_trade_loss_budget_cents(),
         "kelly_sizing_enabled": _kelly_sizing_enabled(),
         "kelly_sizing_applied": bool(kelly_sizing_applied),
         "kelly_contracts_sized": kelly_contracts_sized,
         "kelly_fraction_sizing": (float(_kelly_frac) if _kelly_frac is not None else None),
+        "kelly_bankroll_basis_usd": float(bankroll_usd),
+        "available_cash_usd": (
+            float(available_cash_usd) if available_cash_usd is not None else None
+        ),
+        "spendable_cash_usd": float(spendable_usd),
         "kelly_dr_sigma": _kelly_dr_sigma_applied,
         "kelly_p_eff": _kelly_p_eff,
     }

@@ -8234,39 +8234,62 @@ class KalshiFillsLedger:
             market_ticker, outcome, len(positions_to_close)
         )
 
-        # Close each position and realize PnL based on outcome
+        # Close each position and realize PnL based on outcome.  Positions are
+        # keyed per instrument, so one market can still carry split/hedged rows
+        # even though current admission policy targets one live position.  The
+        # risk-controller episode is market-scoped; record the net terminal
+        # outcome once, after all rows for the market are closed.
+        total_settlement_pnl = Decimal("0")
         for instrument_key, position in positions_to_close:
             # Calculate settlement PnL based on outcome
             settlement_pnl = self._compute_settlement_pnl(position, outcome)
 
+            total_settlement_pnl += settlement_pnl
             self._session_realized_pnl += settlement_pnl
             self._update_cumulative_realized_pnl(settlement_pnl)
-
-            # Settlement is a realized PnL event like any exit fill; feed it to
-            # the unified daily/weekly loss tracker so the throttle is current.
-            # 2026-08-29: Pass the market expiry so stale pre-startup settlements
-            # are not treated as today's session loss.
-            if settlement_pnl != 0:
-                try:
-                    from merid.risk.unified_risk_manager import get_unified_risk_manager
-                    from merid.event_venues.kalshi.market_filter import parse_expiry_from_ticker
-
-                    expiry_ts = parse_expiry_from_ticker(market_ticker)
-                    get_unified_risk_manager().record_pnl(
-                        float(settlement_pnl),
-                        pnl_ts=expiry_ts if expiry_ts > 0 else None,
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "[FILLS-LEDGER] Failed to record settlement PnL to UnifiedRiskManager: %s",
-                        exc,
-                    )
 
             del self._open_positions[instrument_key]
 
             logger.info(
                 "Position settled: %s outcome=%s pnl=%s session_realized=%s cumulative_realized=%s",
                 instrument_key, outcome, settlement_pnl, self._session_realized_pnl, self._cumulative_realized_pnl
+            )
+
+        # Settlement is a realized PnL event like any exit fill; feed it to
+        # the unified daily/weekly loss tracker so the throttle is current.
+        # 2026-08-29: Pass the market expiry so stale pre-startup settlements
+        # are not treated as today's session loss.  Zero net settlement still
+        # terminates the market-scoped consecutive-loss episode because earlier
+        # partial exits may already have accumulated non-zero episode PnL.
+        if total_settlement_pnl != 0:
+            try:
+                from merid.risk.unified_risk_manager import get_unified_risk_manager
+                from merid.event_venues.kalshi.market_filter import parse_expiry_from_ticker
+
+                expiry_ts = parse_expiry_from_ticker(market_ticker)
+                get_unified_risk_manager().record_pnl(
+                    float(total_settlement_pnl),
+                    pnl_ts=expiry_ts if expiry_ts > 0 else None,
+                    event_key=f"settlement:{market_ticker}",
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[FILLS-LEDGER] Failed to record settlement PnL to UnifiedRiskManager: %s",
+                    exc,
+                )
+        try:
+            from merid.risk.kill_switches import risk_controller
+
+            risk_controller.record_pnl(
+                float(total_settlement_pnl),
+                event_key=f"settlement:{market_ticker}",
+                episode_key=market_ticker,
+                terminal=True,
+            )
+        except Exception as exc:
+            logger.warning(
+                "[FILLS-LEDGER] Failed to record settlement PnL to RiskController: %s",
+                exc,
             )
 
         # Recompute unrealized PnL

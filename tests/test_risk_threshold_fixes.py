@@ -78,7 +78,7 @@ class TestCycleRiskFixes:
             import core.settings
             importlib.reload(core.settings)
             
-            # 2026-07-16: These are legacy defaults; actual enforcement uses fixed_exposure_cap_usd=1.00
+            # 2026-07-16: These are legacy defaults; actual enforcement uses fixed_exposure_cap_usd=2.50
             MAX_CYCLE_RISK_PCT = float(os.getenv("MAX_CYCLE_RISK_PCT", "0.05"))
             MAX_TOTAL_RISK_PCT = float(os.getenv("MAX_TOTAL_RISK_PCT", "0.15"))
             
@@ -89,7 +89,7 @@ class TestCycleRiskFixes:
     
     def test_global_risk_guard_env_fallbacks(self):
         """Test global_risk_guard.py env var fallbacks."""
-        # 2026-07-16: These are legacy defaults; actual enforcement uses fixed_exposure_cap_usd=1.00
+        # 2026-07-16: These are legacy defaults; actual enforcement uses fixed_exposure_cap_usd=2.50
         # Test the _load_risk_pcts_from_env function
         with patch.dict(os.environ, {}, clear=True):
             cycle = float(os.getenv("MAX_CYCLE_RISK_PCT", "0.05"))
@@ -206,7 +206,7 @@ class TestRiskLimitsYAML:
     """
     
     def test_risk_limits_yaml_cycle_risk(self):
-        """Test config/risk_limits.yaml has cycle risk DISABLED (fixed $1 model)."""
+        """Test config/risk_limits.yaml has cycle risk DISABLED (fixed $2.50 model)."""
         import yaml
         from pathlib import Path
         
@@ -216,10 +216,10 @@ class TestRiskLimitsYAML:
         
         max_cycle_risk_pct = config['bankroll']['max_cycle_risk_pct']
         assert max_cycle_risk_pct == 0.0, \
-            f"Expected 0.0 (DISABLED - fixed $1 model), got {max_cycle_risk_pct}"
+            f"Expected 0.0 (DISABLED - fixed $2.50 model), got {max_cycle_risk_pct}"
     
     def test_risk_limits_yaml_total_risk(self):
-        """Test config/risk_limits.yaml has total risk DISABLED (fixed $1 model)."""
+        """Test config/risk_limits.yaml has total risk DISABLED (fixed $2.50 model)."""
         import yaml
         from pathlib import Path
         
@@ -229,10 +229,10 @@ class TestRiskLimitsYAML:
         
         max_total_risk_pct = config['bankroll']['max_total_risk_pct']
         assert max_total_risk_pct == 0.0, \
-            f"Expected 0.0 (DISABLED - fixed $1 model), got {max_total_risk_pct}"
+            f"Expected 0.0 (DISABLED - fixed $2.50 model), got {max_total_risk_pct}"
     
     def test_risk_limits_yaml_fixed_exposure_cap(self):
-        """Test config/risk_limits.yaml declares the $1 fixed exposure cap."""
+        """Test config/risk_limits.yaml declares the $2.50 fixed exposure cap."""
         import yaml
         from pathlib import Path
         
@@ -240,11 +240,11 @@ class TestRiskLimitsYAML:
         with open(config_path) as f:
             config = yaml.safe_load(f)
         
-        assert config.get('fixed_exposure_cap_usd') == 1.00, \
-            f"Expected fixed_exposure_cap_usd=1.00, got {config.get('fixed_exposure_cap_usd')}"
-        # Per-trade pct also disabled; slot model max 1 contract per order
+        assert config.get('fixed_exposure_cap_usd') == 2.50, \
+            f"Expected fixed_exposure_cap_usd=2.50, got {config.get('fixed_exposure_cap_usd')}"
+        # Per-trade pct is disabled; the 2026-12-21 slot model caps each order at 6 contracts.
         assert config['per_trade']['max_notional_pct'] == 0.0
-        assert config['per_trade']['max_contracts'] == 1
+        assert config['per_trade']['max_contracts'] == 6
 
 
 class TestLoop15mPriceFallback:
@@ -272,27 +272,29 @@ class TestLoop15mPriceFallback:
 
 
 class TestDeepOTMThreshold:
-    """Test 75c threshold is consistent across all layers (2026-07-12 expanded from 50c)."""
-    
+    """Test outer-envelope aliases and the generic profile admission ceiling."""
+
     def test_risk_parameters_deep_otm_expensive(self):
-        """Test DEEP_OTM_EXPENSIVE_CENTS is 75."""
-        from merid.event_venues.kalshi.risk_parameters import DEEP_OTM_EXPENSIVE_CENTS
-        
-        assert DEEP_OTM_EXPENSIVE_CENTS == 75, \
-            f"Expected DEEP_OTM_EXPENSIVE_CENTS=75, got {DEEP_OTM_EXPENSIVE_CENTS}"
-    
+        """Test DEEP_OTM_EXPENSIVE_CENTS aliases the venue-valid outer envelope."""
+        from merid.event_venues.kalshi.risk_parameters import (
+            DEEP_OTM_EXPENSIVE_CENTS,
+            MAX_KALSHI_PRICE_CENTS,
+        )
+
+        assert DEEP_OTM_EXPENSIVE_CENTS == MAX_KALSHI_PRICE_CENTS == 99
+
     def test_profile_max_contract_price(self):
-        """Test profile max_contract_price_cents is 75."""
+        """Test generic profile max_contract_price_cents is the resolved 80c band."""
         import yaml
         from pathlib import Path
-        
+
         config_path = Path(__file__).parent.parent / "config" / "profiles" / "kalshi_crypto_15m_v2.yaml"
         with open(config_path, encoding='utf-8') as f:
             config = yaml.safe_load(f)
-        
+
         max_contract_price_cents = config['guardrails']['max_contract_price_cents']
-        assert max_contract_price_cents == 75, \
-            f"Expected max_contract_price_cents=75 in profile, got {max_contract_price_cents}"
+        assert max_contract_price_cents == 80, \
+            f"Expected max_contract_price_cents=80 in profile, got {max_contract_price_cents}"
 
 
 class TestGlobalExecutionGuardDisabled:

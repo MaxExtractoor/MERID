@@ -230,22 +230,27 @@ class OrderManager:
         except ImportError:
             logger.warning("[order-manager] kill_switches module not available — proceeding without kill switch check")
         
-        # CRITICAL: Price guard - prevent deep OTM longshots (15¢ minimum)
+        # Entry admission-band guard.  Lane-owned orders use their own band;
+        # ordinary orders use the resolved generic collar.  This replaces the
+        # legacy 10c floor, which both over-widened ordinary flow below 25c
+        # and re-vetoed lane-owned cheap-tail/canary measurements.
         if order and hasattr(order, 'price') and order.price is not None:
             _price_cents = float(Decimal(str(order.price)) * Decimal("100"))
-            min_price_cents = 10  # CRITICAL FIX: 10 cents / $0.10 minimum to match profile (was 15c)
             try:
-                from merid.risk.profiles.crypto_15m_profile import get_active_profile
-                profile_adapter = get_active_profile()
-                if profile_adapter and hasattr(profile_adapter.profile, 'guardrails_min_contract_price_cents'):
-                    min_price_cents = profile_adapter.profile.guardrails_min_contract_price_cents
-            except Exception as e:
-                logger.debug("[order-manager] Failed to load min_contract_price_cents from profile: %s, using default 10c", e)
-            
-            if _price_cents < min_price_cents:
+                from merid.risk.global_slot_allocator import entry_price_band_cents
+                _lane = getattr(order, "decision_lane", None) or getattr(order, "entry_lane", None)
+                _band_lo, _band_hi = entry_price_band_cents(_lane)
+            except Exception:
+                _lane = getattr(order, "decision_lane", None) or getattr(order, "entry_lane", None)
+                _band_lo, _band_hi = 1, 0
+            _is_exit = bool(
+                getattr(order, "reduce_only", False)
+                or str(getattr(order, "entry_or_exit", "") or "").lower() in ("exit", "close")
+            )
+            if not _is_exit and not (float(_band_lo) <= _price_cents <= float(_band_hi)):
                 logger.critical(
-                    "[order-manager] Deep OTM longshot rejected: price=%dc < %dc threshold | ticker=%s",
-                    _price_cents, min_price_cents, getattr(order, 'market_id', 'unknown')
+                    "[order-manager] price outside admission band: price=%sc band=[%s,%s] lane=%s | ticker=%s",
+                    _price_cents, _band_lo, _band_hi, _lane, getattr(order, 'market_id', 'unknown')
                 )
                 return None
 

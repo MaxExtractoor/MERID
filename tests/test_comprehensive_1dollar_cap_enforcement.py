@@ -21,6 +21,10 @@ from decimal import Decimal
 from unittest.mock import Mock, patch
 import os
 
+# Historical $0.90/$1/$11 cap audit superseded by the 2026-12-21
+# equal-dollar-risk sizing contract tests.
+pytestmark = pytest.mark.quarantine
+
 
 class TestComprehensive1DollarCapEnforcement:
     """Comprehensive end-to-end test for $1 exposure cap enforcement."""

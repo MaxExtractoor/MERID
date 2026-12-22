@@ -586,14 +586,14 @@ def edge_from_prediction(
             return 0.0
 
     # Validate prices are in valid range (0, 100)
-    if not (cfg.valid_price_cents_min < smoothed_price < cfg.valid_price_cents_max):
+    if not (cfg.valid_price_cents_min <= smoothed_price <= cfg.valid_price_cents_max):
         logger.warning(
             "edge_from_prediction rejected: smoothed_price=%.2f outside valid range (%d, %d)",
             smoothed_price, cfg.valid_price_cents_min, cfg.valid_price_cents_max
         )
         return 0.0
 
-    if not (cfg.valid_price_cents_min < current_price < cfg.valid_price_cents_max):
+    if not (cfg.valid_price_cents_min <= current_price <= cfg.valid_price_cents_max):
         logger.warning(
             "edge_from_prediction rejected: current_price=%.2f outside valid range (%d, %d)",
             current_price, cfg.valid_price_cents_min, cfg.valid_price_cents_max
@@ -686,7 +686,7 @@ def kelly_size_from_kalman(
     price_cents = int(round(current_price))
 
     # Validate price range
-    if not (cfg.valid_price_cents_min < price_cents < cfg.valid_price_cents_max):
+    if not (cfg.valid_price_cents_min <= price_cents <= cfg.valid_price_cents_max):
         logger.warning(
             "kelly_size_from_kalman rejected: price_cents=%d outside valid range",
             price_cents
@@ -845,7 +845,7 @@ class KalshiRiskConfig:
     # ── Circuit breakers ────────────────────────────────────────────────
     # Price jump detection: reject if price is outside normal range
     # Venue invariants - Kalshi binary contract price bounds
-    valid_price_cents_min: int = 20  # CRITICAL: Venue invariant (20c min to block deep OTM longshots)
+    valid_price_cents_min: int = 1  # Venue invariant lower envelope (admission bands are enforced separately)
     valid_price_cents_max: int = 99  # Venue invariant (Kalshi max price)
     
     # Dynamic contract caps (populated by _compute_dynamic_contract_caps)
@@ -1738,15 +1738,17 @@ class KalshiRiskManager:
 
             # 2026-10-22: floor the bankroll-pct cap at the configured fixed
             # exposure cap (bounded by actual bankroll).  At ~$15 equity the
-            # 1-5% cap resolves to $0.15-$0.75 — far below the $3
+            # 1-5% cap resolves to $0.15-$0.75 — far below the $2.50
             # MERID_FIXED_EXPOSURE_CAP_USD order cap — which would silently
             # reject every order if this path ever runs.  The percentage cap
             # was designed for bankroll-proportional sizing, not the fixed
             # slot model; the floor keeps it from binding below one max order.
             try:
-                fixed_cap_usd = float(os.environ.get("MERID_FIXED_EXPOSURE_CAP_USD", "11.00"))
-            except (ValueError, TypeError):
-                fixed_cap_usd = 11.00
+                from merid.risk.global_slot_allocator import get_fixed_exposure_cap_usd
+
+                fixed_cap_usd = float(get_fixed_exposure_cap_usd())
+            except Exception:
+                fixed_cap_usd = 2.50
             global_bankroll_cap_usd = max(
                 global_bankroll_cap_usd,
                 min(fixed_cap_usd, bankroll_cents / 100.0),

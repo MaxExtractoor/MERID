@@ -25,10 +25,10 @@ class TestUnifiedRiskManagerDefaults:
     """Test that UnifiedRiskManager defaults align with profile YAML."""
 
     def test_fixed_exposure_cap_default(self):
-        """Test that fixed_exposure_cap_usd defaults to $11.00 (global slot allocator model)."""
+        """Test that fixed_exposure_cap_usd defaults to $2.50 (global slot allocator model)."""
         limits = RiskLimits()
-        assert limits.fixed_exposure_cap_usd == 11.00, (
-            f"Expected 11.00 ($11 global slot allocator cap), got {limits.fixed_exposure_cap_usd}"
+        assert limits.fixed_exposure_cap_usd == 2.50, (
+            f"Expected 2.50 ($2.50 global slot allocator cap), got {limits.fixed_exposure_cap_usd}"
         )
 
     def test_max_cycle_risk_pct_aligned(self):
@@ -82,10 +82,10 @@ class TestUnifiedRiskManagerDefaults:
         )
 
     def test_per_trade_max_contracts_slot_model(self):
-        """Test that per_trade_max_contracts matches slot model (11 contracts per order)."""
+        """Test that per_trade_max_contracts matches slot model (6 contracts per order)."""
         limits = RiskLimits()
-        assert limits.per_trade_max_contracts == 11, (
-            f"Expected 11 (slot model MAX_CONTRACTS_PER_ORDER), got {limits.per_trade_max_contracts}"
+        assert limits.per_trade_max_contracts == 6, (
+            f"Expected 6 (slot model MAX_CONTRACTS_PER_ORDER), got {limits.per_trade_max_contracts}"
         )
 
 
@@ -221,17 +221,16 @@ class TestUnifiedRiskManagerBehavior:
     """Test UnifiedRiskManager behavior with aligned parameters."""
 
     def test_check_order_slot_model_contract_limit(self, monkeypatch):
-        """Test check_order under the slot model: 11 contracts allowed, 12 rejected.
+        """Test check_order under the slot model: 6 contracts allowed, 7 rejected.
 
-        2026-11-14: per_trade_max_contracts=11 (slot model MAX_CONTRACTS_PER_ORDER).
-        Per-trade notional cap is the fixed $11 exposure cap, NOT a pct of bankroll.
-        Pin the runtime resolver to the 11-contract profile ceiling so the
-        operator's lower production .env safety cap cannot leak into this
-        profile-alignment test.
+        2026-12-21: per_trade_max_contracts=6 (slot model MAX_CONTRACTS_PER_ORDER).
+        Per-trade notional cap is the fixed $2.50 exposure cap, NOT a pct of bankroll.
+        Pin the runtime resolver to the 6-contract profile ceiling so test
+        behavior is independent of any lower operator env cap.
         """
         monkeypatch.setattr(
             "merid.risk.global_slot_allocator.get_max_contracts_per_order",
-            lambda: 11,
+            lambda: 6,
         )
         UnifiedRiskManager.reset_for_tests()
         manager = UnifiedRiskManager()
@@ -239,28 +238,28 @@ class TestUnifiedRiskManagerBehavior:
         # Calibrate with $1000 bankroll
         manager.calibrate_from_balance(balance_cents=100000)  # $1000
         
-        # 11 contracts at 50c ($5.50 <= $11 fixed cap) - should be allowed
+        # 6 contracts at 40c ($2.40 <= $2.50 fixed cap) - should be allowed
         allowed, reason = manager.check_order(
             ticker="KXBTC15M-TEST",
-            contracts=11,
-            price_cents=50,
+            contracts=6,
+            price_cents=40,
             category="crypto",
             underlying="BTC"
         )
-        assert allowed, f"11-contract order should be allowed, but was rejected: {reason}"
+        assert allowed, f"6-contract order should be allowed, but was rejected: {reason}"
         
-        # 12 contracts - should be rejected by slot model contract limit
+        # 7 contracts - should be rejected by slot model contract limit
         UnifiedRiskManager.reset_for_tests()
         manager = UnifiedRiskManager()
         manager.calibrate_from_balance(balance_cents=100000)
         allowed, reason = manager.check_order(
             ticker="KXBTC15M-TEST",
-            contracts=12,
-            price_cents=50,
+            contracts=7,
+            price_cents=40,
             category="crypto",
             underlying="BTC"
         )
-        assert not allowed, "12-contract order should be rejected under slot model (max 11)"
+        assert not allowed, "7-contract order should be rejected under slot model (max 6)"
         assert "MAX_CONTRACTS" in reason
 
 

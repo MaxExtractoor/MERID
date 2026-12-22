@@ -1,9 +1,16 @@
-"""Regression tests for the 11-contract / $11.00 sizing policy (2026-11-14).
+"""Regression tests for allocator/sizing capability at the historical 11ct scale.
 
-Covers the user's directive:
-- Configured target 11 produces approved/allocated quantity 11 when limits permit.
+The production doctrine is now 6 contracts per order and a $2.50 aggregate
+exposure cap.  These tests intentionally isolate the allocator machinery at
+the historical 11-contract scale to prove that quantity, partial-fill, and
+release semantics remain scale-invariant, while also pinning that the live
+config resolver rejects attempts to restore the obsolete 11ct/$11 posture.
+
+Covers:
+- Attempts to raise the active profile through env clamp back to 6ct/$2.50.
+- Configured target 11 produces approved/allocated quantity 11 when the
+  isolated allocator fixture explicitly permits it.
 - Quantity 1 still works through configuration (parameterized, not removed).
-- Both YES and NO entries preserve sizing at quantity 11.
 - Partial entry fills reserve only the filled quantity.
 - Partial exit fills do not free the slot budget (position stays open).
 - Full close releases the reservation.
@@ -14,8 +21,17 @@ Covers the user's directive:
 import os
 import pytest
 from decimal import Decimal
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 os.environ.setdefault("MERID_PROFILE", "kalshi_crypto_15m_v2")
+
+
+def _future_ticker(asset: str) -> str:
+    """Build a syntactically live KX*15M ticker independent of test run date."""
+    expiry = datetime.now(ZoneInfo("America/New_York")) + timedelta(days=365)
+    month = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")[expiry.month - 1]
+    return f"KX{asset}15M-{expiry:%y}{month}{expiry:%d%H%M}-00"
 
 pytestmark = pytest.mark.usefixtures("_reset_allocator")
 
@@ -30,11 +46,21 @@ def _reset_allocator(monkeypatch):
     11-contract policy when configured to do so.
     """
     from merid.config.live_config import reset_resolved_live_config
+    import merid.risk.global_slot_allocator as slot_allocator_mod
     from merid.risk.global_slot_allocator import reset_global_slot_allocator
 
+    # Exercise allocator machinery at the historical 11-contract scale without
+    # weakening the production resolver.  The helper functions are the seam used
+    # by both request validation and allocator construction while live config is
+    # deliberately unresolved in these isolated tests.
+    monkeypatch.setattr(slot_allocator_mod, "get_max_contracts_per_order", lambda: 11)
+    monkeypatch.setattr(slot_allocator_mod, "get_fixed_exposure_cap_usd", lambda: 11.0)
     monkeypatch.setenv("MERID_MAX_CONTRACTS_PER_ORDER", "11")
+    monkeypatch.setenv("MERID_FIXED_EXPOSURE_CAP_USD", "11.00")
     monkeypatch.setenv("MERID_KELLY_SIZING_ENABLED", "0")
+    monkeypatch.setenv("MERID_RISK_SCALED_SIZING_ENABLED", "0")
     monkeypatch.setenv("MERID_STRIP_CONC_MAX_SAME_SIDE_USD", "0")
+    monkeypatch.setenv("MERID_STRIP_CONC_MAX_SAME_SIDE_FRAC", "0")
     monkeypatch.setenv("MERID_DISABLE_LOSS_CAP", "1")
     reset_resolved_live_config()
     reset_global_slot_allocator()
@@ -51,7 +77,7 @@ def _alloc(count, asset="BTC", ticker=None, price=50, exit_order=False):
     req = AllocationRequest(
         agent_id=f"{asset}_15M",
         asset=asset,
-        ticker=ticker or f"KX{asset}15M-26OCT061200-00",
+        ticker=ticker or _future_ticker(asset),
         entry_price_cents=price,
         edge_pct=2.0,
         spread_cents=5,
@@ -62,13 +88,16 @@ def _alloc(count, asset="BTC", ticker=None, price=50, exit_order=False):
 
 
 class TestElevenContractPolicy:
-    def test_resolved_config_is_eleven_contracts(self):
-        """Resolved live config exposes the 11-contract / $11 policy."""
+    def test_resolved_config_clamps_eleven_contract_env_to_current_policy(self):
+        """The historical env values may not raise the active 6ct/$2.50 ceiling."""
         from merid.config.live_config import resolve_live_config
         resolved = resolve_live_config()
         assert resolved.resolved
-        assert int(resolved.max_contracts_per_order) == 11
-        assert float(resolved.fixed_exposure_cap_usd) == 11.00
+        assert int(resolved.max_contracts_per_order) == 6
+        assert float(resolved.fixed_exposure_cap_usd) == 2.50
+        conflict_text = "\n".join(resolved.conflicts_caught)
+        assert "Max contracts override rejected" in conflict_text
+        assert "Exposure cap override rejected" in conflict_text
 
     @pytest.mark.parametrize("target", [1, 2, 3, 6, 11])
     def test_entry_quantity_parameterized(self, target):
@@ -85,7 +114,7 @@ class TestElevenContractPolicy:
         with pytest.raises(ValueError):
             AllocationRequest(
                 agent_id="BTC_15M", asset="BTC",
-                ticker="KXBTC15M-26OCT061200-00",
+                ticker=_future_ticker("BTC"),
                 entry_price_cents=50, edge_pct=2.0, spread_cents=5,
                 is_exit_order=False, count=12,
             )
@@ -104,7 +133,7 @@ class TestElevenContractPolicy:
         from merid.risk.global_slot_allocator import AllocationRequest
         req2 = AllocationRequest(
             agent_id="ETH_15M", asset="ETH",
-            ticker="KXETH15M-26OCT061200-00",
+            ticker=_future_ticker("ETH"),
             entry_price_cents=75, edge_pct=2.0, spread_cents=5,
             is_exit_order=False, count=11,
         )
@@ -135,12 +164,13 @@ class TestPartialFillAndExitReservation:
         """Releasing the slot frees the reservation; the allocator itself does
         not partially release — partial exits are handled by
         position_cache.release-on-full-close gating."""
-        allocator, (ok, _, slot_id) = _alloc(3, price=50)
+        ticker = _future_ticker("BTC")
+        allocator, (ok, _, slot_id) = _alloc(3, ticker=ticker, price=50)
         assert ok
         assert allocator.get_available_exposure() == pytest.approx(9.50)
         # update fill to full position; then full close releases everything.
         allocator.update_slot_fill_price(slot_id, 50, filled_count=3.0)
-        released = allocator.release_slot_by_ticker("KXBTC15M-26OCT061200-00")
+        released = allocator.release_slot_by_ticker(ticker)
         assert released
         assert allocator.get_total_exposure() == pytest.approx(0.0)
         assert allocator.get_available_exposure() == pytest.approx(11.00)
@@ -148,14 +178,18 @@ class TestPartialFillAndExitReservation:
 
 class TestSizingTargetEleven:
     def test_compute_order_size_targets_eleven(self):
-        """compute_order_size returns 11 contracts when limits permit."""
-        from merid.prediction.unified_sizing import compute_order_size
-        count, notional, meta = compute_order_size(
-            bankroll_usd=Decimal("1000.0"),
-            price_cents=25,
-            asset="BTC",
-            model_prob=0.60,
-        )
+        """compute_order_size can express 11 contracts when explicitly configured."""
+        from unittest.mock import patch
+        from merid.prediction import unified_sizing
+        with patch.object(unified_sizing, "_get_dynamic_sizing_base_contracts", return_value=11), \
+             patch.object(unified_sizing, "_get_dynamic_sizing_max_contracts", return_value=11), \
+             patch.object(unified_sizing, "_get_max_contracts_per_asset", return_value=11):
+            count, notional, meta = unified_sizing.compute_order_size(
+                bankroll_usd=Decimal("1000.0"),
+                price_cents=25,
+                asset="BTC",
+                model_prob=0.60,
+            )
         assert count == 11, f"expected 11, got {count} meta={meta}"
         assert notional == Decimal("2.75")
 

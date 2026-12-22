@@ -751,11 +751,32 @@ class KalshiStrategy:
             except Exception:
                 pass
             
+            # Collateral feasibility must use freshness-bounded spendable cash,
+            # never total equity.  A missing/untrusted cash snapshot rejects sizing
+            # rather than silently recycling open-position value as collateral.
+            _available_cash_usd = None
+            try:
+                from merid.event_venues.kalshi.bankroll_service_v2 import _BANKROLL_SERVICE_V2
+                if _BANKROLL_SERVICE_V2 is not None:
+                    _cash = _BANKROLL_SERVICE_V2.get_available_cash_for_risk_calc_sync_cached()
+                    if _cash is not None:
+                        _available_cash_usd = Decimal(str(_cash))
+            except Exception as _cash_exc:
+                logger.warning("[strategy] available-cash snapshot failed: %s", _cash_exc)
+                _available_cash_usd = None
+            if _available_cash_usd is None:
+                logger.warning(
+                    "[strategy] no trustworthy available-cash snapshot for %s — rejecting sizing fail-closed",
+                    edge.market_id,
+                )
+                return 0
+
             # Call unified_sizing to compute order size with $1 cap enforcement
             # 2026-08-11: Use the model's side-specific probability (edge.model_prob), not the
             # market-implied price (edge.market_prob), and enable fee-aware Kelly.
             count, notional_usd, metadata = compute_order_size(
                 bankroll_usd=_bankroll_usd,
+                available_cash_usd=_available_cash_usd,
                 price_cents=price_cents,
                 asset=_asset,
                 edge_pct=Decimal(str(edge_pct)),
@@ -2857,10 +2878,10 @@ class KalshiStrategy:
 
         # Mid price (integer cents) for risk sizing, PM logs, and TradeProposal.intent_risk —
         # QUOTE previously omitted limit_price_cents, which made intent_risk=0 downstream.
-        # CRITICAL FIX: Clamp to 10-75 cents to prevent extreme purchases
-        # This aligns with kalshi_crypto_15m_v2.yaml price_range [10, 75]
-        # 2026-07-12: Fixed max from 50c to 75c to match profile price_range.max_price_cents (expanded for market conditions)
-        mid_cents = max(10, min(75, int((bid + ask) // 2)))
+        # Do not collapse tail prices into an arbitrary admission collar here:
+        # risk sizing must see the actual quote midpoint, while lane/profile
+        # admission bands decide downstream whether the quote may enter.
+        mid_cents = max(1, min(99, int((bid + ask) // 2)))
 
         _depth = int(self.config.min_depth_contracts)
         _vm = self._pm_vol_band_size_factor(snapshot)

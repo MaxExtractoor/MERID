@@ -1645,3 +1645,90 @@ async def test_zero_proceeds_survive_database_reload(ledger: KalshiFillsLedger) 
         await ledger2.shutdown()
         KalshiFillsLedger._initialized = False
         KalshiFillsLedger._instance = None
+
+
+def _settlement_test_position(ticker: str, side: str, entry_price_cents: int) -> dict:
+    return {
+        "market_ticker": ticker,
+        "side": side,
+        "total_contracts": Decimal("1"),
+        "avg_price_cents": entry_price_cents,
+        "total_cost_cents": Decimal(entry_price_cents),
+        "fees_cents": Decimal("0"),
+    }
+
+
+@pytest.mark.asyncio
+async def test_market_settlement_records_net_market_episode_once(
+    ledger: KalshiFillsLedger,
+    monkeypatch,
+) -> None:
+    """Split/hedged rows in one market must produce one net terminal episode."""
+    ticker = "KXBTC15M-26DEC221200-00"
+    ledger._open_positions[f"{ticker}:yes"] = _settlement_test_position(ticker, "yes", 40)
+    ledger._open_positions[f"{ticker}:no"] = _settlement_test_position(ticker, "no", 50)
+    monkeypatch.setattr(KalshiFillsLedger, "_persist_session_metadata", lambda self, session_date: None)
+
+    risk_calls = []
+    unified_calls = []
+    from merid.risk.kill_switches import risk_controller
+    from merid.risk.unified_risk_manager import get_unified_risk_manager
+
+    monkeypatch.setattr(
+        risk_controller,
+        "record_pnl",
+        lambda amount, **kwargs: risk_calls.append((amount, kwargs)),
+    )
+    monkeypatch.setattr(
+        get_unified_risk_manager(),
+        "record_pnl",
+        lambda amount, **kwargs: unified_calls.append((amount, kwargs)),
+    )
+
+    ledger.on_market_settlement(ticker, "yes")
+
+    # YES +$0.60 and NO -$0.50 net to one +$0.10 market outcome.
+    assert len(risk_calls) == 1
+    assert risk_calls[0][0] == pytest.approx(0.10)
+    assert risk_calls[0][1]["event_key"] == f"settlement:{ticker}"
+    assert risk_calls[0][1]["episode_key"] == ticker
+    assert risk_calls[0][1]["terminal"] is True
+    assert len(unified_calls) == 1
+    assert unified_calls[0][0] == pytest.approx(0.10)
+    assert not ledger._open_positions
+
+
+@pytest.mark.asyncio
+async def test_zero_net_settlement_still_terminates_market_episode(
+    ledger: KalshiFillsLedger,
+    monkeypatch,
+) -> None:
+    """A zero remaining-settlement leg must not strand earlier partial-exit PnL."""
+    ticker = "KXETH15M-26DEC221200-00"
+    ledger._open_positions[f"{ticker}:yes"] = _settlement_test_position(ticker, "yes", 50)
+    ledger._open_positions[f"{ticker}:no"] = _settlement_test_position(ticker, "no", 50)
+    monkeypatch.setattr(KalshiFillsLedger, "_persist_session_metadata", lambda self, session_date: None)
+
+    risk_calls = []
+    unified_calls = []
+    from merid.risk.kill_switches import risk_controller
+    from merid.risk.unified_risk_manager import get_unified_risk_manager
+
+    monkeypatch.setattr(
+        risk_controller,
+        "record_pnl",
+        lambda amount, **kwargs: risk_calls.append((amount, kwargs)),
+    )
+    monkeypatch.setattr(
+        get_unified_risk_manager(),
+        "record_pnl",
+        lambda amount, **kwargs: unified_calls.append((amount, kwargs)),
+    )
+
+    ledger.on_market_settlement(ticker, "yes")
+
+    assert len(risk_calls) == 1
+    assert risk_calls[0][0] == pytest.approx(0.0)
+    assert risk_calls[0][1]["terminal"] is True
+    assert unified_calls == []
+    assert not ledger._open_positions

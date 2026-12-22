@@ -2,7 +2,7 @@
 Dynamic Threshold Manager for Kalshi 15m Crypto Trading System
 
 Manages dynamic thresholds based on regime detection:
-- Price range (10-75c canonical, 5-95c crisis)
+- Price range (10-95c coarse canonical envelope, 5-95c crisis; admission bands are lane/profile-owned elsewhere)
 - Spread threshold (30c canonical, 100c crisis)
 - Liquidity thresholds (static)
 - Position size adjustments
@@ -206,9 +206,13 @@ class DynamicThresholdManager:
             return self._get_fallback_crisis()
     
     def _get_fallback_canonical(self) -> Dict:
-        """Fallback canonical thresholds if profile not updated."""
+        """Fallback canonical thresholds if profile not updated.
+
+        This is the coarse market/regime filter envelope, not the admission
+        band; keep it aligned with the profile fallback (10-95c).
+        """
         return {
-            "price_range": {"min_cents": 10, "max_cents": 75},  # 2026-07-12: Expanded to 75c for market conditions
+            "price_range": {"min_cents": 10, "max_cents": 95},
             # CRITICAL FIX (2026-07-27): Increased max_spread_to_edge_ratio from 0.4 to 0.8
             # Previous 0.4 threshold was too strict for current market conditions where spread/edge ratios
             # are frequently 0.8-1.1 due to wider spreads and moderate edges. Relaxing to 0.8 allows

@@ -33,6 +33,36 @@ def test_other_lanes_band_unchanged():
     assert _lane_entry_band_cents("nonexistent_lane") is None
 
 
+def test_unknown_lane_label_fails_closed_everywhere():
+    """Unregistered lane ownership claims must not widen to the generic collar."""
+    from merid.risk.global_slot_allocator import (
+        entry_price_band_cents,
+        get_global_slot_allocator,
+    )
+
+    assert entry_price_band_cents("nonexistent_lane") == (1, 0)
+    assert entry_price_band_cents("formula") == entry_price_band_cents(None)
+    allocator = get_global_slot_allocator()
+    ok, reason = allocator.can_allocate(
+        50.0, asset="BTC", count=0.01, decision_lane="nonexistent_lane"
+    )
+    assert not ok
+    assert "below minimum" in reason or "above maximum" in reason
+
+
+def test_unknown_entry_lane_provenance_still_fails_closed_in_allocator():
+    """A dropped decision_lane must not turn an unknown entry_lane into ordinary flow."""
+    from types import SimpleNamespace
+
+    from merid.risk.global_slot_allocator import entry_price_band_cents
+    from merid.risk.profiles.global_allocator import _effective_decision_lane
+
+    candidate = SimpleNamespace(decision_lane=None, entry_lane="nonexistent_lane")
+    lane = _effective_decision_lane(candidate)
+    assert lane == "nonexistent_lane"
+    assert entry_price_band_cents(lane) == (1, 0)
+
+
 def test_evaluation_window_has_no_price_floor():
     src = open(_SRC, encoding="utf-8").read()
     start = src.index("_centry_px_c = _dollar_price_to_decimal_cents")
@@ -70,6 +100,17 @@ def test_canary_lane_floor_propagation_stamp():
     assert "effective_required_edge_cents" in sel
     assert "effective_required_source" in sel
     assert "lane_floor:" in sel
+
+
+def test_legacy_lcb_overlay_cannot_recollar_lane_stamped_canary():
+    """The obsolete 10-75c 4c-LCB overlay must bypass canary lane decisions."""
+    src = open(_SRC, encoding="utf-8").read()
+    fn_start = src.index("def apply_canary_lcb_gate(")
+    original_idx = src.index("original_selected = decision.selected_outcome", fn_start)
+    region = src[fn_start:original_idx]
+    assert "_legacy_overlay_lane" in region
+    assert "canary_taker" in region and "canary_maker" in region
+    assert "return decision" in region
 
 
 def test_coinflip_canary_exemption_tuition_capped():

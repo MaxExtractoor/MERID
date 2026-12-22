@@ -38,6 +38,48 @@ from utils.logger import get_logger
 
 logger = get_logger("merid.prediction.kalshi_tools")
 
+
+def _resolve_entry_max_contracts(asset: Optional[str]) -> float:
+    """Resolve the tightest per-order contract ceiling for a Kalshi entry."""
+    try:
+        from merid.risk.global_slot_allocator import get_max_contracts_per_order
+
+        max_contracts_limit = float(get_max_contracts_per_order())
+    except Exception:
+        max_contracts_limit = 6.0
+    if asset:
+        try:
+            from merid.risk.profiles.crypto_15m_profile import get_active_profile
+            profile_adapter = get_active_profile()
+            if profile_adapter and hasattr(profile_adapter.profile, 'asset_configs'):
+                assets_config = profile_adapter.profile.asset_configs
+                if assets_config and asset in assets_config:
+                    asset_config = assets_config[asset]
+                    if hasattr(asset_config, 'max_contracts'):
+                        max_contracts_limit = min(
+                            max_contracts_limit,
+                            float(asset_config.max_contracts),
+                        )
+        except Exception as e:
+            logger.debug("[kalshi_tools] Failed to load max_contracts from profile: %s", e)
+    return max(0.0, max_contracts_limit)
+
+
+def _clamp_entry_contract_count(count, max_contracts_limit: float) -> float:
+    """Preserve centi-contract sizing; never integer-round or lift zero to one."""
+    from decimal import Decimal, ROUND_DOWN
+
+    try:
+        requested = Decimal(str(count))
+        cap = Decimal(str(max_contracts_limit))
+        if not requested.is_finite() or not cap.is_finite() or requested <= 0 or cap <= 0:
+            return 0.0
+        clamped = min(requested, cap).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+        return float(max(clamped, Decimal("0")))
+    except Exception:
+        return 0.0
+
+
 # Trade trace integration for calibration
 try:
     from merid.prediction.trade_trace import update_trace
@@ -775,19 +817,7 @@ async def _kalshi_place_order(
             elif "DOGE" in ticker_upper:
                 asset = "DOGE"
             
-            max_contracts_limit = 11  # 2026-11-14: Default fallback to 11 (still capped by $11 exposure)
-            if asset:
-                try:
-                    from merid.risk.profiles.crypto_15m_profile import get_active_profile
-                    profile_adapter = get_active_profile()
-                    if profile_adapter and hasattr(profile_adapter.profile, 'assets'):
-                        assets_config = profile_adapter.profile.assets
-                        if assets_config and asset in assets_config:
-                            asset_config = assets_config[asset]
-                            if hasattr(asset_config, 'max_contracts'):
-                                max_contracts_limit = asset_config.max_contracts
-                except Exception as e:
-                    logger.debug("[kalshi_tools] Failed to load max_contracts from profile: %s, using default 2", e)
+            max_contracts_limit = _resolve_entry_max_contracts(asset)
             
             # Resolve risk contract fields for crypto 15m markets
             window_resolution_id = "15m"  # Default window resolution for 15m markets
@@ -829,7 +859,7 @@ async def _kalshi_place_order(
                 side=kalshi_side,
                 action=action,
                 price_cents=_pc,
-                count=max(1, min(max_contracts_limit, int(count))),
+                count=_clamp_entry_contract_count(count, max_contracts_limit),
                 # CRITICAL FIX (2026-07-12): Use proper source attribution for whitelist compliance
                 # order_router whitelist allows: ["merid.prediction.agent_grid_15m", "kalshi_tools"]
                 # When called from agent_grid_15m, use agent_grid_15m source
@@ -1311,26 +1341,14 @@ def build_live_route_order_intent(
     elif "DOGE" in ticker_upper:
         asset = "DOGE"
     
-    max_contracts_limit = 11  # 2026-11-14: Default fallback to 11 (still capped by $11 exposure)
-    if asset:
-        try:
-            from merid.risk.profiles.crypto_15m_profile import get_active_profile
-            profile_adapter = get_active_profile()
-            if profile_adapter and hasattr(profile_adapter.profile, 'assets'):
-                assets_config = profile_adapter.profile.assets
-                if assets_config and asset in assets_config:
-                    asset_config = assets_config[asset]
-                    if hasattr(asset_config, 'max_contracts'):
-                        max_contracts_limit = asset_config.max_contracts
-        except Exception as e:
-            logger.debug("[kalshi_tools] Failed to load max_contracts from profile: %s, using default 2", e)
+    max_contracts_limit = _resolve_entry_max_contracts(asset)
 
     intent = OrderIntent(
         ticker=ticker,
         side=side,
         action=action,
         price_cents=pc,
-        count=max(1, min(max_contracts_limit, int(count))),
+        count=_clamp_entry_contract_count(count, max_contracts_limit),
         mode=None,
         order_type=otype,
         source=source,

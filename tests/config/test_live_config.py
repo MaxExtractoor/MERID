@@ -66,12 +66,12 @@ def test_environment_override_raises_fixed_exposure_cap_is_rejected(monkeypatch)
     """A higher exposure cap is unsafe and is ignored; the profile cap wins."""
     monkeypatch.setenv("MERID_FIXED_EXPOSURE_CAP_USD", "12.00")
     resolved = resolve_live_config()
-    # The authoritative profile cap is 11.00 as of profile_version 2.6.0
-    # (raised for the 11-contract bounded-lane sizing); the unsafe 12.00
+    # The authoritative profile cap is 2.50 as of profile_version 2.7.0
+    # (five assets x the 50c worst-case entry budget); the unsafe 12.00
     # override is rejected.  The version assertion makes a future profile
     # drift fail loudly instead of silently re-pointing this test.
-    assert resolved.profile_version == "2.6.0"
-    assert resolved.fixed_exposure_cap_usd == Decimal("11.00")
+    assert resolved.profile_version == "2.7.0"
+    assert resolved.fixed_exposure_cap_usd == Decimal("2.50")
     assert any(
         "Exposure cap override rejected" in c for c in resolved.conflicts_caught
     )
@@ -214,3 +214,54 @@ def test_execution_policy_rejects_invalid_override(name, value, monkeypatch):
     monkeypatch.setenv(name, value)
     with pytest.raises(LiveConfigInvariantError, match=name):
         resolve_live_config()
+
+
+def test_per_trade_loss_budget_env_may_lower_profile_ceiling(monkeypatch):
+    monkeypatch.setenv("MERID_PER_TRADE_LOSS_BUDGET_CENTS", "50")
+    resolved = resolve_live_config()
+    assert resolved.per_trade_loss_budget_cents == Decimal("50")
+
+
+def test_per_trade_loss_budget_env_cannot_raise_profile_ceiling(monkeypatch):
+    monkeypatch.setenv("MERID_PER_TRADE_LOSS_BUDGET_CENTS", "99")
+    resolved = resolve_live_config()
+    assert resolved.per_trade_loss_budget_cents == Decimal("50")
+    assert any("Per-trade loss-budget override rejected" in c for c in resolved.conflicts_caught)
+
+
+def test_per_trade_loss_budget_invalid_zero_is_rejected(monkeypatch):
+    monkeypatch.setenv("MERID_PER_TRADE_LOSS_BUDGET_CENTS", "0")
+    with pytest.raises(LiveConfigInvariantError, match="MERID_PER_TRADE_LOSS_BUDGET_CENTS"):
+        resolve_live_config()
+
+
+def test_risk_scaled_sizing_enable_is_schema_managed():
+    from merid.config.live_config import _ENV_OVERRIDES
+
+    spec = _ENV_OVERRIDES["MERID_RISK_SCALED_SIZING_ENABLED"]
+    assert spec.type == "bool"
+    assert spec.is_safety_limit
+    assert spec.default is True
+
+
+def test_strip_same_side_fraction_env_may_lower_profile_ceiling(monkeypatch):
+    monkeypatch.setenv("MERID_STRIP_CONC_MAX_SAME_SIDE_FRAC", "0.05")
+    monkeypatch.delenv("MERID_STRIP_CONC_MAX_SAME_SIDE_USD", raising=False)
+    resolved = resolve_live_config()
+    assert resolved.strip_same_side_cap_frac == Decimal("0.05")
+
+
+def test_strip_same_side_fraction_env_cannot_raise_profile_ceiling(monkeypatch):
+    monkeypatch.setenv("MERID_STRIP_CONC_MAX_SAME_SIDE_FRAC", "0.25")
+    monkeypatch.delenv("MERID_STRIP_CONC_MAX_SAME_SIDE_USD", raising=False)
+    resolved = resolve_live_config()
+    assert resolved.strip_same_side_cap_frac == Decimal("0.10")
+    assert any("Same-side strip-cap override rejected" in c for c in resolved.conflicts_caught)
+
+
+def test_strip_same_side_conflicting_aliases_resolve_lower(monkeypatch):
+    monkeypatch.setenv("MERID_STRIP_CONC_MAX_SAME_SIDE_FRAC", "0.08")
+    monkeypatch.setenv("MERID_STRIP_CONC_MAX_SAME_SIDE_USD", "0.04")
+    resolved = resolve_live_config()
+    assert resolved.strip_same_side_cap_frac == Decimal("0.04")
+    assert any("Conflicting same-side strip caps" in c for c in resolved.conflicts_caught)

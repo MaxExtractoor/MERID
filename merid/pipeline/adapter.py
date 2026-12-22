@@ -210,6 +210,9 @@ class KalshiUnifiedAdapter(UnifiedVenueAdapter):
             price_cents=_price_cents,
             source="pipeline_adapter",
             asset=proposal.metadata.get("asset"),
+            action="buy" if proposal.side == OrderSide.BUY else "sell",
+            decision_lane=proposal.metadata.get("decision_lane"),
+            entry_lane=proposal.metadata.get("entry_lane"),
         )
         if not _allowed:
             logger.error(

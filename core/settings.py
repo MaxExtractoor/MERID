@@ -54,28 +54,48 @@ USE_TOPN_ALLOCATOR: bool = str(os.getenv("USE_TOPN_ALLOCATOR", "true")).lower() 
 #   - Max single trade loss: 1-2%
 #   - Risk management as platform-level infrastructure
 #
-# 2026-07-08 UPDATE: Fixed $1 exposure model for small bankroll optimization
-# Replaces percentage-based sizing with fixed dollar cap to ensure $1+ profit per 15m window
+# 2026-12-21 UPDATE: Fixed $2.50 aggregate premium-exposure model
+# Replaces percentage-based sizing with fixed dollar cap across the 5 crypto 15m assets
 # Configuration:
-#   - MAX_CYCLE_RISK_PCT: 5% of bankroll per cycle (DISABLED - using fixed $1 instead)
-#   - MAX_TOTAL_RISK_PCT: 15% of bankroll total (DISABLED - using fixed $1 instead)
+#   - MAX_CYCLE_RISK_PCT: 5% of bankroll per cycle (DISABLED - using fixed exposure instead)
+#   - MAX_TOTAL_RISK_PCT: 15% of bankroll total (DISABLED - using fixed exposure instead)
 #   - DAILY_LOSS_CAP_PCT: 5% of bankroll (2026 best practice - halt trading)
 #   - CLUSTER_STOP_PCT: 3% of bankroll (half of daily cap)
-#   - FIXED_EXPOSURE_CAP_USD: $1.00 max exposure (NEW - single source of truth)
+#   - FIXED_EXPOSURE_CAP_USD: $2.50 max premium exposure (single source of truth)
 #
 # With $40 equity:
-#   - Fixed exposure cap: $1.00 (NEW - replaces percentage-based sizing)
-#   - Total cap: $11.00 (production safety cap, fallback)
+#   - Fixed exposure cap: $2.50 (replaces percentage-based sizing)
 #   - Daily loss: $2.00 (5%) → automatic halt trigger
 # ═══════════════════════════════════════════════════════════════════════════
-# CRITICAL FIX: Aligned with kalshi_crypto_15m_v2.yaml profile (2026-07-08)
-# Profile specifies: fixed_exposure_cap_usd: 1.00 (NEW), max_cycle_risk_pct: 0.05 (DISABLED)
-_DEFAULT_CYCLE_RISK_PCT = "0.05"  # 5% per cycle - DISABLED (using fixed $1 instead)
+# CRITICAL FIX: Aligned with kalshi_crypto_15m_v2.yaml profile (2026-12-21)
+# Profile specifies: fixed_exposure_cap_usd: 2.50, max_cycle_risk_pct: 0.05 (DISABLED)
+_DEFAULT_CYCLE_RISK_PCT = "0.05"  # 5% per cycle - DISABLED (using fixed exposure instead)
 # Read from env var to allow profile-driven configuration (but default to profile value)
 MAX_CYCLE_RISK_PCT: float = float(os.getenv("MAX_CYCLE_RISK_PCT", _DEFAULT_CYCLE_RISK_PCT))
-MAX_TOTAL_RISK_PCT: float = float(os.getenv("MAX_TOTAL_RISK_PCT", "0.15"))  # 15% total max - DISABLED (using fixed $1 instead)
-# NEW: Fixed $1 exposure cap (2026-07-08)
-FIXED_EXPOSURE_CAP_USD: float = float(os.getenv("FIXED_EXPOSURE_CAP_USD", "11.00"))  # $11 max exposure
+MAX_TOTAL_RISK_PCT: float = float(os.getenv("MAX_TOTAL_RISK_PCT", "0.15"))  # 15% total max - DISABLED (using fixed exposure instead)
+
+
+def _resolve_fixed_exposure_cap_usd() -> float:
+    """Resolve the fixed aggregate exposure cap with fail-closed aliases.
+
+    ``MERID_FIXED_EXPOSURE_CAP_USD`` is canonical.  The legacy unprefixed
+    spelling remains accepted for older callers, but neither alias may raise
+    the production $2.50 ceiling; malformed values are ignored in favor of the
+    safest remaining bound.
+    """
+    cap = 2.50
+    for key in ("MERID_FIXED_EXPOSURE_CAP_USD", "FIXED_EXPOSURE_CAP_USD"):
+        raw = os.getenv(key)
+        if raw is None or not str(raw).strip():
+            continue
+        try:
+            cap = min(cap, float(raw))
+        except (TypeError, ValueError):
+            pass
+    return max(0.0, cap)
+
+
+FIXED_EXPOSURE_CAP_USD: float = _resolve_fixed_exposure_cap_usd()
 
 # Daily and cluster risk caps (auto-scale with bankroll)
 # DAILY_LOSS_CAP_PCT = 5% of bankroll (2026 best practice - halt trading)

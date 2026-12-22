@@ -276,13 +276,23 @@ CREATE INDEX IF NOT EXISTS idx_heartbeats_tick ON decision_audit_heartbeats(tick
 CREATE INDEX IF NOT EXISTS idx_heartbeats_created ON decision_audit_heartbeats(created_at);
 """
 
-# Canonical entry range used by the live strategy (10c-95c since 2026-09-24;
-# the old 75c ceiling banned every favorite-side buy).  The floor may be
-# raised further by MERID_TAIL_CALIBRATION_PRICE_FLOOR, but the snapshot table
-# only records the raw executable price; the side-EV table records the policy
-# eligibility for this canonical band.
-_CANONICAL_MIN_CENTS = 10
-_CANONICAL_MAX_CENTS = 95
+# Side-EV policy eligibility is lane-aware.  The allocator owns admission
+# bands; the audit ledger mirrors that decision instead of applying a stale
+# global collar.  A resolver/import failure is fail-closed for analytics
+# ((1, 0), an empty interval) rather than silently widening eligibility.
+def _entry_price_in_policy_band(
+    entry_price_cents: Optional[int],
+    decision_lane: Any,
+) -> bool:
+    if entry_price_cents is None:
+        return False
+    try:
+        from merid.risk.global_slot_allocator import entry_price_band_cents
+
+        lo, hi = entry_price_band_cents(decision_lane)
+    except Exception:
+        lo, hi = 1, 0
+    return lo <= entry_price_cents <= hi
 
 # ── Lifecycle events ───────────────────────────────────────────────────────
 #
@@ -6111,10 +6121,11 @@ def _build_side_ev_row(
         and math.isfinite(net_edge or 0.0)
     )
 
-    # Policy eligibility: executable price inside the canonical 10c-95c band.
-    in_canonical = (
-        entry_price_cents is not None
-        and _CANONICAL_MIN_CENTS <= entry_price_cents <= _CANONICAL_MAX_CENTS
+    # Policy eligibility: executable price inside the admission band owned by
+    # this decision's lane (or the generic profile band when no lane exists).
+    in_canonical = _entry_price_in_policy_band(
+        entry_price_cents,
+        indicators.get("decision_lane") or indicators.get("entry_lane"),
     )
     eligible_for_policy = eligible_for_model and in_canonical
 
@@ -6328,9 +6339,9 @@ def _legacy_side_ev_row(
         and expected_net_ev_cents >= required_edge_cents - 1e-9
     )
 
-    in_canonical = (
-        entry_price_cents is not None
-        and _CANONICAL_MIN_CENTS <= entry_price_cents <= _CANONICAL_MAX_CENTS
+    in_canonical = _entry_price_in_policy_band(
+        entry_price_cents,
+        indicators.get("decision_lane") or indicators.get("entry_lane"),
     )
 
     lcb = None

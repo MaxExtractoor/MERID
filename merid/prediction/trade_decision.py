@@ -115,22 +115,28 @@ MERID_EDGE_MID_BAND_LO_CENTS = float(
 
 
 def _risk_scaled_sizing_enabled() -> bool:
-    """2026-10-22: MERID_RISK_SCALED_SIZING_ENABLED=1 sizes entries by
-    worst-case loss (contracts = loss_budget / entry_price) instead of a
-    fixed contract count.  Read live so the flip needs no restart."""
-    return os.environ.get("MERID_RISK_SCALED_SIZING_ENABLED", "0").strip().lower() in (
-        "1", "true", "yes",
-    )
+    """Whether equal-worst-case-dollar-loss entry sizing is enabled."""
+    try:
+        from merid.prediction.unified_sizing import risk_scaled_sizing_enabled
+
+        return risk_scaled_sizing_enabled()
+    except Exception:
+        return os.environ.get("MERID_RISK_SCALED_SIZING_ENABLED", "1").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
 
 
 def _per_trade_loss_budget_cents() -> float:
-    """Max worst-case loss per entry, in cents.  Binary worst case for a
-    buy is the premium paid (settle 0).  Default 75c ~ 5% of a $15
-    bankroll; scale up with equity."""
+    """Max worst-case upfront loss per entry, in cents."""
     try:
-        return float(os.environ.get("MERID_PER_TRADE_LOSS_BUDGET_CENTS", "75"))
+        from merid.prediction.unified_sizing import per_trade_loss_budget_cents
+
+        return per_trade_loss_budget_cents()
     except Exception:
-        return 75.0
+        try:
+            return min(50.0, float(os.environ.get("MERID_PER_TRADE_LOSS_BUDGET_CENTS", "50")))
+        except Exception:
+            return 50.0
 
 
 def _fav_settle_align_enabled() -> bool:
@@ -2457,9 +2463,9 @@ def _get_resolved_max_contracts() -> int:
     if resolved is not None and resolved.max_contracts_per_order is not None:
         return int(resolved.max_contracts_per_order)
     try:
-        return int(os.environ.get("MERID_MAX_CONTRACTS_PER_ORDER", "11"))
+        return min(int(os.environ.get("MERID_MAX_CONTRACTS_PER_ORDER", "6")), 6)
     except Exception:
-        return 11
+        return 6
 
 
 def _canary_lcb_threshold_cents(
@@ -2536,6 +2542,21 @@ def apply_canary_lcb_gate(
     contract for the canary.
     """
     if not MERID_CANARY_4C_LCB:
+        return decision
+
+    # 2026-12-22: the legacy 4c LCB overlay predates the bounded canary lanes.
+    # Its historical 10-75c bucket map must not re-impose a price collar on
+    # lane-stamped canary admissions: the active canary contract is the full
+    # venue-valid 1-99c measurement domain, bounded by EV, core safety gates,
+    # sizing, dedupe, and daily caps.  If this legacy overlay is re-enabled
+    # for ordinary/non-lane research, it may still apply there, but it is not
+    # a second admission authority over canary_taker/canary_maker.
+    _legacy_overlay_lane = str(
+        decision.indicators.get("decision_lane")
+        or decision.indicators.get("entry_lane")
+        or ""
+    ).strip().lower()
+    if _legacy_overlay_lane in ("canary_taker", "canary_maker"):
         return decision
 
     original_selected = decision.selected_outcome
@@ -8220,13 +8241,20 @@ def _compute_trade_decision_impl(
                     _no_price_cap_block = None
     # 91-94c YES window: the lane's strict-gate failure (armed) or the
     # reserved-window price with the lane off both own the terminal reason.
+    # trend_yes_hi_block() deliberately returns its band sentinel for
+    # out-of-band prices when armed (fail-closed for direct callers); that
+    # sentinel is not a terminal veto for ordinary-price YES candidates.
     _yes_lane_terminal = (
-        _yes_trend_hi_block
-        or (
-            "trend_yes_hi_disabled"
-            if (_yes_hi_price and not _dr.trend_yes_hi_enabled())
-            else None
+        (
+            _yes_trend_hi_block
+            or (
+                "trend_yes_hi_disabled"
+                if not _dr.trend_yes_hi_enabled()
+                else None
+            )
         )
+        if _yes_hi_price
+        else None
     )
     indicators.update({
         "yes_regime_block": _yes_regime_block,
@@ -10467,13 +10495,30 @@ def _compute_trade_decision_impl(
         # -$2.49 on $14.86).  Only ever shrinks approved size; env-budgeted.
         if _risk_scaled_sizing_enabled() and edge_breakdown is not None:
             _rs_px_c = float(edge_breakdown.executable_entry_price) * 100.0
+            _rs_fee_c = float(edge_breakdown.entry_fee) * 100.0
             _rs_budget_c = _per_trade_loss_budget_cents()
             if _rs_px_c > 0 and _rs_budget_c > 0:
-                _risk_cc = int(_rs_budget_c * 100.0 / _rs_px_c)
+                try:
+                    from merid.prediction.unified_sizing import (
+                        risk_scaled_contracts_for_price,
+                    )
+
+                    _risk_contracts = risk_scaled_contracts_for_price(
+                        _rs_px_c,
+                        fee_cents=_rs_fee_c,
+                        loss_budget_cents=_rs_budget_c,
+                    )
+                    _risk_cc = int(
+                        (Decimal(str(_risk_contracts)) * Decimal("100")).to_integral_value()
+                    )
+                except Exception:
+                    _risk_cc = 0
                 if _risk_cc < int(approved_size_cc):
                     indicators["risk_scaled_size"] = {
                         "budget_cents": _rs_budget_c,
                         "entry_price_cents": _rs_px_c,
+                        "entry_fee_cents": _rs_fee_c,
+                        "cost_basis_cents": _rs_px_c + _rs_fee_c,
                         "requested_cc": int(approved_size_cc),
                         "approved_cc": _risk_cc,
                     }

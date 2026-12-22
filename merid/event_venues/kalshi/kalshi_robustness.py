@@ -366,26 +366,27 @@ class RobustKalshiClient:
     
     async def place_order(self, order: Any) -> Optional[Any]:
         """Place order with robustness."""
-        # CRITICAL: Price guard before robustness wrapper
+        # Admission-band guard before the robustness wrapper.  This mirrors
+        # the canonical client/router authority: lane-owned orders use their
+        # own band; ordinary orders use the resolved generic collar; exits and
+        # reduce-only orders bypass entry admission.
         if order and hasattr(order, 'price') and order.price is not None:
             _price_cents = float(order.price) * 100.0
-            min_price_cents = 10  # CRITICAL FIX: 10 cents / $0.10 minimum to match profile (was 15c)
             try:
-                from merid.risk.profiles.crypto_15m_profile import get_active_profile
-                profile_adapter = get_active_profile()
-                if profile_adapter and hasattr(profile_adapter.profile, 'guardrails_min_contract_price_cents'):
-                    min_price_cents = profile_adapter.profile.guardrails_min_contract_price_cents
-            except Exception as e:
-                from utils.logger import get_logger
-                logger = get_logger("merid.event_venues.kalshi.kalshi_robustness")
-                logger.debug("[ROBUST_CLIENT] Failed to load min_contract_price_cents from profile: %s, using default 10c", e)
-            
-            if _price_cents < min_price_cents:
-                from utils.logger import get_logger
-                logger = get_logger("merid.event_venues.kalshi.kalshi_robustness")
+                from merid.risk.global_slot_allocator import entry_price_band_cents
+                _lane = getattr(order, "decision_lane", None) or getattr(order, "entry_lane", None)
+                _band_lo, _band_hi = entry_price_band_cents(_lane)
+            except Exception:
+                _lane = getattr(order, "decision_lane", None) or getattr(order, "entry_lane", None)
+                _band_lo, _band_hi = 1, 0
+            _is_exit = bool(
+                getattr(order, "reduce_only", False)
+                or str(getattr(order, "entry_or_exit", "") or "").lower() in ("exit", "close")
+            )
+            if not _is_exit and not (float(_band_lo) <= _price_cents <= float(_band_hi)):
                 logger.critical(
-                    "[ROBUST_CLIENT_BLOCKED] Deep OTM longshot rejected: price=%dc < %dc threshold | ticker=%s",
-                    _price_cents, min_price_cents, getattr(order, 'market_id', 'unknown')
+                    "[ROBUST_CLIENT_BLOCKED] price outside admission band: price=%sc band=[%s,%s] lane=%s | ticker=%s",
+                    _price_cents, _band_lo, _band_hi, _lane, getattr(order, 'market_id', 'unknown')
                 )
                 return None
         

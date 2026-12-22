@@ -150,11 +150,11 @@ def validate_kalshi_grid(strict: bool = True) -> Dict[str, CellStatus]:
             # If 0, use the fixed exposure cap (2026-07-17: percentage-based model DISABLED)
             if notional == 0:
                 try:
-                    import os
-                    # Use the fixed exposure cap from environment variable
-                    notional = float(os.getenv('MERID_FIXED_EXPOSURE_CAP_USD', '11.00'))
+                    from merid.risk.global_slot_allocator import get_fixed_exposure_cap_usd
+
+                    notional = float(get_fixed_exposure_cap_usd())
                 except Exception:
-                    notional = 11.0  # Fail closed to $11 default on error
+                    notional = 2.50  # Fail closed to the unresolved safety fallback
             cell.max_notional_usd = notional
             if notional < 0:
                 cell.errors.append(

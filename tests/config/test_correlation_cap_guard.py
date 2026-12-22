@@ -1,6 +1,6 @@
 """Tests for the correlation-mode precondition on exposure-cap lifts.
 
-``_apply_correlation_cap_guard`` fails closed to the audited $11 cap when the
+``_apply_correlation_cap_guard`` fails closed to the audited $2.50 cap when the
 resolved cap exceeds it unless the profile's correlation-aware sizing stack
 (``correlation_tracking.enabled`` AND ``real_time_monitoring``) is live.
 """
@@ -28,8 +28,8 @@ def _run(cap, profile):
 
 
 def test_cap_at_or_below_audited_bound_passes_through():
-    resolved, conflicts, invariants = _run(11.00, _profile(enabled=False, rt=False))
-    assert resolved == Decimal("11.00")
+    resolved, conflicts, invariants = _run(2.50, _profile(enabled=False, rt=False))
+    assert resolved == Decimal("2.50")
     assert conflicts == []
 
 

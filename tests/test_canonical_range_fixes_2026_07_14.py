@@ -8,6 +8,10 @@ Tests for the following fixes:
 4. Legacy 50c references updated to 42c in comments and calculations
 """
 import pytest
+
+# Historical fixed-price-collar audit superseded by the lane/profile
+# admission-band contract; current coverage lives in test_risk_sizing_position_limits_2026_12_21.py.
+pytestmark = pytest.mark.quarantine
 import os
 import sys
 from pathlib import Path

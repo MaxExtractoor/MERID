@@ -1249,6 +1249,7 @@ class CachedPosition:
         no_price_cents: Optional[float] = None,
         proceeds_dollars: Optional[Decimal] = None,
         position_price_dollars: Optional[Decimal] = None,
+        risk_event_key: Optional[str] = None,
     ) -> None:
         """Update position with a new fill using signed YES exposure.
 
@@ -1294,6 +1295,7 @@ class CachedPosition:
 
         # Canonical quantity in centi-contracts. ``contracts`` is display-only;
         # ``quantity_cc`` is the exact, canonical unit.
+        _terminal_close = False
         if quantity_cc is None:
             try:
                 quantity_cc = int(Decimal(str(contracts)) * Decimal("100"))
@@ -1500,6 +1502,7 @@ class CachedPosition:
         elif is_close:
             pre_quantity_cc = self.quantity_cc
             closed_quantity_cc = pre_quantity_cc - new_quantity_cc
+            _terminal_close = bool(new_quantity_cc == 0 and pre_quantity_cc > 0)
 
             if new_quantity_cc > pre_quantity_cc:
                 logger.critical(
@@ -1602,19 +1605,49 @@ class CachedPosition:
                 # daily/weekly loss throttle is current on all exit fills (partial,
                 # full, TP, SL, time stop, edge reversal, etc.).
                 _realized_delta = self.realized_pnl_usd - _realized_pnl_before
+                _terminal_close = bool(new_quantity_cc == 0 and pre_quantity_cc > 0)
                 if _realized_delta != 0:
                     try:
                         from merid.risk.unified_risk_manager import get_unified_risk_manager
 
-                        get_unified_risk_manager().record_pnl(float(_realized_delta))
+                        get_unified_risk_manager().record_pnl(
+                            float(_realized_delta),
+                            event_key=risk_event_key,
+                        )
                     except Exception as exc:
                         logger.warning(
                             "[POSITION-CACHE] Failed to record PnL to UnifiedRiskManager: %s",
                             exc,
                         )
+                if _realized_delta != 0 or _terminal_close:
+                    try:
+                        from merid.risk.kill_switches import risk_controller
+
+                        risk_controller.record_pnl(
+                            float(_realized_delta),
+                            event_key=risk_event_key,
+                            episode_key=self.market_id,
+                            terminal=_terminal_close,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "[POSITION-CACHE] Failed to record PnL to RiskController: %s",
+                            exc,
+                        )
 
         # Update side/thesis when the position is fully closed (keep for logging).
         if self.quantity_cc == 0:
+            if _terminal_close:
+                try:
+                    from merid.prediction.directional_regime import release_strip_entries_for_ticker
+
+                    release_strip_entries_for_ticker(self.market_id)
+                except Exception as exc:
+                    logger.debug(
+                        "[POSITION-CACHE] Failed to release strip exposure for %s: %s",
+                        self.market_id,
+                        exc,
+                    )
             # Side/thesis remain as-is for post-mortem logging; next entry will reset.
             pass
 
@@ -4728,6 +4761,7 @@ class KalshiPositionCache:
                     position_price_dollars=_fill_position_side_price_dollars(
                         fill_record, position.side,
                     ),
+                    risk_event_key=fill_id,
                 )
                 logger.debug(
                     f"Position cache: updated {market_id}: action={action} side={side} "

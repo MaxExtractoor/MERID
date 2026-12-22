@@ -11,6 +11,10 @@ import os
 import pytest
 from pathlib import Path
 
+# Historical fixed-dollar-cap audit superseded by the 2026-12-21 $2.50/6ct
+# equal-dollar-risk contract tests.
+pytestmark = pytest.mark.quarantine
+
 # Set profile for tests
 os.environ["MERID_PROFILE"] = "kalshi_crypto_15m_v2"
 

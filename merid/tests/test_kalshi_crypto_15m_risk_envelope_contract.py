@@ -71,7 +71,7 @@ class TestKalshiCrypto15mRiskEnvelopeContract:
             live_bankroll_usd=1000.0,
         )
         assert envelope is not None
-        assert envelope.max_single_order_notional_usd == 11.0  # aligned with fixed $11 exposure cap
+        assert envelope.max_single_order_notional_usd == 2.5  # aligned with fixed $2.50 exposure cap
 
     def test_zero_or_negative_bankroll_is_invalid(self):
         from merid.risk.profiles.kalshi_crypto_15m_risk_envelope import KalshiCrypto15mRiskEnvelope

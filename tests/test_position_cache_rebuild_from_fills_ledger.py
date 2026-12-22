@@ -40,7 +40,7 @@ class TestPositionCacheRebuildFromFillsLedger:
             side="yes",
             action="buy",
             order_id="order1",
-            raw_payload='{"take_profit_price_cents": 60, "stop_loss_price_cents": 40}',
+            raw_payload='{"take_profit_price_cents": 65, "stop_loss_price_cents": 40}',
             agent_id="BTC_15M"
         )
         mock_ledger.get_fills.return_value = [mock_fill1]
@@ -55,7 +55,7 @@ class TestPositionCacheRebuildFromFillsLedger:
         assert position.contracts == 10
         assert position.avg_price_cents == 50
         assert position.thesis_side == "yes"
-        assert position.take_profit_price_cents == 60
+        assert position.take_profit_price_cents == 65
         assert position.stop_loss_price_cents == 40
     
     @pytest.mark.asyncio

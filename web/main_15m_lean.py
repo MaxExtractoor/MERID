@@ -4761,15 +4761,26 @@ async def _run_startup_phases_v20260530(app):
         except Exception as e:
             logger.warning(f"[STARTUP] P1.7.3: Failed to load fixed exposure cap from profile: {e}")
 
-    # Fail closed to the canonical $2 cap if no resolved config or profile provided one.
+    # Fail closed to the canonical $2.50 ceiling if no resolved config or
+    # profile provided one.  This unresolved-startup fallback must never let a
+    # stale env value resurrect the retired $11 risk envelope.
     if max_position_cap_usd is None:
-        _env_cap = os.getenv("MERID_FIXED_EXPOSURE_CAP_USD", "2.00")
+        _env_cap = os.getenv("MERID_FIXED_EXPOSURE_CAP_USD", "2.50")
+        _fallback_cap = Decimal("2.50")
         try:
-            max_position_cap_usd = Decimal(_env_cap)
-            logger.info(f"[STARTUP] P1.7.3: Using fixed exposure cap from env/default: ${max_position_cap_usd}")
+            _parsed_cap = Decimal(str(_env_cap))
+            if not _parsed_cap.is_finite() or _parsed_cap <= 0:
+                raise ValueError("non-positive or non-finite exposure cap")
+            max_position_cap_usd = min(_parsed_cap, _fallback_cap)
+            if _parsed_cap > _fallback_cap:
+                logger.warning(
+                    f"[STARTUP] P1.7.3: MERID_FIXED_EXPOSURE_CAP_USD '{_env_cap}' exceeds audited fallback ceiling; clamping to ${_fallback_cap}"
+                )
+            else:
+                logger.info(f"[STARTUP] P1.7.3: Using fixed exposure cap from env/default: ${max_position_cap_usd}")
         except Exception as e:
-            logger.warning(f"[STARTUP] P1.7.3: Invalid MERID_FIXED_EXPOSURE_CAP_USD '{_env_cap}', using $2.00: {e}")
-            max_position_cap_usd = Decimal("2.00")
+            logger.warning(f"[STARTUP] P1.7.3: Invalid MERID_FIXED_EXPOSURE_CAP_USD '{_env_cap}', using ${_fallback_cap}: {e}")
+            max_position_cap_usd = _fallback_cap
 
     logger.info("[STARTUP] P1.7.4: Creating BankrollServiceV2 instance with max_position_cap_usd=%s", max_position_cap_usd)
     bankroll = BankrollServiceV2(

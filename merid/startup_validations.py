@@ -738,12 +738,27 @@ def validate_kalshi_15m_guardrail_fields() -> None:
                 f"[GUARDRAIL-VALIDATION] max_entry_mins ({guardrails.max_entry_mins}) < 10.0 NORMAL threshold - may restrict entry in normal regime"
             )
         
-        # Contract price floor: should be ≥ 10c (blocks ultra-low priced contracts)
-        # 2026-07-05: Lowered to 10c for momentum-based trading (allows NO-side entries in high-probability markets)
-        # 10c minimum aligns with agent_grid entry band [10, 70] and DEEP_OTM_CHEAP_CENTS threshold
-        if guardrails.min_contract_price_cents < 10:
+        # Contract price bounds must be venue-valid and coherent.  They are the
+        # generic admission band only; lane-owned bands may be narrower or may
+        # deliberately measure the 1-99c tail through their own lane contract.
+        if not (1 <= guardrails.min_contract_price_cents <= 99):
             raise StartupValidationError(
-                f"Profile invalid: min_contract_price_cents ({guardrails.min_contract_price_cents}) must be ≥ 10c"
+                f"Profile invalid: min_contract_price_cents ({guardrails.min_contract_price_cents}) must be within the venue-valid 1-99c envelope"
+            )
+        max_contract_price_cents = getattr(guardrails, "max_contract_price_cents", None)
+        if max_contract_price_cents is not None:
+            if not (1 <= max_contract_price_cents <= 99):
+                raise StartupValidationError(
+                    f"Profile invalid: max_contract_price_cents ({max_contract_price_cents}) must be within the venue-valid 1-99c envelope"
+                )
+            if guardrails.min_contract_price_cents >= max_contract_price_cents:
+                raise StartupValidationError(
+                    f"Profile invalid: min_contract_price_cents ({guardrails.min_contract_price_cents}) must be < max_contract_price_cents ({max_contract_price_cents})"
+                )
+        if guardrails.min_contract_price_cents < 10:
+            logger.warning(
+                "[GUARDRAIL-VALIDATION] min_contract_price_cents (%s) < 10c — ordinary entries in the deep-longshot tail require explicit evidence/lane ownership",
+                guardrails.min_contract_price_cents,
             )
         
         # Distance percentage: should be ≤ few % (focus on near-ATM)

@@ -340,10 +340,10 @@ class TestCrossLayerContractConsistency:
 class TestCrossLayerPriceRangeInvariant:
     """Test suite for cross-layer price range invariant."""
     
-    def test_price_in_canonical_range(self):
-        """Test that prices are in canonical 10-75c range."""
-        valid_prices = [10, 25, 50, 75]
-        invalid_prices = [5, 9, 76, 100]
+    def test_price_in_venue_valid_envelope(self):
+        """Cross-layer contracts validate the 1-99c venue envelope, not admission."""
+        valid_prices = [1, 10, 25, 50, 75, 99]
+        invalid_prices = [0, -1, 100]
         
         for price in valid_prices:
             signal_data = {

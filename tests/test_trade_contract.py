@@ -150,12 +150,12 @@ class TestTradeContract:
             contracts=1,
         )
         
-        # Add ORDER data with price out of range
-        contract.add_layer_data(ContractLayer.ORDER, {"price_cents": 100})  # Above 75c
+        # Add ORDER data with price outside the venue-valid envelope
+        contract.add_layer_data(ContractLayer.ORDER, {"price_cents": 100})
         
         is_valid, errors = contract.validate_cross_layer_consistency()
         assert not is_valid
-        assert "out of canonical range" in " ".join(errors)
+        assert "outside venue-valid envelope" in " ".join(errors)
 
 
 class TestContractValidator:

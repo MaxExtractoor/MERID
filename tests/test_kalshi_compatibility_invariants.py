@@ -46,39 +46,31 @@ class TestPriceRangeCompatibility:
     """Test price range handling matches Kalshi API."""
     
     def test_canonical_price_range(self):
-        """Verify canonical price range is 10-75 cents."""
-        min_price = 10
-        max_price = 75
-        
-        assert min_price == 10, "Min price should be 10c"
-        assert max_price == 75, "Max price should be 75c"
-    
+        """Verify canonical price space is the venue-valid 1-99c envelope."""
+        min_price = 1
+        max_price = 99
+
+        assert min_price == 1, "Min venue-valid price should be 1c"
+        assert max_price == 99, "Max venue-valid price should be 99c"
+
     def test_price_clamping(self):
-        """Verify prices are clamped to canonical range."""
-        # Test below range
-        price = 5
-        clamped = max(10, min(75, price))
-        assert clamped == 10, "Price below range should be clamped to 10c"
-        
-        # Test above range
-        price = 100
-        clamped = max(10, min(75, price))
-        assert clamped == 75, "Price above range should be clamped to 75c"
-        
-        # Test within range
-        price = 42
-        clamped = max(10, min(75, price))
-        assert clamped == 42, "Price within range should not be changed"
-    
+        """Verify outer-envelope clamping behavior."""
+        assert max(1, min(99, 5)) == 5
+        assert max(1, min(99, 0)) == 1
+        assert max(1, min(99, 100)) == 99
+        assert max(1, min(99, 42)) == 42
+
     def test_deep_otm_thresholds(self):
-        """Verify deep OTM thresholds match canonical range."""
+        """Verify legacy deep-OTM names alias the venue-valid envelope."""
         from merid.event_venues.kalshi.risk_parameters import (
             DEEP_OTM_CHEAP_CENTS,
             DEEP_OTM_EXPENSIVE_CENTS,
+            MIN_KALSHI_PRICE_CENTS,
+            MAX_KALSHI_PRICE_CENTS,
         )
-        
-        assert DEEP_OTM_CHEAP_CENTS == 10, "Deep OTM cheap should be 10c"
-        assert DEEP_OTM_EXPENSIVE_CENTS == 75, "Deep OTM expensive should be 75c"
+
+        assert DEEP_OTM_CHEAP_CENTS == MIN_KALSHI_PRICE_CENTS == 1
+        assert DEEP_OTM_EXPENSIVE_CENTS == MAX_KALSHI_PRICE_CENTS == 99
 
 
 class TestOrderTypeCompatibility:
@@ -265,18 +257,16 @@ class TestKalshiCompatibilityInvariants:
             assert ticker.startswith(f"KX{asset}"), f"Asset {asset} ticker should start with KX{asset}"
     
     def test_price_range_consistency(self):
-        """Verify price range is consistent across all components."""
-        min_price = 10
-        max_price = 75
-        
-        # Test in multiple locations
+        """Verify legacy aliases consistently expose the venue-valid envelope."""
         from merid.event_venues.kalshi.risk_parameters import (
             DEEP_OTM_CHEAP_CENTS,
             DEEP_OTM_EXPENSIVE_CENTS,
+            MIN_KALSHI_PRICE_CENTS,
+            MAX_KALSHI_PRICE_CENTS,
         )
-        
-        assert DEEP_OTM_CHEAP_CENTS == min_price
-        assert DEEP_OTM_EXPENSIVE_CENTS == max_price
+
+        assert DEEP_OTM_CHEAP_CENTS == MIN_KALSHI_PRICE_CENTS == 1
+        assert DEEP_OTM_EXPENSIVE_CENTS == MAX_KALSHI_PRICE_CENTS == 99
     
     def test_order_routing_uses_limit_orders(self):
         """Verify order routing uses limit orders for execution."""

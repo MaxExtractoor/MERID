@@ -221,8 +221,8 @@ class Crypto15mProfile:
     # Risk policy
     # 2026-07-08 UPDATE: Fixed $2 exposure model for small bankroll optimization
     # Replaces percentage-based sizing with fixed dollar cap to ensure $2+ profit per 15m window
-    risk_policy_fixed_exposure_cap_usd: float  # Fixed $11 max exposure (NEW)
-    risk_policy_sequential_trading: bool  # No new entries until all positions exit (NEW)
+    risk_policy_fixed_exposure_cap_usd: float  # Fixed $2.50 max cash exposure
+    risk_policy_sequential_trading: bool  # Legacy single-position mode; false for concurrent per-asset positions
     # Mandatory profit exit parameters (NEW)
     mandatory_profit_exit_enabled: bool  # Enable automatic profit exits
     mandatory_profit_exit_target_pct_low: float  # 30% for entries 10-30c
@@ -387,17 +387,22 @@ class Crypto15mProfile:
     
     # Position Management: Dynamic Sizing Configuration
     dynamic_sizing_enabled: bool = True  # 2026-07-15: Re-enabled with slot-model compatibility
-    dynamic_sizing_base_contracts: int = 11
+    dynamic_sizing_base_contracts: int = 6
     dynamic_sizing_edge_multiplier: float = 2.0
     dynamic_sizing_confidence_multiplier: float = 1.0
-    dynamic_sizing_max_contracts: int = 11  # CRITICAL: 11 contracts per order to respect $11 fixed exposure cap
+    dynamic_sizing_max_contracts: int = 6  # CRITICAL: 6 contracts per order under the $2.50 fixed exposure cap
     dynamic_sizing_min_contracts: int = 1
-    # 2026-10-06: Dedicated position-count cap (slots per asset).  Decoupled from
-    # agent_max_yes/no_position so the entry target does not silently
-    # widen the number of concurrent positions an asset may hold.
-    # 2026-11-14: 2 -> 11 with the 11-contract / $11 policy; total exposure
-    # stays bounded by the $11 fixed cap regardless of position count.
-    agent_max_positions_per_asset: int = 11
+    # Dedicated position-count cap (slots per asset).  Decoupled from
+    # agent_max_yes/no_position so contract size does not silently widen the
+    # number of concurrent positions an asset may hold.
+    agent_max_positions_per_asset: int = 1
+    # Portfolio cardinality ceiling across all crypto series.  This is a
+    # position-count control independent of contract count/exposure dollars.
+    agent_max_concurrent_positions: int = 5
+    # Per-cluster instantaneous worst-case-loss budgets.  These are dormant
+    # while MERID_LOSS_BRAKES_ENABLED=0 but must remain aligned if re-enabled.
+    risk_policy_max_stop_loss_usd_per_cluster: float = 0.50
+    risk_policy_per_asset_cluster_stop_loss: Dict[str, float] = field(default_factory=dict)
     # Crypto markets are near well-calibrated (slope ~1.08) but still benefit from dynamic adjustment
     calibration_enabled: bool = True  # Enable/disable probability calibration (ENABLED for dynamic adjustment)
     calibration_auto_fit: bool = True  # Automatically fit calibration when sufficient data
@@ -487,17 +492,14 @@ class Crypto15mProfile:
     # Updated adaptive risk bands (2026 research: more granular)
     guardrails_adaptive_risk_bands: list = field(default_factory=list)
 
-    # Price range configuration for entry band restrictions
-    # 2026-07-12: Canonical price band (10c-75c) - aligned with GlobalSlotAllocator
-    # 2026-08-01: CRITICAL FIX - Updated to 5c-85c for 15m crypto volatility
-    # NOTE - This is the canonical range used for risk management, distinct from side-aware ranges
-    # used in prediction agents for signal generation (YES: 1c-75c, NO: 25c-99c)
-    # The canonical range is appropriate for position sizing and risk limits, while side-aware ranges
-    # prevent systematic bias in signal generation by accounting for YES/NO duality.
+    # Price range configuration for the ordinary unlaned admission collar.
+    # Lane-owned entries do not inherit this band; they resolve their explicit
+    # lane band through entry_price_band_cents().  The venue-valid envelope
+    # remains 1-99c and is configured separately under venue_invariants.
     price_range: 'PriceRange' = field(default_factory=lambda: PriceRange(
-        min_price_cents=5,
-        max_price_cents=85,
-        description='Valid price range in cents for order execution (5c-85c canonical band - risk management layer)'
+        min_price_cents=25,
+        max_price_cents=80,
+        description='Valid ordinary entry price range in cents (25c-80c generic admission collar)'
     ))
     
     # Exit policy configuration (2026-07-15)
@@ -620,7 +622,7 @@ class CanonicalConfig:
     """Canonical thresholds for normal regime (87% of market time)."""
     price_range: PriceRangeConfig = field(default_factory=lambda: PriceRangeConfig(
         min_cents=10,
-        max_cents=75  # 2026-07-14: Aligned with 10-75c canonical range (was 50c)
+        max_cents=95  # coarse normal-regime envelope; not the admission band
     ))
     spread: SpreadConfig = field(default_factory=lambda: SpreadConfig(
         max_cents=30,
@@ -1024,9 +1026,7 @@ class Crypto15mProfileAdapter:
                 price_based_buy_threshold=raw.get('price_based', {}).get('buy_threshold', 0.50),
                 price_based_sell_threshold=raw.get('price_based', {}).get('sell_threshold', 0.50),
                 
-                # Price range configuration for entry band restrictions
-                # CRITICAL FIX: max_price_cents default 75 to match guardrails_max_contract_price_cents (75c expanded range)
-                # 2026-07-12: Fixed max from 50c to 75c to match profile price_range.max_price_cents (expanded for market conditions)
+                # Price range configuration for the ordinary unlaned admission collar.
                 price_range=PriceRange(
                     min_price_cents=raw.get('price_range', {}).get('min_price_cents', 25),
                     max_price_cents=raw.get('price_range', {}).get('max_price_cents', 80),
@@ -1121,10 +1121,12 @@ class Crypto15mProfileAdapter:
                 # Per-agent defaults (percentage-based DISABLED 2026-07-16 - fixed $2 model)
                 agent_max_notional_pct=self._normalize_percentage_value(agent_defaults.get('max_notional_pct', 0.0)),  # DISABLED - fixed $2 model
                 agent_max_orders_per_window=agent_defaults.get('max_orders_per_window', 24),  # FIXED: Default 24 to match YAML (2026-07-11: increased from 20)
-                agent_max_yes_position=agent_defaults.get('max_yes_position', 11),  # Default 11 to match YAML (2026-11-14)
-                agent_max_no_position=agent_defaults.get('max_no_position', 11),  # Default 11 to match YAML (2026-11-14)
-                agent_max_positions_per_asset=int(agent_defaults.get('max_positions_per_asset', agent_defaults.get('max_yes_position', 11))),
-                # CRITICAL FIX (2026-07-17): Removed agent_max_concurrent_trades - $2 exposure cap is the limit
+                agent_max_yes_position=agent_defaults.get('max_yes_position', 6),  # Default 6-contract position ceiling
+                agent_max_no_position=agent_defaults.get('max_no_position', 6),  # Default 6-contract position ceiling
+                agent_max_positions_per_asset=int(agent_defaults.get('max_positions_per_asset', 1)),
+                agent_max_concurrent_positions=int(agent_defaults.get('max_concurrent_positions', 5)),
+                # CRITICAL FIX (2026-07-17): agent_max_concurrent_trades stays removed as an
+                # order-flow cap; max_concurrent_positions is a separate portfolio-cardinality cap.
                 agent_minutes_before_expiry=agent_defaults.get('minutes_before_expiry', 15),  # FIXED: Default 15 to match YAML (2026-07-16 fix)
                 agent_cutoff_minutes_before_expiry=agent_defaults.get('cutoff_minutes_before_expiry', 0),  # FIXED: Default 0 to match YAML (2026-07-16 fix)
                 
@@ -1151,11 +1153,11 @@ class Crypto15mProfileAdapter:
                 guardrails_drawdown_halt_pct=guardrails_drawdown_halt_pct,
                 guardrails_drawdown_unwind_pct=guardrails_drawdown_unwind_pct,
                 guardrails_max_daily_loss_usd=guardrails.get('max_daily_loss_usd', 200.0),
-                guardrails_max_position_value_usd=guardrails.get('max_position_value_usd', 100000.0),  # Default $100k
+                guardrails_max_position_value_usd=guardrails.get('max_position_value_usd', 2.50),  # Default to fixed exposure cap
                 # OTM filtering for 15-minute crypto
                 guardrails_max_dist_pct_trade=guardrails.get('max_dist_pct_trade', 2.5),  # CRITICAL FIX: Default 2.5 to match YAML (was 2.0)
-                guardrails_min_contract_price_cents=guardrails.get('min_contract_price_cents', 10),  # 2026-07-12: Default 10c to match YAML (lower bound maintained)
-                guardrails_max_contract_price_cents=guardrails.get('max_contract_price_cents', 75),  # 2026-07-12: Default 75c to match YAML (expanded for current market conditions)
+                guardrails_min_contract_price_cents=guardrails.get('min_contract_price_cents', 25),
+                guardrails_max_contract_price_cents=guardrails.get('max_contract_price_cents', 80),
                 guardrails_max_same_side_per_strip=guardrails.get('max_same_side_per_strip', 5),  # CRITICAL FIX: Default 5 to match YAML (was 2)
                 # Time trap prevention (entry window narrowing)
                 guardrails_max_entry_mins=guardrails.get('max_entry_mins', 15.0),  # CRITICAL FIX: Default 15 to match YAML (was 12)
@@ -1190,13 +1192,18 @@ class Crypto15mProfileAdapter:
                 contract_caps_max_contracts_per_cluster=contract_caps.get('max_contracts_per_cluster', 750),
                 # Handle nested dict format for max_single_order_contracts
                 contract_caps_max_single_order_contracts=self._normalize_contracts_value(
-                    contract_caps.get('max_single_order_contracts', 11)  # 2026-11-14: Default 11 to match the 11-contract target
+                    contract_caps.get('max_single_order_contracts', 6)  # 2026-12-21: default 6-contract hard order cap
                 ),
                 
                 # Risk policy (normalize dict format for percentage fields)
-                # 2026-11-14 UPDATE: Fixed $11 exposure model parameters
-                risk_policy_fixed_exposure_cap_usd=float(risk_policy.get('fixed_exposure_cap_usd', 11.00)),
-                risk_policy_sequential_trading=bool(risk_policy.get('sequential_trading', True)),
+                # 2026-12-21 UPDATE: fixed $2.50 exposure model with concurrent per-asset positions
+                risk_policy_fixed_exposure_cap_usd=float(risk_policy.get('fixed_exposure_cap_usd', 2.50)),
+                risk_policy_sequential_trading=bool(risk_policy.get('sequential_trading', False)),
+                risk_policy_max_stop_loss_usd_per_cluster=float(risk_policy.get('max_stop_loss_usd_per_cluster', 0.50)),
+                risk_policy_per_asset_cluster_stop_loss={
+                    str(asset).upper(): float(limit)
+                    for asset, limit in (risk_policy.get('per_asset_cluster_stop_loss', {}) or {}).items()
+                },
                 # Mandatory profit exit parameters
                 mandatory_profit_exit_enabled=bool(risk_policy.get('mandatory_profit_exit', {}).get('enabled', True)),
                 mandatory_profit_exit_target_pct_low=self._normalize_percentage_value(
@@ -1240,7 +1247,7 @@ class Crypto15mProfileAdapter:
                 universe_max_spread_cents=int(universe.get('max_spread_cents', 30)),
                 
                 # Failsafe configuration (emergency brake)
-                failsafe_max_contracts_per_order=int(failsafe.get('max_contracts_per_order', 11)),
+                failsafe_max_contracts_per_order=int(failsafe.get('max_contracts_per_order', 6)),
                 
                 # Edge/lag filter configuration
                 edge_lag_filter_min_edge_lag_ratio=raw.get('edge_lag_filter', {}).get('min_edge_lag_ratio', {}),
@@ -1248,7 +1255,7 @@ class Crypto15mProfileAdapter:
                 edge_lag_filter_cold_start_min_samples=raw.get('edge_lag_filter', {}).get('cold_start_min_samples', 100),
                 
                 # Venue invariants (normalize dict format)
-                venue_invariants_valid_price_cents_min=self._normalize_contracts_value(raw.get('venue_invariants', {}).get('valid_price_cents_min', 20)),  # CRITICAL: Default 20c to match guardrail
+                venue_invariants_valid_price_cents_min=self._normalize_contracts_value(raw.get('venue_invariants', {}).get('valid_price_cents_min', 1)),  # Venue envelope floor; admission bands are separate
                 venue_invariants_valid_price_cents_max=self._normalize_contracts_value(raw.get('venue_invariants', {}).get('valid_price_cents_max', 99)),
                 venue_invariants_deep_otm_threshold_cents=self._normalize_contracts_value(raw.get('venue_invariants', {}).get('deep_otm_threshold_cents', 5)),
                 venue_invariants_deep_itm_threshold_cents=self._normalize_contracts_value(raw.get('venue_invariants', {}).get('deep_itm_threshold_cents', 95)),
@@ -1351,10 +1358,10 @@ class Crypto15mProfileAdapter:
                 dynamic_take_profit=raw.get('dynamic_take_profit', {}),
                 # Position Management: Dynamic Sizing Configuration
                 dynamic_sizing_enabled=raw.get('dynamic_sizing', {}).get('enabled', True),  # 2026-07-15: Re-enabled default
-                dynamic_sizing_base_contracts=raw.get('dynamic_sizing', {}).get('base_contracts', 11),
+                dynamic_sizing_base_contracts=raw.get('dynamic_sizing', {}).get('base_contracts', 6),
                 dynamic_sizing_edge_multiplier=raw.get('dynamic_sizing', {}).get('edge_multiplier', 2.0),
                 dynamic_sizing_confidence_multiplier=raw.get('dynamic_sizing', {}).get('confidence_multiplier', 1.0),
-                dynamic_sizing_max_contracts=raw.get('dynamic_sizing', {}).get('max_contracts', 11),  # 2026-11-14: Default 11 to match the $11 / 11-contract policy
+                dynamic_sizing_max_contracts=raw.get('dynamic_sizing', {}).get('max_contracts', 6),  # 2026-12-21: default 6-contract hard order cap
                 dynamic_sizing_min_contracts=raw.get('dynamic_sizing', {}).get('min_contracts', 1),
                 # Phase 2: Strategy definitions
                 strategies=strategies,
@@ -1525,9 +1532,10 @@ class Crypto15mProfileAdapter:
             'max_orders_per_minute': p.venue_max_orders_per_minute,
             'max_orders_per_hour': p.venue_max_orders_per_hour,
             'per_asset_max_contracts': per_asset_max_contracts,  # Per-asset max contracts from profile
-            # CRITICAL FIX: Add cluster stop loss with sensible defaults to prevent order blocking
-            'max_stop_loss_usd_per_cluster': 11.00,  # $11.00 aggregate cluster stop-loss (tracks exposure cap)
-            'per_asset_cluster_stop_loss': {'BTC': 11.00, 'ETH': 11.00, 'SOL': 11.00, 'XRP': 11.00, 'DOGE': 11.00},  # Per-asset cluster stop-loss
+            # Cluster worst-case-loss budgets come from the active profile; they
+            # are dormant while loss brakes are disabled but must not drift if re-enabled.
+            'max_stop_loss_usd_per_cluster': float(p.risk_policy_max_stop_loss_usd_per_cluster),
+            'per_asset_cluster_stop_loss': dict(p.risk_policy_per_asset_cluster_stop_loss),
             'category_limits': {
                 'crypto': {
                     'category': 'crypto',
@@ -1579,7 +1587,7 @@ class Crypto15mProfileAdapter:
         return CanonicalConfig(
             price_range=PriceRangeConfig(
                 min_cents=price_range_raw.get('min_cents', 10),
-                max_cents=price_range_raw.get('max_cents', 75)  # 2026-07-12: Expanded to 75c for market conditions
+                max_cents=price_range_raw.get('max_cents', 95)
             ),
             spread=SpreadConfig(
                 max_cents=spread_raw.get('max_cents', 30),

@@ -27,6 +27,10 @@ def isolated_sizing(monkeypatch):
     monkeypatch.setattr(sizing, "_is_dynamic_sizing_enabled", lambda: False)
     monkeypatch.setattr(sf, "_last_result", None)
     monkeypatch.setenv("MERID_DISABLE_LOSS_CAP", "1")
+    # This test isolates the shard stake cap; the portfolio correlation cap is
+    # covered separately and would otherwise always bind tighter than 35%.
+    monkeypatch.setenv("MERID_STRIP_CONC_MAX_SAME_SIDE_USD", "0")
+    monkeypatch.setenv("MERID_STRIP_CONC_MAX_SAME_SIDE_FRAC", "0")
 
 
 @pytest.mark.parametrize("price", [50, 94, 95, 98])
@@ -40,9 +44,10 @@ def test_stake_cap_sizes_down_on_centi_contract_grid(isolated_sizing, price):
     assert q == q.quantize(Decimal("0.01"))
     assert notional == q * Decimal(price) / 100
     assert notional <= cap
+    assert notional + kalshi_fee_cents_exact(price / 100, q, "taker") / 100 <= cap
     assert notional + kalshi_fee_cents_exact(price / 100, q, "taker") / 100 <= cash
     if price == 98:
-        assert q == Decimal("4.84")
+        assert q == Decimal("4.83")
         assert metadata["stake_cap_applied"]
 
 

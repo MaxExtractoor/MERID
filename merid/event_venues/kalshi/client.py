@@ -77,26 +77,30 @@ logger = get_logger("merid.event_venues.kalshi.client")
 
 
 def _entry_price_in_range(order: Any, price_cents: int, outcome: str) -> bool:
-    """Side-aware entry price guard for the wire boundary.
+    """Admission-band entry guard for the wire boundary.
 
-    Ordinary orders are bounded by the canonical range.  Bounded admission
-    lanes (``pinned_fav``, ``window_quota``, ``settlement_convergence``) were
-    admitted inside their own verified price band upstream — the lane band,
-    not the generic canonical range, is the correct guard for lane-stamped
-    orders (a pinned_fav YES buy at 96-98c died here as
-    ``Price outside canonical range`` despite lane approval, 2026-10-26).
+    Lane-owned orders are valid only inside their own lane band; ordinary
+    orders use the resolved generic profile collar.  The 1-99c venue envelope
+    is not permission to submit an entry.
     """
     try:
-        from merid.risk.global_slot_allocator import _lane_entry_band_cents
+        from merid.risk.global_slot_allocator import entry_price_band_cents
 
-        lane_band = _lane_entry_band_cents(getattr(order, "decision_lane", None))
-    except Exception:
-        lane_band = None
-    if lane_band is not None:
-        return lane_band[0] <= price_cents <= lane_band[1]
-    from merid.event_venues.kalshi.binary_price_space import is_price_in_canonical_range
-
-    return is_price_in_canonical_range(price_cents, outcome)
+        lo, hi = entry_price_band_cents(
+            getattr(order, "decision_lane", None) or getattr(order, "entry_lane", None)
+        )
+        try:
+            return float(lo) <= float(price_cents) <= float(hi)
+        except (TypeError, ValueError):
+            return False
+    except Exception as e:
+        logger.warning(
+            "[KALSHI_CLIENT_BLOCKED] entry price-band resolution failed ticker=%s lane=%s: %s",
+            getattr(order, "ticker", None),
+            getattr(order, "decision_lane", None) or getattr(order, "entry_lane", None),
+            e,
+        )
+        return False
 
 
 async def _validate_ticker_exists(ticker: str) -> tuple[bool, Optional[str]]:
@@ -2935,7 +2939,7 @@ class KalshiVenueClient(EventVenueClient):
         # This is the FINAL safety net before API call and applies in the
         # order's own price space (YES or NO) per binary_price_space invariants.
         # Bounded admission lanes apply their own verified band instead.
-        if not getattr(order, "reduce_only", False):
+        if not (getattr(order, "reduce_only", False) or str(getattr(order, "entry_or_exit", "") or "").lower() in ("exit", "close")):
             if not _entry_price_in_range(order, raw_price_cents, outcome):
                 logger.critical(
                     "[KALSHI_CLIENT_BLOCKED] Price outside side-aware canonical range: price=%dc side=%s | ticker=%s outcome=%s lane=%s",
@@ -3580,7 +3584,7 @@ class KalshiVenueClient(EventVenueClient):
             # Exits/reduce-only orders may cross the book at any valid 1c-99c
             # price to close a position.  Bounded admission lanes apply their
             # own verified band instead of the generic canonical range.
-            if not getattr(order, "reduce_only", False):
+            if not (getattr(order, "reduce_only", False) or str(getattr(order, "entry_or_exit", "") or "").lower() in ("exit", "close")):
                 if not _entry_price_in_range(order, _price_cents, outcome):
                     logger.critical(
                         "[KALSHI_CLIENT_BLOCKED] Price outside side-aware canonical range: price=%dc side=%s | ticker=%s outcome=%s lane=%s",

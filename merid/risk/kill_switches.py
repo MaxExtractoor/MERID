@@ -318,6 +318,16 @@ class RiskController:
         # Financial-brake state (restored from disk by _load_persisted_kill_switch).
         self._peak_equity_usd: Optional[float] = None
         self._consecutive_losses: int = 0
+        # Bounded dedupe ledger for realized-PnL events.  Settlement pollers
+        # intentionally replay recent settlements after restart; without this,
+        # an already-counted loss could advance the consecutive-loss brake a
+        # second time merely because the process rebooted.
+        self._processed_pnl_event_keys: List[str] = []
+        self._processed_pnl_event_key_set = set()
+        # Open market-level realized-PnL episodes.  Partial exits accumulate
+        # here until a terminal close/settlement determines whether the single
+        # economic trade won or lost.
+        self._episode_realized_pnl_usd: Dict[str, float] = {}
         
         self._error_count: int = 0
         self._weighted_error_count: float = 0.0
@@ -402,6 +412,8 @@ class RiskController:
                 # restarts or the brakes silently reset their reference points.
                 "peak_equity_usd": self._peak_equity_usd,
                 "consecutive_losses": self._consecutive_losses,
+                "processed_pnl_event_keys": list(self._processed_pnl_event_keys)[-1000:],
+                "episode_realized_pnl_usd": dict(self._episode_realized_pnl_usd),
             }
             _tmp = ks_path.with_suffix(".tmp")
             _tmp.write_text(json.dumps(payload, indent=2))
@@ -437,6 +449,17 @@ class RiskController:
                     _cl = data.get("consecutive_losses")
                     if _cl is not None:
                         self._consecutive_losses = int(_cl)
+                    _keys = data.get("processed_pnl_event_keys") or []
+                    if isinstance(_keys, list):
+                        self._processed_pnl_event_keys = [str(k) for k in _keys[-1000:]]
+                        self._processed_pnl_event_key_set = set(self._processed_pnl_event_keys)
+                    _episodes = data.get("episode_realized_pnl_usd") or {}
+                    if isinstance(_episodes, dict):
+                        self._episode_realized_pnl_usd = {
+                            str(k): float(v)
+                            for k, v in list(_episodes.items())[-100:]
+                            if isinstance(v, (int, float))
+                        }
                 except (TypeError, ValueError):
                     pass
                 # Only restore if it was a manual emergency halt (sticky)
@@ -1215,23 +1238,14 @@ class RiskController:
     
     def _validate_fills_ledger_data(self, summary: dict) -> tuple[bool, str]:
         """
-        Validate fills_ledger data to detect test data / stale data.
+        Validate fills_ledger data for structurally inconsistent state.
 
-        Returns: (is_valid, warning_message)
-        - Suspicious patterns: PnL exactly $105 with $100 limit (test artifact)
-        - Stale data: fills from previous days without current day data
-        - Empty data: no fills but non-zero PnL
-
-        This prevents test data pollution from triggering production kill switches.
+        Returns: (is_valid, warning_message).  Zero fills with non-zero PnL is
+        treated as ledger corruption; real loss magnitudes are never rejected
+        merely because they resemble a test fixture.
         """
         daily_pnl = float(summary.get("daily_realized_pnl_usd", 0.0))
         total_fills = int(summary.get("total_fills", 0))
-
-        # Detect suspicious test pattern: $105 loss with $100 limit
-        # This matches the test data pattern in test_trading_lifecycle_audit.py
-        pnl_magnitude = abs(daily_pnl)
-        if pnl_magnitude > 0 and abs(pnl_magnitude - 105.0) < 0.01 and self.daily_loss_limit == 100.0:
-            return False, f"TEST DATA DETECTED: Suspicious PnL ${pnl_magnitude:.2f} with $100 limit (matches test pattern)"
 
         # Detect stale data: non-zero PnL but no fills (ledger corruption)
         # NOTE: "zero fills AND zero PnL" is VALID (fresh start), not stale data.
@@ -1240,14 +1254,53 @@ class RiskController:
 
         return True, ""
 
-    def record_pnl(self, pnl: float) -> bool:
+    def record_pnl(
+        self,
+        pnl: float,
+        event_key: Optional[str] = None,
+        episode_key: Optional[str] = None,
+        terminal: bool = False,
+    ) -> bool:
         """
-        Record P&L from a trade.
-        
+        Record P&L from a realized outcome.
+
+        ``event_key`` is an optional durable idempotency key (fill id or
+        settlement market key).  Poller replay after restart must not advance
+        the consecutive-loss streak twice for the same economic outcome.
+
+        When ``episode_key`` is supplied, partial exits accumulate into one
+        market-level economic episode and the consecutive-loss streak updates
+        only when ``terminal`` is true.  This prevents a partial loss followed
+        by a partial win from masquerading as one loss plus one win (or as two
+        independent losses) when the position was a single trade.
+
         Automatically triggers daily loss kill if limit exceeded.
         Returns True if trading can continue, False if killed.
         """
         with self._lock:
+            if event_key:
+                _event_key = str(event_key)
+                if _event_key in self._processed_pnl_event_key_set:
+                    logger.info(
+                        "[risk] duplicate realized-PnL event ignored: key=%s pnl=%.4f",
+                        _event_key,
+                        pnl,
+                    )
+                    return not self._global_kill
+            else:
+                _event_key = ""
+
+            _episode_key = str(episode_key) if episode_key else ""
+            _terminal_key = f"episode-terminal:{_episode_key}" if (_episode_key and terminal) else ""
+            if _terminal_key and _terminal_key in self._processed_pnl_event_key_set:
+                logger.info(
+                    "[risk] duplicate terminal realized-PnL episode ignored: episode=%s key=%s pnl=%.4f",
+                    _episode_key,
+                    _event_key,
+                    pnl,
+                )
+                return not self._global_kill
+
             # Accumulate the reported PnL; can_trade() reconciles with
             # fills_ledger using the canonical source on its next check.
             # We only read the ledger here to detect stale/corrupted data
@@ -1270,17 +1323,55 @@ class RiskController:
             except Exception:
                 pass
             self._daily_pnl += pnl
-            # Financial brake: track consecutive losing outcomes.  The streak
-            # is cheap state; persisted only while the brake is armed so a
-            # disarmed system pays no extra disk writes per settlement.
+
+            # Financial brake: track consecutive losing economic outcomes.  The
+            # streak is cheap state; persisted only while the brake is armed so
+            # a disarmed system pays no extra disk writes per settlement.
             _prev_streak = self._consecutive_losses
-            if pnl < 0:
+            _episode_state_changed = False
+            if _episode_key:
+                _episode_pnl = float(self._episode_realized_pnl_usd.get(_episode_key, 0.0)) + float(pnl)
+                if terminal:
+                    self._episode_realized_pnl_usd.pop(_episode_key, None)
+                    if _episode_pnl < 0:
+                        self._consecutive_losses += 1
+                    elif _episode_pnl > 0:
+                        self._consecutive_losses = 0
+                else:
+                    self._episode_realized_pnl_usd[_episode_key] = _episode_pnl
+                    while len(self._episode_realized_pnl_usd) > 100:
+                        self._episode_realized_pnl_usd.pop(next(iter(self._episode_realized_pnl_usd)))
+                _episode_state_changed = True
+            elif pnl < 0:
                 self._consecutive_losses += 1
             elif pnl > 0:
                 self._consecutive_losses = 0
-            if self._consec_loss_halt > 0 and self._consecutive_losses != _prev_streak:
+
+            _event_key_added = False
+            _keys_to_add = []
+            if _event_key:
+                _keys_to_add.append(_event_key)
+            if _terminal_key and _terminal_key != _event_key:
+                _keys_to_add.append(_terminal_key)
+            for _key in _keys_to_add:
+                self._processed_pnl_event_keys.append(_key)
+                self._processed_pnl_event_key_set.add(_key)
+                _event_key_added = True
+            if len(self._processed_pnl_event_keys) > 1000:
+                _overflow = len(self._processed_pnl_event_keys) - 1000
+                for _old_key in self._processed_pnl_event_keys[:_overflow]:
+                    self._processed_pnl_event_key_set.discard(_old_key)
+                del self._processed_pnl_event_keys[:_overflow]
+
+            if self._consec_loss_halt > 0 and (
+                self._consecutive_losses != _prev_streak or _event_key_added or _episode_state_changed
+            ):
                 self._persist_kill_switch()
-            if self._daily_pnl < 0 and abs(self._daily_pnl) >= self.daily_loss_limit:
+            if (
+                self.daily_loss_enabled
+                and self._daily_pnl < 0
+                and abs(self._daily_pnl) >= self.daily_loss_limit
+            ):
                 self._trigger_kill_locked(
                     KillSwitchReason.DAILY_LOSS,
                     f"Daily loss ${abs(self._daily_pnl):.2f} exceeds limit ${self.daily_loss_limit:.2f}"

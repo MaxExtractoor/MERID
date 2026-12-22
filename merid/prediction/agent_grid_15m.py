@@ -137,9 +137,9 @@ def _default_entry_contracts() -> float:
     except Exception:
         pass
     try:
-        return float(os.environ.get("MERID_MAX_CONTRACTS_PER_ORDER", "11"))
+        return min(float(os.environ.get("MERID_MAX_CONTRACTS_PER_ORDER", "6")), 6.0)
     except Exception:
-        return 11.0
+        return 6.0
 
 
 def _approved_cc_to_contracts(approved_size_cc) -> float:
@@ -223,65 +223,76 @@ def _scale_approved_size_cc(scale, approved_size_cc) -> int:
 
 
 def _bounded_lane_max_contracts() -> float:
-    """Contract cap for BOUNDED_POST_ONLY_LANES (default 11.0).
+    """Contract cap for BOUNDED_POST_ONLY_LANES (default 3.0).
 
     Bounded lanes carry their own daily caps, per-window dedupe, and loss
-    self-suspension; 2026-11-14 the default tracks the 11-contract per-order
-    policy.  MERID_BOUNDED_LANE_MAX_CONTRACTS may pin a lower value; the
-    fixed exposure cap still bounds the order's dollar risk regardless.
+    self-suspension.  The conservative default is the production 3-contract
+    lane ceiling; MERID_BOUNDED_LANE_MAX_CONTRACTS may pin a different value,
+    while the per-order and fixed exposure caps still bound dollar risk.
     """
     try:
-        v = float(os.environ.get("MERID_BOUNDED_LANE_MAX_CONTRACTS", "11"))
+        v = float(os.environ.get("MERID_BOUNDED_LANE_MAX_CONTRACTS", "3"))
     except Exception:
-        return 11.0
+        return 3.0
     return max(0.01, min(v, 100.0))
 
 
 def _canary_lane_max_contracts(price_cents: Optional[float] = None) -> float:
     """Per-order cap for the canary_taker/canary_maker throughput lanes.
 
-    Default 1.0 contract. 2026-12-21: When cheap underdog sizing is enabled
-    (MERID_CANARY_CHEAP_2CT_ENABLED=1, default on), entries <= 28c are allowed
-    up to 2.0 contracts, maintaining equal dollar risk (<= $0.50) across price tiers
-    so that underdog wins (+12c to +15c/ct) properly compound and outpace losses.
+    ``MERID_CANARY_LANE_MAX_CONTRACTS`` is the ordinary/expensive-entry cap
+    (default 1ct).  Cheap underdogs have a separate ceiling,
+    ``MERID_CANARY_CHEAP_MAX_CONTRACTS`` (default 2ct), because equal-dollar
+    risk at <=28c requires roughly twice the contract count of a 50c entry.
+    Keeping the tiers separate prevents the legacy 1ct pin from silently
+    negating the cheap-entry experiment while still preventing expensive
+    entries from inheriting the larger cap.
     """
     try:
         v = float(os.environ.get("MERID_CANARY_LANE_MAX_CONTRACTS", "1"))
     except Exception:
         v = 1.0
-    if (
-        price_cents is not None
-        and float(price_cents) <= float(os.environ.get("MERID_CANARY_CHEAP_MAX_PRICE_C", "28"))
-        and os.environ.get("MERID_CANARY_CHEAP_2CT_ENABLED", "1").strip().lower() in ("1", "true", "yes")
-    ):
-        return max(v, 2.0)
-    return max(0.01, min(v, 3.0))
+    base_cap = max(0.01, min(v, 3.0))
+    try:
+        cheap_max_price = float(os.environ.get("MERID_CANARY_CHEAP_MAX_PRICE_C", "28"))
+    except Exception:
+        cheap_max_price = 28.0
+    cheap_enabled = os.environ.get("MERID_CANARY_CHEAP_2CT_ENABLED", "1").strip().lower() in ("1", "true", "yes")
+    if price_cents is not None and float(price_cents) <= cheap_max_price and cheap_enabled:
+        try:
+            cheap_cap = float(os.environ.get("MERID_CANARY_CHEAP_MAX_CONTRACTS", "2"))
+        except Exception:
+            cheap_cap = 2.0
+        return max(0.01, min(cheap_cap, 3.0))
+    return base_cap
 
 
 def _probe_lane_max_contracts() -> float:
-    """Hard cap for *evidence-refused* probes (default 11.0 contracts).
+    """Hard cap for *evidence-refused* probes (default 2.0 contracts).
 
-    2026-10-27: default tracks MERID_MAX_CONTRACTS_PER_ORDER under the
-    global exposure cap; production may pin a lower value via
-    MERID_PROBE_LANE_MAX_CONTRACTS to keep probes cheap.
+    Evidence-refused probes are measurement instruments, not full-size entries;
+    the conservative default is the production 2-contract probe ceiling.
     """
     try:
-        v = float(os.environ.get("MERID_PROBE_LANE_MAX_CONTRACTS", "11"))
+        v = float(os.environ.get("MERID_PROBE_LANE_MAX_CONTRACTS", "2"))
     except Exception:
-        return 11.0
+        return 2.0
     return max(0.01, min(v, 100.0))
 
 
-def _fixed_probe_lane_contracts(decision_lane: Optional[str]) -> float:
-    """Exact validation size for lanes listed in MERID_FIXED_SIZE_PROBE_LANES.
+def _fixed_probe_lane_contracts(
+    decision_lane: Optional[str],
+    price_cents: Optional[float] = None,
+    fee_cents: Optional[float] = None,
+) -> float:
+    """Price-aware validation size for lanes in MERID_FIXED_SIZE_PROBE_LANES.
 
-    Lane caps alone cannot create a fixed-size experiment: quarter-Kelly may
-    legally shrink a validated 1-contract probe to 0.25 contracts, making the
-    realized sample impossible to compare with the pre-registered shadow
-    cohort.  A listed lane is therefore normalized to exactly
-    MERID_FIXED_SIZE_PROBE_CONTRACTS after every ordinary sizing reduction.
-    Hard zero-size risk vetoes remain zero — this only normalizes positive
-    approvals inside lanes whose own caps already bound the same size.
+    Probe comparability requires a controlled experiment, not a fixed number
+    of contracts at every price: one contract at 25c risks $0.25 while one at
+    95c risks $0.95.  The probe target is therefore the configured contract
+    ceiling further capped by the equal-dollar-loss budget when price is
+    available.  Hard zero-size risk vetoes remain zero — this only normalizes
+    positive approvals inside lanes whose own caps already bound the size.
     """
     lane = str(decision_lane or "").strip()
     if not lane:
@@ -294,7 +305,75 @@ def _fixed_probe_lane_contracts(decision_lane: Optional[str]) -> float:
         v = float(os.environ.get("MERID_FIXED_SIZE_PROBE_CONTRACTS", "1.0"))
     except Exception:
         v = 1.0
-    return max(0.01, min(v, 3.0))
+    cap = max(0.01, min(v, 3.0))
+    if price_cents is not None and float(price_cents) > 0:
+        try:
+            from merid.prediction.unified_sizing import (
+                risk_scaled_contracts_for_price,
+            )
+
+            return risk_scaled_contracts_for_price(
+                float(price_cents),
+                fee_cents=float(fee_cents or 0.0),
+                max_contracts=cap,
+            )
+        except Exception:
+            return 0.0
+    return cap
+
+
+def _partition_live_positions_for_limits(
+    all_positions: Dict[str, Any],
+    asset: str,
+    current_window_ticker: Optional[str],
+    *,
+    now_ts: Optional[float] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+    """Partition cache rows into live/all-asset, live/same-asset, current-window sets.
+
+    Position-limit enforcement must count executable exposure, not every row in
+    the cache: zero-contract rows and markets past the settlement buffer do not
+    consume risk budget, while unparseable rows are counted live fail-closed.
+    The per-asset set includes overlapping windows because the slot allocator's
+    per-asset cap is asset-scoped rather than ticker-scoped.
+    """
+    from merid.event_venues.kalshi.market_filter import (
+        extract_asset_from_ticker,
+        parse_expiry_from_ticker,
+    )
+
+    now = float(time.time() if now_ts is None else now_ts)
+    expiry_buffer_s = float(os.environ.get("MERID_SLOT_EXPIRY_BUFFER_SECONDS", "15"))
+
+    def _position_is_live(ticker: str, pos: Any) -> bool:
+        # Legacy recovery rows can carry negative NO inventory.  Cardinality
+        # counts position magnitude, not signed YES exposure; dropping negative
+        # rows here would forget a live position that the router-side filter
+        # correctly preserves.
+        if abs(float(getattr(pos, "contracts", 0) or 0)) <= 0:
+            return False
+        try:
+            expiry_ts = parse_expiry_from_ticker(ticker)
+        except Exception:
+            expiry_ts = 0.0
+        return expiry_ts <= 0 or now <= expiry_ts + expiry_buffer_s
+
+    active_positions = {
+        k: v for k, v in (all_positions or {}).items()
+        if _position_is_live(k, v)
+    }
+    asset_positions = {
+        k: v for k, v in active_positions.items()
+        if extract_asset_from_ticker(k) == asset
+    }
+    if current_window_ticker:
+        open_positions = {
+            k: v for k, v in active_positions.items()
+            if k == current_window_ticker
+        }
+    else:
+        open_positions = dict(asset_positions)
+    return active_positions, asset_positions, open_positions
 
 
 def _probe_restricted_evidence(decision: Any) -> Tuple[bool, str]:
@@ -2948,7 +3027,7 @@ class LeanAgentConfig:
     max_time_to_expiry_s: int = 900  # Maximum time to expiry in seconds
 
     # CRITICAL FIX (2026-07-17): Removed per_strip_order_limit and max_orders_per_15m_window - $1 exposure cap is the limit
-    # GlobalSlotAllocator enforces MAX_EXPOSURE_USD=11.00, MAX_CONTRACTS_PER_ORDER=11
+    # GlobalSlotAllocator enforces MAX_EXPOSURE_USD=2.50, MAX_CONTRACTS_PER_ORDER=6
 
     per_asset_cooldown_s: int = 3  # Cooldown period in seconds after trade (2026-07-11: reduced to 3s for 15m alignment)
 
@@ -3018,16 +3097,12 @@ class LeanAgentConfig:
 
     # 2026 FIX: Added max concurrent positions limit to prevent over-accumulation
 
-    # 2026-07-09: Set to 4 to align with $1 exposure cap at typical prices (25c)
+    # Portfolio cardinality ceiling across all 5 assets (BTC+ETH+SOL+XRP+DOGE).
+    # Five concurrent slots align with one position per asset; the $2.50
+    # exposure cap and same-side correlation caps can still bind earlier.
 
-    # At 25c/contract: 4 positions = $1.00 exactly at cap
-
-    # Slot allocator enforces $1 hard cap, but this aligns soft limit with hard limit
-
-    # This is TOTAL across all 5 assets (BTC+ETH+SOL+XRP+DOGE), not per-asset
-
-    max_concurrent_positions: int = int(
-        os.environ.get("MERID_MAX_CONCURRENT_POSITIONS", "5")
+    max_concurrent_positions: int = min(
+        int(os.environ.get("MERID_MAX_CONCURRENT_POSITIONS", "5")), 5
     )  # Total open positions across all 5 assets
 
     # DYNAMIC SPREAD THRESHOLD: Volatility-regime-based spread filtering (2026 best practice)
@@ -7040,8 +7115,8 @@ class LeanAgent15m:
             yes_in_range = is_price_in_canonical_range(yes_price_cents, "yes")
             no_in_range = is_price_in_canonical_range(no_price_cents, "no")
         else:
-            yes_in_range = (10 <= yes_price_cents <= 75)
-            no_in_range = (10 <= no_price_cents <= 75)
+            yes_in_range = (1 <= yes_price_cents <= 99)
+            no_in_range = (1 <= no_price_cents <= 99)
 
         if thesis_side == "yes":
             thesis_price_cents = yes_price_cents
@@ -7270,8 +7345,8 @@ class LeanAgent15m:
             yes_in_range = is_price_in_canonical_range(yes_price_cents, "yes")
             no_in_range = is_price_in_canonical_range(no_price_cents, "no")
         else:
-            yes_in_range = (10 <= yes_price_cents <= 75)
-            no_in_range = (10 <= no_price_cents <= 75)
+            yes_in_range = (1 <= yes_price_cents <= 99)
+            no_in_range = (1 <= no_price_cents <= 99)
 
         # edge_yes_pct / edge_no_pct already computed with unit-corrected MACD above.
 
@@ -7791,7 +7866,7 @@ class LeanAgent15m:
 
         # Check if price is within canonical 10c-75c range
 
-        if (is_price_in_canonical_range(raw_price_cents, signal_side) if PRICE_SPACE_AVAILABLE else (10 <= raw_price_cents <= 75)):
+        if (is_price_in_canonical_range(raw_price_cents, signal_side) if PRICE_SPACE_AVAILABLE else (1 <= raw_price_cents <= 99)):
 
             # Price is already in the side-appropriate range - use it directly
 
@@ -7972,7 +8047,7 @@ class LeanAgent15m:
             except (ValueError, SideValidationError):
                 price_min, price_max = 1, 0  # unparseable side -> empty range -> drop
         else:
-            price_min, price_max = 10, 75
+            price_min, price_max = 1, 99
         range_str = f"{price_min}c-{price_max}c"
 
         if clamped_price_cents is None or not (price_min <= clamped_price_cents <= price_max):
@@ -11002,7 +11077,7 @@ class LeanAgent15m:
                     # coherence checks see a consistent triple (the true
                     # argmax stays in window_quota.argmax_side).
                     _wq_new_best = _wq_side
-                # Size up to MERID_WINDOW_QUOTA_MAX_CONTRACTS (default 11),
+                # Size up to MERID_WINDOW_QUOTA_MAX_CONTRACTS (default 2),
                 # bounded by visible ask depth on the centi-contract grid so
                 # submit_revalidation never rejects for partial_depth.
                 _wq_target_cc = _contract_cap_to_cc(_wq_quota.quota_max_contracts())
@@ -12100,7 +12175,7 @@ class LeanAgent15m:
                     _lane_cap = min(_lane_cap, _canary_lane_max_contracts(_cand_px_c))
                 elif _decision_lane == "window_quota":
                     # The quota lane is bounded by its own contract cap
-                    # (MERID_WINDOW_QUOTA_MAX_CONTRACTS, default 11) — it must
+                    # (MERID_WINDOW_QUOTA_MAX_CONTRACTS, default 2) — it must
                     # not inherit a raised generic bounded cap.
                     try:
                         from merid.prediction import window_quota as _wq_cap
@@ -12109,7 +12184,7 @@ class LeanAgent15m:
                         pass
                 elif _decision_lane == "drift_fav":
                     # The drift lane carries its own contract cap
-                    # (MERID_DRIFT_MAX_CONTRACTS, default 11) — it must not
+                    # (MERID_DRIFT_MAX_CONTRACTS, default 3) — it must not
                     # inherit a raised generic bounded cap.
                     try:
                         from merid.prediction import drift_lane as _dl_cap
@@ -12130,7 +12205,7 @@ class LeanAgent15m:
                         pass
                 elif _decision_lane == "late_taker_ioc":
                     # The taker lane is bounded by its own contract cap
-                    # (MERID_LATE_TAKER_MAX_CONTRACTS, default 11) — never
+                    # (MERID_LATE_TAKER_MAX_CONTRACTS, default 2) — never
                     # the generic bounded cap.
                     try:
                         from merid.prediction import drift_lane as _dl_cap
@@ -12780,114 +12855,21 @@ class LeanAgent15m:
             decision.confidence_source,
         )
 
-        # CRITICAL FIX (2026-08-27): Pre-allocation canonical range check.  The
-        # global allocator assumes candidates are already inside the 10c-75c
-        # entry range; this prevents an out-of-range price from leaking into
-        # the allocation phase.
-        # 2026-10-12: settlement-convergence entries may sit at 76-97c — the
-        # canonical range predates the lane and would re-veto a candidate the
-        # engine already admitted.  The lane's own price cap
-        # (MERID_SETTLEMENT_LANE_MAX_PRICE_CENTS) is the bound here.
-        _canon_ok = is_price_in_canonical_range(price_cents, side)
-        if (
-            not _canon_ok
-            and _ind.get("entry_lane") == "settlement_convergence"
-        ):
-            try:
-                _lane_px_cap = int(float(os.environ.get(
-                    "MERID_SETTLEMENT_LANE_MAX_PRICE_CENTS", "97")))
-            except Exception:
-                _lane_px_cap = 97
-            _canon_ok = 1 <= price_cents <= _lane_px_cap
-        if (
-            not _canon_ok
-            and _ind.get("entry_lane") == "pinned_fav"
-        ):
-            # 2026-10-17: pinned-favorite lane entries sit at 92-98c — the
-            # 10-75c canonical range predates the lane and would re-veto a
-            # candidate the engine already admitted.  The lane's own band
-            # bounds are the check here.
-            try:
-                from merid.prediction import directional_regime as _dr_canon
-                _canon_ok = _dr_canon.pinned_fav_band_match(price_cents)
-            except Exception:
-                _canon_ok = False
-        if (
-            not _canon_ok
-            and _ind.get("entry_lane") == "window_quota"
-        ):
-            # 2026-10-17: window-quota emissions span the lane's own band
-            # (MERID_WINDOW_QUOTA_PRICE_LO..HI) — the canonical side-aware
-            # range predates the lane and would re-veto e.g. a YES@80 quota
-            # the emission guard already admitted.  The lane band is the
-            # check here.
-            try:
-                from merid.prediction import window_quota as _wq_canon
-                _canon_ok = _wq_canon.quota_band_match(price_cents)
-            except Exception:
-                _canon_ok = False
-        if not _canon_ok:
-            # 2026-11-08: remaining bounded lanes resolve through the same
-            # shared lane-band map the slot allocator and order_gate use —
-            # threshold_cell, current_build_provisional, evidence_cell_
-            # escape, marginal_band, trend_yes_hi (and drift_fav /
-            # cheap_no_settle, already inside canonical).  Lane-owned
-            # entry_lane stamps now accompany every bounded admission, so
-            # an admitted candidate is checked against its own verified
-            # band instead of dying on the legacy canonical collar (e.g.
-            # cbp NO@20-24c or a doge_no_20_30 cell fill).
-            try:
-                from merid.risk.global_slot_allocator import (
-                    _lane_entry_band_cents as _canon_lane_band,
-                )
-                _canon_band = _canon_lane_band(_ind.get("entry_lane"))
-                if _canon_band is not None:
-                    _canon_ok = (
-                        float(_canon_band[0])
-                        <= float(price_cents)
-                        <= float(_canon_band[1])
-                    )
-            except Exception:
-                _canon_ok = False
-        if not _canon_ok:
-            # 2026-12-03: settlement-zone ownership is objective (TTE x price),
-            # not dependent on the candidate carrying a lane stamp.  The 14d
-            # veto autopsy showed unstamped deep-tail candidates (96-99c,
-            # positive model edge) dying on this collar pre-assignment and
-            # winning 100% of the time (n=81 deduped, all five assets) — the
-            # collar is a coarse pre-allocation guard, not a strategy gate;
-            # every downstream check (EV gate, executable-edge revalidation)
-            # still applies.  Inside the settlement TTE window the zone cap
-            # is the bound, mirroring the settlement_convergence override.
-            try:
-                _tte_for_canon = float(seconds_to_expiry or 0.0)
-            except Exception:
-                _tte_for_canon = 0.0
-            if 0.0 < _tte_for_canon <= 150.0:
-                try:
-                    _sz_cap = int(float(os.environ.get(
-                        "MERID_SETTLEMENT_LANE_MAX_PRICE_CENTS", "97")))
-                except Exception:
-                    _sz_cap = 97
-                _canon_ok = 1 <= price_cents <= max(_sz_cap, 99)
-            if not _canon_ok:
-                # 2026-12-03: pinned_fav zone ownership is objective too —
-                # the lane's validated band is 90-96c at TTE 45-840s, but
-                # positive-edge candidates there were still dying on the
-                # legacy collar pre-assignment (57 vetoed in 3h at ~93c in
-                # the post-restart scan).  Same reasoning as the settlement
-                # zone above: the collar is a coarse guard, and the lane's
-                # own gates (maker-only, p>=0.90, EV floor, evidence caps)
-                # all still bind downstream — passing the collar only earns
-                # the evaluation, never the entry.
-                if 45.0 <= _tte_for_canon <= 840.0:
-                    try:
-                        _pf_lo = float(os.environ.get("MERID_PINNED_FAV_PRICE_LO", "90"))
-                        _pf_hi = float(os.environ.get("MERID_PINNED_FAV_PRICE_HI", "96"))
-                    except Exception:
-                        _pf_lo, _pf_hi = 90.0, 96.0
-                    if _pf_lo <= float(price_cents) <= _pf_hi:
-                        _canon_ok = True
+        # Pre-allocation admission-band check.  Lane-owned candidates are
+        # valid only inside their own band; unlaned candidates use the resolved
+        # generic profile collar.  The 1-99c binary envelope is not permission.
+        try:
+            from merid.risk.global_slot_allocator import entry_price_band_cents
+            _band_lane = (
+                decision.indicators.get("decision_lane")
+                or decision.indicators.get("entry_lane")
+            )
+            _band_lo, _band_hi = entry_price_band_cents(_band_lane)
+            _canon_ok = float(_band_lo) <= float(price_cents) <= float(_band_hi)
+        except Exception:
+            _band_lo, _band_hi = 1, 0
+            _canon_ok = False
+
         if not _canon_ok:
             logger.info(
                 "[TRADE-DECISION] asset=%s side=%s price=%dc outside canonical range -> NO TRADE",
@@ -12938,18 +12920,32 @@ class LeanAgent15m:
             )
             return None
 
-        _fixed_probe_ct = _fixed_probe_lane_contracts(_decision_lane)
+        _probe_fee_cents = (
+            float(bd.entry_fee) * 100.0
+            if bd is not None
+            else float(fee_cents or 0.0)
+        )
+        _fixed_probe_ct = _fixed_probe_lane_contracts(
+            _decision_lane,
+            price_cents=price_cents,
+            fee_cents=_probe_fee_cents,
+        )
         if (
             _fixed_probe_ct > 0.0
             and decision.selected_outcome is not None
             and int(decision.approved_size_cc) > 0
         ):
-            _fixed_cc = _contract_cap_to_cc(_fixed_probe_ct)
+            _fixed_cc = min(
+                int(decision.approved_size_cc),
+                _contract_cap_to_cc(_fixed_probe_ct),
+            )
             if _fixed_cc > 0 and int(decision.approved_size_cc) != _fixed_cc:
                 decision.indicators["fixed_size_probe"] = {
                     "lane": _decision_lane,
                     "pre_contracts": float(decision.approved_size_cc) / 100.0,
                     "contracts": _fixed_probe_ct,
+                    "price_cents": float(price_cents),
+                    "fee_cents": _probe_fee_cents,
                 }
                 decision = replace(
                     decision,
@@ -13604,7 +13600,7 @@ class LeanAgent15m:
 
         # Check if price is within canonical 10c-75c range
 
-        if (is_price_in_canonical_range(raw_price_cents, signal_side) if PRICE_SPACE_AVAILABLE else (10 <= raw_price_cents <= 75)):
+        if (is_price_in_canonical_range(raw_price_cents, signal_side) if PRICE_SPACE_AVAILABLE else (1 <= raw_price_cents <= 99)):
 
             # Price is already in the side-appropriate range - use it directly
 
@@ -13785,7 +13781,7 @@ class LeanAgent15m:
             except (ValueError, SideValidationError):
                 price_min, price_max = 1, 0  # unparseable side -> empty range -> drop
         else:
-            price_min, price_max = 10, 75
+            price_min, price_max = 1, 99
         range_str = f"{price_min}c-{price_max}c"
 
         if clamped_price_cents is None or not (price_min <= clamped_price_cents <= price_max):
@@ -16977,27 +16973,9 @@ class LeanAgent15m:
 
 
 
-        # ENTRY MATRIX: Per-asset minimum entry price (based on trade history analysis)
-
-        # Updated 2026-08-04: Aligned to 5c to match v2 profile price_range.
-
-        min_entry_prices = {
-
-            'BTC': 5,
-
-            'ETH': 5,
-
-            'SOL': 5,
-
-            'XRP': 5,
-
-            'DOGE': 5
-
-        }
-
-        min_price_cents = min_entry_prices.get(asset, 5)  # Default to 5c
-
-
+        # Admission price floors are owned downstream by entry_price_band_cents().
+        # The former per-asset 5c prefilter map was dead code and is intentionally
+        # absent so it cannot be mistaken for a second admission authority.
 
         # Get current market price for BOTH YES and NO sides
 
@@ -17079,8 +17057,8 @@ class LeanAgent15m:
             yes_in_range = is_price_in_canonical_range(yes_price_cents, "yes")
             no_in_range = is_price_in_canonical_range(no_price_cents, "no")
         else:
-            yes_in_range = (10 <= yes_price_cents <= 75)
-            no_in_range = (10 <= no_price_cents <= 75)
+            yes_in_range = (1 <= yes_price_cents <= 99)
+            no_in_range = (1 <= no_price_cents <= 99)
 
         # Determine expiry bucket for observability
         expiry_bucket = "unknown"
@@ -20516,9 +20494,35 @@ class LeanAgent15m:
 
         else:
 
-            # No market data - use neutral price (already in range)
+            # No market data - never fabricate an executable price coordinate.
 
-            price_cents = 42  # 2026-07-14: Changed from 25 to 42 (midpoint of 10-75c canonical range)
+            logger.warning(
+
+                "[PRICE-SELECTION] asset=%s side=%s no executable bid/ask - dropping candidate",
+
+                asset, signal_side
+
+            )
+
+            self._record_signal_rejection(
+
+                "no_executable_bid_ask",
+
+                market_id=market_id,
+
+                market_time_remaining_s=(minutes_to_expiry * 60.0 if minutes_to_expiry is not None else None),
+
+                reference_price=spot_price,
+
+                velocity=velocity,
+
+                threshold=velocity_threshold,
+
+                feature_flags=f"signal_mode={self._resolve_runtime_signal_mode()} signal_side={signal_side}",
+
+            )
+
+            return None
 
 
 
@@ -20532,7 +20536,7 @@ class LeanAgent15m:
 
         # Check if price is within canonical 10c-75c range
 
-        if (is_price_in_canonical_range(raw_price_cents, signal_side) if PRICE_SPACE_AVAILABLE else (10 <= raw_price_cents <= 75)):
+        if (is_price_in_canonical_range(raw_price_cents, signal_side) if PRICE_SPACE_AVAILABLE else (1 <= raw_price_cents <= 99)):
 
             # Price is already in the side-appropriate range - use it directly
 
@@ -20713,7 +20717,7 @@ class LeanAgent15m:
             except (ValueError, SideValidationError):
                 price_min, price_max = 1, 0  # unparseable side -> empty range -> drop
         else:
-            price_min, price_max = 10, 75
+            price_min, price_max = 1, 99
         range_str = f"{price_min}c-{price_max}c"
 
         if clamped_price_cents is None or not (price_min <= clamped_price_cents <= price_max):
@@ -20772,38 +20776,16 @@ class LeanAgent15m:
 
         #   taker-fee adjusted) — a signal strong enough to pay for immediacy.
 
-        # - Sweet-spot band from profile configuration (default 10-70c for momentum-based trading)
+        # - Execution-price construction spans only the venue-valid envelope.
+        #   Admission is deliberately NOT decided here: lane-owned candidates use
+        #   their explicit lane bands and ordinary candidates use the resolved
+        #   generic collar downstream through entry_price_band_cents().  The
+        #   former dynamic-threshold 10-95c sweet spot was a second admission
+        #   authority and dead-zoned lane-owned tail/convergence candidates.
 
-        # - CRITICAL FIX: 2026-07-05 - Use profile configuration instead of hardcoded values
+        ENTRY_MIN_PRICE_CENTS = 1
 
-        # - Previous hardcoded [25c, 50c] was blocking all trades in current market conditions
-
-        # - Profile config allows dynamic adjustment based on strategy requirements
-        # - 2026-07-11: Updated to use dynamic threshold manager for regime-aware price ranges
-
-        try:
-
-            from merid.event_venues.kalshi.dynamic_thresholds import get_dynamic_threshold_manager
-
-            threshold_manager = get_dynamic_threshold_manager()
-
-            ENTRY_MIN_PRICE_CENTS, ENTRY_MAX_PRICE_CENTS = threshold_manager.get_price_range()
-
-            logger.debug(
-                "[SIGNAL-GEN] Using dynamic price range from threshold manager: %d-%dc (regime=%s)",
-                ENTRY_MIN_PRICE_CENTS, ENTRY_MAX_PRICE_CENTS, threshold_manager.get_regime()
-            )
-
-        except Exception as e:
-
-            logger.warning("[SIGNAL-GEN] Failed to load dynamic price range: %s, using fallback 5-85c", e)
-
-            ENTRY_MIN_PRICE_CENTS = 5  # Canonical lower bound (v2 profile)
-
-            ENTRY_MAX_PRICE_CENTS = 85  # Canonical upper bound (v2 profile)
-            # 2026 BEST PRACTICE: Track fallback activation
-            self._fallback_activations["dynamic_range_fallback"] += 1
-            self._fallback_timestamps["dynamic_range_fallback"].append(time.time())
+        ENTRY_MAX_PRICE_CENTS = 99
 
 
 
@@ -20826,8 +20808,9 @@ class LeanAgent15m:
             arithmetic here either overpays for queue priority or destroys valid
             executable prices such as 95.3c before the router ever sees them.
 
-            Returns None when no entry inside the profile price_range is possible,
-            in which case the candidate must be skipped (no chasing).
+            Returns None when no executable venue-valid entry can be built,
+            in which case the candidate must be skipped (no chasing).  Lane or
+            generic admission-band acceptance is enforced downstream, not here.
             """
             yes_bid = quantize_price_to_grid_cents(best_bid, direction="nearest", ticker=ticker)
             yes_ask = quantize_price_to_grid_cents(best_ask, direction="nearest", ticker=ticker)
@@ -21263,7 +21246,7 @@ class LeanAgent15m:
 
 
             # CRITICAL FIX (2026-07-17): Removed max_orders_per_15m_window check - $1 exposure cap is the limit
-            # GlobalSlotAllocator enforces MAX_EXPOSURE_USD=11.00, MAX_CONTRACTS_PER_ORDER=11
+            # GlobalSlotAllocator enforces MAX_EXPOSURE_USD=2.50, MAX_CONTRACTS_PER_ORDER=6
 
 
 
@@ -21396,6 +21379,9 @@ class LeanAgent15m:
 
                 position_cache = get_position_cache()
 
+                if not position_cache:
+                    raise RuntimeError("position cache unavailable")
+
                 if position_cache:
 
                     all_positions = position_cache.get_all_positions(validate_freshness=False)
@@ -21418,65 +21404,80 @@ class LeanAgent15m:
                     except Exception as ticker_err:
                         logger.warning("[POSITION-LIMIT] Failed to get current window ticker: %s", ticker_err)
 
-                    # Filter positions: only count those matching current window ticker
-                    if current_window_ticker:
-                        # Filter to only positions from the current window
-                        open_positions = {k: v for k, v in all_positions.items()
-                                        if v.contracts > 0 and k == current_window_ticker}
-                    else:
-                        # Fallback: filter by asset if we can't get the exact ticker
-                        # This is less precise but prevents complete failure
-                        open_positions = {k: v for k, v in all_positions.items()
-                                        if v.contracts > 0 and asset in k.upper()}
+                    # Count live exposure, not every historical/cache row.
+                    # Zero-contract rows and positions whose market passed the
+                    # settlement buffer must not consume either the per-asset or
+                    # the 5-asset global concurrent budget.
+                    try:
+                        from merid.risk.global_slot_allocator import (
+                            get_max_concurrent_positions,
+                            get_max_positions_per_asset,
+                        )
+
+                        active_positions, asset_positions, open_positions = _partition_live_positions_for_limits(
+                            all_positions,
+                            asset,
+                            current_window_ticker,
+                        )
+                        _per_asset_max = max(1, int(get_max_positions_per_asset()))
+                        # Use the same fail-closed resolver as the allocator.
+                        # Reading the raw config env here could fail open before
+                        # live-config resolution even though the router backstop
+                        # would ultimately reject the extra position.
+                        _global_max_positions = max(1, int(get_max_concurrent_positions()))
+                    except Exception as filter_err:
+                        logger.warning(
+                            "[POSITION-LIMIT] live-position filtering failed for %s; using raw cache fail-closed: %s",
+                            asset, filter_err,
+                        )
+                        active_positions = {
+                            k: v for k, v in all_positions.items()
+                            if abs(float(getattr(v, "contracts", 0) or 0)) > 0
+                        }
+                        asset_positions = {
+                            k: v for k, v in active_positions.items()
+                            if asset in k.upper()
+                        }
+                        open_positions = dict(asset_positions)
+                        _per_asset_max = 1
+                        _global_max_positions = 5
+
+                    if not current_window_ticker:
                         logger.warning("[POSITION-LIMIT] Using asset-based filtering (fallback) for %s", asset)
-
-                    position_count = len(open_positions)
-
-                    # CRITICAL FIX (2026-08-03): Log ASSET-SCOPED totals.
-                    # get_all_positions() spans every asset, so the old log showed
-                    # e.g. agent=ETH_15M total_positions=1 (actually BTC's position)
-                    # next to open_positions=0 - looked like a counting bug.
-                    asset_position_count = sum(
-                        1 for k, v in all_positions.items()
-                        if v.contracts > 0 and asset in k.upper()
-                    )
+                    current_window_position_count = len(open_positions)
+                    asset_position_count = len(asset_positions)
+                    total_active_positions = len(active_positions)
 
                     logger.info(
 
-                        "[POSITION-LIMIT] agent=%s asset_positions=%d open_positions=%d current_window=%s (all_assets_total=%d)",
+                        "[POSITION-LIMIT] agent=%s asset_positions=%d current_window_positions=%d current_window=%s active_all_assets=%d raw_cache_rows=%d max_per_asset=%d",
 
-                        self.config.name, asset_position_count, position_count, current_window_ticker or "N/A", len(all_positions)
+                        self.config.name, asset_position_count, current_window_position_count,
+                        current_window_ticker or "N/A", total_active_positions,
+                        len(all_positions), _per_asset_max
 
                     )
 
 
 
-                    # Per-asset / per-window invariant: only 1 open position is
-                    # permitted per asset/ticker (GlobalSlotAllocator
-                    # MAX_POSITIONS_PER_ASSET=1).  Comparing per-window
-                    # position_count against max_concurrent_positions (4)
-                    # allowed an already-filled asset to keep emitting duplicate
-                    # window_quota candidates that crowded out flat assets in
-                    # GlobalAllocator.
-                    _per_asset_max = 1
-                    if position_count >= _per_asset_max:
+                    if asset_position_count >= _per_asset_max:
                         logger.info(
                             "[POSITION-LIMIT] agent=%s asset_positions=%d >= max=%d -> SKIP (asset limit reached)",
-                            self.config.name, position_count, _per_asset_max
+                            self.config.name, asset_position_count, _per_asset_max
                         )
-                        self._record_waterfall("position_limit", False, f"asset_positions={position_count} >= max={_per_asset_max}")
-                        self._set_final_reason(f"risk_guard:position_limit asset_positions={position_count} max={_per_asset_max}")
+                        self._record_waterfall("position_limit", False, f"asset_positions={asset_position_count} >= max={_per_asset_max}")
+                        self._set_final_reason(f"risk_guard:position_limit asset_positions={asset_position_count} max={_per_asset_max}")
                         self._emit_lwf_held_position_shadow(
                             asset, current_window_ticker, open_positions, tick
                         )
                         return None
-                    elif len(all_positions) >= self.config.max_concurrent_positions:
+                    elif total_active_positions >= _global_max_positions:
                         logger.info(
                             "[POSITION-LIMIT] agent=%s total_positions=%d >= max_concurrent=%d -> SKIP (global limit reached)",
-                            self.config.name, len(all_positions), self.config.max_concurrent_positions
+                            self.config.name, total_active_positions, _global_max_positions
                         )
-                        self._record_waterfall("position_limit", False, f"total_positions={len(all_positions)} >= max={self.config.max_concurrent_positions}")
-                        self._set_final_reason(f"risk_guard:total_concurrent_limit total_positions={len(all_positions)} max={self.config.max_concurrent_positions}")
+                        self._record_waterfall("position_limit", False, f"total_positions={total_active_positions} >= max={_global_max_positions}")
+                        self._set_final_reason(f"risk_guard:total_concurrent_limit total_positions={total_active_positions} max={_global_max_positions}")
                         self._emit_lwf_held_position_shadow(
                             asset, current_window_ticker, open_positions, tick
                         )
@@ -21484,7 +21485,13 @@ class LeanAgent15m:
 
             except Exception as e:
 
-                logger.warning("[POSITION-LIMIT] agent=%s position check failed: %s", self.config.name, str(e))
+                logger.warning(
+                    "[POSITION-LIMIT] agent=%s position check failed fail-closed: %s",
+                    self.config.name, str(e),
+                )
+                self._record_waterfall("position_limit", False, f"position_limit_check_failed:{type(e).__name__}")
+                self._set_final_reason(f"risk_guard:position_limit_check_failed:{type(e).__name__}")
+                return None
 
 
 
@@ -22174,7 +22181,7 @@ class LeanAgent15m:
                 current_strip_orders = self._strip_order_counts.get(strip_ticker, 0)
 
                 # CRITICAL FIX (2026-07-17): Removed per_strip_order_limit check - $1 exposure cap is the limit
-                # GlobalSlotAllocator enforces MAX_EXPOSURE_USD=11.00, MAX_CONTRACTS_PER_ORDER=11
+                # GlobalSlotAllocator enforces MAX_EXPOSURE_USD=2.50, MAX_CONTRACTS_PER_ORDER=6
 
 
 
@@ -23505,7 +23512,10 @@ class LeanAgentGrid15m:
             return _decimal_or_zero(row.get("initial_contracts", row.get("contracts", 0)))
 
         for pos_ticker, pos_obj in positions.items():
-            if not pos_obj or pos_obj.contracts <= 0:
+            if not pos_obj:
+                continue
+            position_contracts = abs(_decimal_or_zero(pos_obj.contracts))
+            if position_contracts <= 0:
                 continue
 
             asset = _asset_from_ticker(pos_ticker)
@@ -23542,7 +23552,6 @@ class LeanAgentGrid15m:
                     if o.get("price_cents"):
                         pending_price_cents = o.get("price_cents")
 
-            position_contracts = _decimal_or_zero(pos_obj.contracts)
             if pending_order_open:
                 # Filled quantity is already in the position cache; the resting
                 # remainder is additive.  Initial size is a conservative lower
@@ -23552,10 +23561,12 @@ class LeanAgentGrid15m:
                     pending_initial_contracts,
                     position_contracts,
                 )
-                price_cents = pending_price_cents or pos_obj.avg_price_cents or pos_obj.current_price_cents or 50
+                # Missing cost basis is corrupted risk state.  Use the maximum
+                # binary price as a conservative exposure bound, never a fabricated midpoint.
+                price_cents = pending_price_cents or pos_obj.avg_price_cents or pos_obj.current_price_cents or 99
             else:
                 contracts = position_contracts
-                price_cents = pos_obj.avg_price_cents or pos_obj.current_price_cents or 50
+                price_cents = pos_obj.avg_price_cents or pos_obj.current_price_cents or 99
 
             notional = float((contracts * Decimal(str(price_cents))) / Decimal("100"))
 
@@ -23581,8 +23592,9 @@ class LeanAgentGrid15m:
             if not asset:
                 continue
 
-            contracts = _decimal_or_zero(ep.get("contracts", 0))
-            price_cents = ep.get("avg_price_cents", 0) or 50
+            contracts = abs(_decimal_or_zero(ep.get("contracts", 0)))
+            # Unknown exchange cost basis is exposure-corruption state; bound it at 99c.
+            price_cents = ep.get("avg_price_cents", 0) or 99
             # CRITICAL FIX (2026-09-21): unknown exchange side must not fabricate
             # a YES allocation.
             side = (ep.get("side") or "").lower()
@@ -23626,7 +23638,8 @@ class LeanAgentGrid15m:
                 _order_contracts(o, remaining=False),
                 _order_contracts(o, remaining=True),
             )
-            price_cents = o.get("price_cents", 0) or 50
+            # Missing resting-order price is malformed risk state; reserve at 99c.
+            price_cents = o.get("price_cents", 0) or 99
             # CRITICAL FIX (2026-09-21): unknown resting-order side must not
             # fabricate a YES allocation.
             side = (o.get("side") or "").lower()
@@ -24666,15 +24679,15 @@ class LeanAgentGrid15m:
 
                         for pos_ticker, pos_obj in positions.items():
 
-                            if pos_obj and pos_obj.contracts > 0:
+                            if pos_obj and abs(float(pos_obj.contracts or 0.0)) > 0:
 
                                 pos_price = (
                                     pos_obj.avg_price_cents
                                     or getattr(pos_obj, 'current_price_cents', None)
-                                    or 50
+                                    or 99  # malformed cost basis reserves worst-case binary cost
                                 )
 
-                                pos_notional = (float(pos_obj.contracts) * float(pos_price)) / 100.0
+                                pos_notional = (abs(float(pos_obj.contracts)) * float(pos_price)) / 100.0
 
                                 for asset in ['BTC', 'ETH', 'SOL', 'XRP', 'DOGE']:
 

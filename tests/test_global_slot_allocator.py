@@ -16,8 +16,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 def _pin_allocator_test_policy(testcase):
     """Pin the allocator policy values these arithmetic tests were written against.
 
-    The production .env intentionally moved to an $11 / 1-99c / 6-contract /
-    3-position operator configuration.  These tests are not assertions about
+    The production posture is a $2.50 / 1-99c / 6-contract /
+    one-position-per-asset configuration.  These tests are not assertions about
     that deployment value; they exercise cap arithmetic and lane-vs-generic
     scoping.  Pin a controlled $3 / 25-80c / 11-contract / 1-position policy
     and bypass live-config resolution so the tests remain deterministic without
@@ -40,16 +40,38 @@ def _pin_allocator_test_policy(testcase):
     )
     testcase._allocator_resolved_patch.start()
     # Central runtime cap resolution reads env before class defaults.  Pin the
-    # same controlled $3 policy here; otherwise the production .env's $11 cap
+    # same controlled $3 policy here; otherwise the production .env cap
     # leaks through even though the arithmetic fixture patched MAX_EXPOSURE_USD.
     testcase._allocator_env_patch = patch.dict(os.environ, {
         "MERID_FIXED_EXPOSURE_CAP_USD": "3.0",
         "MERID_MAX_EXPOSURE_USD": "3.0",
     })
     testcase._allocator_env_patch.start()
+    # These are arithmetic tests for a controlled $3 policy, not assertions
+    # about the conservative pre-resolution fallback.  Patch the helper
+    # functions the allocator actually consults; the fail-closed fallback
+    # itself is covered separately below.
+    testcase._allocator_exposure_fn_patch = patch(
+        "merid.risk.global_slot_allocator.get_fixed_exposure_cap_usd",
+        return_value=3.0,
+    )
+    testcase._allocator_exposure_fn_patch.start()
+    testcase._allocator_contracts_fn_patch = patch(
+        "merid.risk.global_slot_allocator.get_max_contracts_per_order",
+        return_value=11,
+    )
+    testcase._allocator_contracts_fn_patch.start()
+    testcase._allocator_positions_fn_patch = patch(
+        "merid.risk.global_slot_allocator.get_max_positions_per_asset",
+        return_value=1,
+    )
+    testcase._allocator_positions_fn_patch.start()
 
 
 def _unpin_allocator_test_policy(testcase):
+    testcase._allocator_positions_fn_patch.stop()
+    testcase._allocator_contracts_fn_patch.stop()
+    testcase._allocator_exposure_fn_patch.stop()
     testcase._allocator_env_patch.stop()
     testcase._allocator_resolved_patch.stop()
     testcase._allocator_policy_patch.stop()
@@ -916,7 +938,7 @@ if __name__ == "__main__":
 
 
 def test_fractional_slot_exposure_preserves_half_cent_notional():
-    """0.75ct @ 90c consumes exactly $0.675, not a rounded whole cent."""
+    """0.75ct @ 50c consumes exactly $0.375, not a rounded whole cent."""
     from merid.risk.global_slot_allocator import (
         AllocationRequest,
         get_global_slot_allocator,
@@ -927,7 +949,7 @@ def test_fractional_slot_exposure_preserves_half_cent_notional():
         agent_id="BTC_15M",
         asset="BTC",
         ticker="KXBTC15M-FRAC",
-        entry_price_cents=90,
+        entry_price_cents=50,
         edge_pct=5.0,
         spread_cents=1,
         count=0.75,
@@ -936,7 +958,7 @@ def test_fractional_slot_exposure_preserves_half_cent_notional():
 
     assert allocated, reason
     assert slot_id is not None
-    assert allocator.get_total_exposure() == pytest.approx(0.675, abs=1e-9)
+    assert allocator.get_total_exposure() == pytest.approx(0.375, abs=1e-9)
 
 
 def test_request_allocation_check_and_insert_is_atomic_across_threads(monkeypatch):
@@ -1007,6 +1029,39 @@ def test_request_allocation_check_and_insert_is_atomic_across_threads(monkeypatc
     gsa.reset_global_slot_allocator()
 
 
+def test_update_slot_reservation_revalidates_admission_band(monkeypatch):
+    """Late wire mutations may not cross the ordinary or lane-owned price band."""
+    from merid.risk import global_slot_allocator as gsa
+
+    monkeypatch.setattr(gsa, "_get_resolved_or_default", lambda: None)
+    monkeypatch.setattr(gsa.GlobalSlotAllocator, "MIN_ENTRY_CENTS", 25)
+    monkeypatch.setattr(gsa.GlobalSlotAllocator, "MAX_ENTRY_CENTS", 80)
+    monkeypatch.setattr(gsa, "get_fixed_exposure_cap_usd", lambda: 3.0)
+    monkeypatch.setattr(gsa, "get_max_contracts_per_order", lambda: 6)
+    monkeypatch.setattr(gsa, "get_max_positions_per_asset", lambda: 1)
+    gsa.reset_global_slot_allocator()
+    allocator = gsa.get_global_slot_allocator()
+
+    allocated, reason, ordinary_slot = allocator.request_allocation(gsa.AllocationRequest(
+        agent_id="BTC_15M", asset="BTC", ticker="KXBTC15M-BAND",
+        entry_price_cents=50, edge_pct=5.0, spread_cents=1, count=1.0,
+    ))
+    assert allocated, reason
+    ok, reject = allocator.update_slot_reservation(ordinary_slot, 81, 1.0)
+    assert not ok
+    assert "admission price band" in reject
+
+    allocated, reason, canary_slot = allocator.request_allocation(gsa.AllocationRequest(
+        agent_id="ETH_15M", asset="ETH", ticker="KXETH15M-BAND",
+        entry_price_cents=95, edge_pct=5.0, spread_cents=1, count=1.0,
+        decision_lane="canary_taker",
+    ))
+    assert allocated, reason
+    ok, reject = allocator.update_slot_reservation(canary_slot, 99, 1.0)
+    assert ok, reject
+    gsa.reset_global_slot_allocator()
+
+
 def test_update_slot_reservation_revalidates_cap_atomically(monkeypatch):
     """Late wire mutations must not grow a reservation beyond the fixed cap."""
     from merid.risk import global_slot_allocator as gsa
@@ -1018,6 +1073,9 @@ def test_update_slot_reservation_revalidates_cap_atomically(monkeypatch):
     monkeypatch.setattr(gsa.GlobalSlotAllocator, "MAX_ENTRY_CENTS", 99)
     monkeypatch.setattr(gsa.GlobalSlotAllocator, "MAX_CONTRACTS_PER_ORDER", 11)
     monkeypatch.setattr(gsa.GlobalSlotAllocator, "MAX_POSITIONS_PER_ASSET", 1)
+    monkeypatch.setattr(gsa, "get_fixed_exposure_cap_usd", lambda: 3.0)
+    monkeypatch.setattr(gsa, "get_max_contracts_per_order", lambda: 11)
+    monkeypatch.setattr(gsa, "get_max_positions_per_asset", lambda: 1)
     gsa.reset_global_slot_allocator()
     allocator = gsa.get_global_slot_allocator()
 
@@ -1208,3 +1266,32 @@ def test_position_cache_reconstructed_slot_uses_exact_residual_cost_basis(monkey
     assert slot.cost_basis_usd == pytest.approx(0.61845)
     assert allocator.get_total_exposure() == pytest.approx(0.61845)
     gsa.reset_global_slot_allocator()
+
+
+def test_unresolved_allocator_helpers_fail_closed(monkeypatch):
+    """Pre-resolution env values must not raise the conservative fallback caps."""
+    import merid.risk.global_slot_allocator as gsa
+    from merid.config.live_config import reset_resolved_live_config
+
+    monkeypatch.setattr(gsa, "_get_resolved_or_default", lambda: None)
+    for key in (
+        "MERID_FIXED_EXPOSURE_CAP_USD",
+        "MERID_MAX_EXPOSURE_USD",
+        "MERID_MAX_CONTRACTS_PER_ORDER",
+        "MERID_MAX_POSITIONS_PER_ASSET",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    reset_resolved_live_config()
+    try:
+        assert gsa.get_fixed_exposure_cap_usd() == 2.50
+        assert gsa.get_max_contracts_per_order() == 6
+        assert gsa.get_max_positions_per_asset() == 1
+
+        monkeypatch.setenv("MERID_FIXED_EXPOSURE_CAP_USD", "11.00")
+        monkeypatch.setenv("MERID_MAX_CONTRACTS_PER_ORDER", "11")
+        monkeypatch.setenv("MERID_MAX_POSITIONS_PER_ASSET", "11")
+        assert gsa.get_fixed_exposure_cap_usd() == 2.50
+        assert gsa.get_max_contracts_per_order() == 6
+        assert gsa.get_max_positions_per_asset() == 1
+    finally:
+        reset_resolved_live_config()

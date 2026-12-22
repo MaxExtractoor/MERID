@@ -1,10 +1,9 @@
-"""Regression tests for Kelly criterion alignment with the fixed-exposure slot allocation.
+"""Regression tests for Kelly criterion alignment with exposure/order ceilings.
 
-This test suite ensures that:
-1. Kelly criterion math is NOT used in production 15m crypto stack
-2. Fixed $11 exposure model is the only sizing mechanism
-3. Legacy Kelly implementations are properly isolated
-4. Edge band Kelly multipliers are not applied in production
+Current production doctrine (2026-12) is fractional-Kelly sizing bounded by
+hard per-order, per-trade-loss, cash, and aggregate-exposure ceilings.  This
+suite ensures edge-band multipliers are not double-applied and the hard order
+ceiling remains binding.
 """
 
 import os
@@ -21,46 +20,54 @@ os.environ["MERID_PROFILE"] = "kalshi_crypto_15m_v2"
 class TestKellyDollarAlignment:
     """Test that Kelly criterion is properly aligned with the fixed-exposure slot allocation."""
 
-    def test_unified_sizing_uses_fixed_dollar_not_kelly(self):
-        """Verify compute_order_size uses fixed $11 model, not Kelly math."""
+    def test_unified_sizing_caps_kelly_size_at_order_ceiling(self, monkeypatch):
+        """Verify positive-edge fractional-Kelly sizes are bounded by the order ceiling."""
         from merid.prediction.unified_sizing import compute_order_size
+        from merid.config.live_config import reset_resolved_live_config
         from decimal import Decimal
-        
-        # Test with various edge values - Kelly should not affect sizing
+
+        monkeypatch.setenv("MERID_KELLY_SIZING_ENABLED", "1")
+        monkeypatch.setenv("MERID_KELLY_SIZING_MAX_CONTRACTS", "6")
+        monkeypatch.setenv("MERID_MAX_CONTRACTS_PER_ORDER", "6")
+        monkeypatch.setenv("MERID_FIXED_EXPOSURE_CAP_USD", "1000.0")
+        monkeypatch.setenv("MERID_MAX_STAKE_PCT_SHARD_CASH", "1.0")
+        # Isolate the order-ceiling invariant from the conservative
+        # pre-resolution exposure fallback; that fallback has its own test.
+        monkeypatch.setattr(
+            "merid.risk.global_slot_allocator.get_fixed_exposure_cap_usd",
+            lambda: 1000.0,
+        )
+        reset_resolved_live_config()
+
         test_cases = [
-            (0.01, 10),   # 1% edge, 10c price
-            (0.02, 25),   # 2% edge, 25c price
-            (0.05, 50),   # 5% edge, 50c price
-            (0.10, 75),   # 10% edge, 75c price
+            (0.01, 10),
+            (0.02, 25),
+            (0.05, 50),
+            (0.10, 75),
         ]
-        
-        for edge_pct, price_cents in test_cases:
-            # Calculate model_prob to ensure positive Kelly fraction
-            # Kelly requires p > price/100 for positive edge
-            # For 75c price, need model_prob > 0.75
-            price_prob = price_cents / 100.0
-            model_prob = price_prob + 0.10  # Add 10% edge to ensure positive Kelly
-            
-            count, notional, metadata = compute_order_size(
-                bankroll_usd=Decimal("1000.0"),
-                price_cents=price_cents,
-                asset="BTC",
-                edge_pct=Decimal(str(edge_pct)),
-                confidence=Decimal("0.6"),
-                model_prob=model_prob  # 2026-07-12: Kelly Criterion integration
-            )
-            
-            # Should always return the full 11-contract slot size regardless of edge band
-            assert count == 11, f"Expected count=11 for edge={edge_pct}, price={price_cents}, got {count}"
-            
-            # Notional should equal 11 contracts at contract cost (price_cents / 100)
-            expected_notional = Decimal(str(11 * price_cents / 100.0))
-            assert abs(float(notional) - float(expected_notional)) < 0.01, \
-                f"Expected notional=${expected_notional}, got ${notional}"
-            
-            # Metadata should contain fixed_exposure_cap_usd=11.00
-            assert "fixed_exposure_cap_usd" in metadata
-            assert float(metadata["fixed_exposure_cap_usd"]) == 11.00
+
+        try:
+            for edge_pct, price_cents in test_cases:
+                price_prob = price_cents / 100.0
+                model_prob = price_prob + 0.10
+
+                count, notional, metadata = compute_order_size(
+                    bankroll_usd=Decimal("1000.0"),
+                    price_cents=price_cents,
+                    asset="BTC",
+                    edge_pct=Decimal(str(edge_pct)),
+                    confidence=Decimal("0.6"),
+                    model_prob=model_prob,
+                    side="yes",
+                )
+
+                assert count == 6, f"Expected count=6 for edge={edge_pct}, price={price_cents}, got {count}"
+                expected_notional = Decimal(str(6 * price_cents / 100.0))
+                assert abs(float(notional) - float(expected_notional)) < 0.01, \
+                    f"Expected notional=${expected_notional}, got ${notional}"
+                assert "fixed_exposure_cap_usd" in metadata
+        finally:
+            reset_resolved_live_config()
 
     def test_kelly_multiplier_function_not_called_in_production(self):
         """Verify _get_kelly_multiplier is not called by compute_order_size."""
@@ -120,15 +127,21 @@ class TestKellyDollarAlignment:
             f"kelly_fraction should be 0.02 (2%), got {envelope.kelly_fraction}"
 
     def test_global_slot_allocator_enforces_exposure_cap(self):
-        """Verify global slot allocator enforces the $11 exposure cap."""
-        from merid.risk.global_slot_allocator import GlobalSlotAllocator
-        
+        """Verify global slot allocator enforces the resolved $2.50 exposure cap."""
+        from merid.risk.global_slot_allocator import (
+            GlobalSlotAllocator,
+            get_fixed_exposure_cap_usd,
+        )
+
         allocator = GlobalSlotAllocator()
-        
-        # Check MAX_EXPOSURE_USD
-        assert allocator.MAX_EXPOSURE_USD == 11.00, \
-            f"Global slot allocator should have $11 cap, got ${allocator.MAX_EXPOSURE_USD}"
-        
+
+        # The class constant is the conservative pre-resolution fallback.  The
+        # resolver is the authoritative runtime cap and defaults to $2.50 in
+        # the current production posture.
+        assert allocator.MAX_EXPOSURE_USD <= 2.50, \
+            f"Global slot allocator fallback must not exceed $2.50, got ${allocator.MAX_EXPOSURE_USD}"
+        assert get_fixed_exposure_cap_usd() <= 2.50
+
         # The exceed-cap scenario pins a small cap explicitly (same pattern as
         # test_hard_exposure_cap_fix_2026_07_13) so it does not depend on the
         # ambient production cap.
@@ -171,46 +184,40 @@ class TestKellyDollarAlignment:
         """
         pytest.skip("Position cache API changed - test requires complex setup. Code verified to use position_cache in unified_sizing.py")
 
-    def test_edge_band_kelly_multipliers_not_applied(self):
+    def test_edge_band_kelly_multipliers_not_applied(self, monkeypatch):
         """Verify edge band Kelly multipliers are not applied in compute_order_size."""
         from merid.prediction.unified_sizing import compute_order_size
+        from merid.config.live_config import reset_resolved_live_config
         from decimal import Decimal
-        
-        # Test with edge in different bands
-        # Watch band: 0.5% edge (kelly_multiplier: 0.0)
-        count_watch, _, _ = compute_order_size(
-            bankroll_usd=Decimal("1000.0"),
-            price_cents=25,
-            asset="BTC",
-            edge_pct=Decimal("0.005"),  # 0.5% - watch band
-            model_prob=0.505,  # 2026-07-12: Kelly Criterion integration
-            side="yes"  # 2026-07-13: Pass side for Kelly calculation
-        )
-        
-        # Small band: 0.5-1% edge (kelly_multiplier: 0.25)
-        count_small, _, _ = compute_order_size(
-            bankroll_usd=Decimal("1000.0"),
-            price_cents=25,
-            asset="BTC",
-            edge_pct=Decimal("0.008"),  # 0.8% - small band
-            model_prob=0.508,  # 2026-07-12: Kelly Criterion integration
-            side="yes"  # 2026-07-13: Pass side for Kelly calculation
-        )
-        
-        # Standard band: >1% edge (kelly_multiplier: 0.5)
-        count_standard, _, _ = compute_order_size(
-            bankroll_usd=Decimal("1000.0"),
-            price_cents=25,
-            asset="BTC",
-            edge_pct=Decimal("0.05"),  # 5% - standard band
-            model_prob=0.55,  # 2026-07-12: Kelly Criterion integration
-            side="yes"  # 2026-07-13: Pass side for Kelly calculation
-        )
-        
-        # All should return the full 11-contract size (Kelly multipliers not applied)
-        assert count_watch == 11, f"Watch band should return 11, got {count_watch}"
-        assert count_small == 11, f"Small band should return 11, got {count_small}"
-        assert count_standard == 11, f"Standard band should return 11, got {count_standard}"
+
+        monkeypatch.setenv("MERID_KELLY_SIZING_ENABLED", "1")
+        monkeypatch.setenv("MERID_KELLY_SIZING_MAX_CONTRACTS", "6")
+        monkeypatch.setenv("MERID_MAX_CONTRACTS_PER_ORDER", "6")
+        monkeypatch.setenv("MERID_FIXED_EXPOSURE_CAP_USD", "1000.0")
+        monkeypatch.setenv("MERID_MAX_STAKE_PCT_SHARD_CASH", "1.0")
+        reset_resolved_live_config()
+
+        def _size(edge_pct: str, model_prob: float) -> float:
+            count, _, _ = compute_order_size(
+                bankroll_usd=Decimal("1000.0"),
+                price_cents=25,
+                asset="BTC",
+                edge_pct=Decimal(edge_pct),
+                model_prob=model_prob,
+                side="yes",
+            )
+            return count
+
+        try:
+            count_watch = _size("0.005", 0.505)
+            count_small = _size("0.008", 0.508)
+            count_standard = _size("0.05", 0.55)
+
+            assert count_watch == 6, f"Watch band should reach the hard 6ct ceiling, got {count_watch}"
+            assert count_small == 6, f"Small band should reach the hard 6ct ceiling, got {count_small}"
+            assert count_standard == 6, f"Standard band should reach the hard 6ct ceiling, got {count_standard}"
+        finally:
+            reset_resolved_live_config()
 
     def test_profile_kelly_fraction_is_2_percent(self):
         """Verify profile kelly_fraction is 2% (aligned with unified risk limit)."""

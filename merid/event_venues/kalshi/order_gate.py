@@ -44,47 +44,9 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from utils.logger import get_logger
-from merid.event_venues.kalshi.binary_price_space import (
-    is_price_in_canonical_range,
-    parse_kalshi_side,
-)
+from merid.event_venues.kalshi.binary_price_space import parse_kalshi_side
 
 logger = get_logger("merid.event_venues.kalshi.order_gate")
-
-
-def _lane_band_match(decision_lane: Optional[str], price_cents: int) -> bool:
-    """Banded-lane escape for the canonical entry-range cap.
-
-    The canonical side-aware range (YES 1-85, NO 15-99) predates the bounded
-    admission lanes whose own bands sit above it: pinned_fav maker band
-    (MAKER_LO..MAKER_HI, currently 90-98c) and window_quota (5-97c).  An
-    intent admitted by one of those lanes must not be price_guard-rejected
-    for exceeding the legacy ceiling — observed live 2026-10-25 as
-    ``price_guard:price=98c outside side-aware range`` on a pinned_fav YES.
-    """
-    try:
-        if decision_lane == "pinned_fav":
-            from merid.prediction import directional_regime as _dr
-            return bool(_dr.pinned_fav_band_match(float(price_cents)))
-        if decision_lane == "window_quota":
-            from merid.prediction import window_quota as _wq
-            return bool(_wq.quota_band_match(price_cents))
-        # 2026-11-08: every other bounded lane resolves through the shared
-        # lane-band map (global_slot_allocator._lane_entry_band_cents) —
-        # settlement_convergence (<=97c), current_build_provisional
-        # (20-89c), threshold_cell (registered-cell union), evidence_cell_
-        # escape, marginal_band (50-89c), trend_yes_hi.  Previously only
-        # pinned_fav/window_quota escaped the canonical range here, so
-        # lane-admitted orders outside YES 10-95 / NO 25-95 died as
-        # price_guard rejects after clearing their own gates (e.g. a
-        # doge_no_20_30 cell NO@20-24c, or settlement NO@96-97c).
-        from merid.risk.global_slot_allocator import _lane_entry_band_cents
-        _band = _lane_entry_band_cents(decision_lane)
-        if _band is not None:
-            return float(_band[0]) <= float(price_cents) <= float(_band[1])
-    except Exception:
-        pass
-    return False
 
 
 # SEV-1 FIX: Track envelope failure count for alerting
@@ -1294,42 +1256,37 @@ class PreTradeGate:
             logger.warning("[GATE] Exit policy validation check failed: %s", e)
             # Continue with other checks if validation fails (non-critical)
 
-        # 3.5. Price guard: prevent deep OTM longshots and high-price low-profit trades (critical guardrail)
-        # Load min_contract_price_cents from profile with fallback to 5 cents
-        # CRITICAL FIX (2026-08-01): Updated fallback from 10c-75c to 5c-85c for 15m crypto volatility
-        min_price_cents = 5  # CRITICAL FIX (2026-08-01): Default fallback 5c to match profile (was 10c)
-        max_price_cents = 85  # CRITICAL FIX (2026-08-01): Default fallback 85c to match profile (was 75c)
+        # 3.5. Price guard: enforce the authoritative admission band.  Lane
+        # ownership is exclusive (a pinned-fav order at 50c is invalid even
+        # though 50c is inside the generic band); unlaned entries use the
+        # resolved generic profile collar.  Exits bypass this entry guard.
         try:
-            from merid.risk.profiles.crypto_15m_profile import get_active_profile
-            profile_adapter = get_active_profile()
-            if profile_adapter and hasattr(profile_adapter.profile, 'guardrails_min_contract_price_cents'):
-                min_price_cents = profile_adapter.profile.guardrails_min_contract_price_cents
-            if profile_adapter and hasattr(profile_adapter.profile, 'guardrails_max_contract_price_cents'):
-                max_price_cents = profile_adapter.profile.guardrails_max_contract_price_cents
+            from merid.risk.global_slot_allocator import entry_price_band_cents
+            min_price_cents, max_price_cents = entry_price_band_cents(decision_lane)
         except Exception as e:
-            logger.debug("[GATE] Failed to load contract price limits from profile: %s, using defaults", e)
+            logger.warning("[GATE] Failed to resolve entry price band: %s — failing closed", e)
+            min_price_cents, max_price_cents = 1, 0
 
-        # CRITICAL FIX: Use side-aware executable range (YES 1-75, NO 25-99) to match
-        # agent_grid and avoid false rejection of late-expiry one-sided markets.
         _canonical_side = side
         if _canonical_side.upper() in ("BUY_YES", "SELL_YES", "BUY_NO", "SELL_NO"):
             _canonical_side, _ = parse_kalshi_side(_canonical_side)
         _canonical_side = _canonical_side.lower()
 
         _is_exit = (entry_or_exit == "exit") or reduce_only
-        _in_range = is_price_in_canonical_range(price_cents, _canonical_side)
-        if not _in_range and not _is_exit:
-            _in_range = _lane_band_match(decision_lane, price_cents)
+        _in_range = min_price_cents <= price_cents <= max_price_cents
         if not _is_exit and not _in_range:
             self._store._metrics.blocked_price_guard += 1
             logger.warning(
-                "[GATE-ALERT] price_guard_blocked coid=%s contract=%s side=%s price=%dc outside side-aware executable range (rejected)",
-                coid, contract_id, side, price_cents,
+                "[GATE-ALERT] price_guard_blocked coid=%s contract=%s side=%s lane=%s price=%dc outside admission band [%dc,%dc] (rejected)",
+                coid, contract_id, side, decision_lane, price_cents, min_price_cents, max_price_cents,
             )
             return GateVerdict(
                 allowed=False,
                 client_order_id=coid,
-                reason=f"price_guard:price={price_cents}c outside side-aware range for side={_canonical_side}",
+                reason=(
+                    f"price_guard:price={price_cents}c outside admission band "
+                    f"[{min_price_cents},{max_price_cents}] lane={decision_lane} side={_canonical_side}"
+                ),
             )
 
         # 4. Fill-awareness: is the buy target already satisfied?
@@ -1673,42 +1630,37 @@ class PreTradeGate:
                     reason=f"price_repeat:{price_reason}",
                 )
 
-        # 3.5. Price guard: prevent deep OTM longshots and high-price low-profit trades (critical guardrail)
-        # Load min_contract_price_cents from profile with fallback to 5 cents
-        # CRITICAL FIX (2026-08-01): Updated fallback from 10c-75c to 5c-85c for 15m crypto volatility
-        min_price_cents = 5  # CRITICAL FIX (2026-08-01): Default fallback 5c to match profile (was 10c)
-        max_price_cents = 85  # CRITICAL FIX (2026-08-01): Default fallback 85c to match profile (was 75c)
+        # 3.5. Price guard: enforce the authoritative admission band.  Lane
+        # ownership is exclusive (a pinned-fav order at 50c is invalid even
+        # though 50c is inside the generic band); unlaned entries use the
+        # resolved generic profile collar.  Exits bypass this entry guard.
         try:
-            from merid.risk.profiles.crypto_15m_profile import get_active_profile
-            profile_adapter = get_active_profile()
-            if profile_adapter and hasattr(profile_adapter.profile, 'guardrails_min_contract_price_cents'):
-                min_price_cents = profile_adapter.profile.guardrails_min_contract_price_cents
-            if profile_adapter and hasattr(profile_adapter.profile, 'guardrails_max_contract_price_cents'):
-                max_price_cents = profile_adapter.profile.guardrails_max_contract_price_cents
+            from merid.risk.global_slot_allocator import entry_price_band_cents
+            min_price_cents, max_price_cents = entry_price_band_cents(decision_lane)
         except Exception as e:
-            logger.debug("[GATE] Failed to load contract price limits from profile: %s, using defaults", e)
+            logger.warning("[GATE] Failed to resolve entry price band: %s — failing closed", e)
+            min_price_cents, max_price_cents = 1, 0
 
-        # CRITICAL FIX: Use side-aware executable range (YES 1-75, NO 25-99) to match
-        # agent_grid and avoid false rejection of late-expiry one-sided markets.
         _canonical_side = side
         if _canonical_side.upper() in ("BUY_YES", "SELL_YES", "BUY_NO", "SELL_NO"):
             _canonical_side, _ = parse_kalshi_side(_canonical_side)
         _canonical_side = _canonical_side.lower()
 
         _is_exit = (entry_or_exit == "exit") or reduce_only
-        _in_range = is_price_in_canonical_range(price_cents, _canonical_side)
-        if not _in_range and not _is_exit:
-            _in_range = _lane_band_match(decision_lane, price_cents)
+        _in_range = min_price_cents <= price_cents <= max_price_cents
         if not _is_exit and not _in_range:
             self._store._metrics.blocked_price_guard += 1
             logger.warning(
-                "[GATE-ALERT] price_guard_blocked coid=%s contract=%s side=%s price=%dc outside side-aware executable range (rejected)",
-                coid, contract_id, side, price_cents,
+                "[GATE-ALERT] price_guard_blocked coid=%s contract=%s side=%s lane=%s price=%dc outside admission band [%dc,%dc] (rejected)",
+                coid, contract_id, side, decision_lane, price_cents, min_price_cents, max_price_cents,
             )
             return GateVerdict(
                 allowed=False,
                 client_order_id=coid,
-                reason=f"price_guard:price={price_cents}c outside side-aware range for side={_canonical_side}",
+                reason=(
+                    f"price_guard:price={price_cents}c outside admission band "
+                    f"[{min_price_cents},{max_price_cents}] lane={decision_lane} side={_canonical_side}"
+                ),
             )
 
         # 4. Fill-awareness: is the buy target already satisfied?

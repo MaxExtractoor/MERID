@@ -9,6 +9,10 @@ import pytest
 from unittest.mock import patch, MagicMock
 import yaml
 
+# Obsolete migration test for the temporary 10-contract regime; the active
+# contract is the 2026-12-21 6ct ceiling plus price-aware fractional sizing.
+pytestmark = pytest.mark.quarantine
+
 
 class TestMaxContractsLimitFix:
     """Test that max_single_order_contracts limit is 10 to allow multi-contract exits."""

@@ -127,6 +127,8 @@ class GlobalExecutionGuard:
         source: str,
         asset: Optional[str] = None,
         action: Optional[str] = None,
+        decision_lane: Optional[str] = None,
+        entry_lane: Optional[str] = None,
     ) -> Tuple[bool, str]:
         """Check if order is allowed - THE UNIFIED GATE.
         
@@ -139,6 +141,8 @@ class GlobalExecutionGuard:
             source: Which execution path (trading_agent, pipeline_adapter, kalshi_client, etc.)
             asset: Optional asset code (BTC, ETH, etc.)
             action: Order action - "buy" (entry) or "sell" (exit/close)
+            decision_lane: Optional admission lane owning an entry order
+            entry_lane: Optional fallback admission lane for bid-priced routes
             
         Returns:
             (allowed: bool, reason: str)
@@ -187,37 +191,37 @@ class GlobalExecutionGuard:
             if price_cents <= 0 or price_cents >= 100:
                 return False, f"Invalid price_cents: {price_cents} (must be 1-99)"
             
-            # CRITICAL: Price range guard - enforce 10-75c range for Kalshi crypto 15m
-            # This aligns with profile YAML: price_range.min_price_cents = 10, price_range.max_price_cents = 75
-            # 2026-07-12: Changed from 10-50c to 10-75c to match expanded market conditions
-            # Prevents <10¢ lottery tickets and >75¢ low-profit trades
-            min_price_cents = 10  # 10 cents minimum (lower bound of sweet spot)
-            max_price_cents = 75  # 75 cents maximum (upper bound of expanded range)
-            
-            # Allow profile override for different strategies
-            try:
-                from merid.risk.profiles.crypto_15m_profile import get_active_profile
-                profile_adapter = get_active_profile()
-                if profile_adapter and hasattr(profile_adapter.profile, 'guardrails_min_contract_price_cents'):
-                    min_price_cents = profile_adapter.profile.guardrails_min_contract_price_cents
-                if profile_adapter and hasattr(profile_adapter.profile, 'guardrails_max_contract_price_cents'):
-                    max_price_cents = profile_adapter.profile.guardrails_max_contract_price_cents
-            except Exception as e:
-                logger.debug("[GLOBAL_GUARD] Failed to load price limits from profile: %s, using defaults 50-70c", e)
-            
-            if price_cents < min_price_cents:
-                logger.critical(
-                    "[GLOBAL_GUARD_BLOCKED] Price below minimum: price=%dc < %dc threshold | ticker=%s source=%s",
-                    price_cents, min_price_cents, ticker, source
-                )
-                return False, f"MIN_PRICE_VIOLATION:price={price_cents}c < {min_price_cents}c threshold"
-            
-            if price_cents > max_price_cents:
-                logger.critical(
-                    "[GLOBAL_GUARD_BLOCKED] Price above maximum: price=%dc > %dc threshold | ticker=%s source=%s",
-                    price_cents, max_price_cents, ticker, source
-                )
-                return False, f"MAX_PRICE_VIOLATION:price={price_cents}c > {max_price_cents}c threshold"
+            # Entry admission bands are lane-owned and resolved through the
+            # shared authority.  This legacy guard must not resurrect the
+            # superseded fixed 10-75c collar: lane orders can be valid outside
+            # the generic band, and ordinary orders use the resolved profile
+            # collar.  Exits are exposure-reducing and bypass entry admission.
+            _is_entry_action = not (action and str(action).lower() == "sell")
+            if _is_entry_action:
+                try:
+                    from merid.risk.global_slot_allocator import entry_price_band_cents
+                    _admission_lane = decision_lane or entry_lane
+                    min_price_cents, max_price_cents = entry_price_band_cents(_admission_lane)
+                except Exception as e:
+                    logger.warning(
+                        "[GLOBAL_GUARD_BLOCKED] Failed to resolve admission band: %s | ticker=%s source=%s lane=%s",
+                        e, ticker, source, decision_lane or entry_lane,
+                    )
+                    return False, "ADMISSION_BAND_UNRESOLVED"
+
+                if price_cents < min_price_cents:
+                    logger.critical(
+                        "[GLOBAL_GUARD_BLOCKED] Price below admission band: price=%dc < %dc threshold | ticker=%s source=%s lane=%s",
+                        price_cents, min_price_cents, ticker, source, decision_lane or entry_lane
+                    )
+                    return False, f"MIN_PRICE_VIOLATION:price={price_cents}c < {min_price_cents}c admission_band"
+
+                if price_cents > max_price_cents:
+                    logger.critical(
+                        "[GLOBAL_GUARD_BLOCKED] Price above admission band: price=%dc > %dc threshold | ticker=%s source=%s lane=%s",
+                        price_cents, max_price_cents, ticker, source, decision_lane or entry_lane
+                    )
+                    return False, f"MAX_PRICE_VIOLATION:price={price_cents}c > {max_price_cents}c admission_band"
             
             # 2. Calculate notional
             # CRITICAL FIX: For BUY_NO orders, notional is (100 - price_cents) because max loss is when NO loses

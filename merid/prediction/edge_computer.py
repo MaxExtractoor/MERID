@@ -335,16 +335,15 @@ class UnifiedEdgeBackend(EdgeComputer):
 
             # Compute edge using unified edge computer
             edge_result = self._computer.compute_edge(
-                contract_state=contract_state,
+                asset=asset,
                 spot_ref=spot_ref,
-                calibration=None,  # Use default calibration
+                contract=contract_state,
             )
 
             # Check edge
             edge_check = self._computer.check_edge(
                 edge_result=edge_result,
-                min_edge_cents=1,  # 1 cent minimum
-                max_spread_pct=0.60,  # 60% max spread
+                contract=contract_state,
             )
 
             if not edge_check.passes:

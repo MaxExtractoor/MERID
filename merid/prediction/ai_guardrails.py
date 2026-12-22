@@ -127,7 +127,7 @@ class GuardrailConfig:
     come from the profile instead of bankroll-derived computations.
     """
     # Position limits (ENV-DRIVEN, contract counts)
-    max_contracts_per_order: int = field(default_factory=lambda: _env_int("MERID_MAX_CONTRACTS_PER_ORDER", 6))  # 2026-10-27: default 6 to match the 6-contract entry target
+    max_contracts_per_order: int = field(default_factory=lambda: min(_env_int("MERID_MAX_CONTRACTS_PER_ORDER", 6), 6))  # env may lower but never raise the audited 6-contract ceiling
     max_contracts_per_market: int = field(default_factory=lambda: _env_int("MERID_MAX_CONTRACTS_PER_MARKET", 200))
     
     # NOTIONAL LIMITS: These are computed from actual Kalshi balance, not hardcoded.

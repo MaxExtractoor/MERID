@@ -3,10 +3,9 @@
 Operator directive: keep the live stack trading consistently so decision and
 fill telemetry accrue.  Diagnosis showed three dominant blockers:
 
-1. The 75c canonical collar banned every favorite-side buy (the exact price
-   band the settlement-convergence lane and converging mid-window trades
-   live in).  Ceilings are now symmetric at 95c; the corrected-fee EV gate
-   remains the real arbiter.
+1. The legacy 75c canonical collar banned every favorite-side buy.  The
+   canonical price space is now only the venue-valid 1-99c envelope; the
+   corrected-fee EV gate and lane/profile admission bands are the real arbiters.
 2. Loss-limit halts (daily loss / drawdown) were configured on.  They are now
    disabled for data collection: drawdown is still tracked, never latching.
 3. Submit-time price gates dropped attempts whenever the book drifted between
@@ -36,26 +35,28 @@ from merid.event_venues.kalshi.order_router import (
 # ── 1. Canonical collar ─────────────────────────────────────────────────────
 
 
-def test_canonical_yes_ceiling_is_95():
-    """YES entries up to 95c must be inside the canonical range."""
+def test_canonical_range_is_venue_valid_outer_envelope():
+    """Canonical price space is 1-99c venue validity, not entry permission."""
     from merid.event_venues.kalshi.binary_price_space import (
         is_price_in_canonical_range,
         get_canonical_price_range,
     )
 
-    assert get_canonical_price_range("yes") == (10, 95)
+    assert get_canonical_price_range("yes") == (1, 99)
+    assert get_canonical_price_range("no") == (1, 99)
     assert is_price_in_canonical_range(85, "yes") is True
-    assert is_price_in_canonical_range(95, "yes") is True
-    assert is_price_in_canonical_range(96, "yes") is False
-    assert get_canonical_price_range("no") == (25, 95)
+    assert is_price_in_canonical_range(96, "yes") is True
+    assert is_price_in_canonical_range(99, "no") is True
+    assert is_price_in_canonical_range(0, "yes") is False
+    assert is_price_in_canonical_range(100, "no") is False
 
 
 def test_profile_entry_ceiling_resolves_80_and_loss_limits_off():
     """The committed profile resolves the 25-80c entry band with loss halts disabled.
 
     2026-10-19: the execution band was tightened to [25c, 80c] (favorite–longshot
-    bias below 25c, asymmetric bounce traps above 80c).  The canonical venue
-    bound remains 95c — it is a validity range, not the entry band.
+    bias below 25c, asymmetric bounce traps above 80c).  The canonical 1-99c
+    envelope is a validity range, not the entry band.
     """
     profile_path = (
         os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -210,6 +211,9 @@ def _patch_store(monkeypatch, state):
 @pytest.mark.asyncio
 async def test_divergence_guard_reprices_within_edge_budget(monkeypatch):
     """Ask raced above the limit but stays inside the edge budget -> reprice+allow."""
+    # Pin the mechanism under test; the production .env deliberately uses a
+    # tighter chase cap, which is orthogonal to edge-budget repricing.
+    monkeypatch.setenv("MERID_ENTRY_MAX_CHASE_CENTS", "5")
     # WS book moved: 73/74.  REST book moved the same way (divergence=0 -> coherent).
     _patch_store(monkeypatch, _ws_state(73, 74))
     intent = _taker_buy_intent(

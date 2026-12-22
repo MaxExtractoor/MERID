@@ -48,26 +48,29 @@ def test_all_can_allocate_sites_pass_decision_lane():
     )
 
 
-def test_canonical_range_check_is_lane_aware():
-    """The canonical entry-price range validation must consult
-    _lane_entry_band_cents so an 82-91c pinned_fav order is not rejected
-    outside the generic [25,80] profile band."""
+def test_admission_range_check_is_lane_aware():
+    """The entry-price validation must use the shared admission authority.
+
+    Lane-owned orders use their own lane band exclusively; ordinary orders use
+    the resolved generic collar.  The resolver must also receive the
+    decision_lane-or-entry_lane fallback because bid-priced routes can clobber
+    decision_lane after admission.
+    """
     with open("merid/event_venues/kalshi/order_router.py", "r", encoding="utf-8") as f:
         src = f.read()
-    tree = ast.parse(src)
+    ast.parse(src)
 
-    # The canonical-range rejection site produces
-    # entry_price_outside_canonical_range — its enclosing block must reference
-    # the lane-band accessor.
     lines = src.split("\n")
     hit_lines = [
-        i for i, line in enumerate(lines) if "entry_price_outside_canonical_range" in line
+        i for i, line in enumerate(lines) if "entry_price_outside_admission_band" in line
     ]
-    assert hit_lines, "canonical-range rejection not found in order_router.py"
+    assert hit_lines, "admission-band rejection not found in order_router.py"
     window = "\n".join(
-        lines[max(0, hit_lines[0] - 60): hit_lines[0] + 10]
+        lines[max(0, hit_lines[0] - 70): hit_lines[0] + 10]
     )
-    assert "_lane_entry_band_cents" in window, (
-        "canonical entry-range check does not resolve the lane band — "
-        "lane orders above the generic ceiling are rejected before routing"
+    assert "entry_price_band_cents" in window, (
+        "entry-range check does not use the shared admission-band authority"
+    )
+    assert "decision_lane" in window and "entry_lane" in window, (
+        "entry-range check does not apply the decision_lane/entry_lane fallback"
     )

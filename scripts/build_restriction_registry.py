@@ -155,20 +155,20 @@ FAMILIES = {
     "MERID_FIXED_EXPOSURE_CAP": (
         "fixed_exposure_cap",
         "exposure_containment",
-        "Per-order/position USD cap $11.00 shared with shard sizing.",
+        "Aggregate cash exposure cap $2.50 shared with shard sizing.",
         "Account-size bound",
         ".env + AGENTS.md §6a"),
     "MERID_MAX_CONTRACTS_PER_ORDER": (
         "max_contracts_per_order",
         "exposure_containment",
-        "11 contracts per order bound.",
+        "6 contracts per order hard bound; executable size is lower under the 50c loss budget.",
         "Account-size bound",
         ".env + AGENTS.md §14"),
     "MERID_WINDOW_PLAN": (
         "window_plan",
         "exposure_containment",
-        "Per-window/per-asset USD caps $11, max contracts 11, order cap $11, "
-        "lift-sizing flag.",
+        "Per-window budget $2.50, per-asset/order caps $0.50, "
+        "per-order contract ceiling 6, lift-sizing flag.",
         "Window-level capital allocation",
         ".env flags"),
     "MERID_WINDOW_QUOTA": (

@@ -1058,46 +1058,28 @@ def normalize_order(
         # Grid metadata is fail-closed in the router; here preserve legacy
         # contract validation if an unusual import/runtime failure occurs.
         pass
-    from merid.event_venues.kalshi.binary_price_space import is_price_in_canonical_range
     is_exit = (
         getattr(intent, "reduce_only", False)
         or getattr(intent, "entry_or_exit", "") in ("exit", "close")
         or getattr(intent, "is_exit_order", False)
     )
-    # Entries are constrained to the side-aware canonical range; exits can cross
-    # the book at any valid 1c-99c price to close a position.
+    # Entries are constrained to the authoritative admission band; exits can
+    # cross the book at any valid 1c-99c price to close a position.
     if is_exit:
         if not (0 < float(price_cents) < 100):
             raise OrderIntentValidationError(f"invalid_price:price_cents={price_cents}")
     else:
-        _in_canon = is_price_in_canonical_range(price_cents, contract)
-        if not _in_canon and getattr(intent, "decision_lane", None) == "pinned_fav":
-            try:
-                from merid.prediction import directional_regime as _dr_oic
-                _in_canon = _dr_oic.pinned_fav_band_match(float(price_cents))
-            except Exception:
-                _in_canon = False
-        if not _in_canon:
-            # 2026-11-21: remaining bounded lanes resolve through the shared
-            # lane-band map — settlement_convergence tops at
-            # MERID_SETTLEMENT_LANE_MAX_PRICE_CENTS (97c), cbp/escape 20-89c,
-            # threshold_cell union, marginal_band, late_edge_probe,
-            # trend_yes_hi, empirical_marginal_maker.  The downstream intent
-            # gate (~L1333) already extends _open_max_cents for
-            # settlement_convergence/pinned_fav; without the same admission
-            # here a lane-valid 96-97c order died as invalid_price before
-            # ever reaching it (live: settlement BUY_NO@97c 2026-11-21).
-            try:
-                from merid.risk.global_slot_allocator import (
-                    _lane_entry_band_cents as _oic_lane_band,
-                )
-                _oic_band = _oic_lane_band(getattr(intent, "decision_lane", None))
-                if _oic_band is not None:
-                    _in_canon = float(_oic_band[0]) <= float(price_cents) <= float(_oic_band[1])
-            except Exception:
-                pass
-        if not _in_canon:
-            raise OrderIntentValidationError(f"invalid_price:price_cents={price_cents},contract={contract}")
+        try:
+            from merid.risk.global_slot_allocator import entry_price_band_cents
+            _band_lo, _band_hi = entry_price_band_cents(
+                getattr(intent, "decision_lane", None) or getattr(intent, "entry_lane", None)
+            )
+        except Exception:
+            _band_lo, _band_hi = 1, 0
+        if not (float(_band_lo) <= float(price_cents) <= float(_band_hi)):
+            raise OrderIntentValidationError(
+                f"invalid_price:price_cents={price_cents},contract={contract},band=[{_band_lo},{_band_hi}]"
+            )
 
     # Canonical quantity resolution.  ``count_fp`` (Decimal contracts) is the
     # fixed-point authority; ``qty_cc`` is the integer centi-contract form.  If
@@ -1348,7 +1330,10 @@ def normalize_order(
         position_effect=position_effect_val,
         economic_side=economic_side_val,
         config_hash=config_hash,
-        decision_lane=getattr(intent, "decision_lane", None),
+        decision_lane=(
+            getattr(intent, "decision_lane", None)
+            or getattr(intent, "entry_lane", None)
+        ),
         min_required_edge=getattr(intent, "min_required_edge", None),
         exit_class=exit_class_val,
         emergency_type=emergency_type_val,
@@ -1390,34 +1375,21 @@ def validate_canonical_intent(
             raise ValueError("non_finite")
     except (TypeError, ValueError):
         raise OrderIntentValidationError(f"invalid_price:price_cents={i.limit_cents}")
-    # Entries are constrained to the canonical 10c-75c range; exits can cross
-    # the book at any valid 1c-99c price to close a position.
-    # 2026-10-12: settlement-convergence entries may sit above the canonical
-    # cap (the lane's economic bound is MERID_SETTLEMENT_LANE_MAX_PRICE_CENTS,
-    # enforced in compute_trade_decision before the intent is ever built).
-    _open_max_cents = CANONICAL_MAX_CENTS
-    if i.decision_lane == "settlement_convergence":
+    # Entries are constrained to their authoritative lane/generic admission
+    # band.  Exits can cross the book at any valid positive sub-100c price.
+    # Lane ownership is exclusive: lane-specific bounds come from
+    # entry_price_band_cents(), and unlaned entries use the resolved generic
+    # profile collar rather than the historical 10c-75c canonical collar.
+    if i.purpose == "open":
         try:
-            _open_max_cents = max(
-                _open_max_cents,
-                int(float(os.environ.get("MERID_SETTLEMENT_LANE_MAX_PRICE_CENTS", "97"))),
+            from merid.risk.global_slot_allocator import entry_price_band_cents
+            _open_min_cents, _open_max_cents = entry_price_band_cents(i.decision_lane)
+        except Exception:
+            _open_min_cents, _open_max_cents = 1, 0
+        if not (float(_open_min_cents) <= float(i.limit_cents) <= float(_open_max_cents)):
+            raise OrderIntentValidationError(
+                f"invalid_price:price_cents={i.limit_cents},band=[{_open_min_cents},{_open_max_cents}],lane={i.decision_lane}"
             )
-        except Exception:
-            pass
-    elif i.decision_lane == "pinned_fav":
-        # The pinned-fav maker band (MAKER_LO..MAKER_HI, currently 90-98)
-        # deliberately sits above the symmetric canonical cap.  The normalize
-        # stage already admits it via is_price_in_canonical_range +
-        # pinned_fav_band_match; this gate must apply the same band or a
-        # band-admitted candidate dies here as invalid_price.
-        try:
-            from merid.prediction import directional_regime as _dr_vci
-            if _dr_vci.pinned_fav_band_match(float(i.limit_cents)):
-                _open_max_cents = max(float(_open_max_cents), float(i.limit_cents))
-        except Exception:
-            pass
-    if i.purpose == "open" and not (CANONICAL_MIN_CENTS <= i.limit_cents <= _open_max_cents):
-        raise OrderIntentValidationError(f"invalid_price:price_cents={i.limit_cents}")
     if i.purpose == "close" and not (0 < float(i.limit_cents) < 100):
         raise OrderIntentValidationError(f"invalid_price:price_cents={i.limit_cents}")
     if i.qty_cc <= 0:

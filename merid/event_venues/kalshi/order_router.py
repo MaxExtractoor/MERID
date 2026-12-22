@@ -201,7 +201,6 @@ from merid.event_venues.kalshi.binary_price_space import (
     parse_kalshi_side,
     extract_outcome_side,
     extract_action,
-    is_price_in_canonical_range,
     yes_to_no_price,
     no_to_yes_price,
     derive_yes_ask_from_no_bid,
@@ -613,7 +612,11 @@ def cleanup_stale_entry_windows() -> None:
                 if window == current_window:
                     # Check if asset actually has positions
                     asset_positions = position_cache.get_positions_by_asset(asset)
-                    has_positions = any(pos.contracts > 0 for pos in asset_positions)
+                    asset_positions = _filter_positions_live_for_risk(asset_positions)
+                    has_positions = any(
+                        abs(float(getattr(pos, "contracts", 0) or 0)) > 0
+                        for pos in asset_positions
+                    )
                     if not has_positions:
                         stale_assets.append(asset)
                         logger.info(
@@ -650,7 +653,7 @@ def rebuild_entry_windows_from_positions() -> None:
         all_positions = position_cache.get_all_positions()
         
         for market_id, position in all_positions.items():
-            if position.contracts > 0:
+            if abs(float(getattr(position, "contracts", 0) or 0)) > 0 and position in _filter_positions_live_for_risk([position]):
                 # Extract asset from market_id
                 asset = None
                 market_upper = market_id.upper()
@@ -1380,6 +1383,11 @@ def _resolve_execution_mode(intent: OrderIntent) -> str:
     return _resolve_execution_mode_with_reason(intent)[0]
 
 
+def _fee_role_for_risk_checks(intent: OrderIntent) -> str:
+    """Canonical fee role used by router sizing and independent risk checks."""
+    return "maker" if _resolve_execution_mode(intent) in ("maker", "passive_quote") else "taker"
+
+
 def _exact_entry_execution_price_cost_usd(
     intent: "OrderIntent",
     raw_fill: Optional[Dict[str, Any]],
@@ -1872,8 +1880,10 @@ def _check_strip_cooldown(intent: OrderIntent) -> Optional[str]:
     
     2026 BEST PRACTICE: Fail-closed on StripOrderState errors for cooldown guard.
     """
-    action_lower = (intent.action or "").lower()
-    if action_lower != "buy":
+    # Cross-leg entries can be sells (SELL_YES/SELL_NO acquire inventory), so
+    # raw action is not an entry/exit classifier.  Cooldowns bind every order
+    # not explicitly/canonically classified as risk-reducing.
+    if _is_exit_order(intent):
         return None
 
     try:
@@ -1910,8 +1920,11 @@ def _check_open_resting_order(intent: OrderIntent) -> Optional[str]:
     2026 BEST PRACTICE: Fail-closed on monitor errors for anti-stacking guard.
     If the monitor is unavailable, reject new orders to prevent stacking risk.
     """
-    action_lower = (intent.action or "").lower()
-    if action_lower != "buy":
+    # Cross-leg entries can be sells (SELL_YES/SELL_NO acquire inventory), so
+    # raw action is not an entry/exit classifier.  Exact-identity stacking
+    # protection applies to every non-exit; per-asset pending/cardinality
+    # guards catch economically equivalent alternate representations.
+    if _is_exit_order(intent):
         return None
 
     try:
@@ -4422,6 +4435,75 @@ def _exit_conversion_price_cents(
     return None
 
 
+def _filter_positions_live_for_risk(positions: List[Any]) -> List[Any]:
+    """Filter cached rows to positions that still carry market risk.
+
+    Expired rows can remain visible while settlement attribution catches up.
+    They must not consume per-side capacity in the next 15m window.  Rows with
+    unparseable tickers are retained fail-closed, matching agent-grid
+    cardinality accounting.
+    """
+    rows = list(positions or [])
+    try:
+        from merid.event_venues.kalshi.market_filter import parse_expiry_from_ticker
+    except Exception:
+        return rows
+    now_ts = _time.time()
+    try:
+        expiry_buffer_s = float(os.environ.get("MERID_SLOT_EXPIRY_BUFFER_SECONDS", "15"))
+    except Exception:
+        expiry_buffer_s = 15.0
+    live_rows = []
+    for pos in rows:
+        try:
+            qty = abs(float(getattr(pos, "contracts", 0) or 0))
+        except Exception:
+            qty = 1.0  # fail closed when quantity is malformed
+        if qty <= 0:
+            continue
+        try:
+            expiry_ts = parse_expiry_from_ticker(getattr(pos, "market_id", ""))
+        except Exception:
+            expiry_ts = 0.0
+        if expiry_ts <= 0 or now_ts <= expiry_ts + expiry_buffer_s:
+            live_rows.append(pos)
+    return live_rows
+
+
+def _filter_position_map_live_for_risk(positions: Dict[str, Any]) -> Dict[str, Any]:
+    """Dict-preserving form of ``_filter_positions_live_for_risk``.
+
+    The cache key is stronger evidence than a mutable ``market_id`` attribute;
+    use it when available so malformed row objects do not accidentally become
+    fail-closed forever merely because the attribute is absent.
+    """
+    try:
+        from merid.event_venues.kalshi.market_filter import parse_expiry_from_ticker
+    except Exception:
+        return dict(positions or {})
+    now_ts = _time.time()
+    try:
+        expiry_buffer_s = float(os.environ.get("MERID_SLOT_EXPIRY_BUFFER_SECONDS", "15"))
+    except Exception:
+        expiry_buffer_s = 15.0
+    live: Dict[str, Any] = {}
+    for ticker, pos in (positions or {}).items():
+        try:
+            qty = abs(float(getattr(pos, "contracts", 0) or 0))
+        except Exception:
+            qty = 1.0  # fail closed when quantity is malformed
+        if qty <= 0:
+            continue
+        row_ticker = str(ticker or getattr(pos, "market_id", "") or "")
+        try:
+            expiry_ts = parse_expiry_from_ticker(row_ticker)
+        except Exception:
+            expiry_ts = 0.0
+        if expiry_ts <= 0 or now_ts <= expiry_ts + expiry_buffer_s:
+            live[ticker] = pos
+    return live
+
+
 def _aggregate_positions_by_side(positions: List[Any]) -> Tuple[Decimal, Decimal]:
     """Return aggregate long YES/NO contract counts for canonical positions.
 
@@ -5219,12 +5301,11 @@ def _live_book_from_store(ticker: str) -> Optional[Dict[str, Any]]:
 
 
 def _outcome_side_for_sizing(side: Optional[str]) -> str:
-    """Normalize canonical/router side vocabulary to YES/NO outcome space.
+    """Normalize router side vocabulary to the *traded* YES/NO outcome space.
 
-    Router intents often carry Kalshi-style sides such as BUY_NO or SELL_YES.
-    Downstream sizing controls (notably the correlated same-side strip cap)
-    key strictly on ``yes``/``no``; passing the raw wire vocabulary would
-    silently disable those controls inside the router's final sizing clamp.
+    This helper intentionally does not complement sell orders: execution/depth
+    logic must reason about the leg actually crossing the wire.  Use
+    ``_held_outcome_side_for_sizing`` for inventory-risk semantics.
     """
     normalized = (side or "").strip().lower()
     if normalized in ("yes", "no"):
@@ -5240,6 +5321,32 @@ def _outcome_side_for_sizing(side: Optional[str]) -> str:
     if "no" in normalized:
         return "no"
     return normalized or "yes"
+
+
+def _held_outcome_side_for_sizing(side: Optional[str], action: Optional[str] = None) -> str:
+    """Normalize side/action to the outcome inventory the order acquires.
+
+    BUY_YES/BUY_NO acquire the traded outcome.  Cross-leg entries invert it:
+    SELL_YES acquires long NO and SELL_NO acquires long YES.  Same-side strip
+    correlation and binary Kelly must use this inventory side, not merely the
+    outcome named on the wire leg.
+    """
+    normalized = (side or "").strip().lower()
+    action_text = (action or "").strip().lower()
+    try:
+        if normalized in ("yes", "no") and action_text in ("buy", "sell"):
+            outcome, traded_action = parse_kalshi_side(to_kalshi_side(normalized, action_text))
+        else:
+            outcome, traded_action = parse_kalshi_side(normalized)
+        if traded_action == "sell":
+            return "yes" if outcome == "no" else "no"
+        return outcome
+    except Exception:
+        pass
+    traded = _outcome_side_for_sizing(side)
+    if action_text == "sell" and traded in ("yes", "no"):
+        return "yes" if traded == "no" else "no"
+    return traded
 
 
 def _side_aware_book_for_intent(book: Optional[Dict[str, Any]], side: Optional[str]) -> Dict[str, int]:
@@ -6449,9 +6556,10 @@ def _pinned_fav_submit_gate_reason(
     except Exception:
         return None
 
-    # Buy-side entries only — an exit stamped with the lane must never be
-    # vetoed by an entry-side signal (sign would be wrong).
-    if (getattr(intent, "action", "") or "").lower() != "buy":
+    # Entries only — an exit stamped with the lane must never be vetoed by an
+    # entry-side signal.  Raw action is not sufficient because cross-leg
+    # SELL_YES/SELL_NO orders can be risk-opening entries.
+    if _is_exit_order(intent):
         return None
 
     # Resolve the asset and the adverse-signed RTI fast-leg return ONCE —
@@ -6468,7 +6576,11 @@ def _pinned_fav_submit_gate_reason(
                 break
         if _asset:
             _adv = _drg.pinned_fav_fade_return(
-                _asset, getattr(intent, "side", "") or ""
+                _asset,
+                _held_outcome_side_for_sizing(
+                    getattr(intent, "side", "") or "",
+                    getattr(intent, "action", "") or "",
+                ),
             )
             _thr = _drg.pinned_fav_fade_bp() / 10000.0
     except Exception:
@@ -8529,8 +8641,15 @@ def _maybe_reprice_on_divergence(
             return f"reprice_would_cross:{e.reason}"
         snapshot = getattr(intent, "_book_snapshot", None)
 
-    # After max attempts the snapshot should be fresh; if still diverged the
-    # market is moving faster than we can reprice and we fall through.
+    # After max attempts verify convergence explicitly.  The last reprice is
+    # not proof that the fast 15m book stopped moving; falling through here
+    # would silently validate a stale final snapshot.
+    if snapshot is not None and _book_diverged(intent, snapshot, state, threshold_cents):
+        logger.warning(
+            "[BOOK-DIVERGENCE] ticker=%s unresolved after %d repricing attempts — rejecting",
+            intent.ticker, max_attempts,
+        )
+        return "book_divergence_unresolved"
     return None
 
 
@@ -8737,31 +8856,17 @@ def _build_create_order_request(
             )
 
     # ── Price bounds ─────────────────────────────────────────────────────
-    # 2026-08-29: Use resolved live-config canonical entry/exit range.  Exits
-    # and reduce-only orders may close outside the entry band; everything else
-    # must stay inside [min_entry_cents, max_entry_cents].
-    min_entry_cents = 10
-    max_entry_cents = 75
+    # Entries use the authoritative admission band: lane-owned orders their
+    # own lane band exclusively, ordinary orders the resolved generic profile
+    # collar.  Exits/reduce-only orders bypass the entry collar but remain on
+    # the executable price grid.
     try:
-        from merid.config.live_config import get_resolved_live_config
-
-        resolved = get_resolved_live_config(allow_unresolved=True)
-        if resolved.resolved:
-            min_entry_cents = resolved.min_entry_cents
-            max_entry_cents = resolved.max_entry_cents
+        from merid.risk.global_slot_allocator import entry_price_band_cents
+        min_entry_cents, max_entry_cents = entry_price_band_cents(
+            getattr(intent, "decision_lane", None) or getattr(intent, "entry_lane", None)
+        )
     except Exception:
-        pass
-    # 2026-10-21: bounded admission lanes carry their own verified price
-    # band (e.g. pinned_fav 82-91c maker band) — re-checking a lane order
-    # against the generic profile range rejected canonical-valid intents
-    # (live: ETH buy@81c -> invalid_order_request ... not_in[25,80]).
-    try:
-        from merid.risk.global_slot_allocator import _lane_entry_band_cents
-        _lane_band = _lane_entry_band_cents(getattr(intent, "decision_lane", None))
-        if _lane_band is not None:
-            min_entry_cents, max_entry_cents = _lane_band
-    except Exception:
-        pass
+        min_entry_cents, max_entry_cents = 1, 0
 
     price: Optional[float] = None
     if (effective_order_type or "limit") != "market":
@@ -8793,7 +8898,7 @@ def _build_create_order_request(
         if not (_is_exit_order(intent) or getattr(intent, "reduce_only", False)):
             if price < min_entry_cents or price > max_entry_cents:
                 raise ValueError(
-                    f"entry_price_outside_canonical_range:price_cents={price} "
+                    f"entry_price_outside_admission_band:price_cents={price} "
                     f"not_in[{min_entry_cents},{max_entry_cents}] "
                     f"(ticker={intent.ticker})"
                 )
@@ -9004,9 +9109,8 @@ def _is_15m_crypto_entry_order(intent: OrderIntent) -> bool:
     if _is_exit_order(intent):
         return False
     
-    # Only buy actions are entry orders
-    if (intent.action or "").lower() != "buy":
-        return False
+    # Every non-exit is risk-opening for this invariant, including cross-leg
+    # SELL_YES/SELL_NO entries.  Raw action is not a valid entry classifier.
     
     # Check if ticker matches 15m crypto pattern
     ticker = intent.ticker or ""
@@ -10449,8 +10553,9 @@ def simulate_paper_fill(
     )
     requested_qty_cc = int(requested_count_fp * Decimal("100"))
 
-    # CRITICAL FIX: 2026-07-12 - Clamp to canonical 10-75c range (expanded for market conditions)
-    requested_price = max(10, min(75, int(intent.price_cents)))
+    # Paper fills use the validated intent price inside the venue-valid 1-99c
+    # envelope; admission-band enforcement happens before routing.
+    requested_price = max(1, min(99, int(intent.price_cents)))
 
     # Basic side-aware slippage in cents from configured basis points.
     slippage_cents = max(0, int(round(requested_price * PAPER_SLIPPAGE_BPS / 10_000)))
@@ -10459,8 +10564,7 @@ def simulate_paper_fill(
 
     # Buy pays up; sell receives down.
     side_sign = 1 if (intent.action or "").lower() == "buy" else -1
-    # CRITICAL FIX: 2026-07-12 - Clamp to canonical 10-75c range (expanded for market conditions)
-    fill_price = max(10, min(75, requested_price + (side_sign * slippage_cents)))
+    fill_price = max(1, min(99, requested_price + (side_sign * slippage_cents)))
 
     # Partial fill simulation when size > 1 contract.  The draw is in integer
     # centi-contracts so fractional pieces (e.g. 0.63 of a 1.40 request) remain
@@ -10716,9 +10820,16 @@ def _check_intent_risk(intent: OrderIntent) -> Optional[str]:
     thesis_side = getattr(intent, 'thesis_side', None)
     strike_target = getattr(intent, 'strike_target', None)
     if thesis_side:
-        # Extract outcome_side from converted side using canonical function
+        # Extract the outcome this order represents in inventory space.  A
+        # cross-leg entry such as SELL_YES acquires long NO even though YES is
+        # the traded wire leg; comparing the raw leg to thesis_side would both
+        # reject valid cross-leg entries and admit wrong-side inventory.  Exits
+        # remain keyed to the traded outcome they close.
         try:
-            order_outcome_side = extract_outcome_side(kalshi_side)
+            if _is_exit_order(intent):
+                order_outcome_side = extract_outcome_side(kalshi_side)
+            else:
+                order_outcome_side = _held_outcome_side_for_sizing(kalshi_side, intent.action)
         except ValueError:
             order_outcome_side = None
         
@@ -10861,18 +10972,36 @@ def _check_intent_risk(intent: OrderIntent) -> Optional[str]:
                     # CRITICAL FIX (2026-07-31): Filter out corrupted positions (avg_price_cents = 0)
                     # This prevents corrupted positions from blocking all trades
                     if position_cache:
-                        all_positions = position_cache.get_all_positions(validate_freshness=False)
+                        all_positions = _filter_position_map_live_for_risk(
+                            position_cache.get_all_positions(validate_freshness=False)
+                        )
                         for pos_ticker, pos_obj in all_positions.items():
-                            if pos_obj and pos_obj.contracts > 0:
+                            if not pos_obj:
+                                continue
+                            try:
+                                pos_contracts = abs(float(getattr(pos_obj, "contracts", 0) or 0))
+                            except Exception:
+                                pos_contracts = -1.0
+                            if pos_contracts < 0:
+                                logger.error(
+                                    "[SIDE-AWARE-CHECK] REJECTING: malformed live position quantity: %s (contracts=%r)",
+                                    pos_ticker, getattr(pos_obj, "contracts", None)
+                                )
+                                _log_structured_block(intent, OrderStage.ROUTER_VALIDATION, "position_state_untrusted")
+                                _increment_validation_gate_metric("ROUTER_VALIDATION", "position_state_untrusted")
+                                return f"position_state_untrusted:{pos_ticker}"
+                            if pos_contracts > 0:
                                 # CRITICAL FIX (2026-07-31): Validate position data integrity
                                 # Skip positions with corrupted price data
                                 pos_price = getattr(pos_obj, 'avg_price_cents', None)
                                 if pos_price is None or pos_price == 0:
-                                    logger.warning(
-                                        "[SIDE-AWARE-CHECK] Skipping corrupted position: %s (contracts=%.2f, price=%s)",
+                                    logger.error(
+                                        "[SIDE-AWARE-CHECK] REJECTING: corrupted live position state: %s (contracts=%.2f, price=%s)",
                                         pos_ticker, pos_obj.contracts, pos_price
                                     )
-                                    continue
+                                    _log_structured_block(intent, OrderStage.ROUTER_VALIDATION, "position_state_untrusted")
+                                    _increment_validation_gate_metric("ROUTER_VALIDATION", "position_state_untrusted")
+                                    return f"position_state_untrusted:{pos_ticker}"
                                 # Check if position is for the same asset and window
                                 # CRITICAL: Use substring match for asset and exact match for window_id
                                 # to handle cases where ticker format may vary (e.g., KXBTC15M vs BTC15M)
@@ -10881,9 +11010,13 @@ def _check_intent_risk(intent: OrderIntent) -> Optional[str]:
                                     # Get thesis_side from position (immutable strategy thesis)
                                     existing_thesis_side = getattr(pos_obj, 'thesis_side', None)
                                     if existing_thesis_side:
-                                        # Derive new order's thesis_side from intent
-                                        # For entry orders: thesis_side = intent.side (yes/no)
-                                        new_thesis_side = intent.side.lower() if intent.side else None
+                                        # Derive the new entry's thesis side in held-inventory
+                                        # space.  Cross-leg SELL_YES/SELL_NO entries acquire the
+                                        # complement outcome even though the opposite leg is on
+                                        # the wire.
+                                        new_thesis_side = _held_outcome_side_for_sizing(
+                                            intent.side, intent.action
+                                        ) if intent.side else None
                                         
                                         if new_thesis_side and new_thesis_side == existing_thesis_side.lower():
                                             # SAME SIDE - Block duplicate same-side position
@@ -10923,12 +11056,30 @@ def _check_intent_risk(intent: OrderIntent) -> Optional[str]:
                         from merid.event_venues.kalshi.resting_order_monitor import get_resting_order_monitor
                         monitor = get_resting_order_monitor()
                         if monitor:
-                            # Check for resting orders with same ticker (which includes window ID)
-                            open_order_id = monitor.find_open_order(
-                                ticker=ticker,
-                                side=intent.side.lower() if intent.side else "",
-                                action=intent.action.lower() if intent.action else ""
-                            )
+                            # Check for resting orders with same ticker (which includes window ID).
+                            # Match both the exact wire representation and the canonical
+                            # direct-buy representation of the same acquired inventory:
+                            # SELL_YES opening long NO must collide with a resting BUY_NO.
+                            _lookup_keys = {
+                                (
+                                    (intent.side or "").lower(),
+                                    (intent.action or "").lower(),
+                                )
+                            }
+                            try:
+                                _held_side = _held_outcome_side_for_sizing(intent.side, intent.action)
+                                _lookup_keys.add((to_kalshi_side(_held_side, "buy").lower(), "buy"))
+                            except Exception:
+                                pass
+                            open_order_id = None
+                            for _lookup_side, _lookup_action in _lookup_keys:
+                                open_order_id = monitor.find_open_order(
+                                    ticker=ticker,
+                                    side=_lookup_side,
+                                    action=_lookup_action,
+                                )
+                                if open_order_id:
+                                    break
                             if open_order_id:
                                 logger.error(
                                     "[ASSET-WINDOW-CHECK] REJECTING: asset=%s window=%s has resting order=%s - blocking duplicate submission",
@@ -10964,9 +11115,13 @@ def _check_intent_risk(intent: OrderIntent) -> Optional[str]:
             # This is the authoritative check that enforces MAX_POSITIONS_PER_ASSET=1
             # Exit orders bypass this check to allow position closure
             if not _is_exit_order(intent):
+                entry_held_price_cents = _entry_held_outcome_price_cents(intent, intent.price_cents)
+                entry_count_exact = float(
+                    intent.count_fp if intent.count_fp is not None else Decimal(str(intent.count or 0.0))
+                )
                 can_allocate, alloc_reason = slot_allocator.can_allocate(
-                    intent.price_cents, asset, count=float(intent.count or 0.0),
-                    decision_lane=getattr(intent, "decision_lane", None),
+                    entry_held_price_cents, asset, count=entry_count_exact,
+                    decision_lane=(getattr(intent, "decision_lane", None) or getattr(intent, "entry_lane", None)),
                 )
                 if not can_allocate:
                     logger.error(
@@ -10987,13 +11142,20 @@ def _check_intent_risk(intent: OrderIntent) -> Optional[str]:
             # Exit orders bypass this check to allow position closure
             # CRITICAL FIX (2026-08-18): Use canonical qty_cc so fractional sizes are
             # included in the exposure math instead of being rounded to 0 contracts.
-            price_cents_exact = float(quantize_cents_noise(intent.price_cents) or 0) if intent.price_cents is not None else 0.0
+            price_cents_exact = float(
+                quantize_cents_noise(_entry_held_outcome_price_cents(intent, intent.price_cents)) or 0
+            ) if intent.price_cents is not None else 0.0
             qty_cc = int(intent.count_fp * Decimal("100")) if intent.count_fp is not None else int(Decimal(str(intent.count or 0)) * Decimal("100"))
+            order_price_cents_exact = (
+                float(quantize_cents_noise(intent.price_cents) or 0)
+                if _is_exit_order(intent) and intent.price_cents is not None
+                else price_cents_exact
+            )
 
             if not _is_exit_order(intent):
                 current_exposure = slot_allocator.get_total_exposure()
                 order_notional = (qty_cc * price_cents_exact) / 10000.0
-                fixed_exposure_cap = float(os.getenv('MERID_FIXED_EXPOSURE_CAP_USD', '11.00'))
+                fixed_exposure_cap = float(get_fixed_exposure_cap_usd())
 
                 # CRITICAL FIX (2026-07-31): Log contract count enforcement for the fixed-cap rule
                 logger.info(
@@ -11023,19 +11185,21 @@ def _check_intent_risk(intent: OrderIntent) -> Optional[str]:
             # Get current position for this ticker using actual position cache API
             current_position_obj = position_cache.get_position(ticker)
             current_quantity_cc = current_position_obj.quantity_cc if current_position_obj else 0
-            current_notional = (current_quantity_cc * price_cents_exact) / 10000.0
+            current_notional = (current_quantity_cc * order_price_cents_exact) / 10000.0
 
             # Calculate new position notional after this order using canonical quantity_cc.
             # CRITICAL FIX (2026-07-20): Exit orders REDUCE exposure.
             if _is_exit_order(intent):
                 new_quantity_cc = max(0, current_quantity_cc - qty_cc)
-                new_notional = (new_quantity_cc * price_cents_exact) / 10000.0
+                new_notional = (new_quantity_cc * order_price_cents_exact) / 10000.0
             else:
                 new_quantity_cc = current_quantity_cc + qty_cc
-                new_notional = (new_quantity_cc * price_cents_exact) / 10000.0
+                new_notional = (new_quantity_cc * order_price_cents_exact) / 10000.0
 
             # Check total position limit across all assets using actual position cache API (fallback)
-            all_positions = position_cache.get_all_positions(validate_freshness=False)
+            all_positions = _filter_position_map_live_for_risk(
+                position_cache.get_all_positions(validate_freshness=False)
+            )
 
             # CRITICAL FIX: Filter positions by current window to prevent counting stale positions
             # Get current window ticker for this asset
@@ -11053,16 +11217,32 @@ def _check_intent_risk(intent: OrderIntent) -> Optional[str]:
             total_position_notional = 0.0
             position_count = 0
             for pos_ticker, pos_obj in all_positions.items():
-                if pos_obj and pos_obj.quantity_cc > 0:
+                if not pos_obj:
+                    continue
+                try:
+                    pos_qty_cc = abs(int(getattr(pos_obj, "quantity_cc", 0) or 0))
+                except Exception:
+                    pos_qty_cc = -1
+                if pos_qty_cc < 0:
+                    logger.error(
+                        "[CHECK-INTENT-RISK] REJECTING: malformed live position quantity: %s (quantity_cc=%r)",
+                        pos_ticker, getattr(pos_obj, "quantity_cc", None)
+                    )
+                    _log_structured_block(intent, OrderStage.ROUTER_VALIDATION, "position_state_untrusted")
+                    _increment_validation_gate_metric("ROUTER_VALIDATION", "position_state_untrusted")
+                    return f"position_state_untrusted:{pos_ticker}"
+                if pos_qty_cc > 0:
                     # CRITICAL FIX (2026-07-31): Validate position data integrity
                     # Skip positions with corrupted price data
                     pos_price = getattr(pos_obj, 'avg_price_cents', None)
                     if pos_price is None or pos_price == 0:
-                        logger.warning(
-                            "[CHECK-INTENT-RISK] Skipping corrupted position: %s (quantity_cc=%d, price=%s)",
-                            pos_ticker, pos_obj.quantity_cc, pos_price
+                        logger.error(
+                            "[CHECK-INTENT-RISK] REJECTING: corrupted live position state: %s (quantity_cc=%d, price=%s)",
+                            pos_ticker, pos_qty_cc, pos_price
                         )
-                        continue
+                        _log_structured_block(intent, OrderStage.ROUTER_VALIDATION, "position_state_untrusted")
+                        _increment_validation_gate_metric("ROUTER_VALIDATION", "position_state_untrusted")
+                        return f"position_state_untrusted:{pos_ticker}"
 
                     # CRITICAL FIX: Only count positions from current window
                     # Skip stale positions from previous windows
@@ -11087,11 +11267,13 @@ def _check_intent_risk(intent: OrderIntent) -> Optional[str]:
 
                     # Use current price from position object or estimate
                     pos_price = pos_obj.current_price_cents if hasattr(pos_obj, 'current_price_cents') else intent.price_cents
-                    total_position_notional += (pos_obj.quantity_cc * pos_price) / 10000.0
+                    total_position_notional += (pos_qty_cc * pos_price) / 10000.0
                     position_count += 1
 
-            # Add this order's notional using canonical centi-contracts.
-            order_notional = (qty_cc * intent.price_cents) / 10000.0
+            # Add this order's acquisition-cost notional using canonical
+            # centi-contracts.  Entries use held-outcome price space; exits use
+            # the traded leg they close.
+            order_notional = (qty_cc * order_price_cents_exact) / 10000.0
             # CRITICAL FIX (2026-07-20): Exit orders REDUCE exposure, so subtract order_notional
             if _is_exit_order(intent):
                 total_with_order = total_position_notional - order_notional
@@ -12338,113 +12520,57 @@ def _validate_prob_price_consistency(intent: OrderIntent) -> Optional[str]:
     return None
 
 
-def _validate_deep_otm_policy(intent: OrderIntent) -> Optional[str]:
-    """Reject deep out-of-the-money "lotto ticket" contracts.
-    
-    Deep OTM contracts (1-5¢ or 95-99¢) have very low win probability.
-    This policy either disallows them entirely or requires exceptional edge/confidence.
-    
-    Only applies to opening orders (buy actions).
-    
-    Returns error string if deep OTM without justification, None if OK.
+def _intent_entry_price_band_state(intent: OrderIntent) -> Tuple[bool, float, float]:
+    """Return whether an entry price is inside its authoritative admission band.
+
+    Lane-owned entries are valid only inside their own lane band; unlaned entries
+    use the resolved generic profile collar.  The binary-price-space 1-99c
+    envelope is venue validity only and must not be treated as permission.
     """
-    from merid.event_venues.kalshi.risk_parameters import (
-        DEEP_OTM_CHEAP_CENTS,
-        DEEP_OTM_EXPENSIVE_CENTS,
-        DEEP_OTM_MIN_EDGE_PCT,
-        ERR_DEEP_OTM_DISALLOWED,
-        ERR_DEEP_OTM_INSUFFICIENT_EDGE,
-        ENFORCE_DEEP_OTM_POLICY,
-    )
-    
-    # DEEP_OTM_POLICY_CONFIG: Log runtime profile configuration
-    import logging
-    logger = logging.getLogger(__name__)
+    lane = getattr(intent, "decision_lane", None) or getattr(intent, "entry_lane", None)
     try:
-        from merid.risk.profiles.crypto_15m_profile import get_active_profile
-        profile_adapter = get_active_profile()
-        if profile_adapter and hasattr(profile_adapter, 'profile'):
-            profile_name = getattr(profile_adapter.profile, 'profile_name', 'unknown')
-            profile_version = getattr(profile_adapter.profile, 'profile_version', 'unknown')
-            guardrails_max = getattr(profile_adapter.profile, 'guardrails_max_contract_price_cents', 'N/A')
-            guardrails_min = getattr(profile_adapter.profile, 'guardrails_min_contract_price_cents', 'N/A')
-            logger.info(
-                "[DEEP_OTM_POLICY_CONFIG] profile_name=%s profile_version=%s "
-                "guardrails_min=%s guardrails_max=%s",
-                profile_name, profile_version, guardrails_min, guardrails_max
-            )
+        from merid.risk.global_slot_allocator import entry_price_band_cents
+        lo, hi = entry_price_band_cents(lane)
     except Exception as e:
-        logger.info("[DEEP_OTM_POLICY_CONFIG] Failed to load profile: %s", e)
-    
-    # Skip if policy not enforced
+        logger.warning(
+            "[DEEP-OTM] ticker=%s price-band resolution failed lane=%s: %s; failing closed",
+            intent.ticker, lane, e,
+        )
+        lo, hi = 1, 0
+    try:
+        in_band = float(lo) <= float(intent.price_cents) <= float(hi)
+    except (TypeError, ValueError):
+        in_band = False
+    return in_band, float(lo), float(hi)
+
+
+def _validate_deep_otm_policy(intent: OrderIntent) -> Optional[str]:
+    """Validate entry price against the authoritative lane/generic admission band."""
+    from merid.event_venues.kalshi.risk_parameters import (
+        ENFORCE_DEEP_OTM_POLICY, ERR_DEEP_OTM_DISALLOWED,
+    )
+
     if not ENFORCE_DEEP_OTM_POLICY:
         return None
-    
-    # CRITICAL FIX (2026-07-13): Only skip for true exit orders
-    # Use _is_exit_order to distinguish true exits from NO entry orders
-    if _is_exit_order(intent):
+
+    entry_or_exit = (getattr(intent, "entry_or_exit", None) or "").lower()
+    reduce_only = bool(getattr(intent, "reduce_only", False))
+    if entry_or_exit == "exit" or reduce_only:
+        logger.debug(
+            "[DEEP-OTM] ticker=%s price=%dc entry_or_exit=%s reduce_only=%s — bypassing entry admission band for exit order",
+            intent.ticker, intent.price_cents, entry_or_exit, reduce_only,
+        )
         return None
-    
-    # Canonicalize side for side-aware OTM check.
-    _canonical_side, _ = parse_kalshi_side(intent.side) if intent.side.upper() in ("BUY_YES", "SELL_YES", "BUY_NO", "SELL_NO") else (intent.side, intent.action)
 
-    # Side-aware deep OTM check: reject only prices outside the executable
-    # canonical range (YES 1-85, NO 15-99). This matches agent_grid's range
-    # gate and prevents false rejection of late-expiry one-sided markets.
-    _in_range = is_price_in_canonical_range(intent.price_cents, _canonical_side)
-    if not _in_range and getattr(intent, "decision_lane", None) == "window_quota":
-        # 2026-10-17: quota emissions span the lane's own [5,97c] band; the
-        # canonical side-aware ceiling predates the lane.
-        try:
-            from merid.prediction import window_quota as _wq_otm
-            _in_range = _wq_otm.quota_band_match(intent.price_cents)
-        except Exception:
-            _in_range = False
-    if not _in_range and getattr(intent, "decision_lane", None) == "pinned_fav":
-        # 2026-10-25: pinned-fav emissions span the lane's own band
-        # (MAKER_LO..MAKER_HI, 90-98) which sits above the canonical YES
-        # 85c ceiling — the lane band is the validity bound.
-        try:
-            from merid.prediction import directional_regime as _dr_otm
-            _in_range = _dr_otm.pinned_fav_band_match(float(intent.price_cents))
-        except Exception:
-            _in_range = False
-    if not _in_range:
-        # 2026-11-08: remaining bounded lanes resolve through the shared
-        # lane-band map — settlement_convergence (<=97c),
-        # current_build_provisional / evidence_cell_escape (20-89c ask
-        # domain), threshold_cell (registered-cell union), marginal_band,
-        # trend_yes_hi.  Lane-owned orders outside the canonical side-aware
-        # range (e.g. cbp NO@20-24c, settlement NO@96-97c) were rejected
-        # here as deep-OTM despite clearing their own admission gates.
-        try:
-            from merid.risk.global_slot_allocator import (
-                _lane_entry_band_cents as _otm_lane_band,
-            )
-            _otm_band = _otm_lane_band(getattr(intent, "decision_lane", None))
-            if _otm_band is not None:
-                _in_range = (
-                    int(_otm_band[0])
-                    <= int(intent.price_cents)
-                    <= int(_otm_band[1])
-                )
-        except Exception:
-            pass
+    in_band, lo, hi = _intent_entry_price_band_state(intent)
+    if in_band:
+        return None
 
-    # DEEP_OTM_POLICY_STATE: Log detailed state for debugging price path
-    logger.info(
-        "[DEEP_OTM_POLICY_STATE] trace_id=%s requested_price_cents=%d side=%s in_side_aware_range=%s "
-        "ticker=%s action=%s edge_pct=%s",
-        getattr(intent, 'trace_id', 'N/A'), intent.price_cents, _canonical_side,
-        _in_range, intent.ticker, intent.action,
-        getattr(intent, 'edge_pct', 'N/A')
+    logger.warning(
+        "[DEEP-OTM] ticker=%s price=%sc outside authoritative admission band [%s,%s] lane=%s — REJECTED",
+        intent.ticker, intent.price_cents, lo, hi,
+        getattr(intent, "decision_lane", None) or getattr(intent, "entry_lane", None),
     )
-
-    if _in_range:
-        return None
-
-    # Policy: disallow deep OTM entirely (configurable)
-    # If you want to allow with strong edge, change this to check edge/confidence
     return ERR_DEEP_OTM_DISALLOWED
     
     # Alternative policy: allow with exceptional edge (commented out)
@@ -13311,78 +13437,18 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
             intent.ticker, original_price, adjusted_price, mid_cents
         )
     
-    # CRITICAL FIX (2026-08-01): Clamp adjusted price to side-aware slot allocator bounds.
-    # The legacy hard [10, 75] boundary blocked NO-side taker orders from crossing
-    # legitimate asks above 75c (e.g. 80c NO) while the canonical NO range is 15c-99c.
-    # Use the same side-aware ranges as canonical price space.
-    # 2026-09-24: resolve bounds from binary_price_space so the repricer cannot
-    # silently undo a legitimate repricing (the stale 75c YES constant here
-    # clamped favorite-side taker prices back to 75c before final validation,
-    # which then rejected them as unmarketable).
+    # Repricing must stay inside the same authoritative admission band the
+    # allocator will enforce: lane-owned orders use their lane band exclusively,
+    # ordinary orders use the resolved generic profile collar.  Never use the
+    # 1-99c venue envelope as a repricing permission band.
     if not _is_exit_order(intent):  # Only clamp entry orders, not exits
-        from merid.event_venues.kalshi.binary_price_space import (
-            get_canonical_price_range,
-        )
-        ALLOCATOR_MIN_PRICE, ALLOCATOR_MAX_PRICE = get_canonical_price_range(
-            outcome_side
-        )
-        if getattr(intent, "decision_lane", None) == "pinned_fav":
-            # 2026-10-17: pinned-favorite entries sit at 92-98c — above the
-            # canonical YES/NO allocator ceiling (95c).  Clamping to 95c
-            # would silently reprice a lane order under the ask (unmarketable)
-            # or below its evaluated economics; the lane band is the bound.
-            try:
-                from merid.prediction import directional_regime as _dr_alloc
-                ALLOCATOR_MIN_PRICE = int(_dr_alloc._pinned_fav_lo())
-                ALLOCATOR_MAX_PRICE = int(_dr_alloc._pinned_fav_hi())
-            except Exception:
-                ALLOCATOR_MIN_PRICE, ALLOCATOR_MAX_PRICE = 92, 98
-        elif getattr(intent, "decision_lane", None) == "window_quota":
-            # 2026-10-17: quota emissions span the lane's own band; clamping
-            # to the canonical ceiling would silently reprice under the ask.
-            # 2026-10-19: cap at 95c (GlobalSlotAllocator.max_entry_cents) so
-            # the repricer never clamps to 97c and triggers a guaranteed
-            # slot_allocator_executable rejection downstream.
-            try:
-                from merid.prediction import window_quota as _wq_alloc
-                ALLOCATOR_MIN_PRICE = max(10, int(_wq_alloc.quota_price_lo()))
-                ALLOCATOR_MAX_PRICE = min(95, int(_wq_alloc.quota_price_hi()))
-            except Exception:
-                ALLOCATOR_MIN_PRICE, ALLOCATOR_MAX_PRICE = 10, 95
-        else:
-            # 2026-10-19: ordinary entries are bounded by the slot allocator's
-            # resolved entry band — the same band can_allocate enforces on the
-            # routed price downstream.  The canonical side-aware range is wider
-            # (YES 10-95 / NO 25-95), so without this a divergence reprice
-            # could land above the allocator ceiling and pass every remaining
-            # check after the allocator gate.
-            # 2026-11-21: resolve the LANE band first — allocate() replaces the
-            # generic min/max with _lane_entry_band_cents for every bounded
-            # lane (settlement_convergence <=97c, cbp/escape 20-89c, etc.).
-            # Using only the generic 80c ceiling here clamped every
-            # settlement_convergence taker repricing (cap~91c) down to 80c —
-            # below the ask — so the order could never cross (live:
-            # KXBTC15M-26NOV211615-15 BUY_YES, ask=89, clamp->80, reject).
-            try:
-                from merid.risk.global_slot_allocator import (
-                    _lane_entry_band_cents as _alloc_lane_band,
-                )
-                _alloc_band = _alloc_lane_band(
-                    getattr(intent, "decision_lane", None)
-                )
-            except Exception:
-                _alloc_band = None
-            if _alloc_band is not None:
-                ALLOCATOR_MIN_PRICE = int(_alloc_band[0])
-                ALLOCATOR_MAX_PRICE = int(_alloc_band[1])
-            else:
-                try:
-                    from merid.risk.global_slot_allocator import get_global_slot_allocator
-                    _gsa = get_global_slot_allocator()
-                    ALLOCATOR_MIN_PRICE = int(getattr(_gsa, "min_entry_cents", ALLOCATOR_MIN_PRICE))
-                    ALLOCATOR_MAX_PRICE = int(getattr(_gsa, "max_entry_cents", ALLOCATOR_MAX_PRICE))
-                except Exception:
-                    pass
+        try:
+            from merid.risk.global_slot_allocator import entry_price_band_cents
+            ALLOCATOR_MIN_PRICE, ALLOCATOR_MAX_PRICE = entry_price_band_cents(
+                getattr(intent, "decision_lane", None) or getattr(intent, "entry_lane", None)
+            )
+        except Exception:
+            ALLOCATOR_MIN_PRICE, ALLOCATOR_MAX_PRICE = 1, 0
 
         if (
             adjusted_price < ALLOCATOR_MIN_PRICE
@@ -13420,66 +13486,28 @@ def _adjust_order_price_for_fill_rate(intent: OrderIntent, state: Optional[Any])
             )
             adjusted_price = ALLOCATOR_MAX_PRICE
     
-    # CRITICAL FIX (2026-08-01): Validate adjusted price against canonical market ranges
-    # Canonical ranges: YES 1c-85c, NO 15c-99c (expanded for 15m crypto volatility)
-    # This ensures adjusted prices are within valid market price space
-    # If adjustment would violate canonical range, suppress the adjustment entirely
-    # and return original price to avoid invalid market prices
-    from merid.event_venues.kalshi.binary_price_space import is_price_in_canonical_range
-    
+    # Validate the adjusted price against the same authoritative admission
+    # band used for repricing.  If an adjustment would violate the lane/generic
+    # band, suppress the adjustment and let downstream validation judge the
+    # original price rather than silently changing the economics.
     if not _is_exit_order(intent):  # Only validate entry orders, not exits
-        side_lower = intent.side.lower() if intent.side else ""
-        is_no_side = "no" in side_lower
-        canonical_side = "no" if is_no_side else "yes"
-        _in_canonical = is_price_in_canonical_range(adjusted_price, canonical_side)
-        if (
-            not _in_canonical
-            and getattr(intent, "decision_lane", None) == "pinned_fav"
-        ):
-            # 2026-10-17: pinned-favorite entries at 92-98c sit outside the
-            # canonical ceiling; the lane band is the validity bound.
-            try:
-                from merid.prediction import directional_regime as _dr_crng
-                _in_canonical = _dr_crng.pinned_fav_band_match(
-                    float(adjusted_price)
-                )
-            except Exception:
-                _in_canonical = False
-        if (
-            not _in_canonical
-            and getattr(intent, "decision_lane", None) == "window_quota"
-        ):
-            # 2026-10-17: quota emissions span the lane band.
-            try:
-                from merid.prediction import window_quota as _wq_crng
-                _in_canonical = _wq_crng.quota_band_match(
-                    float(adjusted_price)
-                )
-            except Exception:
-                _in_canonical = False
-        if not _in_canonical:
-            # 2026-11-08: shared lane-band map for the remaining bounded
-            # lanes (see the deep-OTM gate for the lane list).
-            try:
-                from merid.risk.global_slot_allocator import (
-                    _lane_entry_band_cents as _crng_lane_band,
-                )
-                _crng_band = _crng_lane_band(
-                    getattr(intent, "decision_lane", None)
-                )
-                if _crng_band is not None:
-                    _in_canonical = (
-                        float(_crng_band[0])
-                        <= float(adjusted_price)
-                        <= float(_crng_band[1])
-                    )
-            except Exception:
-                pass
-
-        if not _in_canonical:
+        try:
+            from merid.risk.global_slot_allocator import entry_price_band_cents
+            _adj_lo, _adj_hi = entry_price_band_cents(
+                getattr(intent, "decision_lane", None) or getattr(intent, "entry_lane", None)
+            )
+        except Exception:
+            _adj_lo, _adj_hi = 1, 0
+        try:
+            _adjusted_in_band = float(_adj_lo) <= float(adjusted_price) <= float(_adj_hi)
+        except (TypeError, ValueError):
+            _adjusted_in_band = False
+        if not _adjusted_in_band:
             logger.warning(
-                "[PRICE-ADJUSTMENT] ticker=%s adjusted price %sc outside canonical range for side=%s - suppressing adjustment, using original price %sc",
-                intent.ticker, adjusted_price, canonical_side, original_price
+                "[PRICE-ADJUSTMENT] ticker=%s adjusted price %sc outside admission band [%s,%s] lane=%s - suppressing adjustment, using original price %sc",
+                intent.ticker, adjusted_price, _adj_lo, _adj_hi,
+                getattr(intent, "decision_lane", None) or getattr(intent, "entry_lane", None),
+                original_price,
             )
             adjusted_price = original_price
 
@@ -13622,6 +13650,12 @@ def _round_trip_net_of_cost_gate(intent: OrderIntent) -> Optional[str]:
     price_cents = intent.price_cents
     if not (0.0 < float(price_cents) < 100.0):
         return "net_of_cost:invalid_price"
+    # Net-edge economics belong to the outcome inventory acquired.  A
+    # cross-leg SELL_YES at 90c is economically a 10c long-NO entry; using
+    # the 90c wire-leg price here would invert the gate's cost basis.
+    held_price_cents = float(_entry_held_outcome_price_cents(intent, price_cents))
+    if not (0.0 < held_price_cents < 100.0):
+        return "net_of_cost:invalid_price"
 
     count = getattr(intent, "count_fp", None) or getattr(intent, "count", None)
     if count is None or count <= 0:
@@ -13656,7 +13690,9 @@ def _round_trip_net_of_cost_gate(intent: OrderIntent) -> Optional[str]:
     # passive.  Direction-specific executability remains enforced again at
     # submit revalidation; this gate must not require a two-sided book merely
     # to compute costs.
-    _held_side_nc = _outcome_side_for_sizing(getattr(intent, "side", None))
+    _held_side_nc = _held_outcome_side_for_sizing(
+        getattr(intent, "side", None), getattr(intent, "action", None)
+    )
     _held_ask = best_ask if _held_side_nc == "yes" else (
         _price_complement_cents(best_bid) if best_bid is not None else None
     )
@@ -13693,20 +13729,22 @@ def _round_trip_net_of_cost_gate(intent: OrderIntent) -> Optional[str]:
     # Prefer the model's selected probability when available; it is the true
     # gross edge (payoff - price).  Fall back to treating edge_pct as a gross
     # percentage for legacy/test intents that do not carry p_selected.
-    notional_cents = price_cents * count_value
+    notional_cents = held_price_cents * count_value
     p_selected = getattr(intent, "p_selected", None)
     if p_selected is not None:
-        gross_edge_cents = (float(p_selected) - price_cents / 100.0) * 100.0 * count_value
+        gross_edge_cents = (float(p_selected) - held_price_cents / 100.0) * 100.0 * count_value
     else:
         gross_edge_cents = notional_cents * (edge_pct / 100.0)
 
     # Round-trip fee estimates using the exact venue fee (0.01c resolution).
     # Kalshi does NOT ceil fees to a whole cent (verified against V2 fill
     # records); the integer helpers over-charge fractional orders and would
-    # reject every sub-1-contract entry as "unprofitable".
+    # reject every sub-1-contract entry as "unprofitable".  The parabolic fee
+    # is symmetric under binary complement, so held-outcome price space prices
+    # cross-leg and direct entries identically.
     try:
         from merid.event_venues.kalshi.parabolic_fees import kalshi_fee_cents_exact
-        price_dollars = price_cents / 100.0
+        price_dollars = held_price_cents / 100.0
         maker_fee = float(kalshi_fee_cents_exact(price_dollars, count_value, "maker"))
         taker_fee = float(kalshi_fee_cents_exact(price_dollars, count_value, "taker"))
     except Exception:
@@ -13781,11 +13819,12 @@ def _round_trip_net_of_cost_gate(intent: OrderIntent) -> Optional[str]:
             return None
 
     logger.info(
-        "[NET-OF-COST] REJECTED ticker=%s price=%dc count=%s edge_pct=%.2f "
+        "[NET-OF-COST] REJECTED ticker=%s price=%dc held_price=%.2fc count=%s edge_pct=%.2f "
         "gross_edge=%.2fc taker_net=%.2fc maker_net=%.2fc "
         "maker_net_pc=%.2fc taker_net_pc=%.2fc floor_pc=%.2fc",
         intent.ticker,
         price_cents,
+        held_price_cents,
         count,
         edge_pct,
         gross_edge_cents,
@@ -14269,10 +14308,10 @@ def _apply_risk_based_order_sizing(
     intent: OrderIntent,
     bankroll_usd: Optional[Decimal] = None,
 ) -> Decimal:
-    """Enforce the fixed $2 exposure cap via unified_sizing (global slot allocator model).
+    """Enforce the fixed $2.50 exposure cap via unified_sizing (global slot allocator model).
     
     2026-07-16: Percentage-based (3%) per-trade sizing is PRUNED. unified_sizing
-    computes slot-based counts from the $2 global exposure cap (the global slot
+    computes slot-based counts from the $2.50 global exposure cap (the global slot
     allocator is the single source of truth for exposure).
     
     CRITICAL FIX (2026-07-20): Exit orders REDUCE exposure and bypass sizing logic.
@@ -14300,7 +14339,10 @@ def _apply_risk_based_order_sizing(
         return requested
     
     try:
-        from merid.prediction.unified_sizing import compute_order_size
+        from merid.prediction.unified_sizing import (
+            compute_order_size,
+            risk_scaled_contracts_for_price,
+        )
         from decimal import Decimal
         from typing import Optional
         
@@ -14332,40 +14374,52 @@ def _apply_risk_based_order_sizing(
         # Get bankroll - use provided value or fetch from service
         # CRITICAL FIX: Use cached bankroll to avoid blocking order submission
         # get_summary_sync() uses run_coroutine_threadsafe with 30s timeout which blocks orders
+        available_cash_usd: Optional[Decimal] = None
         if bankroll_usd is None:
-            # 2026-11-XX: use the freshness-bounded cached equity only
-            # (FRESH or within MERID_BANKROLL_STALE_AFTER_S).  Reading raw
-            # ``_current.equity_usd`` ignored BalanceState and could size
-            # against ERROR or arbitrarily stale data.  With no trustworthy
-            # snapshot the entry is rejected — sizing never falls back to
-            # the requested quantity.
+            # Use freshness-bounded cached equity for risk fractions and cached
+            # available cash for collateral feasibility.  Equity includes open
+            # positions and must not be recycled as entry collateral.
             try:
                 from merid.event_venues.kalshi.bankroll_service_v2 import _BANKROLL_SERVICE_V2
                 _svc = _BANKROLL_SERVICE_V2
                 _eq = None
+                _cash = None
                 if _svc is not None:
                     _cached_fn = getattr(_svc, "get_equity_for_risk_calc_sync_cached", None)
                     if callable(_cached_fn):
                         _eq = _cached_fn()
+                    _cash_fn = getattr(_svc, "get_available_cash_for_risk_calc_sync_cached", None)
+                    if callable(_cash_fn):
+                        _cash = _cash_fn()
                 if _eq is not None:
                     bankroll_usd = Decimal(str(_eq))
-                    logger.debug("[RISK-BASED-SIZING] Using freshness-bounded cached bankroll: %s", bankroll_usd)
+                if _cash is not None:
+                    available_cash_usd = Decimal(str(_cash))
+                    logger.debug(
+                        "[RISK-BASED-SIZING] Using freshness-bounded cached bankroll: equity=%s cash=%s",
+                        bankroll_usd, available_cash_usd,
+                    )
             except Exception:
                 bankroll_usd = None
-            if bankroll_usd is None:
+                available_cash_usd = None
+            if bankroll_usd is None or available_cash_usd is None:
                 logger.warning(
-                    "[RISK-BASED-SIZING] No trustworthy bankroll snapshot for ticker=%s - rejecting entry (fail-closed)",
+                    "[RISK-BASED-SIZING] No trustworthy bankroll/cash snapshot for ticker=%s - rejecting entry (fail-closed)",
                     intent.ticker,
                 )
                 return Decimal("0")
         
         price_cents = intent.price_cents
+        # Risk economics use the acquisition cost of the outcome the order
+        # actually holds.  Direct buys are unchanged; cross-leg entries use
+        # the complement cost.  The wire price itself remains ``price_cents``.
+        risk_price_cents = _entry_held_outcome_price_cents(intent, price_cents)
         
         # Get model_prob from intent for Kelly Criterion (2026-07-12)
         model_prob = getattr(intent, 'model_prob', None)
         
         # Get side for Kelly calculation (2026-07-13)
-        side = _outcome_side_for_sizing(intent.side)
+        side = _held_outcome_side_for_sizing(intent.side, intent.action)
         
         # Get metadata from intent for sweet spot price adjustment tracking (2026-07-31)
         intent_metadata = getattr(intent, 'metadata', None) or {}
@@ -14388,7 +14442,7 @@ def _apply_risk_based_order_sizing(
             _resolved_mode = str(_resolve_execution_mode(intent) or "").lower()
             _is_maker = _resolved_mode in ("maker", "passive_quote")
             _estimated_fee_cents = float(_compute_fee_cents(
-                float(price_cents), "maker" if _is_maker else "taker"
+                float(risk_price_cents), "maker" if _is_maker else "taker"
             ))
         except Exception:
             _intent_fee = getattr(intent, "fee_cents", None)
@@ -14420,9 +14474,21 @@ def _apply_risk_based_order_sizing(
         _kelly_router_on = os.environ.get(
             "MERID_KELLY_SIZING_ENABLED", "0"
         ).strip().lower() in ("1", "true", "yes", "on")
+        _router_probe_floor_contracts = None
+        if _kelly_router_on and _is_stamped_lane:
+            _router_probe_floor_contracts = risk_scaled_contracts_for_price(
+                float(risk_price_cents),
+                fee_cents=(
+                    float(_estimated_fee_cents)
+                    if _estimated_fee_cents is not None
+                    else 0.0
+                ),
+                max_contracts=float(requested),
+            )
         count, notional_usd, metadata = compute_order_size(
             bankroll_usd=bankroll_usd,
-            price_cents=price_cents,
+            available_cash_usd=available_cash_usd,
+            price_cents=risk_price_cents,
             asset=asset,
             model_prob=model_prob,  # 2026-07-12: Kelly Criterion
             side=side,  # 2026-07-13: Pass side for Kelly
@@ -14433,9 +14499,7 @@ def _apply_risk_based_order_sizing(
             consider_fee_impact=True,
             estimated_fee_cents=_estimated_fee_cents,
             kelly_reject_on_no_edge=not _is_stamped_lane,
-            kelly_no_edge_floor_contracts=(
-                1.0 if (_kelly_router_on and _is_stamped_lane) else None
-            ),
+            kelly_no_edge_floor_contracts=_router_probe_floor_contracts,
             # 2026-12-04: pass the lane so the router's Kelly ceiling uses
             # the same lane-scoped fraction as the loop (e.g. settlement_
             # convergence half-Kelly) — otherwise min(requested, cap)
@@ -14482,15 +14546,20 @@ def _apply_risk_based_order_sizing(
                     )
                     count, notional_usd, metadata = compute_order_size(
                         bankroll_usd=bankroll_usd,
-                        price_cents=price_cents,
+                        available_cash_usd=available_cash_usd,
+                        price_cents=risk_price_cents,
                         asset=asset,
                         model_prob=None,
                         side=side,
+                        confidence=getattr(intent, "confidence", None),
+                        stake_cap_usd=getattr(intent, "stake_cap_usd", None),
                         metadata=intent_metadata,
                         flb_position_multiplier=flb_position_multiplier,
                         consider_fee_impact=True,
                         estimated_fee_cents=_estimated_fee_cents,
+                        decision_lane=_intent_lane,
                         liquidity_role=("maker" if _is_maker else "taker"),
+                        tte_seconds=getattr(intent, "time_to_expiry_seconds", None),
                     )
                     if count > 0:
                         max_count_fp = Decimal(str(count))
@@ -14545,7 +14614,7 @@ def _determine_dynamic_order_type(intent: OrderIntent, state: Optional[Any]) -> 
     SWEET SPOT LOGIC:
     - If current price is in optimal range (40-55c): use market order for immediate fill
     - If current price is below optimal range (<40c): place limit order at 40-45c sweet spot
-    - If current price is above optimal range (>55c): skip (blocked by MAX_OPEN_PRICE_CENTS=75)
+    - If current price is above optimal range: skip (the lane/profile admission band owns the ceiling)
     
     Args:
         intent: Order intent with current order_type and time_in_force
@@ -14826,11 +14895,21 @@ def _validate_underlying_plausibility(intent: OrderIntent) -> Optional[str]:
     # 3. Calculate required move percentage
     # 4. Compare to threshold for the timeframe
     
+    # Lane-owned entries already passed their lane's economics and admission
+    # gates.  Applying this legacy unlaned longshot heuristic to them would
+    # re-impose a hidden price collar (notably on the 1-99c canary measurement
+    # lane).  Ordinary entries are bounded by the generic 25-80c collar before
+    # this point, so the legacy sub-10c branch is defense-in-depth only.
+    try:
+        from merid.risk.global_slot_allocator import has_lane_entry_band
+        _plaus_lane = getattr(intent, "decision_lane", None) or getattr(intent, "entry_lane", None)
+        if _plaus_lane and has_lane_entry_band(_plaus_lane):
+            return None
+    except Exception:
+        pass
+
     # Placeholder: if price is very cheap (implies large required move)
-    # and edge is not exceptional, reject
-    # CRITICAL: Use 10c threshold to match profile price_range [10c, 70c]
-    # This prevents deep OTM longshots that are statistically losing (1-5c trades)
-    # 2026-07-05: Lowered from 20c to 10c to align with profile price_range
+    # and edge is not exceptional, reject.
     if intent.price_cents < 10:
         if not (intent.edge_pct and intent.edge_pct > IMPLAUSIBLE_MOVE_MIN_EDGE_PCT):
             return f"{ERR_IMPLAUSIBLE_MOVE}:price_cents={intent.price_cents}"
@@ -14889,128 +14968,107 @@ def _validate_position_lifecycle(intent: OrderIntent) -> Optional[str]:
 
 
 def _validate_deployment_safety(intent: OrderIntent) -> Optional[str]:
-    """Validate deployment safety checks: deep OTM/ITM and model probability distance.
-    
-    This guard prevents "lotto ticket" behavior and model-market misalignment:
-    - Rejects deep OTM (< 5¢) and deep ITM (> 95¢) contracts without exceptional edge
-    - Rejects trades where model probability is not clearly on the profitable side of market price
-    
-    Only applies to opening orders (buy actions).
-    
-    Returns error string if safety check fails, None if OK.
+    """Validate deployment safety (deep OTM / ITM protection).
+
+    Returns:
+        Error string if validation fails, None if passes
     """
-    # Skip for exit orders (closes). CRITICAL FIX (2026-08-10): Use canonical
-    # signed-YES exit detection, not the raw action string. SELL_NO with a long
-    # NO position is an exit; SELL_NO with no position is an entry.
-    if _is_exit_order(intent):
+    from merid.event_venues.kalshi.risk_parameters import (
+        ENFORCE_DEEP_OTM_POLICY, ERR_DEEP_OTM_DISALLOWED, ERR_PRICE_OUT_OF_RANGE,
+    )
+
+    if not ENFORCE_DEEP_OTM_POLICY:
         return None
 
-    # Check 1: Deep OTM/ITM detection using side-aware executable range.
-    # This aligns with agent_grid (YES 1-75, NO 25-99).  In-range prices
-    # proceed; only out-of-range extreme prints require exceptional edge.
-    _side = intent.side
-    if _side.upper() in ("BUY_YES", "SELL_YES", "BUY_NO", "SELL_NO"):
-        _side, _ = parse_kalshi_side(_side)
-    _side = (_side or "").lower()
+    entry_or_exit = (getattr(intent, "entry_or_exit", None) or "").lower()
+    reduce_only = bool(getattr(intent, "reduce_only", False))
+    if entry_or_exit == "exit" or reduce_only:
+        return None
 
-    _in_range = is_price_in_canonical_range(intent.price_cents, _side)
-    if not _in_range and getattr(intent, "decision_lane", None) == "window_quota":
-        # 2026-10-17: quota emissions span the lane's own band; the
-        # canonical side-aware range predates the lane.
+    in_band, lo, hi = _intent_entry_price_band_state(intent)
+    if not in_band:
+        lane = getattr(intent, "decision_lane", None) or getattr(intent, "entry_lane", None)
+        logger.warning(
+            "[DEPLOYMENT-SAFETY] ticker=%s price=%sc outside authoritative admission band [%s,%s] lane=%s — REJECTED",
+            intent.ticker, intent.price_cents, lo, hi, lane,
+        )
         try:
-            from merid.prediction import window_quota as _wq_dep
-            _in_range = _wq_dep.quota_band_match(intent.price_cents)
-        except Exception:
-            _in_range = False
-    if not _in_range and getattr(intent, "decision_lane", None) == "pinned_fav":
-        # 2026-10-25: pinned-fav emissions span the lane's own band
-        # (MAKER_LO..MAKER_HI, 90-98) which sits above the canonical YES
-        # 85c ceiling — the lane band is the validity bound.
+            _in_venue_envelope = 1.0 <= float(intent.price_cents) <= 99.0
+        except (TypeError, ValueError):
+            _in_venue_envelope = False
+        if _in_venue_envelope:
+            return ERR_DEEP_OTM_DISALLOWED
+        return ERR_PRICE_OUT_OF_RANGE
+
+    # Extreme model/market divergence is not edge; it is almost always a
+    # probability-space inversion, units regression, or stale-model artifact.
+    # The 50-point bound is deliberately loose so legitimate high-conviction
+    # lane edge is unaffected, but a catastrophic sign/units error cannot
+    # reach the venue merely because it passed the price collar.  Compare in
+    # held-outcome acquisition-cost space so a cross-leg SELL_YES/SELL_NO
+    # entry is not judged against the wrong complement leg.
+    if getattr(intent, "model_prob", None) is not None:
         try:
-            from merid.prediction import directional_regime as _dr_dep
-            _in_range = _dr_dep.pinned_fav_band_match(float(intent.price_cents))
-        except Exception:
-            _in_range = False
-    if not _in_range:
-        # 2026-11-08: shared lane-band map for the remaining bounded lanes
-        # (see the deep-OTM gate for the lane list).
-        try:
-            from merid.risk.global_slot_allocator import (
-                _lane_entry_band_cents as _dep_lane_band,
+            model_prob = float(intent.model_prob)
+            held_price_prob = (
+                float(_entry_held_outcome_price_cents(intent, intent.price_cents)) / 100.0
             )
-            _dep_band = _dep_lane_band(getattr(intent, "decision_lane", None))
-            if _dep_band is not None:
-                _in_range = (
-                    int(_dep_band[0])
-                    <= int(intent.price_cents)
-                    <= int(_dep_band[1])
-                )
-        except Exception:
-            pass
-    if not _in_range:
-        # Allow deep OTM/ITM only if edge is exceptional (> threshold)
-        if not (intent.edge_pct and intent.edge_pct > EXCEPTIONAL_EDGE_THRESHOLD_PCT):
-            logger.warning(
-                "[DEPLOYMENT-SAFETY] %s — Deep OTM/ITM rejection: price=%dc outside side-aware range for side=%s, edge=%.1f%%",
-                intent.ticker, intent.price_cents, _side, intent.edge_pct or 0
-            )
-            # Track metric
-            if SAFETY_METRICS_AVAILABLE:
-                if _side == "yes" and intent.price_cents < 5:
-                    inc_deep_otm_order_rejected(
-                        ticker=intent.ticker,
-                        agent_id=intent.agent_id or "unknown",
-                        price_cents=intent.price_cents,
-                    )
-                else:
-                    inc_deep_itm_order_rejected(
-                        ticker=intent.ticker,
-                        agent_id=intent.agent_id or "unknown",
-                        price_cents=intent.price_cents,
-                    )
-            return f"deployment_safety:deep_otm_itm:price_cents={intent.price_cents}:side={_side}"
-    
-    # Check 2: Model probability distance
-    if intent.model_prob is not None:
-        # CRITICAL FIX: Make deployment safety check side-aware for NO orders
-        # For YES orders: model_prob is P(event happens), price_prob = YES price
-        # For NO orders: model_prob is P(event doesn't happen), price_prob = NO price
-        # The distance check must account for this dual probability space
-        price_prob = intent.price_cents / 100.0
-        
-        # Extract side from intent (handle both "yes"/"no" and "BUY_YES"/"BUY_NO" formats)
-        side_lower = (intent.side or "").lower()
-        is_no_side = "no" in side_lower
-        
-        # For NO orders, the model_prob represents P(NO outcome) which should align with NO price
-        # For YES orders, model_prob represents P(YES outcome) which should align with YES price
-        # The distance calculation is the same in both cases since we're comparing apples-to-apples
-        distance = abs(intent.model_prob - price_prob)
-        
-        # Track in histogram for all orders with model_prob
+            if not (math.isfinite(model_prob) and math.isfinite(held_price_prob)):
+                raise ValueError("non_finite_probability_coordinate")
+        except (TypeError, ValueError):
+            return "deployment_safety:invalid_model_prob_coordinate"
+
+        distance = abs(model_prob - held_price_prob)
         if SAFETY_METRICS_AVAILABLE:
-            observe_model_prob_distance(distance)
-        
+            try:
+                observe_model_prob_distance(distance)
+            except Exception:
+                pass
         if distance > MODEL_PROB_DISTANCE_THRESHOLD:
-            # CRITICAL FIX: Reject orders with excessive model-market probability distance
-            # This prevents the same unrealistic trades that cause -100% losses
-            # Previously this only logged warnings, but now we reject to prevent execution
             logger.warning(
-                "[DEPLOYMENT-SAFETY] %s — Model-market probability distance EXCEEDED: side=%s model=%.2f, price=%.2f, distance=%.2f > threshold=%.2f - REJECTING TRADE",
-                intent.ticker, intent.side, intent.model_prob, price_prob, distance, MODEL_PROB_DISTANCE_THRESHOLD
+                "[DEPLOYMENT-SAFETY] %s — Model-market probability distance EXCEEDED: side=%s action=%s model=%.4f held_price=%.4f distance=%.4f > threshold=%.2f - REJECTING TRADE",
+                intent.ticker,
+                intent.side,
+                intent.action,
+                model_prob,
+                held_price_prob,
+                distance,
+                MODEL_PROB_DISTANCE_THRESHOLD,
             )
-            # Track violation metric
             if SAFETY_METRICS_AVAILABLE:
-                inc_model_prob_distance_violation(
-                    ticker=intent.ticker,
-                    agent_id=intent.agent_id or "unknown",
-                    distance=distance,
-                )
-            # REJECT the order - this is a critical safety check
-            return f"deployment_safety:model_prob_distance_exceeded:distance={distance:.3f}>threshold={MODEL_PROB_DISTANCE_THRESHOLD}"
-            # The safety_check.py script will alert if this happens too frequently
-    
+                try:
+                    inc_model_prob_distance_violation(
+                        ticker=intent.ticker,
+                        agent_id=intent.agent_id or "unknown",
+                        distance=distance,
+                    )
+                except Exception:
+                    pass
+            return (
+                "deployment_safety:model_prob_distance_exceeded:"
+                f"distance={distance:.3f}>threshold={MODEL_PROB_DISTANCE_THRESHOLD}"
+            )
+
     return None
+
+
+def _stake_at_risk_cap_fraction() -> float:
+    """Resolve the global per-entry stake cap as a fraction of account equity.
+
+    ``MERID_MAX_STAKE_PCT_EQUITY`` is canonical.  The legacy
+    ``MERID_MAX_STAKE_PCT_SHARD_CASH`` spelling remains a backwards-compatible
+    alias for existing deployments, but the denominator is intentionally total
+    equity rather than declining free shard cash: open positions consume shard
+    collateral without reducing account wealth, so a free-cash denominator
+    recursively shrinks later independent slots.  ``0`` disables the cap.
+    """
+    raw = os.getenv("MERID_MAX_STAKE_PCT_EQUITY")
+    if raw is None or not str(raw).strip():
+        raw = os.getenv("MERID_MAX_STAKE_PCT_SHARD_CASH", "0.35")
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return 0.35
 
 
 def _derive_live_bankroll_usd() -> Optional[float]:
@@ -15147,8 +15205,11 @@ def _check_bankroll_risk_cap(intent: OrderIntent) -> Optional[OrderResult]:
             effective_max, risk_fraction
         )
 
-    # Calculate notional of this intent
-    intent_notional_usd = intent.count * intent.price_cents / 100.0
+    # Calculate premium notional of the held outcome.  Cross-leg entries use
+    # complement acquisition cost, not the traded leg's price.
+    intent_notional_usd = (
+        intent.count * _entry_held_outcome_price_cents(intent, intent.price_cents) / 100.0
+    )
 
     # Check if this single intent exceeds the effective max
     if intent_notional_usd > effective_max:
@@ -15380,7 +15441,7 @@ def _update_gate_on_fill(intent: OrderIntent, fill_qty_cc: int) -> None:
         from merid.event_venues.kalshi.order_gate import get_pre_trade_gate
         _ptg = get_pre_trade_gate()
         _ptg.mark_submitted(intent.client_tag)
-        _ptg.mark_filled(intent.client_tag, fill_qty_cc, filled_qty_cc=fill_qty_cc)
+        _ptg.mark_filled(intent.client_tag, fill_qty_cc / 100.0, filled_qty_cc=fill_qty_cc)
         # CRITICAL: Record price execution to prevent repeat price execution
         _record_price_execution(intent)
         # Promote canonical entry idempotency record to executed.
@@ -16097,11 +16158,59 @@ def _release_allocated_slot(intent: OrderIntent) -> None:
         logger.debug("[order-router] No slot_id to release for ticker=%s (slot may not have been allocated)", intent.ticker)
 
 
+def _entry_held_outcome_price_cents(intent: OrderIntent, traded_price_cents: float) -> float:
+    """Convert a traded-outcome limit price into held-outcome acquisition cost.
+
+    Normal entries buy the held outcome directly, so the price is unchanged.
+    A cross-leg entry (for example SELL_YES to open long NO) instead acquires
+    the complement outcome at ``100 - price``.  Exposure and loss-budget checks
+    must use that complement cost; using the traded YES price understates the
+    risk of expensive-NO cross-leg entries.
+    """
+    try:
+        price = float(traded_price_cents)
+        if not (0.0 < price < 100.0):
+            return price
+        from merid.event_venues.kalshi.binary_price_space import (
+            parse_kalshi_side,
+            to_kalshi_side,
+        )
+
+        side_text = str(getattr(intent, "side", "") or "")
+        action_text = str(getattr(intent, "action", "") or "").lower()
+        try:
+            outcome, traded_action = parse_kalshi_side(side_text)
+        except Exception:
+            outcome, traded_action = parse_kalshi_side(
+                to_kalshi_side(side_text.lower(), action_text)
+            )
+        held_outcome = (
+            ("yes" if outcome == "no" else "no")
+            if traded_action == "sell"
+            else outcome
+        )
+        if held_outcome != outcome:
+            return 100.0 - price
+        return price
+    except Exception:
+        # Fail conservatively when side parsing itself is unavailable: reserve
+        # the more expensive of the direct and complement outcomes rather than
+        # possibly understating a cross-leg entry's acquisition cost.
+        try:
+            price = float(traded_price_cents or 0.0)
+            if 0.0 < price < 100.0:
+                return max(price, 100.0 - price)
+        except Exception:
+            pass
+        return float(traded_price_cents or 0.0)
+
+
 def _revalidate_allocated_slot_reservation(
     intent: OrderIntent,
     *,
     price_cents: Optional[float] = None,
     count_fp: Optional[Decimal] = None,
+    liquidity_role: Optional[str] = None,
 ) -> Optional[str]:
     """Revalidate the pre-submit slot after late wire price/count mutation.
 
@@ -16133,10 +16242,48 @@ def _revalidate_allocated_slot_reservation(
                 else (getattr(intent, "price_cents", 0) or 0)
             ) or 0
         )
+        held_price_cents = _entry_held_outcome_price_cents(intent, resolved_price_cents)
+
+        # Wire mutations can increase price and/or convert a maker order into
+        # a fee-paying taker after the first sizing pass.  Re-check the
+        # independent 50c worst-case-loss budget at these final economics;
+        # the aggregate slot cap alone would permit a small count at 90c to
+        # become an over-budget position after conversion to 94c+taker fee.
+        try:
+            from merid.prediction.unified_sizing import (
+                risk_scaled_contracts_for_price,
+                risk_scaled_sizing_enabled,
+            )
+
+            if risk_scaled_sizing_enabled():
+                role = (
+                    str(liquidity_role).strip().lower()
+                    if liquidity_role is not None
+                    else _fee_role_for_risk_checks(intent)
+                )
+                from merid.prediction.unified_sizing import compute_fee_cents
+
+                fee_cents = compute_fee_cents(
+                    held_price_cents,
+                    "maker" if role == "maker" else "taker",
+                )
+                loss_budget_max = risk_scaled_contracts_for_price(
+                    held_price_cents,
+                    fee_cents=fee_cents,
+                )
+                if float(resolved_count_fp) > float(loss_budget_max) + 1e-9:
+                    return (
+                        "per_trade_loss_budget_after_wire_mutation:"
+                        f"{float(resolved_count_fp):.2f}ct>{float(loss_budget_max):.2f}ct@"
+                        f"{held_price_cents:.2f}c+{fee_cents:.4f}c_fee"
+                    )
+        except Exception as exc:
+            return f"per_trade_loss_budget_revalidation_error:{type(exc).__name__}"
+
         from merid.risk.global_slot_allocator import get_global_slot_allocator
 
         ok, reason = get_global_slot_allocator().update_slot_reservation(
-            slot_id, resolved_price_cents, float(resolved_count_fp)
+            slot_id, held_price_cents, float(resolved_count_fp)
         )
         if not ok:
             return f"slot_reservation_revalidation_failed:{reason}"
@@ -16952,9 +17099,14 @@ def _prepare_order_for_gate(
             slot_allocator = get_global_slot_allocator()
             asset = extract_asset_from_ticker(intent.ticker) if intent.ticker else None
             if asset:
+                executable_held_price_cents = float(
+                    _entry_held_outcome_price_cents(intent, intent.price_cents)
+                )
                 can_allocate, alloc_reason = slot_allocator.can_allocate(
-                    intent.price_cents, asset, count=float(intent.count or 0.0),
-                    decision_lane=getattr(intent, "decision_lane", None),
+                    executable_held_price_cents,
+                    asset,
+                    count=float(Decimal(qty_cc) / Decimal("100")),
+                    decision_lane=(getattr(intent, "decision_lane", None) or getattr(intent, "entry_lane", None)),
                 )
                 if not can_allocate:
                     latency = (_time.monotonic() - t0) * 1000
@@ -16974,7 +17126,7 @@ def _prepare_order_for_gate(
                     getattr(slot_allocator, "max_exposure_usd", 0.0)
                     or get_fixed_exposure_cap_usd()
                 )
-                order_notional = (qty_cc * intent.price_cents) / 10000.0
+                order_notional = (qty_cc * executable_held_price_cents) / 10000.0
                 if current_exposure + order_notional > max_total_notional:
                     latency = (_time.monotonic() - t0) * 1000
                     logger.warning(
@@ -16989,7 +17141,17 @@ def _prepare_order_for_gate(
                         latency_ms=round(latency, 2),
                     ), None
         except Exception as e:
-            logger.error("[order-router] Executable exposure cap check failed: %s", e)
+            latency = (_time.monotonic() - t0) * 1000
+            logger.error(
+                "[order-router] Executable exposure cap check failed — rejecting fail-closed: %s",
+                e,
+            )
+            return OrderResult(
+                status="rejected",
+                mode=mode,
+                reason="risk_limit_exceeded:executable_cap_check_failed",
+                latency_ms=round(latency, 2),
+            ), None
 
     if (intent.order_type != original_order_type or
         intent.time_in_force != original_tif or
@@ -17692,26 +17854,29 @@ async def _route_live_impl(
             latency_ms=round(latency, 2),
         )
     
-    # CRITICAL FIX: Reject extreme prices that indicate data corruption
-    # Prices < 5¢ or > 99¢ are indicative of bad market data or illiquid markets
-    # This prevents 1¢ orders while allowing valid near-expiry trading (up to 99¢)
-    # Note: 95¢ is a valid price for profit-taking (price_based_sell_threshold=0.95)
-    # CRITICAL FIX (2026-07-22): Exit orders are exempt from the 5c floor - a deep
-    # stop-loss exit below 5c is a legitimate risk-reducing order (position tanked);
-    # blocking it forces the position to ride to 0. The 1-99c hard invariant above
-    # still applies to exits.
-    if intent.price_cents < 5 and not _is_exit_order(intent):
-        logger.error(
-            "[PRICE-REJECT] EXTREME LOW PRICE: ticker=%s price_cents=%d side=%s action=%s "
-            "Price < 5¢ indicates bad market data or illiquid market - REJECTING ORDER",
-            intent.ticker, intent.price_cents, intent.side, intent.action
-        )
-        return OrderResult(
-            status="rejected",
-            mode=_resolve_mode(intent.mode),
-            reason=f"price_validation:price_too_low:price={intent.price_cents}c,min=5c",
-            latency_ms=0.0,
-        )
+    # Entry prices use the shared lane/generic admission authority.  The
+    # superseded flat 5c floor was a second admission authority and blocked
+    # valid canary/probe tail measurements at 1-4c even though those lanes
+    # explicitly own the full venue envelope.  Exits remain exposure-reducing
+    # and bypass entry admission; the 1-99c hard invariant above still applies.
+    if not _is_exit_order(intent):
+        _entry_in_band, _entry_band_lo, _entry_band_hi = _intent_entry_price_band_state(intent)
+        if not _entry_in_band:
+            _entry_lane = getattr(intent, "decision_lane", None) or getattr(intent, "entry_lane", None)
+            logger.error(
+                "[PRICE-REJECT] OUTSIDE ADMISSION BAND: ticker=%s price_cents=%s side=%s action=%s lane=%s band=[%s,%s] - REJECTING ORDER",
+                intent.ticker, intent.price_cents, intent.side, intent.action,
+                _entry_lane, _entry_band_lo, _entry_band_hi,
+            )
+            return OrderResult(
+                status="rejected",
+                mode=_resolve_mode(intent.mode),
+                reason=(
+                    f"price_validation:price_outside_admission_band:"
+                    f"price={intent.price_cents}c,band=[{_entry_band_lo},{_entry_band_hi}]"
+                ),
+                latency_ms=0.0,
+            )
     
     if intent.price_cents > 99:
         logger.error(
@@ -18015,9 +18180,10 @@ async def _route_live_impl(
         allowed, reason = unified_risk.check_order(
             ticker=intent.ticker,
             contracts=intent.count,
-            price_cents=intent.price_cents,
+            price_cents=_entry_held_outcome_price_cents(intent, intent.price_cents),
             category=_rm_category,
-            underlying=_underlying
+            underlying=_underlying,
+            liquidity_role=_fee_role_for_risk_checks(intent),
         )
         
         if not allowed:
@@ -18063,7 +18229,7 @@ async def _route_live_impl(
                 # Window is set only when we have an open position or resting working order, not on submission attempt
                 # This allows retry attempts for IOC orders that don't fill
                 # Check if asset already has exposure in current window
-                if asset and intent.action.lower() == "buy":
+                if asset and not _is_exit_order(intent):
                     import time
                     now = time.time()
                     window_start = int(now // 900) * 900  # Floor to nearest 15-minute boundary
@@ -18080,8 +18246,6 @@ async def _route_live_impl(
                                 f"[ORDER-ROUTER] Per-asset entry limit: {asset} already has exposure in current 15m window "
                                 f"(window={window_start}), rejecting new entry (ticker={intent.ticker}, side={intent.side})"
                             )
-                            # CRITICAL FIX (2026-08-01): Clear window on rejection to allow retry
-                            clear_entry_window_for_asset(asset)
                             return OrderResult(
                                 status="rejected",
                                 mode=intent.mode,
@@ -18097,28 +18261,21 @@ async def _route_live_impl(
 
                 if asset:
                     asset_positions = get_position_cache().get_positions_by_asset(asset)
-                    for pos in asset_positions:
-                        _pos_contracts = Decimal(str(getattr(pos, "contracts", 0) or 0))
-                        if pos.side.lower() == "yes" and _pos_contracts > 0:
-                            existing_yes += _pos_contracts
-                        elif pos.side.lower() == "no" and _pos_contracts < 0:
-                            existing_no += abs(_pos_contracts)
+                    existing_yes, existing_no = _aggregate_positions_by_side(
+                        _filter_positions_live_for_risk(asset_positions)
+                    )
                 
-                # Check per-side limit
-                # CRITICAL FIX (2026-07-24): Extract outcome_side from intent.side to handle both formats
-                side_lower = intent.side.lower() if intent.side else ""
-                if "yes" in side_lower:
-                    outcome_side = "yes"
-                elif "no" in side_lower:
-                    outcome_side = "no"
-                else:
-                    outcome_side = side_lower
-                
-                # CRITICAL FIX (2026-08-01): For exit orders (SELL), subtract from existing instead of add
-                # Exit orders reduce exposure, so they should not be rejected by per-side limits
-                # CRITICAL FIX (2026-08-10): Use canonical signed-YES exit detection, not raw action.
+                # Check per-side limit.  Entries are keyed by the outcome
+                # inventory they acquire (SELL_YES acquires NO); exits are
+                # keyed by the traded outcome they close (SELL_YES closes YES).
                 is_exit_order = _is_exit_order(intent)
-                _intent_count = Decimal(str(intent.count or 0))
+                if is_exit_order:
+                    outcome_side = _outcome_side_for_sizing(intent.side)
+                else:
+                    outcome_side = _held_outcome_side_for_sizing(intent.side, intent.action)
+                _intent_count = Decimal(str(
+                    intent.count_fp if intent.count_fp is not None else (intent.count or 0)
+                ))
 
                 if outcome_side == "yes":
                     if is_exit_order:
@@ -18462,35 +18619,36 @@ async def _route_live_impl(
                     elif _action == "sell":
                         _target_price = max(_bid, _eff_limit) if _bid > 0 else _eff_limit
 
-                # Canonical executable range (matches agent_grid: YES 1-85, NO 15-99).
-                # Prevents false rejection of one-sided late-expiry markets.
-                _tgt_in_range = is_price_in_canonical_range(_target_price, _canonical_side)
-                if not _tgt_in_range:
-                    # 2026-10-26: bounded admission lanes carry their own
-                    # verified price band which can sit above the canonical
-                    # caps (pinned_fav 90-98, window_quota, settlement<=99).
-                    # A lane-stamped intent was admitted inside that band by
-                    # its own gate — re-checking it against the generic band
-                    # rejects canonical-valid lane orders.
+                # Order-specific admission-band check.  Entries use their
+                # lane/generic band; exits may execute anywhere inside the
+                # venue-valid 1-99c envelope.
+                _a5_is_exit = bool(
+                    getattr(intent, "reduce_only", False)
+                    or str(getattr(intent, "entry_or_exit", "") or "").lower() in ("exit", "close")
+                )
+                if _a5_is_exit:
+                    _tgt_in_range = 1 <= _target_price <= 99
+                    _a5_band_lo, _a5_band_hi = 1, 99
+                else:
                     try:
-                        from merid.risk.global_slot_allocator import (
-                            _lane_entry_band_cents,
-                        )
-                        _lane_band_a5 = _lane_entry_band_cents(
-                            getattr(intent, "decision_lane", None)
+                        from merid.risk.global_slot_allocator import entry_price_band_cents
+                        _a5_band_lo, _a5_band_hi = entry_price_band_cents(
+                            getattr(intent, "decision_lane", None) or getattr(intent, "entry_lane", None)
                         )
                     except Exception:
-                        _lane_band_a5 = None
-                    if _lane_band_a5 is not None:
-                        _tgt_in_range = (
-                            _lane_band_a5[0] <= _target_price <= _lane_band_a5[1]
-                        )
+                        _a5_band_lo, _a5_band_hi = 1, 0
+                    try:
+                        _tgt_in_range = float(_a5_band_lo) <= float(_target_price) <= float(_a5_band_hi)
+                    except (TypeError, ValueError):
+                        _tgt_in_range = False
                 if _target_price > 0 and not _tgt_in_range:
                     logger.warning(
-                        "[order-router] A5: market %s price %dc outside side-aware executable range for side=%s",
-                        intent.ticker, _target_price, _canonical_side,
+                        "[order-router] A5: market %s price %sc outside admission band [%s,%s] lane=%s side=%s",
+                        intent.ticker, _target_price, _a5_band_lo, _a5_band_hi,
+                        getattr(intent, "decision_lane", None) or getattr(intent, "entry_lane", None),
+                        _canonical_side,
                     )
-                    return _a5_reject(f"market_condition:price_out_of_side_aware_range:{_target_price}:{_canonical_side}")
+                    return _a5_reject(f"market_condition:price_out_of_admission_band:{_target_price}:{_canonical_side}")
                 _a5_spread_cap = _cfg.max_spread_cents
                 if getattr(intent, "decision_lane", None) == "window_quota":
                     # 2026-10-17: quota pays the spread by design — the lane
@@ -18572,6 +18730,15 @@ async def _route_live_impl(
                 from merid.event_venues.kalshi.shard_funding import get_shard_balances_cached, last_result
 
                 _shards = await get_shard_balances_cached(client, max_age_s=15.0)
+                if not _shards:
+                    latency = (_time.monotonic() - t0) * 1000
+                    _reason = f"shard_balance_unavailable:shard={_resolved_exchange_index}"
+                    logger.error(
+                        "[order-router] %s ticker=%s intent_id=%s - rejecting entry fail-closed",
+                        _reason, _wire_ticker, intent.intent_id,
+                    )
+                    _release_gate_record(intent, _reason)
+                    return OrderResult(status="rejected", mode=mode, reason=_reason, latency_ms=round(latency, 2))
                 if _shards:
                     _shard_cash = _shards.get(int(_resolved_exchange_index), Decimal("0"))
                     # Collateral = exact fractional notional + venue taker fee
@@ -18581,23 +18748,56 @@ async def _route_live_impl(
                         Decimal(str(intent.count_fp)) if intent.count_fp is not None
                         else Decimal(str(intent.count or 0))
                     )
-                    _gate_price = float(intent.price_cents or 0)
+                    # Collateral and stake are acquisition cost of the held
+                    # outcome.  A cross-leg entry such as SELL_YES opening long
+                    # NO must reserve the complement cost, not the traded YES
+                    # leg's price.  (The parabolic fee is symmetric under
+                    # complement, so using the held cost does not distort fees.)
+                    _gate_price = float(_entry_held_outcome_price_cents(intent, intent.price_cents or 0))
                     _gate_price_dec = Decimal(str(_gate_price))
                     from merid.event_venues.kalshi.parabolic_fees import kalshi_fee_cents_exact
                     _gate_fee_cents = kalshi_fee_cents_exact(_gate_price_dec / Decimal("100"), _gate_count_fp, "taker")
                     _need = (_gate_price_dec * _gate_count_fp + _gate_fee_cents) / 100
                     # 2026-10-30: global stake-at-risk cap.  A binary entry's
-                    # maximum loss is its premium (price x count); cap it as a
-                    # fraction of trading-shard cash so the same tail exposure
+                    # maximum loss is its upfront premium plus entry fee; cap it
+                    # as a fraction of total account equity so the same tail exposure
                     # is bounded identically across every lane — a 6x NO@78
                     # maker_bid favorite risked ~38% of a $12 shard on one
                     # settlement while the pinned_fav 2-lot cap only bound its
                     # own lane (KXSOL15M-1715, -$4.68).  ``=0`` disables.
-                    _stake_pct_s = os.getenv("MERID_MAX_STAKE_PCT_SHARD_CASH", "0.35")
-                    _stake_pct = float(_stake_pct_s) if _stake_pct_s else 0.35
+                    # 2026-12-21: the denominator is total equity, not free
+                    # shard cash.  Open positions consume shard collateral but
+                    # do not reduce account wealth; using free cash recursively
+                    # shrank the later independent asset slots and made the
+                    # operator's 2.5% setting a ~6c cap on a $2.50 shard.
+                    _stake_pct = _stake_at_risk_cap_fraction()
                     if _stake_pct > 0 and _shard_cash > 0:
-                        _stake = (_gate_price_dec * _gate_count_fp) / 100
-                        _stake_cap = (_shard_cash * Decimal(str(_stake_pct))).quantize(
+                        # Use the same freshness-bounded equity snapshot as the
+                        # sizing layer.  ``intent.effective_equity_usd`` is a
+                        # caller-supplied hint and may be stale or inflated; a
+                        # stake cap is not a real control if the intent can
+                        # choose its own denominator.
+                        _stake_equity_usd = None
+                        try:
+                            from merid.event_venues.kalshi.bankroll_service_v2 import _BANKROLL_SERVICE_V2
+                            if _BANKROLL_SERVICE_V2 is not None:
+                                _eq_fn = getattr(
+                                    _BANKROLL_SERVICE_V2,
+                                    "get_equity_for_risk_calc_sync_cached",
+                                    None,
+                                )
+                                if callable(_eq_fn):
+                                    _stake_equity_usd = _eq_fn()
+                        except Exception:
+                            _stake_equity_usd = None
+                        if _stake_equity_usd is None or float(_stake_equity_usd) <= 0:
+                            latency = (_time.monotonic() - t0) * 1000
+                            _reason = "stake_at_risk_cap_equity_unavailable"
+                            logger.warning("[order-router] %s ticker=%s intent_id=%s", _reason, _wire_ticker, intent.intent_id)
+                            _release_gate_record(intent, _reason)
+                            return OrderResult(status="rejected", mode=mode, reason=_reason, latency_ms=round(latency, 2))
+                        _stake = (_gate_price_dec * _gate_count_fp + _gate_fee_cents) / 100
+                        _stake_cap = (Decimal(str(_stake_equity_usd)) * Decimal(str(_stake_pct))).quantize(
                             Decimal("0.0001")
                         )
                         if _stake > _stake_cap:
@@ -18630,7 +18830,7 @@ async def _route_live_impl(
                                         _gate_price_dec / Decimal("100"), _cand_fp, "taker"
                                     )
                                     if (
-                                        _gate_price_dec * _cand_fp / 100 <= _stake_cap
+                                        (_gate_price_dec * _cand_fp + _cand_fee) / 100 <= _stake_cap
                                         and (_gate_price_dec * _cand_fp + _cand_fee) / 100
                                         <= _shard_cash
                                     ):
@@ -18703,7 +18903,14 @@ async def _route_live_impl(
                         _release_gate_record(intent, _reason)
                         return OrderResult(status="rejected", mode=mode, reason=_reason, latency_ms=round(latency, 2))
             except Exception as _shard_exc:
-                logger.debug("[order-router] shard collateral gate skipped: %s", _shard_exc)
+                latency = (_time.monotonic() - t0) * 1000
+                _reason = f"shard_collateral_gate_error:{type(_shard_exc).__name__}"
+                logger.error(
+                    "[order-router] shard collateral gate failed for %s — rejecting entry fail-closed: %s",
+                    _wire_ticker, _shard_exc,
+                )
+                _release_gate_record(intent, _reason)
+                return OrderResult(status="rejected", mode=mode, reason=_reason, latency_ms=round(latency, 2))
 
         # client_tag was already set by _run_pre_trade_gate (called by
         # route_order_async before _route_live).  Fallback only if caller
@@ -19346,7 +19553,7 @@ async def _route_live_impl(
                     # the position through the same registration — the
                     # monitor keys per-position lock targets and the
                     # settle-hold contract off it.
-                    decision_lane=getattr(intent, "decision_lane", None),
+                    decision_lane=(getattr(intent, "decision_lane", None) or getattr(intent, "entry_lane", None)),
                 )
             except Exception as _tp_reg_err:
                 logger.warning("[order-router] TP registration failed (non-fatal): %s", _tp_reg_err)
@@ -19468,44 +19675,23 @@ async def _route_live_impl(
         )
 
         # DRY-RUN-TRACE: Fee computation using canonical kalshi_fee_cents
-        # CRASH-007: Validate inputs before fee calculation
-        # CRITICAL: Add price range validation to prevent degenerate trades
-        # Minimum 5 cents prevents 1 cent data quality issues for new entries.
-        # Maximum 95 cents matches profile price_range.max_price_cents for skewed markets.
-        # 2026-07-10: Fixed max from 50c to 95c to match profile kalshi_crypto_15m_v2.yaml.
-        # CRITICAL (2026-08-09): Exits / reduce-only orders must be allowed to close
-        # positions even when the market price is below 5c (e.g. deep stop-loss for
-        # NO-side contracts).  The downstream client.py OTM guard already bypasses
-        # sub-10c prices for reduce_only, and _build_create_order_request allows
-        # reduce-only exits below 10c.
+        # CRASH-007: Validate inputs before fee calculation.  Entries use the
+        # same authoritative lane/generic admission band as the wire builder;
+        # the historical flat 5-95c collar plus per-lane exceptions cannot
+        # represent the canary/probe tail bands and had become a second,
+        # conflicting admission authority.  Exits retain the venue envelope.
         _is_reduce = bool(getattr(intent, "reduce_only", False)) or _is_exit_order(intent)
-        _min_price = 1 if _is_reduce else 5
-        _max_price = 99 if _is_reduce else 95
-        if not _is_reduce and getattr(intent, "decision_lane", None) == "pinned_fav":
-            # 2026-10-17: the pinned-favorite lane admits at 92-98c; the flat
-            # 95c ceiling would reject the top of its own measured band.
-            # Band hi comes from the same env knob the decision layer used.
+        if _is_reduce:
+            _min_price = 1
+            _max_price = 99
+        else:
             try:
-                _max_price = int(float(os.environ.get(
-                    "MERID_PINNED_FAV_PRICE_HI", "98")))
-            except Exception:
-                _max_price = 98
-        if not _is_reduce and getattr(intent, "decision_lane", None) == "window_quota":
-            # 2026-10-17: quota emissions span the lane's own band; the flat
-            # 95c ceiling predates it.
-            try:
-                from merid.prediction import window_quota as _wq_mp
-                _max_price = int(_wq_mp.quota_price_hi())
-            except Exception:
-                _max_price = 97
-        if not _is_reduce and getattr(intent, "decision_lane", None) == "settlement_convergence":
-            try:
-                from merid.prediction.trade_decision import (
-                    MERID_SETTLEMENT_LANE_MAX_PRICE_CENTS,
+                from merid.risk.global_slot_allocator import entry_price_band_cents
+                _min_price, _max_price = entry_price_band_cents(
+                    getattr(intent, "decision_lane", None) or getattr(intent, "entry_lane", None)
                 )
-                _max_price = int(MERID_SETTLEMENT_LANE_MAX_PRICE_CENTS)
             except Exception:
-                _max_price = 99
+                _min_price, _max_price = 1, 0
         if (
             intent.count <= 0
             or intent.price_cents < _min_price
@@ -19645,7 +19831,10 @@ async def _route_live_impl(
                     agent_id=intent.agent_id or intent.source or "unknown",
                     asset=asset or "UNKNOWN",
                     ticker=intent.ticker,
-                    entry_price_cents=float(final_price_cents or intent.price_cents),
+                    entry_price_cents=_entry_held_outcome_price_cents(
+                        intent,
+                        float(final_price_cents or intent.price_cents),
+                    ),
                     edge_pct=getattr(intent, 'edge_pct', 0.0),
                     spread_cents=0,
                     confidence=getattr(intent, 'confidence', 0.5),
@@ -19659,7 +19848,7 @@ async def _route_live_impl(
                     # 5-97c, settlement <=97c) carry their own verified
                     # price band; the profile 25-80c range would reject
                     # every canonical-valid lane order here.
-                    decision_lane=getattr(intent, "decision_lane", None),
+                    decision_lane=(getattr(intent, "decision_lane", None) or getattr(intent, "entry_lane", None)),
                 )
                 
                 # Request slot allocation BEFORE submission
@@ -20387,6 +20576,7 @@ async def _route_live_impl(
                         _slot_reject = _revalidate_allocated_slot_reservation(
                             intent,
                             price_cents=float(final_price_cents),
+                            liquidity_role=("maker" if effective_post_only else "taker"),
                         )
                         if _slot_reject is not None:
                             latency = (_time.monotonic() - t0) * 1000
@@ -20420,6 +20610,21 @@ async def _route_live_impl(
             # post-only submit regardless of revalidation age; rejects refund
             # the lane emission counter via the standard pre-submit path.
             if str(getattr(intent, "decision_lane", "") or "") == "pinned_fav":
+                if _ps_side is None:
+                    latency = (_time.monotonic() - t0) * 1000
+                    logger.warning(
+                        "[PF-SUBMIT-GATE] ticker=%s intent_id=%s reason=book_unavailable "
+                        "— pinned_fav entry rejected fail-closed",
+                        intent.ticker, intent.intent_id,
+                    )
+                    _release_gate_record(intent, "pf_submit_gate:book_unavailable")
+                    _release_allocated_slot(intent)
+                    return OrderResult(
+                        status="rejected",
+                        mode=mode,
+                        reason="pf_submit_gate:book_unavailable",
+                        latency_ms=round(latency, 2),
+                    )
                 _pf_gate_reason = _pinned_fav_submit_gate_reason(intent, _ps_side)
                 if _pf_gate_reason is not None:
                     latency = (_time.monotonic() - t0) * 1000
@@ -20451,6 +20656,7 @@ async def _route_live_impl(
                         intent,
                         price_cents=_tk_px,
                         count_fp=Decimal(str(_tk_ct)),
+                        liquidity_role="taker",
                     )
                     if _slot_reject is not None:
                         latency = (_time.monotonic() - t0) * 1000
@@ -20527,6 +20733,7 @@ async def _route_live_impl(
             _slot_reject = _revalidate_allocated_slot_reservation(
                 intent,
                 price_cents=float(final_price_cents),
+                liquidity_role=("maker" if effective_post_only else "taker"),
             )
             if _slot_reject is not None:
                 latency = (_time.monotonic() - t0) * 1000
@@ -20860,6 +21067,7 @@ async def _route_live_impl(
             _slot_reject = _revalidate_allocated_slot_reservation(
                 intent,
                 price_cents=_conv_final_px,
+                liquidity_role="taker",
             )
             if _slot_reject is not None:
                 logger.warning(
@@ -20954,6 +21162,7 @@ async def _route_live_impl(
                         _slot_reject = _revalidate_allocated_slot_reservation(
                             intent,
                             price_cents=float(final_price_cents),
+                            liquidity_role=("maker" if effective_post_only else "taker"),
                         )
                         if _slot_reject is not None:
                             latency = (_time.monotonic() - t0) * 1000
@@ -21508,7 +21717,7 @@ async def _route_live_impl(
             # CRITICAL FIX (2026-07-21): Clear entry window on exchange rejection
             # Since we don't set window until we have exposure, clearing here is defensive
             # to handle any edge cases where window was set
-            if asset and intent.action.lower() == "buy":
+            if asset and not _is_exit_order(intent):
                 try:
                     with _asset_entry_windows_lock:
                         current_window = int(replay_time() // 900) * 900
@@ -21747,7 +21956,10 @@ async def _route_live_impl(
                 # Remove timeframe suffix
                 import re
                 asset = re.sub(r'(15M|H1|D1|W1|1M|Y)$', '', asset)
-                order_notional = (intent.count * intent.price_cents) / 100.0
+                order_notional = (
+                    float(intent.count or 0.0)
+                    * float(_entry_held_outcome_price_cents(intent, intent.price_cents))
+                ) / 100.0
                 allocator.record_order_submitted(
                     asset,
                     _venue_oid,
@@ -21853,7 +22065,7 @@ async def _route_live_impl(
         # CRITICAL FIX (2026-07-21): Set entry window based on actual exposure state
         # Window is set only when we have a fill or resting order, not on submission
         # This allows retry attempts for IOC orders that don't fill
-        if asset and intent.action.lower() == "buy":
+        if asset and not _is_exit_order(intent):
             has_exposure = _has_fill or _has_remaining
             if has_exposure:
                 try:
@@ -22171,7 +22383,7 @@ async def _route_live_impl(
             try:
                 from merid.risk.unified_risk_manager import get_unified_risk_manager
                 unified_risk = get_unified_risk_manager()
-                if _is_sell:
+                if _is_exit:
                     unified_risk.release(
                         ticker=intent.ticker,
                         contracts=filled_count_fp,
@@ -22180,20 +22392,27 @@ async def _route_live_impl(
                         underlying=_reserved_underlying
                     )
                     logger.info(
-                        "[UNIFIED-RISK] Sell fill released exposure: ticker=%s contracts=%s price=%dc",
+                        "[UNIFIED-RISK] Exit fill released exposure: ticker=%s contracts=%s price=%dc",
                         intent.ticker, filled_count_fp, fill_price_cents
                     )
                 else:
+                    # A cross-leg entry can be a sell on the wire while still
+                    # opening inventory (SELL_YES acquires NO).  Exposure must
+                    # therefore key on entry/exit semantics, not raw action,
+                    # and use held-outcome acquisition cost.
+                    held_fill_price_cents = _entry_held_outcome_price_cents(
+                        intent, float(fill_price_cents)
+                    )
                     unified_risk.record_fill(
                         ticker=intent.ticker,
                         contracts=filled_count_fp,
-                        price_cents=float(fill_price_cents),
+                        price_cents=float(held_fill_price_cents),
                         category=_reserved_category,
                         underlying=_reserved_underlying
                     )
                     logger.info(
-                        "[UNIFIED-RISK] Buy fill recorded exposure: ticker=%s contracts=%s price=%dc",
-                        intent.ticker, filled_count_fp, fill_price_cents
+                        "[UNIFIED-RISK] Entry fill recorded exposure: ticker=%s contracts=%s traded_price=%dc held_price=%.2fc",
+                        intent.ticker, filled_count_fp, fill_price_cents, held_fill_price_cents
                     )
             except Exception as _rr:
                 logger.debug("UnifiedRiskManager fill accounting failed (non-fatal): %s", _rr)
@@ -23088,31 +23307,32 @@ def _run_pre_trade_gate(
         if _upstream_coid:
             _existing = gate.store.lookup(_upstream_coid)
             if _existing is not None:
-                # CRITICAL: Still run price guard even with upstream reservation
-                # to prevent deep OTM longshots from bypassing the check
-                min_price_cents = 10  # CRITICAL FIX: Default fallback 10c to match profile (was 15c)
-                try:
-                    from merid.risk.profiles.crypto_15m_profile import get_active_profile
-                    profile_adapter = get_active_profile()
-                    if profile_adapter and hasattr(profile_adapter.profile, 'guardrails_min_contract_price_cents'):
-                        min_price_cents = profile_adapter.profile.guardrails_min_contract_price_cents
-                except Exception as e:
-                    logger.debug("[order-router] Failed to load min_contract_price_cents from profile: %s, using default 10c", e)
-                
-                if intent.price_cents < min_price_cents:
-                    # CRITICAL FIX (2026-07-12): Release slot on price guard rejection
-                    # CRITICAL FIX (2026-08-01): Use enhanced _release_allocated_slot with retry mechanism
+                # Upstream reservations bypass gate.check(), so they must still
+                # enforce the same authoritative admission band.  Lane-owned
+                # entries use their lane band exclusively; ordinary entries use
+                # the resolved generic profile collar.  Exits/reduce-only close
+                # positions and bypass entry admission.
+                _upstream_is_exit = bool(
+                    getattr(intent, "reduce_only", False)
+                    or str(getattr(intent, "entry_or_exit", "") or "").lower() in ("exit", "close")
+                )
+                _upstream_in_band, _upstream_lo, _upstream_hi = _intent_entry_price_band_state(intent)
+                if not _upstream_is_exit and not _upstream_in_band:
                     _release_allocated_slot(intent)
-                    
+                    _upstream_lane = getattr(intent, "decision_lane", None) or getattr(intent, "entry_lane", None)
                     logger.warning(
-                        "[order-router] PRICE_GUARD_BYPASS_BLOCKED coid=%s ticker=%s side=%s price=%dc < %dc threshold (deep OTM longshot rejected - upstream reservation path)",
-                        _upstream_coid[:16], intent.ticker, intent.side, intent.price_cents, min_price_cents,
+                        "[order-router] PRICE_GUARD_BYPASS_BLOCKED coid=%s ticker=%s side=%s price=%sc outside admission band [%s,%s] lane=%s (upstream reservation path)",
+                        _upstream_coid[:16], intent.ticker, intent.side, intent.price_cents,
+                        _upstream_lo, _upstream_hi, _upstream_lane,
                     )
                     _release_canonical_entry_idempotency(intent)
                     return OrderResult(
                         status="rejected",
                         mode=mode,
-                        reason=f"deep_otm_longshot:price={intent.price_cents}c < {min_price_cents}c threshold",
+                        reason=(
+                            f"price_outside_admission_band:price={intent.price_cents}c "
+                            f"not_in[{_upstream_lo},{_upstream_hi}]:lane={_upstream_lane}"
+                        ),
                         latency_ms=round((_time.monotonic() - t0) * 1000, 2),
                     )
                 
@@ -23156,7 +23376,7 @@ def _run_pre_trade_gate(
             # 2026-10-25: admission lane so banded lanes (pinned_fav
             # 90-98c, window_quota 5-97c) survive the canonical-range
             # price_guard which predates them.
-            decision_lane=getattr(intent, "decision_lane", None),
+            decision_lane=(getattr(intent, "decision_lane", None) or getattr(intent, "entry_lane", None)),
         )
         if not verdict.allowed:
             latency = (_time.monotonic() - t0) * 1000
@@ -23402,9 +23622,10 @@ def _run_shared_risk_guard_and_dedup(
         allowed, reason = guard.check_order(
             ticker=intent.ticker,
             contracts=float(intent.count or 0),
-            price_cents=float(intent.price_cents),
+            price_cents=float(_entry_held_outcome_price_cents(intent, intent.price_cents)),
             category="crypto",
             underlying=asset,
+            liquidity_role=_fee_role_for_risk_checks(intent),
         )
         if not allowed:
             latency = (_time.monotonic() - t0) * 1000
@@ -24249,24 +24470,18 @@ async def _route_order_async_impl(intent: OrderIntent) -> OrderResult:
             latency_ms=round(latency, 2),
         )
     
-    # CRITICAL: Enforce 10c minimum entry price to match profile price_range [10c, 70c]
-    # This prevents orders at lottery-ticket prices (e.g., 1-5c) that have
-    # statistically poor win rates (10.4% for prices < $0.30 based on 2026-07-03 analysis)
-    # 2026-07-05 RESEARCH FIX: Lowered from 25c to 10c to allow NO-side entries in high-probability markets
-    # Profile config uses 10-70c range for momentum-based trading
-    # Strategy: enter cheap (10-70c) with real edge, avoid risky high-end markets (>70c)
-    # Exception: Allow orders below 10c if source is "hedge_engine" (hedge orders have their own checks)
-    # CRITICAL FIX (2026-08-08): Reduce-only/exit orders must be allowed below 10c so that
-    # positions can be closed at the prevailing market price; the 10c floor is an entry guard.
+    # Enforce only the venue-valid lower boundary here.  Admission floors are
+    # lane/profile-owned upstream; a hard 10c floor would silently re-veto the
+    # canary lane's full-range measurement domain after those gates passed.
     is_exit = getattr(intent, "reduce_only", False) or getattr(intent, "is_exit_order", False) or getattr(intent, "entry_or_exit", None) == "exit"
-    if intent.price_cents < 10 and intent.source != "hedge_engine" and not is_exit:
+    if intent.price_cents < 1 and intent.source != "hedge_engine" and not is_exit:
         latency = (_time.monotonic() - t0) * 1000
         logger.error(
-            f"[MIN-PRICE-VIOLATION] Order rejected: price_cents={intent.price_cents} < 10c minimum | "
+            f"[MIN-PRICE-VIOLATION] Order rejected: price_cents={intent.price_cents} below 1c venue minimum | "
             f"ticker={intent.ticker} | side={intent.side} | count={intent.count} | source={intent.source}"
         )
         logger.info(
-            "[ORDER-BLOCKED] ticker=%s reason=MIN_PRICE_VIOLATION side=%s count=%s price_cents=%d",
+            "[ORDER-BLOCKED] ticker=%s reason=MIN_PRICE_VIOLATION side=%s count=%s price_cents=%s",
             intent.ticker,
             intent.side,
             intent.count,
@@ -24275,7 +24490,7 @@ async def _route_order_async_impl(intent: OrderIntent) -> OrderResult:
         return OrderResult(
             status="rejected",
             mode=get_venue_gate().mode,
-            reason=f"min_price_violation:price_cents={intent.price_cents}<10",
+            reason=f"min_price_violation:price_cents={intent.price_cents}<1",
             latency_ms=round(latency, 2),
         )
     
@@ -24720,7 +24935,7 @@ async def _route_order_async_impl(intent: OrderIntent) -> OrderResult:
             # Window is set only when we have an open position or resting working order, not on submission attempt
             # This allows retry attempts for IOC orders that don't fill
             # Check if asset already has exposure in current window
-            if asset and intent.action.lower() == "buy":
+            if asset and not _is_exit_order(intent):
                 import time
                 now = time.time()
                 window_start = int(now // 900) * 900  # Floor to nearest 15-minute boundary
@@ -24752,23 +24967,20 @@ async def _route_order_async_impl(intent: OrderIntent) -> OrderResult:
 
             if asset:
                 asset_positions = get_position_cache().get_positions_by_asset(asset)
-                existing_yes, existing_no = _aggregate_positions_by_side(asset_positions)
+                existing_yes, existing_no = _aggregate_positions_by_side(
+                    _filter_positions_live_for_risk(asset_positions)
+                )
             
-            # Check per-side limit
-            # CRITICAL FIX (2026-07-24): Extract outcome_side from intent.side to handle both formats
-            side_lower = intent.side.lower() if intent.side else ""
-            if "yes" in side_lower:
-                outcome_side = "yes"
-            elif "no" in side_lower:
-                outcome_side = "no"
-            else:
-                outcome_side = side_lower
-            
-            # CRITICAL FIX (2026-08-01): For exit orders (SELL), subtract from existing instead of add
-            # Exit orders reduce exposure, so they should not be rejected by per-side limits
-            # CRITICAL FIX (2026-08-10): Use canonical signed-YES exit detection, not raw action.
+            # Check per-side limit.  Entries are keyed by acquired inventory;
+            # exits are keyed by the traded outcome they close.
             is_exit_order = _is_exit_order(intent)
-            _intent_count = Decimal(str(intent.count or 0))
+            if is_exit_order:
+                outcome_side = _outcome_side_for_sizing(intent.side)
+            else:
+                outcome_side = _held_outcome_side_for_sizing(intent.side, intent.action)
+            _intent_count = Decimal(str(
+                intent.count_fp if intent.count_fp is not None else (intent.count or 0)
+            ))
 
             if outcome_side == "yes":
                 if is_exit_order:

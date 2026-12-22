@@ -165,9 +165,9 @@ class TestCrypto15mProfileLoading:
                 assert profile.venue_max_category_notional_pct == 0.0, "venue_max_category_notional_pct should be 0.0 (disabled)"
                 assert profile.agent_max_notional_pct == 0.0, "agent_max_notional_pct should be 0.0 (disabled)"
                 
-                # Verify fixed exposure cap is set to $11.00
-                assert profile.risk_policy_fixed_exposure_cap_usd == 11.0, \
-                    f"risk_policy_fixed_exposure_cap_usd should be 11.0, got {profile.risk_policy_fixed_exposure_cap_usd}"
+                # Verify fixed exposure cap is set to $2.50
+                assert profile.risk_policy_fixed_exposure_cap_usd == 2.50, \
+                    f"risk_policy_fixed_exposure_cap_usd should be 2.50, got {profile.risk_policy_fixed_exposure_cap_usd}"
             else:
                 # Check that USD values are computed and positive
                 assert profile.venue_max_single_order_usd > 0, "venue_max_single_order_usd should be positive"
@@ -1179,5 +1179,5 @@ def test_profile_adapter_defaults_match_3_percent_risk_limit():
     
     # Verify fixed exposure cap is configured
     risk_policy = profile_yaml.get('risk_policy', {})
-    assert risk_policy.get('fixed_exposure_cap_usd') == 11.00, \
-        "Fixed exposure cap should be $11.00"
+    assert risk_policy.get('fixed_exposure_cap_usd') == 2.50, \
+        "Fixed exposure cap should be $2.50"

@@ -58,8 +58,12 @@ def _patch_economics_isolation(monkeypatch) -> None:
         "merid.prediction.trade_decision.MERID_MARKET_ANCHOR_MAX_W", 0.0
     )
     # EPC off -> the effective edge compared at the gate is exactly net_edge,
-    # keeping the fixture inside the canary window deterministically.
+    # keeping the fixture inside the canary window deterministically.  The
+    # synthetic p_yes_model is intentionally far from the Bachelier raw prior;
+    # this suite isolates admission-bound propagation, so the anti-inflation
+    # guard is not the behavior under test here.
     monkeypatch.setenv("MERID_EMPIRICAL_CAL_MODE", "off")
+    monkeypatch.setenv("MERID_TAIL_CALIBRATION_DEVIATION_GUARD", "1.0")
     # 2026-10-15: a marginal-edge candidate on a 17c contract is structurally
     # counter-model (p_no < 0.5), so the directional gate vetoes it before the
     # canary window is reached.  This suite isolates the admission-bound
@@ -67,6 +71,11 @@ def _patch_economics_isolation(monkeypatch) -> None:
     # covered in tests/test_trade_decision_release_gates.py.
     monkeypatch.setattr(
         "merid.prediction.trade_decision.MERID_COUNTER_MODEL_GATE", False
+    )
+    # The cheap-tail overlay is a separate lane experiment; leaving the
+    # production env enabled makes this suite depend on its evolving thresholds.
+    monkeypatch.setattr(
+        "merid.prediction.trade_decision.MERID_CHEAP_TAIL_CANARY_ENABLED", False
     )
     # No live evidence / tail calibrator -> evidence_ok stays True; the
     # production calibrator blocks every canary-window edge in this fixture.
@@ -76,6 +85,13 @@ def _patch_economics_isolation(monkeypatch) -> None:
     )
     monkeypatch.setattr(
         "merid.prediction.trade_decision._load_live_evidence",
+        lambda *a, **k: None,
+    )
+    # Streaming calibration is production-cohort state and therefore not
+    # deterministic under a test runner's data tree.  This suite isolates the
+    # admission-bound contract; streaming bounds are covered separately.
+    monkeypatch.setattr(
+        "merid.prediction.streaming_calibration.streaming_bound_detail",
         lambda *a, **k: None,
     )
 
@@ -105,7 +121,7 @@ def _canary_decision(monkeypatch, *, route: str = "taker"):
         regime="normal",
         min_required_edge=0.05,
         settlement_reference="cfb_rti_live",
-        p_yes_model=0.73,  # p_no=0.27 -> net_edge = 0.27-0.24 = +3c
+        p_yes_model=0.70,  # p_no=0.30 -> canary-window net edge after the current reserve stack
         entry_price_basis="ask",
         adverse_selection_reserve=0.0,
         route=route,
@@ -157,10 +173,10 @@ def test_non_canary_selection_keeps_route_bound(monkeypatch):
         spot_price=100.0,
         strike_price=100.0,
         seconds_to_expiry=600.0,
-        yes_bid_cents=83.0,
-        yes_ask_cents=83.0,
-        no_bid_cents=17.0,
-        no_ask_cents=17.0,
+        yes_bid_cents=70.0,
+        yes_ask_cents=70.0,
+        no_bid_cents=30.0,
+        no_ask_cents=30.0,
         yes_depth_cc=200.0,
         no_depth_cc=200.0,
         fee_per_contract_cents=1.0,
@@ -170,7 +186,7 @@ def test_non_canary_selection_keeps_route_bound(monkeypatch):
         regime="normal",
         min_required_edge=0.02,
         settlement_reference="cfb_rti_live",
-        p_yes_model=0.637,  # net_edge ~= 10.3c >> 2c bound
+        p_yes_model=0.55,  # strong full-bound NO edge after the current reserve stack
         entry_price_basis="ask",
         route="taker",
         indicators={"quote_owner": "WS_FRESH_VERIFIED"},
@@ -279,6 +295,37 @@ def test_side_ev_row_carries_decision_lane(monkeypatch):
     row = _build_side_ev_row(d, "no", dict(d.indicators or {}), None, None)
     assert row["decision_lane"] == "canary_taker"
     assert row["selected"] is True
+
+
+def test_side_ev_policy_band_is_lane_aware(monkeypatch):
+    """Audit policy eligibility must not reapply the retired global collar."""
+    from dataclasses import replace
+
+    from merid.execution.decision_audit_ledger import _build_side_ev_row
+
+    d0 = _canary_decision(monkeypatch)
+    br = d0.no_edge_breakdown
+    assert br is not None
+    d = replace(
+        d0,
+        no_edge_breakdown=replace(br, executable_entry_price=0.97),
+    )
+
+    row = _build_side_ev_row(d, "no", dict(d.indicators or {}), None, None)
+    assert row["decision_lane"] == "canary_taker"
+    assert row["executable_entry_price_cents"] == 97
+    assert row["eligible_for_policy"] is True
+
+    fallback_indicators = dict(d.indicators or {})
+    fallback_indicators.pop("decision_lane", None)
+    fallback_indicators["entry_lane"] = "canary_taker"
+    fallback_row = _build_side_ev_row(d, "no", fallback_indicators, None, None)
+    assert fallback_row["eligible_for_policy"] is True
+
+    indicators = dict(d.indicators or {})
+    indicators["decision_lane"] = "not_a_live_lane"
+    unknown_row = _build_side_ev_row(d, "no", indicators, None, None)
+    assert unknown_row["eligible_for_policy"] is False
 
 
 # ── durable attempt record carries the submitted parameters ──────────

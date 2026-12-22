@@ -1,86 +1,73 @@
-"""Test position limit fix (2026-07-14).
+"""Regression tests for live-resolved position-count limits.
 
-This test verifies that per-side position limits are set to 1 to match
-max_single_order_contracts=1 and prevent position accumulation.
-
-Bug: max_yes_position and max_no_position were set to 5, allowing accumulation
-of up to 5 contracts per side despite max_single_order_contracts=1. This caused
-multi-contract exit orders to be required to close accumulated positions.
-
-Fix: Reduced max_yes_position and max_no_position to 1 in kalshi_crypto_15m_v2.yaml.
+The original 2026-07-14 test asserted the then-current single-contract doctrine
+(``max_single_order_contracts == 1`` and per-side contract caps of 1).  That
+doctrine is obsolete: production now uses fractional contracts with a higher
+hard per-order ceiling, while the independent safety invariant is the number of
+*open positions* per asset.  These tests verify the current resolver contract:
+the profile carries the ceiling and the production env may lower, but never
+raise, the per-asset/global position-count caps.
 """
 
-import pytest
 from pathlib import Path
+
 import yaml
 
-
-class TestPositionLimitFix:
-    """Test that per-side position limits match single-contract entry limit."""
-    
-    def test_max_yes_position_is_1(self):
-        """Verify max_yes_position is 1 to match max_single_order_contracts."""
-        profile_path = Path("config/profiles/kalshi_crypto_15m_v2.yaml")
-        assert profile_path.exists(), "Profile YAML not found"
-        
-        with open(profile_path, 'r', encoding='utf-8') as f:
-            profile_data = yaml.safe_load(f)
-        
-        agent_defaults = profile_data.get("agent_defaults", {})
-        max_yes = agent_defaults.get("max_yes_position")
-        
-        assert max_yes == 1, \
-            f"max_yes_position should be 1 to match max_single_order_contracts=1, got {max_yes}"
-    
-    def test_max_no_position_is_1(self):
-        """Verify max_no_position is 1 to match max_single_order_contracts."""
-        profile_path = Path("config/profiles/kalshi_crypto_15m_v2.yaml")
-        assert profile_path.exists(), "Profile YAML not found"
-        
-        with open(profile_path, 'r', encoding='utf-8') as f:
-            profile_data = yaml.safe_load(f)
-        
-        agent_defaults = profile_data.get("agent_defaults", {})
-        max_no = agent_defaults.get("max_no_position")
-        
-        assert max_no == 1, \
-            f"max_no_position should be 1 to match max_single_order_contracts=1, got {max_no}"
-    
-    def test_max_single_order_contracts_is_1(self):
-        """Verify max_single_order_contracts is 1."""
-        profile_path = Path("config/profiles/kalshi_crypto_15m_v2.yaml")
-        assert profile_path.exists(), "Profile YAML not found"
-        
-        with open(profile_path, 'r', encoding='utf-8') as f:
-            profile_data = yaml.safe_load(f)
-        
-        contract_caps = profile_data.get("contract_caps", {})
-        max_single = contract_caps.get("max_single_order_contracts")
-        
-        assert max_single == 1, \
-            f"max_single_order_contracts should be 1, got {max_single}"
-    
-    def test_position_limits_match_entry_limit(self):
-        """Verify per-side position limits match single-contract entry limit."""
-        profile_path = Path("config/profiles/kalshi_crypto_15m_v2.yaml")
-        assert profile_path.exists(), "Profile YAML not found"
-        
-        with open(profile_path, 'r', encoding='utf-8') as f:
-            profile_data = yaml.safe_load(f)
-        
-        agent_defaults = profile_data.get("agent_defaults", {})
-        contract_caps = profile_data.get("contract_caps", {})
-        
-        max_yes = agent_defaults.get("max_yes_position")
-        max_no = agent_defaults.get("max_no_position")
-        max_single = contract_caps.get("max_single_order_contracts")
-        
-        # All should be 1 to prevent position accumulation
-        assert max_yes == max_single == 1, \
-            f"max_yes_position ({max_yes}) should match max_single_order_contracts ({max_single})"
-        assert max_no == max_single == 1, \
-            f"max_no_position ({max_no}) should match max_single_order_contracts ({max_single})"
+from merid.config.live_config import reset_resolved_live_config, resolve_live_config
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+def _profile_data() -> dict:
+    profile_path = Path("config/profiles/kalshi_crypto_15m_v2.yaml")
+    assert profile_path.exists(), "Profile YAML not found"
+    with open(profile_path, "r", encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+def test_profile_has_explicit_positions_per_asset_key():
+    """Position-count cardinality must not be inferred only from contract caps."""
+    agent_defaults = _profile_data().get("agent_defaults", {})
+    assert "max_positions_per_asset" in agent_defaults
+    assert int(agent_defaults["max_positions_per_asset"]) >= 1
+    assert int(agent_defaults.get("max_concurrent_positions", 0)) == 5
+
+
+def test_resolved_position_caps_honor_lower_env_values(monkeypatch):
+    """Production's 1-per-asset / 5-global posture resolves through live config."""
+    monkeypatch.setenv("MERID_MAX_POSITIONS_PER_ASSET", "1")
+    monkeypatch.setenv("MERID_MAX_CONCURRENT_POSITIONS", "5")
+    monkeypatch.setenv("MERID_MAX_CONTRACTS_PER_ORDER", "6")
+    reset_resolved_live_config()
+    try:
+        cfg = resolve_live_config(force=True)
+        assert cfg.max_positions_per_asset == 1
+        assert cfg.max_concurrent_positions == 5
+        assert cfg.max_contracts_per_order == 6
+    finally:
+        reset_resolved_live_config()
+
+
+def test_env_cannot_raise_positions_per_asset_above_profile(monkeypatch):
+    """A hostile or mistaken env raise must resolve to the safer profile ceiling."""
+    profile_cap = int(
+        _profile_data().get("agent_defaults", {}).get("max_positions_per_asset", 11)
+    )
+    monkeypatch.setenv("MERID_MAX_POSITIONS_PER_ASSET", str(profile_cap + 1))
+    reset_resolved_live_config()
+    try:
+        cfg = resolve_live_config(force=True)
+        assert cfg.max_positions_per_asset == profile_cap
+        assert any("Max positions-per-asset override rejected" in c for c in cfg.conflicts_caught)
+    finally:
+        reset_resolved_live_config()
+
+
+def test_env_cannot_raise_global_concurrent_positions(monkeypatch):
+    """The global concurrent-position count is likewise a one-way safety cap."""
+    monkeypatch.setenv("MERID_MAX_CONCURRENT_POSITIONS", "99")
+    reset_resolved_live_config()
+    try:
+        cfg = resolve_live_config(force=True)
+        assert cfg.max_concurrent_positions == 5
+        assert any("Max concurrent-positions override rejected" in c for c in cfg.conflicts_caught)
+    finally:
+        reset_resolved_live_config()

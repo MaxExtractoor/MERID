@@ -196,6 +196,7 @@ def test_build_create_order_request_resolves_stp_from_explicit_intent():
 
 def test_build_create_order_request_computes_max_execution_cost_from_ev():
     intent = _make_intent("yes", "buy", entry_or_exit="entry", count=2)
+    intent.decision_lane = "canary_taker"  # lane band admits the low-price fixture
     intent.all_in_cost_cents = 22.0  # 20c price + 2c fee
     intent.ev_net_cents = 33.0       # p=0.55 -> break-even at 55c/contract
     intent.fee_cents = 2.0
@@ -215,6 +216,7 @@ def test_build_create_order_request_computes_max_execution_cost_from_ev():
 
 def test_build_create_order_request_computes_max_execution_cost_from_p_selected():
     intent = _make_intent("no", "buy", entry_or_exit="entry", count=1)
+    intent.decision_lane = "canary_taker"  # lane band admits the low-price fixture
     intent.p_selected = 0.55
     intent.fee_cents = 0.0
     req = _build_create_order_request(

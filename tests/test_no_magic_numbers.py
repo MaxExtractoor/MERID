@@ -184,23 +184,33 @@ class TestDeepOTMPolicy:
         assert result is not None, "Sell orders should be subject to deep OTM check"
         assert "deep_otm_disallowed" in result
 
-    def test_deep_otm_policy_config_logs_at_info_level(self):
-        """Test that DEEP_OTM_POLICY_CONFIG logs at INFO level, not ERROR."""
-        # Verify by checking source code that logs use logger.info instead of logger.error
-        import inspect
-        from merid.event_venues.kalshi.order_router import _validate_deep_otm_policy
-        
-        source = inspect.getsource(_validate_deep_otm_policy)
-        
-        # Check that DEEP_OTM_POLICY_CONFIG uses logger.info
-        assert 'logger.info' in source and 'DEEP_OTM_POLICY_CONFIG' in source, \
-            "DEEP_OTM_POLICY_CONFIG should use logger.info"
-        
-        # Check that logger.error is NOT used for DEEP_OTM_POLICY_CONFIG
-        lines = source.split('\n')
-        for line in lines:
-            if 'DEEP_OTM_POLICY_CONFIG' in line and 'logger.error' in line:
-                raise AssertionError("DEEP_OTM_POLICY_CONFIG should NOT use logger.error")
+    def test_lane_owned_prices_use_lane_band_not_legacy_collar(self):
+        """Lane-owned entries use their own band; unlaned entries use 25-80c."""
+        ordinary = MockOrderIntent(
+            ticker="KXBTC15M-26MAR2501",
+            action="buy",
+            side="yes",
+            price_cents=3,
+        )
+        assert _validate_deep_otm_policy(ordinary) is not None
+
+        lane_stamped = MockOrderIntent(
+            ticker="KXBTC15M-26MAR2501",
+            action="buy",
+            side="yes",
+            price_cents=3,
+        )
+        lane_stamped.decision_lane = "canary_taker"
+        assert _validate_deep_otm_policy(lane_stamped) is None
+
+        fallback_stamped = MockOrderIntent(
+            ticker="KXBTC15M-26MAR2501",
+            action="buy",
+            side="yes",
+            price_cents=97,
+        )
+        fallback_stamped.entry_lane = "canary_taker"
+        assert _validate_deep_otm_policy(fallback_stamped) is None
 
 
 class TestUnderlyingPlausibility:
@@ -356,8 +366,10 @@ class TestRiskParametersConstants:
             )
             assert MIN_KALSHI_PRICE_CENTS == 1
             assert MAX_KALSHI_PRICE_CENTS == 99
-            assert DEEP_OTM_CHEAP_CENTS == 10
-            assert DEEP_OTM_EXPENSIVE_CENTS == 75
+            # Legacy deep-OTM names are compatibility aliases for the venue-valid
+            # outer envelope; lane/profile bands own admission.
+            assert DEEP_OTM_CHEAP_CENTS == MIN_KALSHI_PRICE_CENTS == 1
+            assert DEEP_OTM_EXPENSIVE_CENTS == MAX_KALSHI_PRICE_CENTS == 99
             assert isinstance(ENFORCE_DEEP_OTM_POLICY, bool)
             assert ENFORCE_DEEP_OTM_POLICY is True, "ENFORCE_DEEP_OTM_POLICY should be True (enabled to block deep OTM longshots)"
             assert isinstance(ENFORCE_PROB_PRICE_CONSISTENCY, bool)

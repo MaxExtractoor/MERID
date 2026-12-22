@@ -448,6 +448,20 @@ def test_strip_entry_released_on_terminal_nonfill(throttle_path, monkeypatch):
     assert dr.release_strip_entry(None, ts=now + 50) is False
 
 
+def test_release_strip_entries_for_ticker_frees_early_full_exit(throttle_path, monkeypatch):
+    """A full pre-settlement exit ends market risk and must release correlation budget."""
+    monkeypatch.setenv("MERID_STRIP_CONC_EV_MARGIN_CENTS", "3.0")
+    now = 1_700_000_000.0
+    ticker = "KXBTC15M-EARLY-EXIT"
+    dr.record_strip_entry("no", 5.0, ts=now, decision_id="a", ticker=ticker)
+
+    assert dr.strip_concentration_block("no", 9.0, ts=now + 30) == "strip_same_side_open:no"
+    assert dr.release_strip_entries_for_ticker(ticker, ts=now + 40) == 1
+    assert dr.strip_concentration_block("no", 9.0, ts=now + 45) is None
+    assert dr.release_strip_entries_for_ticker(ticker, ts=now + 50) == 0
+    assert dr.release_strip_entries_for_ticker(None, ts=now + 50) == 0
+
+
 def test_release_strip_entry_spans_prior_strip(throttle_path, monkeypatch):
     """An order can straddle a window boundary (submitted 14:59, terminal
     15:01).  Release must find the entry in the PRIOR strip key, not just the

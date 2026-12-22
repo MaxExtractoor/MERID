@@ -523,26 +523,28 @@ class UnifiedEdgeComputer:
             )
         
         # Check 2.75: Minimum contract price floor (longshot trap prevention)
-        min_price_cents = 10  # 2026-07-11: Canonical price band (10c) - aligned with GlobalSlotAllocator
+        # Generic fallback only; lane-owned admission remains downstream in
+        # entry_price_band_cents().  This legacy checker has no lane context.
+        min_price_cents = 25
         try:
             from merid.risk.profiles.crypto_15m_profile import get_active_profile
             profile_adapter = get_active_profile()
             if profile_adapter and hasattr(profile_adapter.profile, 'guardrails_min_contract_price_cents'):
                 min_price_cents = profile_adapter.profile.guardrails_min_contract_price_cents
         except Exception as e:
-            logger.debug("[EDGE-CHECK] Failed to load min_contract_price_cents from profile: %s, using default 10c", e)
+            logger.debug("[EDGE-CHECK] Failed to load min_contract_price_cents from profile: %s, using generic fallback 25c", e)
         
         # Check 2.76: Maximum contract price ceiling (low-profit trap prevention)
-        # CRITICAL FIX (2026-08-01): Updated to 85c to match expanded canonical range (1c-85c)
-        # 2026-07-12: Canonical price band (75c) - aligned with GlobalSlotAllocator
-        max_price_cents = 85  # Default fallback (85 cents / $0.85) - updated from 75c for 15m crypto volatility
+        # Generic fallback only; lane-owned admission remains downstream in
+        # entry_price_band_cents().  This legacy checker has no lane context.
+        max_price_cents = 80
         try:
             from merid.risk.profiles.crypto_15m_profile import get_active_profile
             profile_adapter = get_active_profile()
             if profile_adapter and hasattr(profile_adapter.profile, 'guardrails_max_contract_price_cents'):
                 max_price_cents = profile_adapter.profile.guardrails_max_contract_price_cents
         except Exception as e:
-            logger.debug("[EDGE-CHECK] Failed to load max_contract_price_cents from profile: %s, using default 85c", e)
+            logger.debug("[EDGE-CHECK] Failed to load max_contract_price_cents from profile: %s, using generic fallback 80c", e)
         
         # Get contract price from mid_price_cents (ContractState only has mid_price_cents)
         # For YES contracts, mid_price_cents is the YES price

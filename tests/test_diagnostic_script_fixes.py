@@ -28,7 +28,7 @@ class TestDiagnosticScriptYAMLPathResolution:
         """Test that guardrails_per_window_risk_pct is at top level, not nested.
         
         2026-07-10: This test is disabled as the configuration structure has changed.
-        guardrails_per_window_risk_pct has been disabled in favor of fixed $1 exposure cap.
+        guardrails_per_window_risk_pct has been disabled in favor of fixed $2.50 exposure cap.
         """
         pytest.skip("Test disabled - configuration structure changed, guardrails_per_window_risk_pct disabled")
     
@@ -36,7 +36,7 @@ class TestDiagnosticScriptYAMLPathResolution:
         """Test that guardrails_total_venue_risk_pct is at top level, not nested.
         
         2026-07-10: This test is disabled as the configuration structure has changed.
-        guardrails_total_venue_risk_pct has been disabled in favor of fixed $1 exposure cap.
+        guardrails_total_venue_risk_pct has been disabled in favor of fixed $2.50 exposure cap.
         """
         pytest.skip("Test disabled - configuration structure changed, guardrails_total_venue_risk_pct disabled")
     
@@ -44,7 +44,7 @@ class TestDiagnosticScriptYAMLPathResolution:
         """Test that venue.max_total_notional_pct is nested under venue.
         
         2026-07-10: This test is disabled as the configuration structure has changed.
-        venue.max_total_notional_pct has been disabled in favor of fixed $1 exposure cap.
+        venue.max_total_notional_pct has been disabled in favor of fixed $2.50 exposure cap.
         """
         pytest.skip("Test disabled - configuration structure changed, venue.max_total_notional_pct disabled")
     
@@ -72,7 +72,7 @@ class TestDiagnosticScriptYAMLPathResolution:
         """Test that agent_defaults.max_notional_pct is nested under agent_defaults.
         
         2026-07-10: This test is disabled as the configuration structure has changed.
-        agent_defaults.max_notional_pct has been disabled in favor of fixed $1 exposure cap.
+        agent_defaults.max_notional_pct has been disabled in favor of fixed $2.50 exposure cap.
         """
         pytest.skip("Test disabled - configuration structure changed, agent_defaults.max_notional_pct disabled")
     
@@ -132,7 +132,7 @@ class TestAgentGridConfiguration:
     def test_max_orders_per_15m_window_value(self):
         """Test that max_orders_per_15m_window is 12, not 5.
 
-        2026-07-17: This field was removed when the stack moved to a fixed $1
+        2026-07-17: This field was removed when the stack moved to a fixed $2.50
         global slot allocator. The exposure cap is now the single source of truth.
         """
         pytest.skip("max_orders_per_15m_window removed 2026-07-17; $1 global slot allocator is the limit")
@@ -243,6 +243,7 @@ class TestWindowTrackingImplementation:
             total_resting_exposure_usd=0.0,
             daily_loss_enabled=False,
             max_daily_loss_usd=float('inf'),
+            drawdown_halt_enabled=False,
             drawdown_halt_pct=0.20,
             drawdown_unwind_pct=0.25,
             peak_equity_usd=1000.0,
@@ -299,7 +300,7 @@ class TestAssetCoverage:
         """Test that all 5 assets have max_notional_pct defined.
         
         2026-07-10: This test is disabled as the configuration structure has changed.
-        max_notional_pct has been disabled in favor of fixed $1 exposure cap.
+        max_notional_pct has been disabled in favor of fixed $2.50 exposure cap.
         """
         pytest.skip("Test disabled - configuration structure changed, max_notional_pct disabled")
     
@@ -328,16 +329,19 @@ class TestAssetCoverage:
 
 
 class Test75cSweetSpotThreshold:
-    """Test that the 75c sweet spot threshold is correctly implemented (2026-07-12 expanded from 50c)."""
+    """Test outer-envelope aliases plus current generic profile admission."""
 
     def test_deep_otm_expensive_cents_value(self):
-        """Test that DEEP_OTM_EXPENSIVE_CENTS is 75 (2026-07-12 update)."""
-        from merid.event_venues.kalshi.risk_parameters import DEEP_OTM_EXPENSIVE_CENTS
+        """Test that DEEP_OTM_EXPENSIVE_CENTS aliases the 1-99c outer envelope."""
+        from merid.event_venues.kalshi.risk_parameters import (
+            DEEP_OTM_EXPENSIVE_CENTS,
+            MAX_KALSHI_PRICE_CENTS,
+        )
 
-        assert DEEP_OTM_EXPENSIVE_CENTS == 75
+        assert DEEP_OTM_EXPENSIVE_CENTS == MAX_KALSHI_PRICE_CENTS == 99
 
     def test_75c_threshold_in_profile_yaml(self):
-        """Test that 75c threshold is reflected in profile YAML."""
+        """Test that current profile thresholds are reflected in YAML."""
         profile_path = Path("c:/Dev/MERID/config/profiles/kalshi_crypto_15m_v2.yaml")
         with open(profile_path, 'r', encoding='utf-8') as f:
             profile = yaml.safe_load(f)
@@ -352,6 +356,5 @@ class Test75cSweetSpotThreshold:
         universe = profile['universe']
         assert universe['max_spread_cents'] == 20  # 2026-07-12: Aligned with industry research - 20c max for 15m crypto
 
-        # Check guardrails max_contract_price_cents (entry price threshold)
-        # 2026-07-12: Updated to 75c for canonical range (10-75c)
-        assert guardrails['max_contract_price_cents'] == 75
+        # Generic profile admission band ceiling; lane-owned bands can differ.
+        assert guardrails['max_contract_price_cents'] == 80

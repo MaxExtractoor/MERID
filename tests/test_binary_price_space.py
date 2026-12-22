@@ -200,21 +200,17 @@ class TestPriceRangeChecking:
     """Test price range checking functions."""
     
     def test_is_price_in_canonical_range(self):
-        """Test canonical entry range (side-aware: YES 10c-95c, NO 25c-95c)."""
-        # 2026-09-03: side-aware range; 2026-10-31: YES ceiling raised 75->95.
-        assert is_price_in_canonical_range(10, "yes") == True
-        assert is_price_in_canonical_range(75, "yes") == True
-        assert is_price_in_canonical_range(95, "yes") == True
-        assert is_price_in_canonical_range(50, "yes") == True
-        assert is_price_in_canonical_range(9, "yes") == False
-        assert is_price_in_canonical_range(96, "yes") == False
-        assert is_price_in_canonical_range(25, "no") == True
-        assert is_price_in_canonical_range(75, "no") == True
-        assert is_price_in_canonical_range(95, "no") == True
-        assert is_price_in_canonical_range(50, "no") == True
-        assert is_price_in_canonical_range(24, "no") == False
-        assert is_price_in_canonical_range(10, "no") == False
-        assert is_price_in_canonical_range(96, "no") == False
+        """Canonical range is the venue-valid 1-99c envelope, not admission."""
+        for side in ("yes", "no"):
+            assert is_price_in_canonical_range(1, side) is True
+            assert is_price_in_canonical_range(10, side) is True
+            assert is_price_in_canonical_range(25, side) is True
+            assert is_price_in_canonical_range(75, side) is True
+            assert is_price_in_canonical_range(96, side) is True
+            assert is_price_in_canonical_range(99, side) is True
+            assert is_price_in_canonical_range(0, side) is False
+            assert is_price_in_canonical_range(100, side) is False
+        assert is_price_in_canonical_range(50, "invalid") is False
 
     def test_is_price_in_crisis_range(self):
         """Test crisis range (side-aware: YES 1c-99c, NO 5c-99c)."""
@@ -270,13 +266,12 @@ class TestPriceRangeChecking:
         assert is_price_in_flb_edge_band(50, "yes") == False
     
     def test_clamp_to_canonical_range(self):
-        """Test clamping to canonical entry range (10c-95c)."""
-        # Legacy symmetric clamp; ceiling raised 75->95 on 2026-10-31.
-        assert clamp_to_canonical_range(5) == 10
+        """Test clamping to the venue-valid 1-99c envelope."""
+        assert clamp_to_canonical_range(5) == 5
         assert clamp_to_canonical_range(90) == 90
         assert clamp_to_canonical_range(50) == 50
-        assert clamp_to_canonical_range(0) == 10
-        assert clamp_to_canonical_range(100) == 95
+        assert clamp_to_canonical_range(0) == 1
+        assert clamp_to_canonical_range(100) == 99
     
     def test_clamp_to_crisis_range(self):
         """Test clamping to crisis range."""
@@ -296,8 +291,8 @@ class TestPriceRangeChecking:
     
     def test_get_price_range_for_condition(self):
         """Test getting price range for condition."""
-        # Normal regime is canonical 10c-95c (ceiling raised 2026-10-31).
-        assert get_price_range_for_condition(False) == (10, 95)
+        # Normal regime is the venue-valid envelope, not an admission band.
+        assert get_price_range_for_condition(False) == (1, 99)
         assert get_price_range_for_condition(True) == (5, 99)   # Extreme (crisis)
 
 
@@ -411,7 +406,7 @@ class TestCanonicalBinaryMarketState:
     
     def test_is_yes_in_range_normal(self):
         """Test YES price in range check (normal regime)."""
-        # Normal canonical YES range is 10c-95c (raised 2026-10-31).
+        # Normal YES range is the venue-valid 1-99c envelope.
         state = CanonicalBinaryMarketState(
             ticker="KXBTC-TEST",
             yes_bid_cents=50,
@@ -424,10 +419,16 @@ class TestCanonicalBinaryMarketState:
         state.yes_bid_cents = 95
         assert state.is_yes_in_range(is_extreme=False) == True
 
-        state.yes_bid_cents = 9
+        state.yes_bid_cents = 1
+        assert state.is_yes_in_range(is_extreme=False) == True
+
+        state.yes_bid_cents = 99
+        assert state.is_yes_in_range(is_extreme=False) == True
+
+        state.yes_bid_cents = 0
         assert state.is_yes_in_range(is_extreme=False) == False
 
-        state.yes_bid_cents = 96
+        state.yes_bid_cents = 100
         assert state.is_yes_in_range(is_extreme=False) == False
     
     def test_is_yes_in_range_extreme(self):
@@ -447,7 +448,7 @@ class TestCanonicalBinaryMarketState:
     
     def test_is_no_in_range_normal(self):
         """Test NO price in range check (normal regime)."""
-        # Normal canonical NO range is 25c-95c (side-aware since 2026-09-03).
+        # Normal NO range is the venue-valid 1-99c envelope.
         state = CanonicalBinaryMarketState(
             ticker="KXBTC-TEST",
             no_bid_cents=50,
@@ -460,10 +461,16 @@ class TestCanonicalBinaryMarketState:
         state.no_bid_cents = 95
         assert state.is_no_in_range(is_extreme=False) == True
 
-        state.no_bid_cents = 24
+        state.no_bid_cents = 1
+        assert state.is_no_in_range(is_extreme=False) == True
+
+        state.no_bid_cents = 99
+        assert state.is_no_in_range(is_extreme=False) == True
+
+        state.no_bid_cents = 0
         assert state.is_no_in_range(is_extreme=False) == False
 
-        state.no_bid_cents = 96
+        state.no_bid_cents = 100
         assert state.is_no_in_range(is_extreme=False) == False
     
     def test_is_no_in_range_extreme(self):

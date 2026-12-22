@@ -1348,25 +1348,56 @@ def test_working_partial_retains_full_slot_reservation_source_guard():
     assert update_pos > final_pos
 
 
-def test_router_risk_sizing_recomputes_fee_at_final_price_source_guard():
-    import inspect
-    import merid.event_venues.kalshi.order_router as router_module
+def test_router_risk_sizing_recomputes_fee_at_final_held_outcome_price(monkeypatch):
+    """Cross-leg entries size and fee at the acquired outcome's complement cost."""
+    import merid.prediction.unified_sizing as unified_sizing
+    from merid.event_venues.kalshi.order_router import (
+        OrderIntent,
+        _apply_risk_based_order_sizing,
+    )
 
-    src = inspect.getsource(router_module._apply_risk_based_order_sizing)
-    assert "FINAL router price and effective liquidity role" in src
-    assert "_compute_fee_cents(\n                float(price_cents)" in src
-    assert "int(price_cents)" not in src
-    fallback_pos = src.find("_intent_fee = getattr")
-    recompute_pos = src.find("_estimated_fee_cents = float(_compute_fee_cents")
-    assert recompute_pos > 0
-    assert fallback_pos > recompute_pos
+    captured = {}
+
+    def fake_fee(price_cents, role):
+        captured["fee_price_cents"] = price_cents
+        captured["fee_role"] = role
+        return 0.175
+
+    def fake_compute_order_size(**kwargs):
+        captured["price_cents"] = kwargs.get("price_cents")
+        captured["side"] = kwargs.get("side")
+        captured["estimated_fee_cents"] = kwargs.get("estimated_fee_cents")
+        captured["liquidity_role"] = kwargs.get("liquidity_role")
+        return 1.0, Decimal("0.10"), {"reason": "ok"}
+
+    monkeypatch.setattr(unified_sizing, "compute_fee_cents", fake_fee)
+    monkeypatch.setattr(unified_sizing, "compute_order_size", fake_compute_order_size)
+
+    intent = OrderIntent(
+        ticker="KXBTC15M-HELDPRICE", side="SELL_YES", action="sell",
+        entry_or_exit="entry", price_cents=90, count=1.0,
+        count_fp=Decimal("1.0"), post_only=False, aggressiveness=1.0,
+        time_in_force="ioc",
+    )
+
+    sized = _apply_risk_based_order_sizing(intent, bankroll_usd=Decimal("10"))
+
+    assert sized == Decimal("1.0")
+    # SELL_YES at a 90c YES price acquires long NO at 10c.  Both the local
+    # fee recomputation and unified sizing must use that held-outcome cost.
+    assert captured["fee_price_cents"] == pytest.approx(10.0)
+    assert captured["price_cents"] == pytest.approx(10.0)
+    assert captured["side"] == "no"
+    assert captured["estimated_fee_cents"] == pytest.approx(0.175)
+    assert captured["fee_role"] == captured["liquidity_role"] == "taker"
 
 
-def test_router_sizing_normalizes_kalshi_side_vocabulary_for_strip_cap():
-    """BUY_NO/SELL_YES must not bypass yes/no-keyed correlated-strip sizing."""
-    from merid.event_venues.kalshi.order_router import _outcome_side_for_sizing
-    import inspect
-    import merid.event_venues.kalshi.order_router as router_module
+def test_router_sizing_distinguishes_traded_and_held_outcome_sides():
+    """Traded-leg depth logic and inventory-risk logic must not share side space."""
+    from merid.event_venues.kalshi.order_router import (
+        _held_outcome_side_for_sizing,
+        _outcome_side_for_sizing,
+    )
 
     assert _outcome_side_for_sizing("BUY_NO") == "no"
     assert _outcome_side_for_sizing("SELL_NO") == "no"
@@ -1374,8 +1405,11 @@ def test_router_sizing_normalizes_kalshi_side_vocabulary_for_strip_cap():
     assert _outcome_side_for_sizing("SELL_YES") == "yes"
     assert _outcome_side_for_sizing("no") == "no"
 
-    src = inspect.getsource(router_module._apply_risk_based_order_sizing)
-    assert "side = _outcome_side_for_sizing(intent.side)" in src
+    assert _held_outcome_side_for_sizing("BUY_NO", "buy") == "no"
+    assert _held_outcome_side_for_sizing("SELL_NO", "sell") == "yes"
+    assert _held_outcome_side_for_sizing("BUY_YES", "buy") == "yes"
+    assert _held_outcome_side_for_sizing("SELL_YES", "sell") == "no"
+    assert _held_outcome_side_for_sizing("no", "buy") == "no"
 
 
 def test_exit_fills_do_not_mutate_entry_slot_to_exit_quantity_source_guard():
@@ -1552,6 +1586,9 @@ def test_late_wire_slot_revalidation_updates_and_rejects_atomically(monkeypatch)
     )
 
     monkeypatch.setattr(gsa, "_get_resolved_or_default", lambda: None)
+    # This test exercises reservation arithmetic, not the conservative
+    # pre-resolution $2.50 ceiling; pin the allocator lookup directly.
+    monkeypatch.setattr(gsa, "get_fixed_exposure_cap_usd", lambda: 3.0)
     monkeypatch.setenv("MERID_FIXED_EXPOSURE_CAP_USD", "3.0")
     monkeypatch.setenv("MERID_MAX_EXPOSURE_USD", "3.0")
     monkeypatch.setattr(gsa.GlobalSlotAllocator, "MIN_ENTRY_CENTS", 25)
@@ -1582,6 +1619,63 @@ def test_late_wire_slot_revalidation_updates_and_rejects_atomically(monkeypatch)
     )
     assert reject is not None and "slot_reservation_revalidation_failed" in reject
     assert allocator.get_total_exposure() == pytest.approx(2.7)
+    gsa.reset_global_slot_allocator()
+
+
+def test_late_wire_revalidation_enforces_loss_budget_and_complement_cost(monkeypatch):
+    """Final wire economics, not admission economics, bind the 50c loss budget."""
+    from merid.risk import global_slot_allocator as gsa
+    from merid.event_venues.kalshi.order_router import (
+        OrderIntent,
+        _entry_held_outcome_price_cents,
+        _revalidate_allocated_slot_reservation,
+    )
+
+    monkeypatch.setattr(gsa, "_get_resolved_or_default", lambda: None)
+    monkeypatch.setattr(gsa, "get_fixed_exposure_cap_usd", lambda: 3.0)
+    monkeypatch.setattr(gsa.GlobalSlotAllocator, "MIN_ENTRY_CENTS", 25)
+    monkeypatch.setattr(gsa.GlobalSlotAllocator, "MAX_ENTRY_CENTS", 99)
+    monkeypatch.setenv("MERID_RISK_SCALED_SIZING_ENABLED", "1")
+    monkeypatch.setenv("MERID_PER_TRADE_LOSS_BUDGET_CENTS", "50")
+    gsa.reset_global_slot_allocator()
+    allocator = gsa.get_global_slot_allocator()
+    allocated, reason, slot_id = allocator.request_allocation(gsa.AllocationRequest(
+        agent_id="BTC_15M", asset="BTC", ticker="KXBTC15M-LATEWIRE-RISK",
+        entry_price_cents=80, edge_pct=5.0, spread_cents=1, count=0.55,
+    ))
+    assert allocated, reason
+
+    intent = OrderIntent(
+        ticker="KXBTC15M-LATEWIRE-RISK", side="yes", action="buy",
+        price_cents=80, count=0.55, count_fp=Decimal("0.55"),
+    )
+    intent._allocated_slot_id = slot_id
+
+    # 90c+taker fee still fits at 0.55ct; 94c+taker fee does not.  The failed
+    # mutation must leave the prior valid reservation untouched.
+    assert _revalidate_allocated_slot_reservation(
+        intent, price_cents=90, liquidity_role="taker"
+    ) is None
+    assert allocator.get_total_exposure() == pytest.approx(0.495)
+    reject = _revalidate_allocated_slot_reservation(
+        intent, price_cents=94, liquidity_role="taker"
+    )
+    assert reject is not None and "per_trade_loss_budget_after_wire_mutation" in reject
+    assert allocator.get_total_exposure() == pytest.approx(0.495)
+
+    # A cross-leg SELL_YES entry acquires long NO at the complement price.  The
+    # slot must reserve the 10c NO cost, not the 90c traded YES price.
+    monkeypatch.setenv("MERID_RISK_SCALED_SIZING_ENABLED", "0")
+    cross_intent = OrderIntent(
+        ticker="KXBTC15M-LATEWIRE-RISK", side="SELL_YES", action="sell",
+        price_cents=90, count=1.0, count_fp=Decimal("1.0"),
+    )
+    cross_intent._allocated_slot_id = slot_id
+    assert _entry_held_outcome_price_cents(cross_intent, 90) == pytest.approx(10.0)
+    assert _revalidate_allocated_slot_reservation(
+        cross_intent, price_cents=90, liquidity_role="taker"
+    ) is None
+    assert allocator.get_total_exposure() == pytest.approx(0.10)
     gsa.reset_global_slot_allocator()
 
 
@@ -1987,6 +2081,37 @@ def test_aggregate_positions_by_side_counts_positive_canonical_no_inventory():
 
     assert no_total == Decimal("1.75")
     assert yes_total == Decimal("0.75")
+
+
+def test_filter_positions_live_for_risk_excludes_expired_rows(monkeypatch):
+    """Expired cache rows must not consume next-window per-side capacity."""
+    from types import SimpleNamespace
+    import merid.event_venues.kalshi.market_filter as market_filter
+    import merid.event_venues.kalshi.order_router as router
+
+    expiry_by_ticker = {
+        "EXPIRED": 900.0,
+        "LIVE": 1100.0,
+        "UNPARSEABLE": 0.0,
+    }
+    monkeypatch.setattr(
+        market_filter,
+        "parse_expiry_from_ticker",
+        lambda ticker: expiry_by_ticker[ticker],
+    )
+    monkeypatch.setattr(router._time, "time", lambda: 1000.0)
+    monkeypatch.setenv("MERID_SLOT_EXPIRY_BUFFER_SECONDS", "15")
+
+    rows = [
+        SimpleNamespace(market_id="EXPIRED", contracts=Decimal("1")),
+        SimpleNamespace(market_id="LIVE", contracts=Decimal("1")),
+        SimpleNamespace(market_id="UNPARSEABLE", contracts=Decimal("1")),
+    ]
+
+    assert [p.market_id for p in router._filter_positions_live_for_risk(rows)] == [
+        "LIVE",
+        "UNPARSEABLE",
+    ]
 
 
 def test_order_attempt_payload_preserves_final_wire_economics_not_candidate_values(tmp_path, monkeypatch):

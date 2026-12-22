@@ -14,33 +14,37 @@ Policy:
 - Changes to trading behavior require changes to config/constants, not
   sneaking in random literals in code.
 
-SINGLE SOURCE OF TRUTH (2026-07-16):
-- Price range constants (10-75c canonical range) are defined here
-- All other files must import from this module, not define their own constants
-- See docs/CANONICAL_PRICE_RANGE_CONSTANTS.md for full documentation
+SINGLE SOURCE OF TRUTH (2026-12-21):
+- Admission price bands are lane-aware and resolve through
+  merid.risk.global_slot_allocator.entry_price_band_cents().
+- The legacy constants below are compatibility aliases only.  They represent
+  the venue-valid 1-99c outer envelope, not permission to enter a trade.
 """
 
 from typing import Final
 
 # ============================================================================
 # PRICE BAND CONSTANTS (cents)
-# ── SINGLE SOURCE OF TRUTH FOR CANONICAL PRICE RANGE ─────────────────────
-# Canonical 10-75c range for 15m Kalshi crypto trading system
-# All price range logic must use these constants
+# ── VENUE-VALID BINARY PRICE ENVELOPE ────────────────────────────────────
+# Kalshi binary prices are treated here as venue-valid across the inclusive
+# cent-indexed 1-99c envelope.  Admission bands are narrower and
+# lane/profile-owned; do not use these outer constants as trading permission.
 
 MIN_KALSHI_PRICE_CENTS: Final[int] = 1
 MAX_KALSHI_PRICE_CENTS: Final[int] = 99
-DEFAULT_KALSHI_PRICE_CENTS: Final[int] = 42  # 2026-07-12: Changed to 42 (midpoint of 10-75c range)
+DEFAULT_KALSHI_PRICE_CENTS: Final[int] = 42  # neutral fallback placeholder, not an admission-band midpoint
 
-# CANONICAL PRICE RANGE (10-75c) - SINGLE SOURCE OF TRUTH
-CANONICAL_MIN_PRICE_CENTS: Final[int] = 10  # Lower bound of canonical range
-CANONICAL_MAX_PRICE_CENTS: Final[int] = 75  # Upper bound of canonical range
-# Rationale: 10-75c range matches actual market conditions and dynamic_take_profit zones (25-70c)
-# Fixed $1 exposure model: cheaper entries enable easier loss recovery
+# VENUE-VALID OUTER ENVELOPE (1-99c) — compatibility aliases only.
+# These are not admission bands.  Lane-owned entries must use their own lane
+# band; ordinary entries use the resolved generic profile collar (25-80c in
+# production) via entry_price_band_cents().
+CANONICAL_MIN_PRICE_CENTS: Final[int] = MIN_KALSHI_PRICE_CENTS
+CANONICAL_MAX_PRICE_CENTS: Final[int] = MAX_KALSHI_PRICE_CENTS
 
-# Legacy aliases (for backwards compatibility, will be deprecated)
-DEEP_OTM_CHEAP_CENTS: Final[int] = CANONICAL_MIN_PRICE_CENTS  # 2026-07-12: Lower bound (10c) maintained for low-profit trap prevention
-DEEP_OTM_EXPENSIVE_CENTS: Final[int] = CANONICAL_MAX_PRICE_CENTS  # 2026-07-12: Expanded to 75c - YES prices consistently 60-97c in current market conditions
+# Legacy aliases retained so stale imports fail neither at import time nor
+# silently resurrect the superseded 10-75c admission collar.
+DEEP_OTM_CHEAP_CENTS: Final[int] = CANONICAL_MIN_PRICE_CENTS
+DEEP_OTM_EXPENSIVE_CENTS: Final[int] = CANONICAL_MAX_PRICE_CENTS
 
 MAX_PRICE_DIFFERENCE_CENTS: Final[int] = 50  # Max realistic price jump (data error threshold)  
 
@@ -102,11 +106,10 @@ def calculate_flb_position_multiplier(price_cents: int, side: str) -> float:
         else:
             return FLB_NORMAL_MULTIPLIER  # 100% size - normal zone
 
-# Minimum price for opening orders (anti-dust)
+# Legacy opening-price compatibility aliases.  These are not the admission
+# contract; entry bands are lane/profile-owned through entry_price_band_cents().
 MIN_OPEN_PRICE_CENTS: Final[int] = 2
-MAX_OPEN_PRICE_CENTS: Final[int] = CANONICAL_MAX_PRICE_CENTS  # 2026-07-12: Expanded to 85c for current market conditions
-# Rationale: Sweet spot for optimal sizing is 5c-85c (cheaper entries = easier loss recovery)
-# Fixed $1 exposure cap applies regardless of price
+MAX_OPEN_PRICE_CENTS: Final[int] = MAX_KALSHI_PRICE_CENTS
 
 # ============================================================================
 # PROBABILITY THRESHOLDS (0.0 - 1.0)

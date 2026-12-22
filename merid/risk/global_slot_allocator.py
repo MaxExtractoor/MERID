@@ -1,15 +1,15 @@
 """
 Global Slot Allocator for 15m Kalshi Crypto Trading
 
-Enforces hard $11 exposure cap across all 5 assets with slot-based position management.
-Each contract consumes its entry price from the $11 cap, and slots free up on exit.
+Enforces the hard $2.50 exposure cap across all 5 assets with slot-based position management.
+Each contract consumes its entry price from the cap, and slots free up on exit.
 
 Key Rules:
-- Max 11 contracts per trade (hard cap, still bounded by the $11 exposure cap)
-- Entry price must be 25-80c (hard enforcement; env-overridable via
+- Max 6 contracts per order (hard cap, still bounded by the $2.50 exposure cap)
+- Entry price must be 25-80c for ordinary candidates (hard enforcement; env-overridable via
   MERID_MIN_ENTRY_CENTS / MERID_MAX_ENTRY_CENTS)
-- Total exposure across all 5 assets ≤ $11 (hard enforcement)
-- Sequential trading: new entries blocked until $11 frees up
+- Total exposure across all 5 assets ≤ $2.50 (hard enforcement)
+- At most 1 live position per asset and 5 live positions globally
 - Re-entry allowed when positions close (slot recycling)
 - Portfolio-level optimization using numerical methods for optimal allocation
 """
@@ -43,23 +43,22 @@ def _get_resolved_or_default() -> Optional[Any]:
     return None
 
 
-# Maximum contracts per order under the fixed $11 exposure cap.
-# 2026-11-14: Raised to 11 for the 11-contract entry target; total ≤ $11.
-# This module-level value is only the unresolved profile fallback.  Runtime
-# clamps must call get_max_contracts_per_order() so resolved live config and
-# env-lowered safety caps cannot be bypassed through a stale import alias.
-MAX_CONTRACTS_PER_ORDER = 11
+# Maximum contracts per order under the fixed $2.50 exposure cap.
+# Runtime clamps must call get_max_contracts_per_order() so resolved live
+# config and env-lowered safety caps cannot be bypassed through a stale import alias.
+MAX_CONTRACTS_PER_ORDER = 6
 
 
 def get_fixed_exposure_cap_usd() -> float:
     """Return the authoritative resolved fixed exposure cap in USD.
 
-    The profile ceiling is $11.  Env safety overrides may lower it before the
+    The profile ceiling is $2.50.  Env safety overrides may lower it before the
     startup resolver completes, but must never raise it merely because live
     config resolution has not run yet.  If both historical aliases are present,
     use the lower value fail-closed.
     """
-    profile_cap = 11.00
+    profile_cap = 2.50
+    unresolved_fallback_cap = 2.50
     resolved = _get_resolved_or_default()
     if resolved is not None and getattr(resolved, "fixed_exposure_cap_usd", None) is not None:
         return float(resolved.fixed_exposure_cap_usd)
@@ -72,8 +71,8 @@ def get_fixed_exposure_cap_usd() -> float:
                 env_caps.append(float(raw))
         except (TypeError, ValueError):
             continue
-    cap = min(env_caps) if env_caps else profile_cap
-    return max(0.0, min(float(cap), profile_cap))
+    cap = min(env_caps) if env_caps else unresolved_fallback_cap
+    return max(0.0, min(float(cap), unresolved_fallback_cap, profile_cap))
 
 
 def get_max_contracts_per_order() -> int:
@@ -89,6 +88,42 @@ def get_max_contracts_per_order() -> int:
         return min(env_cap, int(MAX_CONTRACTS_PER_ORDER))
     except (TypeError, ValueError):
         return int(MAX_CONTRACTS_PER_ORDER)
+
+
+def get_max_positions_per_asset() -> int:
+    """Return the authoritative resolved per-asset position cap.
+
+    Position-count limits are safety constraints, not sizing targets.  The
+    one-position-per-asset invariant is the conservative fallback before live
+    config resolution; env may lower or explicitly confirm it, but may never
+    raise the profile ceiling.
+    """
+    resolved = _get_resolved_or_default()
+    if resolved is not None and getattr(resolved, "max_positions_per_asset", None) is not None:
+        return max(1, int(resolved.max_positions_per_asset))
+    try:
+        env_cap = int(os.getenv("MERID_MAX_POSITIONS_PER_ASSET", "1"))
+        return max(1, min(env_cap, 1))
+    except (TypeError, ValueError):
+        return 1
+
+
+def get_max_concurrent_positions() -> int:
+    """Return the authoritative global live-position cardinality cap.
+
+    Five crypto series x one position per asset implies five, but the global
+    cap is enforced independently at the allocator chokepoint so a future
+    per-asset increase or an unexpected asset cannot silently expand portfolio
+    cardinality.  Pre-resolution defaults fail closed at five.
+    """
+    resolved = _get_resolved_or_default()
+    if resolved is not None and getattr(resolved, "max_concurrent_positions", None) is not None:
+        return max(1, int(resolved.max_concurrent_positions))
+    try:
+        env_cap = int(os.getenv("MERID_MAX_CONCURRENT_POSITIONS", "5"))
+        return max(1, min(env_cap, 5))
+    except (TypeError, ValueError):
+        return 5
 
 
 class SlotStatus(Enum):
@@ -156,6 +191,7 @@ class PositionSlot:
     # basis; while the slot is still a pre-fill/working reservation this stays
     # None and exposure remains the worst-case count*limit reservation.
     cost_basis_usd: Optional[float] = None
+    decision_lane: Optional[str] = None
 
     @property
     def exposure_usd(self) -> float:
@@ -182,7 +218,7 @@ Slot = PositionSlot
 _LANE_BID_SPREAD_ALLOWANCE_CENTS = 10
 
 
-def _lane_entry_band_cents(decision_lane: Optional[str]) -> Optional[Tuple[int, int]]:
+def _lane_entry_band_cents(decision_lane: Optional[str]) -> Optional[Tuple[float, float]]:
     """Bounded admission lanes carry their own verified price band, wider
     than the profile entry range (25-80c).  A lane-stamped request was
     admitted inside that band by its own gate; re-checking it against the
@@ -192,13 +228,16 @@ def _lane_entry_band_cents(decision_lane: Optional[str]) -> Optional[Tuple[int, 
     ordinary candidates, which keep the profile band."""
     if not decision_lane:
         return None
+    decision_lane = str(decision_lane).strip().lower()
+    if not decision_lane:
+        return None
     try:
         if decision_lane == "pinned_fav":
             from merid.prediction import directional_regime as _dr
-            return int(_dr._pinned_fav_lo()), int(_dr._pinned_fav_hi())
+            return float(_dr._pinned_fav_lo()), float(_dr._pinned_fav_hi())
         if decision_lane == "window_quota":
             from merid.prediction import window_quota as _wq
-            return int(_wq.quota_price_lo()), int(_wq.quota_price_hi())
+            return float(_wq.quota_price_lo()), float(_wq.quota_price_hi())
         if decision_lane == "settlement_convergence":
             from merid.prediction.trade_decision import (
                 MERID_SETTLEMENT_LANE_MAX_PRICE_CENTS,
@@ -215,7 +254,7 @@ def _lane_entry_band_cents(decision_lane: Optional[str]) -> Optional[Tuple[int, 
                 _sz_lo = 90
             return (
                 max(GlobalSlotAllocator.MIN_ENTRY_CENTS, _sz_lo),
-                int(MERID_SETTLEMENT_LANE_MAX_PRICE_CENTS),
+                float(MERID_SETTLEMENT_LANE_MAX_PRICE_CENTS),
             )
         if decision_lane == "current_build_provisional":
             # 2026-11-08: the provisional lane's approved domain is
@@ -230,8 +269,8 @@ def _lane_entry_band_cents(decision_lane: Optional[str]) -> Optional[Tuple[int, 
                 domain_price_min_cents,
             )
             return (
-                max(1, int(domain_price_min_cents()) - _LANE_BID_SPREAD_ALLOWANCE_CENTS),
-                int(domain_price_max_cents()) - 1,
+                max(1, float(domain_price_min_cents()) - _LANE_BID_SPREAD_ALLOWANCE_CENTS),
+                float(domain_price_max_cents()) - 1,
             )
         if decision_lane == "threshold_cell":
             # Union of the registered cell price bands (half-open max, so
@@ -246,10 +285,10 @@ def _lane_entry_band_cents(decision_lane: Optional[str]) -> Optional[Tuple[int, 
             return (
                 max(
                     1,
-                    min(int(c.price_min_cents) for c in THRESHOLD_CELLS)
+                    min(float(c.price_min_cents) for c in THRESHOLD_CELLS)
                     - _LANE_BID_SPREAD_ALLOWANCE_CENTS,
                 ),
-                max(int(c.price_max_cents) for c in THRESHOLD_CELLS) - 1,
+                max(float(c.price_max_cents) for c in THRESHOLD_CELLS) - 1,
             )
         if decision_lane == "evidence_cell_escape":
             # Escape admissions live inside the same bounded live-entry
@@ -260,8 +299,8 @@ def _lane_entry_band_cents(decision_lane: Optional[str]) -> Optional[Tuple[int, 
                 domain_price_min_cents,
             )
             return (
-                max(1, int(domain_price_min_cents()) - _LANE_BID_SPREAD_ALLOWANCE_CENTS),
-                int(domain_price_max_cents()) - 1,
+                max(1, float(domain_price_min_cents()) - _LANE_BID_SPREAD_ALLOWANCE_CENTS),
+                float(domain_price_max_cents()) - 1,
             )
         if decision_lane in ("canary_taker", "canary_maker"):
             # 2026-12-21 (operator directive): the canary measurement probe
@@ -292,9 +331,9 @@ def _lane_entry_band_cents(decision_lane: Optional[str]) -> Optional[Tuple[int, 
             return (
                 max(
                     1,
-                    int(EMM_PRICE_LO_CENTS) - _LANE_BID_SPREAD_ALLOWANCE_CENTS,
+                    float(EMM_PRICE_LO_CENTS) - _LANE_BID_SPREAD_ALLOWANCE_CENTS,
                 ),
-                int(EMM_PRICE_HI_CENTS) - 1,
+                float(EMM_PRICE_HI_CENTS) - 1,
             )
         if decision_lane == "late_edge_probe":
             # Lane domain is 10-69.99c own-side bid, TTE 60-120s, post-only —
@@ -306,30 +345,92 @@ def _lane_entry_band_cents(decision_lane: Optional[str]) -> Optional[Tuple[int, 
             return (
                 max(
                     1,
-                    int(_dr_lep._late_edge_probe_lo())
+                    float(_dr_lep._late_edge_probe_lo())
                     - _LANE_BID_SPREAD_ALLOWANCE_CENTS,
                 ),
-                int(_dr_lep._late_edge_probe_hi()),
+                float(_dr_lep._late_edge_probe_hi()),
             )
         if decision_lane == "trend_yes_hi":
             from merid.prediction import directional_regime as _dr_tcb
             return (
                 max(
                     1,
-                    int(_dr_tcb._trend_yes_hi_lo())
+                    float(_dr_tcb._trend_yes_hi_lo())
                     - _LANE_BID_SPREAD_ALLOWANCE_CENTS,
                 ),
-                int(_dr_tcb._trend_yes_hi_hi()),
+                float(_dr_tcb._trend_yes_hi_hi()),
             )
+        if decision_lane == "cheap_tail_canary":
+            return (
+                float(os.environ.get("MERID_CHEAP_TAIL_CANARY_MIN_PRICE_CENTS", "20")),
+                float(os.environ.get("MERID_CHEAP_TAIL_CANARY_MAX_PRICE_CENTS", "34")),
+            )
+        if decision_lane == "drift_fav":
+            from merid.prediction import drift_lane as _dl_alloc
+            return float(_dl_alloc.drift_price_lo()), float(_dl_alloc.drift_price_hi())
+        if decision_lane == "cheap_no_settle":
+            from merid.prediction import drift_lane as _dl_alloc
+            return float(_dl_alloc.cheap_no_price_lo()), float(_dl_alloc.cheap_no_price_hi())
+        if decision_lane == "late_taker_ioc":
+            from merid.prediction import drift_lane as _dl_alloc
+            return float(_dl_alloc.late_taker_price_lo()), float(_dl_alloc.late_taker_price_hi())
+        if decision_lane == "reversal_scalp":
+            from merid.prediction import directional_regime as _dr_rev_alloc
+            return float(_dr_rev_alloc._rev_price_lo()), float(_dr_rev_alloc._rev_price_hi())
+        if decision_lane == "momentum_band":
+            return 50, 79
         if decision_lane == "maker_bid":
             from merid.prediction import directional_regime as _dr_mb_alloc
+            _resolved = _get_resolved_or_default()
+            _generic_lo = (
+                float(_resolved.min_entry_cents)
+                if _resolved is not None
+                else float(GlobalSlotAllocator.MIN_ENTRY_CENTS)
+            )
             return (
-                GlobalSlotAllocator.MIN_ENTRY_CENTS,
-                int(_dr_mb_alloc.moneyness_max_entry_price_cents()),
+                _generic_lo,
+                float(_dr_mb_alloc.moneyness_max_entry_price_cents()),
             )
     except Exception:
         return None
     return None
+
+
+def has_lane_entry_band(decision_lane: Optional[str]) -> bool:
+    """Return True when ``decision_lane`` is a registered lane-owned price domain."""
+    return _lane_entry_band_cents(decision_lane) is not None
+
+
+def entry_price_band_cents(decision_lane: Optional[str] = None) -> Tuple[float, float]:
+    """Resolve the authoritative admission-price band for an entry.
+
+    Lane-owned orders use their lane band *exclusively*; ordinary/unlaned
+    entries use the resolved generic profile band (25-80c in production), with
+    the conservative pre-resolution allocator collar as fallback.  The legacy
+    ``formula`` provenance label denotes ordinary unlaned flow.  Unknown
+    non-empty lane labels fail closed through an empty band rather than being
+    silently treated as ordinary flow.  This helper is the shared replacement
+    for the historical canonical-collar-plus-lane-fallback pattern, which
+    incorrectly let a lane order inside the generic range bypass its own
+    narrower band.
+    """
+    lane_band = _lane_entry_band_cents(decision_lane)
+    if lane_band is not None:
+        return float(lane_band[0]), float(lane_band[1])
+    # ``formula`` is the legacy threshold-provenance label for ordinary,
+    # unlaned flow; it is not a lane-ownership claim.  Treat it as unlaned
+    # here while every other non-empty unknown label remains fail-closed.
+    if decision_lane and str(decision_lane).strip().lower() != "formula":
+        # A non-empty lane label is an ownership claim.  If it is not in the
+        # lane-band registry, treating it as an ordinary candidate would fail
+        # open across the generic collar and could over-widen a typo or a new
+        # lane deployed before its registry entry.  Return an empty band so
+        # every caller rejects fail-closed until the lane is registered.
+        return (1, 0)
+    resolved = _get_resolved_or_default()
+    if resolved is not None:
+        return float(resolved.min_entry_cents), float(resolved.max_entry_cents)
+    return float(GlobalSlotAllocator.MIN_ENTRY_CENTS), float(GlobalSlotAllocator.MAX_ENTRY_CENTS)
 
 
 @dataclass
@@ -349,13 +450,8 @@ class AllocationRequest:
 
     def __post_init__(self):
         """Validate request parameters."""
-        resolved = _get_resolved_or_default()
         max_contracts = get_max_contracts_per_order()
-        min_entry_cents = resolved.min_entry_cents if resolved else GlobalSlotAllocator.MIN_ENTRY_CENTS
-        max_entry_cents = resolved.max_entry_cents if resolved else GlobalSlotAllocator.MAX_ENTRY_CENTS
-        _lane_band = _lane_entry_band_cents(self.decision_lane)
-        if _lane_band is not None:
-            min_entry_cents, max_entry_cents = _lane_band
+        min_entry_cents, max_entry_cents = entry_price_band_cents(self.decision_lane)
 
         # Kalshi V2 supports fractional contracts down to 0.01 (one centi-contract).
         # Reject sub-minimal or non-positive sizes, but allow sub-one-contract entries
@@ -386,6 +482,13 @@ class AllocationRequest:
                 )
 
 
+def _env_int_or_default(key: str, default: int) -> int:
+    try:
+        return int(os.getenv(key, str(default)))
+    except (TypeError, ValueError):
+        return int(default)
+
+
 class GlobalSlotAllocator:
     """
     Global slot allocator for 15m Kalshi crypto trading.
@@ -396,16 +499,17 @@ class GlobalSlotAllocator:
 
     Thread-safe for concurrent access from multiple agents.
 
-    2026-08-28: Hard limits are now env-overridable so the $2/2-contract defaults
-    can be lowered without code changes while the account is small.
+    Pre-resolution class defaults are fail-closed compatibility aliases only:
+    env may tighten them, never loosen the production ceiling/collar.  Runtime
+    enforcement uses the resolver-backed helpers above.
     """
 
-    # Hard limits (env-overridable; default to the $11 / 11-contract policy values)
-    MAX_EXPOSURE_USD = float(os.getenv("MERID_MAX_EXPOSURE_USD", "11.00"))
-    MIN_ENTRY_CENTS = int(os.getenv("MERID_MIN_ENTRY_CENTS", "25"))
-    MAX_ENTRY_CENTS = int(os.getenv("MERID_MAX_ENTRY_CENTS", "89"))
-    MAX_CONTRACTS_PER_ORDER = int(os.getenv("MERID_MAX_CONTRACTS_PER_ORDER", "11"))
-    MAX_POSITIONS_PER_ASSET = int(os.getenv("MERID_MAX_POSITIONS_PER_ASSET", "1"))
+    # Hard limits (env-overridable only in the safer direction)
+    MAX_EXPOSURE_USD = float(get_fixed_exposure_cap_usd())
+    MIN_ENTRY_CENTS = max(25, _env_int_or_default("MERID_MIN_ENTRY_CENTS", 25))
+    MAX_ENTRY_CENTS = min(80, _env_int_or_default("MERID_MAX_ENTRY_CENTS", 80))
+    MAX_CONTRACTS_PER_ORDER = int(get_max_contracts_per_order())
+    MAX_POSITIONS_PER_ASSET = int(get_max_positions_per_asset())
 
     def __init__(self):
         self._lock = threading.RLock()  # Use reentrant lock to prevent deadlock
@@ -427,12 +531,14 @@ class GlobalSlotAllocator:
             self.max_entry_cents = int(resolved.max_entry_cents)
             self.max_contracts_per_order = int(resolved.max_contracts_per_order)
             self.max_positions_per_asset = int(resolved.max_positions_per_asset)
+            self.max_concurrent_positions = int(resolved.max_concurrent_positions)
         else:
             self.max_exposure_usd = get_fixed_exposure_cap_usd()
             self.min_entry_cents = self.MIN_ENTRY_CENTS
             self.max_entry_cents = self.MAX_ENTRY_CENTS
             self.max_contracts_per_order = get_max_contracts_per_order()
-            self.max_positions_per_asset = self.MAX_POSITIONS_PER_ASSET
+            self.max_positions_per_asset = get_max_positions_per_asset()
+            self.max_concurrent_positions = get_max_concurrent_positions()
 
         logger.info(
             "[SLOT-ALLOCATOR] Initialized with max_exposure=$%.2f, "
@@ -488,10 +594,12 @@ class GlobalSlotAllocator:
             # exposure for contracts that should have settled/closed.
             # 2026-11-09: 600s held the per-asset slot ~10min into the NEXT 15m
             # window after settlement (~3s post-close), starving that asset's
-            # next entries.  Settlement posts seconds after close; 120s covers
-            # close lag without blocking the following window.
+            # next entries.  2026-12-21: 120s still consumed 13% of the next
+            # window even though expiry fixes the settlement outcome and ends
+            # market risk.  The default is now 15s for clock/boundary skew only;
+            # cash-lock is handled by collateral checks, not exposure cardinality.
             EXPIRY_BUFFER_SECONDS = float(
-                os.environ.get("MERID_SLOT_EXPIRY_BUFFER_SECONDS", "120")
+                os.environ.get("MERID_SLOT_EXPIRY_BUFFER_SECONDS", "15")
             )
 
             def _slot_market_expired(ticker: str) -> bool:
@@ -540,7 +648,7 @@ class GlobalSlotAllocator:
                         changed += 1
                         continue
 
-                    if pos is None or getattr(pos, "contracts", 0) <= 0:
+                    if pos is None or abs(float(getattr(pos, "contracts", 0) or 0)) <= 0:
                         # A missing position is NOT proof that the slot is
                         # orphaned.  Slots are deliberately allocated before
                         # submission to close allocation races, and a resting
@@ -566,7 +674,7 @@ class GlobalSlotAllocator:
                     # Keep centi-contract precision: truncating to int both
                     # undercounts multi-contract positions (2.5 -> 2, understates
                     # cap usage) and over-counts fractional ones (0.5 -> 1).
-                    pos_count = max(round(float(pos.contracts), 2), 0.01)
+                    pos_count = max(round(abs(float(pos.contracts)), 2), 0.01)
                     if pos.avg_price_cents is not None and pos.avg_price_cents > 0:
                         fill_price_cents = float(pos.avg_price_cents)
                     elif pos.notional_usd and pos_count > 0:
@@ -590,6 +698,12 @@ class GlobalSlotAllocator:
                     if pos_count + 1e-9 >= slot.count:
                         synced_count = pos_count
                         synced_price_cents = fill_price_cents
+                        if pos_count > slot.count + 1e-9 and slot.cost_basis_usd is not None:
+                            # Exact terminal basis was measured for the old smaller
+                            # quantity.  If inventory somehow grows beyond it, that
+                            # basis no longer represents the position; fall back to
+                            # worst-case count×price rather than under-reserving.
+                            prorated_cost_basis = None
                     elif terminal_cost_basis:
                         # Once terminal fill economics are known, the residual of
                         # the original order is already dead.  A smaller position
@@ -632,7 +746,7 @@ class GlobalSlotAllocator:
                         continue
 
                     # Do not allocate slots for closed (zero-contract) positions.
-                    if getattr(pos, "contracts", 0) <= 0:
+                    if abs(float(getattr(pos, "contracts", 0) or 0)) <= 0:
                         continue
 
                     # Do not allocate slots for positions in already-expired markets.
@@ -645,13 +759,18 @@ class GlobalSlotAllocator:
                         )
                         continue
 
-                    pos_count = max(round(float(pos.contracts), 2), 0.01)
+                    pos_count = max(round(abs(float(pos.contracts)), 2), 0.01)
                     if pos.avg_price_cents is not None and pos.avg_price_cents > 0:
                         fill_price_cents = float(pos.avg_price_cents)
                     elif pos.notional_usd and pos_count > 0:
                         fill_price_cents = float(pos.notional_usd) * 100.0 / pos_count
                     else:
-                        fill_price_cents = 50
+                        # Restart reconstruction with a live position but no
+                        # usable cost evidence must not under-reserve an
+                        # expensive favorite at the legacy 50c midpoint.  The
+                        # conservative executable worst case is 99c until the
+                        # cache/fills ledger republishes exact cost evidence.
+                        fill_price_cents = 99.0
 
                     asset = extract_asset_from_ticker(ticker) or "UNKNOWN"
                     new_slot_id = (
@@ -944,6 +1063,44 @@ class GlobalSlotAllocator:
         with self._lock:
             return [slot for slot in self._slots.values() if slot.asset == asset]
     
+    def _purge_expired_slots_locked(self) -> int:
+        """Remove expired-market reservations before cardinality/exposure checks.
+
+        ``sync_with_position_cache`` performs the fuller reconciliation, but the
+        allocator is a chokepoint for direct callers too.  Admission checks must
+        not depend on that external sync having run first.  Unparseable tickers
+        remain reserved fail-closed.
+        """
+        try:
+            from merid.event_venues.kalshi.market_filter import parse_expiry_from_ticker
+
+            now = time.time()
+            try:
+                expiry_buffer_s = float(os.environ.get("MERID_SLOT_EXPIRY_BUFFER_SECONDS", "15"))
+            except (TypeError, ValueError):
+                expiry_buffer_s = 15.0
+            expired_ids = []
+            for slot_id, slot in list(self._slots.items()):
+                try:
+                    expiry_ts = parse_expiry_from_ticker(slot.ticker)
+                except Exception:
+                    expiry_ts = 0.0
+                if expiry_ts > 0 and now > float(expiry_ts) + expiry_buffer_s:
+                    expired_ids.append(slot_id)
+            for slot_id in expired_ids:
+                slot = self._slots.pop(slot_id, None)
+                if slot is not None:
+                    self._total_releases += 1
+                    logger.info(
+                        "[SLOT-ALLOCATOR] Purged expired-market slot before allocation: "
+                        "slot_id=%s ticker=%s asset=%s",
+                        slot_id, slot.ticker, slot.asset,
+                    )
+            return len(expired_ids)
+        except Exception as exc:
+            logger.debug("[SLOT-ALLOCATOR] expired-slot purge skipped: %s", exc)
+            return 0
+
     def can_allocate(
         self,
         entry_price_cents: float,
@@ -963,12 +1120,16 @@ class GlobalSlotAllocator:
         Returns:
             Tuple of (allowed, reason)
         """
-        # Check entry price range
-        _min_entry = self.min_entry_cents
-        _max_entry = self.max_entry_cents
-        _lane_band = _lane_entry_band_cents(decision_lane)
-        if _lane_band is not None:
-            _min_entry, _max_entry = _lane_band
+        # Direct allocator callers are still chokepoint callers: expired-market
+        # reservations cannot consume asset/global cardinality merely because a
+        # background sync has not run yet.
+        with self._lock:
+            self._purge_expired_slots_locked()
+
+        # Check entry price range through the shared authority.  In
+        # particular, unknown non-empty lane labels resolve to an empty band
+        # and fail closed instead of silently widening to the generic collar.
+        _min_entry, _max_entry = entry_price_band_cents(decision_lane)
         if entry_price_cents < _min_entry:
             return False, f"Entry price {entry_price_cents}c below minimum {_min_entry}c"
 
@@ -992,6 +1153,17 @@ class GlobalSlotAllocator:
                     f"Asset {asset} already has {len(existing_asset_slots)} position(s), "
                     f"max {self.max_positions_per_asset} allowed"
                 )
+
+        # Check global concurrent-position cardinality at the allocator itself.
+        # The agent grid normally rejects first, but router submissions are the
+        # final chokepoint and must enforce the same invariant even if a future
+        # caller bypasses the grid.
+        active_slot_count = self.get_slot_count()
+        if active_slot_count >= int(getattr(self, "max_concurrent_positions", 5)):
+            return False, (
+                f"Global concurrent position limit reached: {active_slot_count} position(s), "
+                f"max {int(getattr(self, 'max_concurrent_positions', 5))} allowed"
+            )
 
         # Check available exposure.  Use cash notional (entry cost) so a one-
         # contract canary fits under a sub-dollar cap and the cap tracks cash
@@ -1068,12 +1240,9 @@ class GlobalSlotAllocator:
             # Exit orders don't consume slots, they free them
             return True, "EXIT_ORDER_BYPASS", None
         
-        # Validate request for entry orders
-        _min_entry = self.min_entry_cents
-        _max_entry = self.max_entry_cents
-        _lane_band = _lane_entry_band_cents(getattr(request, "decision_lane", None))
-        if _lane_band is not None:
-            _min_entry, _max_entry = _lane_band
+        # Validate request for entry orders through the same shared authority
+        # used by every downstream enforcement layer.
+        _min_entry, _max_entry = entry_price_band_cents(getattr(request, "decision_lane", None))
         try:
             if request.entry_price_cents < _min_entry:
                 self._total_rejections += 1
@@ -1119,6 +1288,7 @@ class GlobalSlotAllocator:
                     entry_time=request.request_time,
                     status=SlotStatus.OCCUPIED,
                     count=request.count,
+                    decision_lane=getattr(request, "decision_lane", None),
                 )
 
                 self._slots[slot_id] = slot
@@ -1315,6 +1485,14 @@ class GlobalSlotAllocator:
             slot = self._slots.get(slot_id)
             if slot is None:
                 return False, "slot not found"
+
+            band_min, band_max = entry_price_band_cents(getattr(slot, "decision_lane", None))
+            if price_cents < band_min or price_cents > band_max:
+                return False, (
+                    f"admission price band violated after wire mutation: "
+                    f"{price_cents}c outside [{band_min}, {band_max}] "
+                    f"for lane={slot.decision_lane or 'ordinary'}"
+                )
 
             new_exposure = _exact_exposure_usd(
                 count_fp * Decimal(str(price_cents)) / Decimal("100")

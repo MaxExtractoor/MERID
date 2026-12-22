@@ -79,8 +79,8 @@ class TestSingleSourceOfTruth:
         assert "token bucket" in content, "Profile must document token bucket algorithm"
         assert "2%" in content or "0.02" in content, "Profile must document per-trade risk percentage"
         
-        # Check conservative limits (per-asset max_contracts tracks the $11 fixed cap)
-        assert "max_contracts:\n      value: 11" in content, "Max contracts should be 11 (aligned with $11 exposure cap)"
+        # Check conservative limits (per-asset max_contracts tracks the $2.50 fixed cap)
+        assert "max_contracts:\n      value: 6" in content, "Max contracts should be 6 (aligned with $2.50 exposure cap)"
         assert "drawdown_halt_pct" in content, "Drawdown halt should be defined"
 
 
