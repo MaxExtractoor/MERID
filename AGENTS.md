@@ -116,7 +116,10 @@ the executable contract:
   `capital_realized_pnl_cents` the account-realized value, but both must use
   `quantity_cc` and aggregate fees from the fills ledger.  Example from live:
   2ct NO@14 with $0.0169 total entry fee settling losing is **−29.69c**, not
-  −15.69c (the old one-contract-price-plus-aggregate-fee formula).
+  −15.69c (the old one-contract-price-plus-aggregate-fee formula).  The one
+  pre-fix live row (`cand_9429789f00a0d9905435e1cc:taker`,
+  `KXDOGE15M-26DEC221445-45`) was explicitly reconciled to −29.69c during the
+  2026-12-22 deployment restart; do not treat it as evidence of the old formula.
 - Canary telemetry invariants compare emitted canary probes against the
   canary lane floor in `*_effective_required_edge_cents`; the route/formula
   bound remains diagnostic only for those lanes.
