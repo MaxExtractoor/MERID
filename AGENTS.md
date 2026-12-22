@@ -8269,6 +8269,10 @@ probe methodology in `scripts/_cf_probe_corruption.py`.
   - `MERID_MIN_HELD_PRICE_CENTS=25`: unlocks the verified +18.5c 25-29c underdog entries.
   - `MERID_HARD_PROFIT_LOCK_CENTS=97`: raised 90->97c; stops scratching winners at +1c; lets
     winning favorites pay out +8c..+10c or settle at 100c, expanding the win/loss payoff ratio.
+    **2026-12-22 deployment correction:** `start_15m.ps1` was silently forcing the value back
+    to 90 after loading `.env`, so the 97c policy had not actually bound in production.  The
+    startup script now treats 97c only as a default when the env var is absent; verify the
+    boot fingerprint prints `HARD_PROFIT_LOCK=1@97c` before calling this deployed.
   - `MERID_PROVISIONAL_PRICE_MAX_CENTS=66` & `MERID_PROVISIONAL_COINFLIP_EXEMPT_MAX_PRICE_C=65`:
     caps provisional entries to <= 65c, barring toxic >=70c wipeouts.
   - `MERID_MONEYNESS_BLOCK_BAND_LO_CENTS_*_XRP=50` (50-89.99c): quarantines XRP from buying expensive

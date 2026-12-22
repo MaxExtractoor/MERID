@@ -227,7 +227,13 @@ Write-Host "[start_15m] MERID_KALSHI_WS_CLIENT=$($env:MERID_KALSHI_WS_CLIENT)" -
 Remove-Item Env:MERID_DISABLE_EXIT_POLICY -ErrorAction SilentlyContinue
 $env:MERID_DISABLE_LOSS_CAP = "1"
 $env:MERID_HARD_PROFIT_LOCK_ENABLED = "1"
-$env:MERID_HARD_PROFIT_LOCK_CENTS = "90"
+# 2026-12-22: do not silently overwrite the operator-configured profit-lock
+# threshold.  The 97c default keeps winners from being scratched out for a
+# penny while preserving the automatic exit policy; .env may tighten it
+# explicitly, but this script must not resurrect the stale 90c value.
+if ([string]::IsNullOrWhiteSpace($env:MERID_HARD_PROFIT_LOCK_CENTS)) {
+    $env:MERID_HARD_PROFIT_LOCK_CENTS = "97"
+}
 Write-Host "[start_15m] MERID_DISABLE_EXIT_POLICY=(unset) MERID_DISABLE_LOSS_CAP=$($env:MERID_DISABLE_LOSS_CAP) HARD_PROFIT_LOCK=$($env:MERID_HARD_PROFIT_LOCK_ENABLED)@$($env:MERID_HARD_PROFIT_LOCK_CENTS)c" -ForegroundColor Yellow
 
 $env:MERID_ENTRY_MAKER_ENABLED = "1"
