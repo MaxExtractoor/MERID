@@ -64,6 +64,11 @@ def _patch_economics_isolation(monkeypatch) -> None:
     # guard is not the behavior under test here.
     monkeypatch.setenv("MERID_EMPIRICAL_CAL_MODE", "off")
     monkeypatch.setenv("MERID_TAIL_CALIBRATION_DEVIATION_GUARD", "1.0")
+    # Structural cheap-longshot policy is intentionally outside this suite's
+    # scope; these tests isolate admission-bound propagation through the
+    # canary window.  The guard's own behavior is covered by its dedicated
+    # defense-regression tests.
+    monkeypatch.setenv("MERID_CHEAP_LOTTO_GUARD_ENABLED", "0")
     # 2026-10-15: a marginal-edge candidate on a 17c contract is structurally
     # counter-model (p_no < 0.5), so the directional gate vetoes it before the
     # canary window is reached.  This suite isolates the admission-bound
@@ -97,8 +102,8 @@ def _patch_economics_isolation(monkeypatch) -> None:
 
 
 def _canary_decision(monkeypatch, *, route: str = "taker"):
-    """Decision whose best-side edge clears the canary floor (1.5c) but not
-    the enforced bound (5c) -> canary admission on a pristine quote."""
+    """Decision whose best-side edge clears the canary floor but not the
+    enforced bound (5c) -> canary admission on a pristine quote."""
     _patch_economics_isolation(monkeypatch)
     return compute_trade_decision(
         run_id="test_run",
@@ -121,7 +126,7 @@ def _canary_decision(monkeypatch, *, route: str = "taker"):
         regime="normal",
         min_required_edge=0.05,
         settlement_reference="cfb_rti_live",
-        p_yes_model=0.70,  # p_no=0.30 -> canary-window net edge after the current reserve stack
+        p_yes_model=0.69,  # p_no=0.31 -> canary-window net edge after the current reserve stack
         entry_price_basis="ask",
         adverse_selection_reserve=0.0,
         route=route,
@@ -194,8 +199,13 @@ def test_non_canary_selection_keeps_route_bound(monkeypatch):
     assert d.selected_outcome == "no"
     assert "canary" not in str(d.indicators.get("decision_lane"))
     # Route bound preserved — the canary floor restamp must not leak onto
-    # normal admissions (bound = min_edge + margin components > floor).
-    assert d.indicators["no_effective_required_edge_cents"] > (
+    # normal admissions.  The numeric route bound can coincide with the
+    # canary floor in low-regime fixtures, so provenance is the robust
+    # assertion: it must not carry the canary lane-floor marker.
+    assert not str(
+        d.indicators.get("no_effective_required_source") or ""
+    ).startswith("lane_floor:canary")
+    assert d.indicators["no_effective_required_edge_cents"] >= (
         MERID_CANARY_MIN_EDGE * 100.0
     )
 
@@ -242,12 +252,12 @@ def test_allocator_lane_bound_compares_gate_ev_not_raw_edge():
 
 
 def test_allocator_canary_candidate_passes_at_lane_floor():
-    """Canary admission (effective bound = 1.5c floor) passes the EDGE
+    """Canary admission (effective bound = the lane floor) passes the EDGE
     re-check at its lane bound rather than the superseded route bound."""
     alloc = _alloc()
     cand = _candidate(
         decision_lane="canary_maker",
-        effective_required_edge_cents=1.5,
+        effective_required_edge_cents=MERID_CANARY_MIN_EDGE * 100.0,
         gate_ev_cents=3.04,
         edge_pct=3.04,
     )
@@ -260,9 +270,9 @@ def test_allocator_canary_below_floor_still_rejected():
     alloc = _alloc()
     cand = _candidate(
         decision_lane="canary_maker",
-        effective_required_edge_cents=1.5,
-        gate_ev_cents=1.0,
-        edge_pct=1.0,
+        effective_required_edge_cents=MERID_CANARY_MIN_EDGE * 100.0,
+        gate_ev_cents=max(0.0, MERID_CANARY_MIN_EDGE * 100.0 - 0.5),
+        edge_pct=max(0.0, MERID_CANARY_MIN_EDGE * 100.0 - 0.5),
     )
     chosen = alloc.allocate([cand])
     assert not any(c.candidate_id == "cand_test" for c in chosen)

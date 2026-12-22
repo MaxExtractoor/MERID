@@ -124,6 +124,31 @@ the executable contract:
   canary lane floor in `*_effective_required_edge_cents`; the route/formula
   bound remains diagnostic only for those lanes.
 
+### Canary real-money containment (2026-12-22, supersedes the 2026-12-21 live-full-range directive)
+
+The 2026-12-21 operator directive that allowed `canary_taker`/`canary_maker`
+to trade the full 1-99c envelope with real money is **superseded**.  The two
+post-widening loss replays showed the lane taking tuition on candidates the
+main decision stack had already diagnosed as marginal or structurally unsafe:
+DOGE NO@14 (2ct, −29.69c) had only +1.59c net edge versus a 4c dynamic bound
+with countertrend/lotto warnings, and XRP NO@70 (0.65ct, −46.46c after the
+21:00 YES settlement) had only +0.73c net edge versus a 2c bound with stale
+evidence and a strike-orbiter warning.  Positive point-estimate edge below
+the dynamic threshold is not executable positive expectancy; latency,
+adverse selection, and model error are larger than the claimed margin.
+
+Production canary emissions now default to **shadow measurement**
+(`MERID_CANARY_SHADOW_MODE=1`): the decision/spine row and a terminal
+`LANE_SUPPRESSED reason_code=canary_shadow_mode` event are retained for
+counterfactual settlement measurement, but the emission gate clears the
+selection before router dispatch, so no canary order reaches Kalshi.  Do not
+set shadow mode to `0` except for an explicit, bounded operator-approved
+experiment.  If it is ever re-enabled live, the 2.0c default canary floor
+applies and regime, momentum, spike-pin, strike-orbiter, and cheap-longshot
+vetoes are core admission gates, not optional measurement metadata.  The
+settlement-counterfactual audit spine is the measurement mechanism; real-money
+tuition is not required to answer these marginal-edge questions.
+
 ### Audit DB corruption event + WAL ops rules (2026-11-23)
 
 `decision_audit.db` suffered main-file page corruption after a manual

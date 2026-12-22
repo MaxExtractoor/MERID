@@ -633,7 +633,7 @@ MERID_CANARY_LANE_ENABLED = os.environ.get(
     "MERID_CANARY_LANE_ENABLED", "1"
 ).strip().lower() in ("1", "true", "yes")
 MERID_CANARY_MIN_EDGE = float(
-    os.environ.get("MERID_CANARY_MIN_EDGE_CENTS", "1.5")
+    os.environ.get("MERID_CANARY_MIN_EDGE_CENTS", "2.0")
 ) / 100.0
 MERID_CANARY_DAILY_MAX = int(
     os.environ.get("MERID_CANARY_DAILY_MAX", "8")
@@ -2966,7 +2966,7 @@ def apply_bounded_live_domain_gate(
     if _is_canary_lane:
         # 2026-12-20: same single-charge rule as the other probe lanes.
         # The canary admits against its own positive-edge floor
-        # (MERID_CANARY_MIN_EDGE, default 0.25c) with model_risk_reserve
+        # (MERID_CANARY_MIN_EDGE, default 2.0c) with model_risk_reserve
         # already charged once inside net_edge.  The generic path was both
         # mis-floored (required = the full formula threshold the candidate
         # under-cleared by construction) and double-charging (model risk
@@ -9794,9 +9794,11 @@ def _compute_trade_decision_impl(
 
     # 2026-10-05 (top-edge IOC canary): a side that failed ONLY the edge
     # bound — every structural gate passed, the executable quote is the
-    # WS-verified canonical book — may still be emitted at the reduced
-    # canary floor.  Taker route only (IOC at the ask); the grid assigns
-    # the bounded ``canary_taker`` lane and the daily submission cap.
+    # WS-verified canonical book — may still be selected at the reduced
+    # canary floor.  Since the 2026-12-22 containment amendment these
+    # selections default to shadow measurement: the grid records the
+    # lane-suppression event and clears the selection before router dispatch
+    # unless MERID_CANARY_SHADOW_MODE is explicitly disabled.
     # ``net_edge > 0`` is preserved via the p_selected > cost-basis leg.
     _canary_side: Optional[str] = None
     _canary_edge = 0.0
@@ -9830,20 +9832,19 @@ def _compute_trade_decision_impl(
         _cs = best_side
         _ce = _yes_eff_edge if _cs == "yes" else _no_eff_edge
         _cb = _yes_edge_eff_bound if _cs == "yes" else _no_edge_eff_bound
-        # 2026-12-21 (operator directive): the canary measurement probe now
-        # spans the full 1-99c executable range — no price-floor pre-filter.
+        # 2026-12-21/22 (amended containment): the canary measurement probe
+        # spans the full 1-99c evaluation range — no price-floor pre-filter —
+        # but real-money dispatch is shadow-suppressed downstream by default.
         # The sub-floor skip added 2026-12-20 assumed the downstream
         # held-price floor would veto every sub-30c admission anyway; the
-        # floor is now lane-exempt for canary lanes (see the held-floor
-        # veto), so marginal-edge candidates at any price evaluate here.
-        # The measurement economics differ by zone but the probe's job is
-        # the same everywhere: sub-25c is CF-measured-toxic yet cheap to
-        # re-measure (1-25c risk/contract) and the real-money 20-25c YES
-        # cell historically measured +4.09c against the CF prior — exactly
-        # the kind of disagreement only fills resolve.  Deep-tail tuition
-        # is bounded by the same 1-contract sizing.  The edge window,
-        # pristine-quote requirement, core safety gates, per-window dedupe,
-        # and daily cap are unchanged.
+        # floor is lane-exempt for canary lanes (see the held-floor veto), so
+        # marginal-edge candidates at any price still evaluate here.  That
+        # evaluation is now primarily counterfactual measurement: the audit
+        # spine plus settlement outcomes measure the cohort without paying
+        # tuition for marginal edge that latency and adverse selection can
+        # erase.  Evidence-backed structural vetoes still bind below; the
+        # edge window, pristine-quote requirement, per-window dedupe, and
+        # daily cap are unchanged.
         _centry_px_c = _dollar_price_to_decimal_cents(
             yes_breakdown.executable_entry_price
             if _cs == "yes" else no_breakdown.executable_entry_price
@@ -9857,8 +9858,13 @@ def _compute_trade_decision_impl(
                 # marginal cohorts where evidence is missing. Requiring evidence
                 # before admission is circular and starves the lane. Core safety
                 # gates (depth, direction, tail, coinflip, cost-basis) are kept;
-                # measurement-redundant gates (evidence, regime, conviction,
-                # throttle, ct_lane, bookflow, price_cap) are bypassed for canary.
+                # measurement-redundant gates (evidence, conviction, throttle,
+                # ct_lane, bookflow, price_cap) are bypassed for canary.
+                # 2026-12-22 containment amendment: regime, momentum, spike-pin,
+                # strike-orbiter, and cheap-longshot are independent structural
+                # adverse-selection guards rather than measurement metadata, so
+                # they are core canary gates too.  This matters only as defense
+                # in depth while shadow mode normally prevents dispatch.
                 # 2026-12-20 (cost-basis dedup): the cost-basis floor is
                 # algebraically identical to positive net edge within the same
                 # cost context (min_p = price + the exact reserve stack that
@@ -9898,6 +9904,11 @@ def _compute_trade_decision_impl(
                     and not tail_guard_violation_yes
                     and _yes_coinflip_canary is None
                     and not _yes_hi_price
+                    and _yes_regime_ok
+                    and _yes_mom_block is None
+                    and _yes_spike_pin_block is None
+                    and _yes_orbiter_block is None
+                    and _yes_lotto_block is None
                 )
                 _measurement_gates_ok = (
                     yes_evidence_ok
@@ -9929,6 +9940,11 @@ def _compute_trade_decision_impl(
                     no_depth_ok
                     and not tail_guard_violation_no
                     and _no_coinflip_canary is None
+                    and _no_regime_ok
+                    and _no_mom_block is None
+                    and _no_spike_pin_block is None
+                    and _no_orbiter_block is None
+                    and _no_lotto_block is None
                 )
                 _measurement_gates_ok = (
                     no_evidence_ok
@@ -9956,6 +9972,10 @@ def _compute_trade_decision_impl(
                         ("throttle", _yes_throttle_block is None if _cs == "yes" else _no_throttle_block is None),
                         ("ct_lane", _yes_ct_lane_block is None if _cs == "yes" else _no_ct_lane_block is None),
                         ("bookflow", _yes_bookflow_block is None if _cs == "yes" else _no_bookflow_block is None),
+                        ("momentum", _yes_mom_block is None if _cs == "yes" else _no_mom_block is None),
+                        ("spike_pin", _yes_spike_pin_block is None if _cs == "yes" else _no_spike_pin_block is None),
+                        ("orbiter", _yes_orbiter_block is None if _cs == "yes" else _no_orbiter_block is None),
+                        ("lotto", _yes_lotto_block is None if _cs == "yes" else _no_lotto_block is None),
                         ("moneyness", (_yes_coinflip_eff if _cs == "yes" else _no_coinflip_eff) is None),
                         ("price_cap", _yes_price_cap_block is None if _cs == "yes" else _no_price_cap_block is None),
                         ("hi_price", not _yes_hi_price if _cs == "yes" else True),

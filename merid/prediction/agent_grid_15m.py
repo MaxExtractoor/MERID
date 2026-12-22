@@ -12260,20 +12260,36 @@ class LeanAgent15m:
             # 2026-10-05: canary_taker emission gate — the decision-side
             # admission already ran; here we enforce the lane's own budget:
             # daily submission cap and one canary per asset per 15m window.
+            # 2026-12-22 containment: MERID_CANARY_SHADOW_MODE defaults on.
+            # Shadow selections are still budgeted and spine-recorded for
+            # settlement counterfactual measurement, but are cleared before
+            # router dispatch so no real-money canary order reaches Kalshi.
             if (
                 _decision_lane in ("canary_taker", "canary_maker")
                 and decision.selected_outcome is not None
             ):
                 _ticker_now = str(getattr(decision, "ticker", "") or ticker or "")
-                if not _canary_under_daily_cap() or not _canary_window_open(
+                _canary_shadow = os.environ.get(
+                    "MERID_CANARY_SHADOW_MODE", "1"
+                ).strip().lower() in ("1", "true", "yes", "on")
+                _canary_budget_open = _canary_under_daily_cap() and _canary_window_open(
                     asset, _ticker_now
-                ):
+                )
+                if _canary_shadow or not _canary_budget_open:
+                    _suppress_reason = (
+                        "canary_shadow_mode" if _canary_shadow
+                        else "canary_daily_cap_or_window"
+                    )
+                    _shadow_count = None
+                    if _canary_shadow and _canary_budget_open:
+                        _shadow_count = _record_canary_submission(asset, _ticker_now)
                     logger.info(
                         "[CANARY-TAKER-GATE] asset=%s side=%s ticker=%s "
-                        "suppressed=daily_cap_or_window count_today=%d cap=%d",
+                        "suppressed=%s count_today=%d cap=%d",
                         asset,
                         decision.selected_outcome,
                         _ticker_now,
+                        _suppress_reason,
                         int(_canary_daily_state().get("count", 0)),
                         MERID_CANARY_DAILY_CAP,
                     )
@@ -12292,11 +12308,13 @@ class LeanAgent15m:
                             ),
                             event_type="LANE_SUPPRESSED",
                             stage="ALLOCATION",
-                            reason_code="canary_daily_cap_or_window",
+                            reason_code=_suppress_reason,
                             reason_detail={
                                 "side": decision.selected_outcome,
                                 "lane": _decision_lane,
                                 "ticker": _ticker_now,
+                                "shadow_mode": _canary_shadow,
+                                "shadow_count": _shadow_count,
                                 "canary_count_today": int(
                                     _canary_daily_state().get("count", 0)
                                 ),
@@ -12316,7 +12334,7 @@ class LeanAgent15m:
                         selected_outcome=None,
                         selected_action=None,
                         selected_outcome_price=None,
-                        no_trade_reason="canary_taker_daily_cap_or_window",
+                        no_trade_reason=_suppress_reason,
                     )
                 else:
                     _n = _record_canary_submission(asset, _ticker_now)

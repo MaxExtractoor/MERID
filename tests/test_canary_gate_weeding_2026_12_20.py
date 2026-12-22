@@ -32,6 +32,12 @@ Contract after the weeding:
   * A marginal-edge candidate with core gates passing but measurement gates
     failing is admitted as a canary with the bypass telemetry flag.
   * A candidate failing any core gate (depth, coinflip, cost-basis) is not.
+
+2026-12-22 containment amendment: production canary selections default to
+shadow-only measurement and are suppressed before router dispatch.  Regime,
+momentum, spike-pin, strike-orbiter, and cheap-longshot guards are again core
+canary gates as defense-in-depth; the weeding contract above remains the
+measurement-gate/bypass plumbing this suite pins.
 """
 from __future__ import annotations
 
@@ -168,7 +174,7 @@ def test_minority_hold_canary_not_stripped_downstream(monkeypatch):
 # paths the 2026-12-20 downstream weeding changed.
 
 
-def _mech_decision(entry_lane=None):
+def _mech_decision(entry_lane=None, net_edge_cents=1.2):
     import dataclasses
     from decimal import Decimal
     from merid.prediction.trade_decision import TradeDecision, EdgeBreakdown
@@ -179,7 +185,7 @@ def _mech_decision(entry_lane=None):
         p_selected=D("0.80"), p_opposite=D("0.20"),
         executable_entry_price=D("0.85"), entry_fee=D("0.01"),
         exit_cost_reserve=D("0"), model_risk_reserve=D("0.008"),
-        gross_edge=D("0.03"), net_edge=D("0.012"),
+        gross_edge=D("0.03"), net_edge=D(str(net_edge_cents / 100.0)),
         adverse_selection_reserve=D("0"),
     )
     kwargs = {}
@@ -225,18 +231,18 @@ class _Thr:
 
 
 def test_tail_lcb_canary_lane_single_charge_and_lane_floor():
-    """85c canary admission with net edge +1.2c: the gate must enforce the
-    canary floor (0.25c) against single-charged lcb (= net_edge), not the
+    """85c canary admission with net edge +2.4c: the gate must enforce the
+    canary floor against single-charged lcb (= net_edge), not the
     formula threshold against double-charged lcb.  Pre-fix this candidate
     died: required was the 4c formula floor the candidate under-cleared by
     construction, and model_risk was subtracted twice."""
     from merid.prediction.trade_decision import apply_bounded_live_domain_gate
-    d = _mech_decision(entry_lane='canary_taker')
+    d = _mech_decision(entry_lane='canary_taker', net_edge_cents=2.4)
     out = apply_bounded_live_domain_gate(d, yes_threshold=_Thr(), no_threshold=_Thr())
     rec = (out.indicators or {}).get('bounded_domain_gate')
     assert rec is not None, "85c selection must be evaluated by the tail gate"
-    assert abs(float(rec['required_cents']) - 0.25) < 0.01, rec
-    assert abs(float(rec['lcb_cents']) - 1.2) < 0.01, rec  # single charge
+    assert abs(float(rec['required_cents']) - MERID_CANARY_MIN_EDGE * 100.0) < 0.01, rec
+    assert abs(float(rec['lcb_cents']) - 2.4) < 0.01, rec  # single charge
     assert rec['lcb_basis'] == 'canary_lane_net_edge'
     assert rec.get('passed') is True
     assert out.selected_outcome == 'yes'
