@@ -2414,7 +2414,7 @@ async def risk_snapshot():
 async def _risk_snapshot_impl():
     """Non-blocking implementation of risk snapshot - pure memory snapshot."""
     # Schema version for API contract tracking
-    SCHEMA_VERSION = "1.0.0"
+    SCHEMA_VERSION = "1.1.0"
     
     if not startup_state.completed:
         logger.info("[RISK] startup not completed yet")
@@ -2436,32 +2436,67 @@ async def _risk_snapshot_impl():
         }
 
     # Pure memory snapshot - no external calls
-    equity = getattr(bankroll, "current_equity", None)
-    cash = getattr(bankroll, "cash", None)
-    open_pnl = getattr(bankroll, "open_pnl", None)
+    summary = None
+    if hasattr(bankroll, "get_summary_sync"):
+        try:
+            summary = bankroll.get_summary_sync()
+        except Exception as e:
+            logger.warning(f"[RISK] Failed to get bankroll summary: {e}")
+
+    equity = (
+        float(summary.equity_usd)
+        if summary is not None and summary.equity_usd is not None
+        else None
+    )
+    cash = (
+        float(summary.available_cash_usd)
+        if summary is not None and summary.available_cash_usd is not None
+        else None
+    )
+    locked_cash = (
+        round(equity - cash, 8)
+        if equity is not None and cash is not None
+        else None
+    )
 
     # Get caps and utilization if available
     per_asset_caps = {}
     global_caps = {}
     utilization = {}
+    try:
+        from merid.risk.global_slot_allocator import (
+            get_fixed_exposure_cap_usd,
+            get_global_slot_allocator,
+            get_max_concurrent_positions,
+            get_max_contracts_per_order,
+            get_max_positions_per_asset,
+        )
+        from merid.prediction.unified_sizing import per_trade_loss_budget_cents
 
-    if hasattr(risk_env, "per_asset_caps"):
-        try:
-            per_asset_caps = risk_env.per_asset_caps()
-        except Exception as e:
-            logger.warning(f"[RISK] Failed to get per_asset_caps: {e}")
+        max_contracts = int(get_max_contracts_per_order())
+        max_positions_per_asset = int(get_max_positions_per_asset())
+        per_asset_caps = {
+            "max_positions_per_asset": max_positions_per_asset,
+            "max_contracts_per_order": max_contracts,
+            "assets": ["BTC", "ETH", "SOL", "XRP", "DOGE"],
+        }
+        global_caps = {
+            "fixed_exposure_cap_usd": float(get_fixed_exposure_cap_usd()),
+            "max_concurrent_positions": int(get_max_concurrent_positions()),
+            "max_contracts_per_order": max_contracts,
+            "per_trade_loss_budget_cents": float(per_trade_loss_budget_cents()),
+        }
+        utilization = get_global_slot_allocator().get_summary()
+    except Exception as e:
+        logger.warning(f"[RISK] Failed to get allocator risk snapshot: {e}")
 
-    if hasattr(risk_env, "global_caps"):
-        try:
-            global_caps = risk_env.global_caps()
-        except Exception as e:
-            logger.warning(f"[RISK] Failed to get global_caps: {e}")
+    audit_writer = {}
+    try:
+        from merid.execution.decision_audit_ledger import get_decision_audit_ledger
 
-    if hasattr(risk_env, "utilization_snapshot"):
-        try:
-            utilization = risk_env.utilization_snapshot()
-        except Exception as e:
-            logger.warning(f"[RISK] Failed to get utilization_snapshot: {e}")
+        audit_writer = get_decision_audit_ledger().writer_health()
+    except Exception as e:
+        logger.warning(f"[RISK] Failed to get audit writer health: {e}")
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -2469,13 +2504,23 @@ async def _risk_snapshot_impl():
         "bankroll": {
             "equity_usd": equity,
             "available_cash_usd": cash,
-            "open_pnl_usd": open_pnl,
+            "open_pnl_usd": None,
+            "locked_cash_usd": locked_cash,
+            "state": summary.state.name if summary is not None else None,
+            "as_of": summary.as_of.isoformat() if summary is not None and summary.as_of else None,
+            "max_position_usd": (
+                float(summary.max_position_usd)
+                if summary is not None and summary.max_position_usd is not None
+                else None
+            ),
+            "using_cached": bool(summary.using_cached) if summary is not None else None,
         },
         "risk_env": {
             "per_asset_caps": per_asset_caps if per_asset_caps else None,
             "global_caps": global_caps if global_caps else None,
             "utilization": utilization if utilization else None,
         },
+        "audit_writer": audit_writer if audit_writer else None,
     }
 
 

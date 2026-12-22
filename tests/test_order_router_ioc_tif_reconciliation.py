@@ -1642,6 +1642,7 @@ def test_late_wire_revalidation_enforces_loss_budget_and_complement_cost(monkeyp
     allocated, reason, slot_id = allocator.request_allocation(gsa.AllocationRequest(
         agent_id="BTC_15M", asset="BTC", ticker="KXBTC15M-LATEWIRE-RISK",
         entry_price_cents=80, edge_pct=5.0, spread_cents=1, count=0.55,
+        decision_lane="canary_taker",
     ))
     assert allocated, reason
 
