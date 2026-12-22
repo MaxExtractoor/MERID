@@ -19,9 +19,9 @@ def test_apply_risk_based_order_sizing_uses_provided_bankroll():
         ticker="KXBTC15M-TEST",
         side="yes",
         action="buy",
-        price_cents=50,
-        # Request above the per-order cap so the exposure cap — not the
-        # requested quantity — is what binds the returned size.
+        price_cents=30,
+        # Request above the per-order cap so the configured contract cap —
+        # not the requested quantity — is what binds the returned size.
         count=int(get_max_contracts_per_order()) + 10,
     )
 
@@ -93,12 +93,13 @@ def test_apply_risk_based_order_sizing_uses_freshness_bounded_bankroll():
         ticker="KXBTC15M-TEST",
         side="yes",
         action="buy",
-        price_cents=50,
+        price_cents=30,
         count=int(get_max_contracts_per_order()) + 10,
     )
 
     svc = Mock()
     svc.get_equity_for_risk_calc_sync_cached.return_value = 50.0
+    svc.get_available_cash_for_risk_calc_sync_cached.return_value = 50.0
     with patch(
         "merid.event_venues.kalshi.bankroll_service_v2._BANKROLL_SERVICE_V2",
         svc,

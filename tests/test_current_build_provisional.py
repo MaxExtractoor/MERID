@@ -57,6 +57,10 @@ def _isolate_lane(monkeypatch, tmp_path):
     monkeypatch.delenv("MERID_PROVISIONAL_COINFLIP_EXEMPT", raising=False)
     monkeypatch.delenv("MERID_PROVISIONAL_MIN_EV_FLOOR_C", raising=False)
     monkeypatch.delenv("MERID_PROVISIONAL_MIN_EV_C", raising=False)
+    monkeypatch.delenv("MERID_PROVISIONAL_PRICE_MIN_CENTS", raising=False)
+    monkeypatch.delenv("MERID_PROVISIONAL_PRICE_MAX_CENTS", raising=False)
+    monkeypatch.delenv("MERID_PROVISIONAL_TTE_MIN_S", raising=False)
+    monkeypatch.delenv("MERID_PROVISIONAL_TTE_MAX_S", raising=False)
     monkeypatch.delenv("MERID_CBP_MID_BAND_RELIEF_NO_CENTS", raising=False)
     # conftest disables the conviction and moneyness gates globally; without
     # the pins the .env-armed defaults veto the sweep — conviction kills the
