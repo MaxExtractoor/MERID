@@ -1015,6 +1015,65 @@ def test_sweep_column_backfill_repairs_null_rows(tmp_db: Path) -> None:
     assert dec.ticker in [t for t, _ in pending]
 
 
+def test_sweep_column_backfill_write_chunking_bounds_txn_size(
+    tmp_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Backfill writes must commit in bounded row groups, not one long txn.
+
+    The production spindle held a 500-row backfill write transaction long
+    enough to starve the audit writer past its busy timeout.  This regression
+    test pins the write path to multiple BEGIN IMMEDIATE transactions when a
+    read chunk contains more rows than the write chunk.
+    """
+    monkeypatch.setenv("MERID_DECISION_AUDIT_LEDGER_ENABLED", "1")
+    monkeypatch.setenv("MERID_SWEEP_BACKFILL_WRITE_CHUNK", "2")
+    monkeypatch.setenv("MERID_SWEEP_BACKFILL_YIELD_S", "0")
+    ledger = DecisionAuditLedger(db_path=tmp_db)
+
+    decisions: List[_FakeTradeDecision] = []
+    for idx in range(7):
+        dec = _no_trade_decision("no_edge_below_threshold")
+        dec.decision_id = f"dec_backfill_chunk_{idx}"
+        dec.ticker = f"KXBTC15M-BACKFILL-CHUNK-{idx}"
+        ledger.record_trade_decision(dec)
+        decisions.append(dec)
+
+    with sqlite3.connect(str(tmp_db)) as conn:
+        conn.execute(
+            "UPDATE strategy_decision_outcomes SET sweep_ticker = NULL, "
+            "sweep_close_ts = NULL WHERE outcome_status != 'SETTLED'"
+        )
+        conn.commit()
+
+    begin_count = 0
+    real_connect = sqlite3.connect
+
+    class _TrackedConnection(sqlite3.Connection):
+        def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+            nonlocal begin_count
+            if str(sql).strip().upper() == "BEGIN IMMEDIATE":
+                begin_count += 1
+            return super().execute(sql, parameters)
+
+    def _connect_with_tracking(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        kwargs["factory"] = _TrackedConnection
+        return real_connect(*args, **kwargs)
+
+    import merid.execution.decision_audit_ledger as ledger_mod
+
+    monkeypatch.setattr(ledger_mod.sqlite3, "connect", _connect_with_tracking)
+    ledger._run_sweep_backfill()
+
+    # 7 repairable rows / write chunks of 2 => 4 short write transactions.
+    assert begin_count == 4
+    with sqlite3.connect(str(tmp_db)) as conn:
+        remaining = conn.execute(
+            "SELECT COUNT(*) FROM strategy_decision_outcomes "
+            "WHERE outcome_status != 'SETTLED' AND sweep_ticker IS NULL"
+        ).fetchone()[0]
+        assert remaining == 0
+
+
 # ── Capital-realized vs thesis P&L (2026-10-13) ──────────────────────────────
 
 
@@ -1868,3 +1927,174 @@ def test_candidate_terminal_and_risk_rejected_submit_normal_priority() -> None:
         'getattr(decision, "selected_outcome", None) is not None'
         in grid_src
     ), "decision spine priority must key off selected_outcome"
+
+
+def test_batch_begin_lock_contention_retries_before_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A transient lock before the batch transaction starts must not turn the
+    whole batch into permanent audit loss — no item has been serviced yet, so
+    retrying the BEGIN is atomicity-safe."""
+    monkeypatch.setenv("MERID_AUDIT_BATCH_LOCK_MAX_ATTEMPTS", "0")
+    monkeypatch.setenv("MERID_AUDIT_BATCH_LOCK_BACKOFF_S", "0")
+    ledger = DecisionAuditLedger(db_path=tmp_path / "audit.db")
+    health_checks = []
+
+    def _capture_health_during_retry(_s: float) -> None:
+        health_checks.append(ledger.writer_health())
+
+    monkeypatch.setattr(
+        "merid.execution.decision_audit_ledger.time.sleep",
+        _capture_health_during_retry,
+    )
+    monkeypatch.setattr(
+        ledger, "_ensure_db", lambda: setattr(ledger, "_db_ready", True)
+    )
+
+    class _Conn:
+        def __init__(self) -> None:
+            self.begin_calls = 0
+            self.in_transaction = False
+
+        def execute(self, sql: str):
+            if sql == "BEGIN IMMEDIATE":
+                self.begin_calls += 1
+                if self.begin_calls < 3:
+                    raise sqlite3.OperationalError("database is locked")
+                self.in_transaction = True
+            return self
+
+        def commit(self) -> None:
+            self.in_transaction = False
+
+        def rollback(self) -> None:
+            self.in_transaction = False
+
+    conn = _Conn()
+    monkeypatch.setattr(ledger, "_conn", lambda: conn)
+    serviced = []
+
+    def _service(fn, enq, prio) -> None:
+        serviced.append(prio)
+        ledger._write_queue.task_done()
+
+    monkeypatch.setattr(ledger, "_service_item", _service)
+    items = [(lambda: None, 0.0, "normal") for _ in range(3)]
+    for item in items:
+        ledger._write_queue.put(item)
+
+    ledger._run_queued_batch(items)
+
+    assert conn.begin_calls == 3
+    assert serviced == ["normal", "normal", "normal"]
+    assert getattr(ledger, "_failed_required_writes", 0) == 0
+    assert health_checks
+    assert all(check["inflight_required"] for check in health_checks)
+
+
+def test_batch_startup_retries_incomplete_schema_before_servicing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hot-WAL recovery can make schema init fail before BEGIN.  The batch
+    must wait for schema readiness instead of servicing writes against an
+    unmigrated handle or converting the transient boot window into loss."""
+    monkeypatch.setenv("MERID_AUDIT_BATCH_LOCK_MAX_ATTEMPTS", "0")
+    monkeypatch.setenv("MERID_AUDIT_BATCH_LOCK_BACKOFF_S", "0")
+    monkeypatch.setattr(
+        "merid.execution.decision_audit_ledger.time.sleep", lambda _s: None
+    )
+    ledger = DecisionAuditLedger(db_path=tmp_path / "audit.db")
+    ensure_calls = 0
+
+    def _ensure_db() -> None:
+        nonlocal ensure_calls
+        ensure_calls += 1
+        ledger._db_ready = ensure_calls >= 2
+
+    monkeypatch.setattr(ledger, "_ensure_db", _ensure_db)
+
+    class _Conn:
+        in_transaction = False
+
+        def execute(self, sql: str):
+            if sql == "BEGIN IMMEDIATE":
+                self.in_transaction = True
+            return self
+
+        def commit(self) -> None:
+            self.in_transaction = False
+
+        def rollback(self) -> None:
+            self.in_transaction = False
+
+    conn = _Conn()
+    monkeypatch.setattr(ledger, "_conn", lambda: conn)
+    serviced = []
+
+    def _service(fn, enq, prio) -> None:
+        serviced.append(prio)
+        ledger._write_queue.task_done()
+
+    monkeypatch.setattr(ledger, "_service_item", _service)
+    item = (lambda: None, 0.0, "normal")
+    ledger._write_queue.put(item)
+
+    ledger._run_queued_batch([item])
+
+    assert ensure_calls == 2
+    assert serviced == ["normal"]
+    assert getattr(ledger, "_failed_required_writes", 0) == 0
+
+
+def test_batch_begin_lock_failure_accounting_after_retry_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the lock outlasts the bounded retry budget, preserve the existing
+    fail-closed accounting exactly — the batch is still explicitly lost."""
+    monkeypatch.setenv("MERID_AUDIT_BATCH_LOCK_MAX_ATTEMPTS", "2")
+    monkeypatch.setenv("MERID_AUDIT_BATCH_LOCK_BACKOFF_S", "0")
+    monkeypatch.setattr(
+        "merid.execution.decision_audit_ledger.time.sleep", lambda _s: None
+    )
+    ledger = DecisionAuditLedger(db_path=tmp_path / "audit.db")
+    monkeypatch.setattr(
+        ledger, "_ensure_db", lambda: setattr(ledger, "_db_ready", True)
+    )
+
+    class _Conn:
+        def __init__(self) -> None:
+            self.begin_calls = 0
+            self.in_transaction = False
+
+        def execute(self, sql: str):
+            if sql == "BEGIN IMMEDIATE":
+                self.begin_calls += 1
+                raise sqlite3.OperationalError("database is locked")
+            return self
+
+        def commit(self) -> None:
+            self.in_transaction = False
+
+        def rollback(self) -> None:
+            self.in_transaction = False
+
+    conn = _Conn()
+    monkeypatch.setattr(ledger, "_conn", lambda: conn)
+    serviced = []
+    monkeypatch.setattr(
+        ledger,
+        "_service_item",
+        lambda fn, enq, prio: serviced.append(prio),
+    )
+    items = [(lambda: None, 0.0, "normal") for _ in range(2)]
+    for item in items:
+        ledger._write_queue.put(item)
+
+    ledger._run_queued_batch(items)
+
+    assert conn.begin_calls == 2
+    assert serviced == []
+    failure_file = tmp_path / "decision_audit_writer_failures.jsonl"
+    lines = failure_file.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 2
+    assert all('"batch_commit: database is locked"' in line for line in lines)

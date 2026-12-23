@@ -853,15 +853,85 @@ class DecisionAuditLedger:
             # Schema init uses its own isolation_level=None connection; run it
             # before the batch txn so a queued _ensure_db item cannot sit in
             # busy-timeout against the write txn the batch itself holds.
-            try:
-                self._ensure_db()
-            except Exception:
-                pass
             with self._lock:
-                conn = self._conn()
-                if conn.in_transaction:
-                    conn.commit()
-                conn.execute("BEGIN IMMEDIATE")
+                # Batch items have already been dequeued, so while startup
+                # maintenance/BEGIN is contended they are invisible to
+                # writer_health's queue scan.  Mark the oldest required item
+                # (or the batch head for low-only maintenance) as in-flight
+                # before the first startup attempt.
+                _batch_visible = next(
+                    (item for item in items if len(item) > 2 and item[2] != "low"),
+                    items[0] if items else None,
+                )
+                if _batch_visible is not None and len(_batch_visible) > 2:
+                    self._inflight = (
+                        _batch_visible[1], time.monotonic(), _batch_visible[2]
+                    )
+                # Startup/BEGIN failure is different from commit failure: no
+                # item in the batch has been serviced yet, so retrying cannot
+                # duplicate or lose a write.  SQLite hot-WAL recovery after an
+                # unclean restart can hold the database lock for minutes on
+                # the production spindle; treating that transient startup
+                # window as permanent batch loss needlessly latches entries
+                # closed.  The default therefore retries lock/busy startup
+                # failures indefinitely (0 = unbounded).  In-flight age remains
+                # the live health signal while the writer waits; a positive cap
+                # preserves the old explicit-loss behavior for operators who
+                # need it.
+                lock_max_attempts = max(
+                    0,
+                    int(os.environ.get("MERID_AUDIT_BATCH_LOCK_MAX_ATTEMPTS", "0")),
+                )
+                lock_backoff_s = max(
+                    0.0,
+                    float(os.environ.get("MERID_AUDIT_BATCH_LOCK_BACKOFF_S", "0.25")),
+                )
+                lock_attempt = 0
+                while True:
+                    startup_exc: Optional[Exception] = None
+                    try:
+                        self._ensure_db()
+                        if not self._db_ready:
+                            startup_exc = sqlite3.OperationalError(
+                                "schema init incomplete"
+                            )
+                            raise startup_exc
+                        conn = self._conn()
+                        if conn.in_transaction:
+                            conn.commit()
+                        conn.execute("BEGIN IMMEDIATE")
+                        break
+                    except sqlite3.OperationalError as begin_exc:
+                        lock_attempt += 1
+                        lock_msg = str(begin_exc).lower()
+                        retryable = (
+                            "locked" in lock_msg
+                            or "busy" in lock_msg
+                            or begin_exc is startup_exc
+                        )
+                        if (
+                            not retryable
+                            or (
+                                lock_max_attempts > 0
+                                and lock_attempt >= lock_max_attempts
+                            )
+                        ):
+                            raise
+                        if conn is not None and conn.in_transaction:
+                            conn.rollback()
+                        time.sleep(min(2.0, lock_backoff_s * (2 ** (lock_attempt - 1))))
+                        if lock_attempt == 1 or lock_attempt % 10 == 0:
+                            logger.warning(
+                                "[DECISION-AUDIT-LEDGER] batch startup/lock "
+                                "contention; retrying attempt=%d%s: %s",
+                                lock_attempt + 1,
+                                (
+                                    "/%d" % lock_max_attempts
+                                    if lock_max_attempts > 0
+                                    else " (unbounded)"
+                                ),
+                                begin_exc,
+                            )
                 for fn, enq, prio in items:
                     self._service_item(fn, enq, prio)
                     serviced += 1
@@ -1843,6 +1913,10 @@ class DecisionAuditLedger:
                 read_chunk = int(
                     os.environ.get("MERID_SWEEP_BACKFILL_READ_CHUNK", "500")
                 )
+                write_chunk = max(
+                    1,
+                    int(os.environ.get("MERID_SWEEP_BACKFILL_WRITE_CHUNK", "25")),
+                )
                 yield_s = float(
                     os.environ.get("MERID_SWEEP_BACKFILL_YIELD_S", "8")
                 )
@@ -1954,27 +2028,39 @@ class DecisionAuditLedger:
                             progress = True
                             continue
                         # Phase C (write): apply resolved pairs by rowid in
-                        # one short transaction.
-                        try:
-                            wconn.execute("BEGIN IMMEDIATE")
-                            for p in pairs:
-                                wconn.execute(
-                                    "UPDATE strategy_decision_outcomes "
-                                    "SET sweep_ticker = ?, sweep_close_ts = ? "
-                                    "WHERE rowid = ?",
-                                    (p["t"], p["c"], p["rid"]),
-                                )
-                            wconn.execute("COMMIT")
-                        except Exception as exc:
+                        # short transactions.  A whole 500-row read chunk in
+                        # one txn can hold the SQLite writer lock for 10-15s
+                        # on cold spindle pages — longer than the audit
+                        # writer's busy timeout — so split commits into small
+                        # row groups.  Backfill commits are idempotent by
+                        # rowid; a mid-chunk failure simply leaves the
+                        # uncommitted rows NULL for the next pass.
+                        write_failed = False
+                        for j in range(0, len(pairs), write_chunk):
+                            segment = pairs[j : j + write_chunk]
                             try:
-                                wconn.execute("ROLLBACK")
-                            except Exception:
-                                pass
-                            logger.info(
-                                "[DECISION-AUDIT-LEDGER] sweep-column "
-                                "backfill write failed (retrying): %s",
-                                exc,
-                            )
+                                wconn.execute("BEGIN IMMEDIATE")
+                                for p in segment:
+                                    wconn.execute(
+                                        "UPDATE strategy_decision_outcomes "
+                                        "SET sweep_ticker = ?, sweep_close_ts = ? "
+                                        "WHERE rowid = ?",
+                                        (p["t"], p["c"], p["rid"]),
+                                    )
+                                wconn.execute("COMMIT")
+                            except Exception as exc:
+                                try:
+                                    wconn.execute("ROLLBACK")
+                                except Exception:
+                                    pass
+                                logger.info(
+                                    "[DECISION-AUDIT-LEDGER] sweep-column "
+                                    "backfill write failed (retrying): %s",
+                                    exc,
+                                )
+                                write_failed = True
+                                break
+                        if write_failed:
                             batch_failed = True
                             break
                         seen.update(chunk)
