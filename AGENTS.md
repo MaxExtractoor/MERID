@@ -234,6 +234,33 @@ to 120s, build age peaks at ~120s + refresh duration (~60-180s) — deep
 sub-900 sustained.  Do not raise the cadence above ~300s without also
 re-deriving the 900/3600/10800 tier ladder; the two are coupled.
 
+### Equity-scaled per-trade loss budget (2026-12-23, supersedes the flat 50c tuition ceiling)
+
+The 2026-12-21 flat 50c per-trade worst-case-loss budget was a hardcoded
+unraisable ceiling (`live_config.py` profile constant) sized for the
+incident-era tuition envelope.  Post-recovery review found it binding at
+100% utilization on every entry: at 90c+ prices positions pinned near
+0.5ct regardless of edge, making the fractional-Kelly sizing stack dead
+code and flattening conviction.  The budget is now equity-scaled:
+
+    budget_cents = clamp(equity_cents x MERID_PER_TRADE_LOSS_BUDGET_PCT_OF_EQUITY,
+                         MERID_PER_TRADE_LOSS_BUDGET_FLOOR_CENTS,
+                         MERID_PER_TRADE_LOSS_BUDGET_CEILING_CENTS)
+
+defaults 5% / 25c / 500c, all may-only-lower through env.  Equity reads use
+the canonical freshness-bounded cache (`get_equity_for_risk_calc_sync_cached`);
+when equity is unavailable the budget falls back to the legacy static
+resolved cents value (continuity with the audited 50c envelope).
+`MERID_MAX_STAKE_PCT_EQUITY` was aligned 0.025 -> 0.05 because it caps the
+same economics for binary buys and would otherwise bind first and nullify
+the scaling.  Kelly remains the sizing engine underneath: marginal-edge
+trades still size down to the Kelly ceiling; this budget is only the
+model-error tail-risk cap.  Interaction to watch: the static $2.50 audited
+aggregate exposure cap (correlation-tracking disabled) fits ~2 simultaneous
+positions at the doubled size — lifting it requires the correlation-aware
+sizing stack, not just operator preference.  Regression coverage:
+`tests/test_risk_sizing_position_limits_2026_12_21.py` equity-scaling cases.
+
 ### Window-plan and settlement-PnL accounting repairs (2026-12-22)
 
 Live post-rotation replay exposed two accounting defects that are now part of

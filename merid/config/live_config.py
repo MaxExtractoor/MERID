@@ -86,6 +86,9 @@ class ResolvedLiveConfig:
     max_positions_per_asset: int = 1
     max_concurrent_positions: int = 5
     per_trade_loss_budget_cents: Decimal = Decimal("50")
+    per_trade_loss_budget_pct_of_equity: Decimal = Decimal("0.05")
+    per_trade_loss_budget_floor_cents: Decimal = Decimal("25")
+    per_trade_loss_budget_ceiling_cents: Decimal = Decimal("500")
     strip_same_side_cap_frac: Decimal = Decimal("0.10")
 
     # Price collar (execution; router must be a subset of this)
@@ -300,6 +303,33 @@ _ENV_OVERRIDES: Dict[str, _EnvOverride] = {
         minimum=Decimal("1"),
         maximum=Decimal("100"),
         description="Maximum upfront loss budget per entry in cents; env may only lower this limit.",
+    ),
+    "MERID_PER_TRADE_LOSS_BUDGET_PCT_OF_EQUITY": _EnvOverride(
+        name="MERID_PER_TRADE_LOSS_BUDGET_PCT_OF_EQUITY",
+        type="decimal",
+        is_safety_limit=True,
+        safety_kind="cap",
+        minimum=Decimal("0.005"),
+        maximum=Decimal("0.15"),
+        description="Per-trade worst-case loss budget as a fraction of total account equity; env may only lower this limit.",
+    ),
+    "MERID_PER_TRADE_LOSS_BUDGET_FLOOR_CENTS": _EnvOverride(
+        name="MERID_PER_TRADE_LOSS_BUDGET_FLOOR_CENTS",
+        type="decimal",
+        is_safety_limit=True,
+        safety_kind="cap",
+        minimum=Decimal("1"),
+        maximum=Decimal("200"),
+        description="Minimum per-trade loss budget in cents regardless of equity; env may only lower this limit.",
+    ),
+    "MERID_PER_TRADE_LOSS_BUDGET_CEILING_CENTS": _EnvOverride(
+        name="MERID_PER_TRADE_LOSS_BUDGET_CEILING_CENTS",
+        type="decimal",
+        is_safety_limit=True,
+        safety_kind="cap",
+        minimum=Decimal("50"),
+        maximum=Decimal("2000"),
+        description="Absolute per-trade loss budget ceiling in cents regardless of equity growth; env may only lower this limit.",
     ),
     "MERID_RISK_SCALED_SIZING_ENABLED": _EnvOverride(
         name="MERID_RISK_SCALED_SIZING_ENABLED",
@@ -1313,6 +1343,66 @@ class LiveConfigResolver:
             f"resolved={per_trade_loss_budget_cents}c"
         )
 
+        # ── Equity-scaled per-trade loss budget controls (2026-12-23) ────────
+        # The static cents budget above remains the cache-miss fallback.  The
+        # operative budget is equity x pct clamped to [floor, ceiling]; all
+        # three controls follow the same may-only-lower cap semantics so a
+        # misconfigured env can tighten but never loosen the risk envelope.
+        profile_loss_budget_pct = Decimal("0.05")
+        env_loss_budget_pct = env.get("MERID_PER_TRADE_LOSS_BUDGET_PCT_OF_EQUITY")
+        if (
+            env_loss_budget_pct is not None
+            and env_loss_budget_pct > profile_loss_budget_pct
+        ):
+            self._conflicts.append(
+                f"Per-trade loss-budget pct override rejected: env={env_loss_budget_pct} "
+                f"is higher than profile={profile_loss_budget_pct}; resolved to the safer profile value"
+            )
+            env_loss_budget_pct = None
+        per_trade_loss_budget_pct_of_equity = (
+            env_loss_budget_pct
+            if env_loss_budget_pct is not None
+            else profile_loss_budget_pct
+        )
+
+        profile_loss_budget_floor = Decimal("25")
+        env_loss_budget_floor = env.get("MERID_PER_TRADE_LOSS_BUDGET_FLOOR_CENTS")
+        if (
+            env_loss_budget_floor is not None
+            and env_loss_budget_floor > profile_loss_budget_floor
+        ):
+            self._conflicts.append(
+                f"Per-trade loss-budget floor override rejected: env={env_loss_budget_floor}c "
+                f"is higher than profile={profile_loss_budget_floor}c; resolved to the safer profile value"
+            )
+            env_loss_budget_floor = None
+        per_trade_loss_budget_floor_cents = (
+            env_loss_budget_floor
+            if env_loss_budget_floor is not None
+            else profile_loss_budget_floor
+        )
+
+        profile_loss_budget_ceiling = Decimal("500")
+        env_loss_budget_ceiling = env.get("MERID_PER_TRADE_LOSS_BUDGET_CEILING_CENTS")
+        if (
+            env_loss_budget_ceiling is not None
+            and env_loss_budget_ceiling > profile_loss_budget_ceiling
+        ):
+            self._conflicts.append(
+                f"Per-trade loss-budget ceiling override rejected: env={env_loss_budget_ceiling}c "
+                f"is higher than profile={profile_loss_budget_ceiling}c; resolved to the safer profile value"
+            )
+            env_loss_budget_ceiling = None
+        per_trade_loss_budget_ceiling_cents = (
+            env_loss_budget_ceiling
+            if env_loss_budget_ceiling is not None
+            else profile_loss_budget_ceiling
+        )
+        self._invariants_checked.append(
+            f"Equity-scaled per-trade loss budget: pct={per_trade_loss_budget_pct_of_equity} "
+            f"floor={per_trade_loss_budget_floor_cents}c ceiling={per_trade_loss_budget_ceiling_cents}c"
+        )
+
         # ── Same-side strip correlation cap ──────────────────────────────────
         # The legacy env name ends in USD but the control is a fraction of
         # total account equity.  If both aliases are present, choose the lower value
@@ -1724,6 +1814,9 @@ class LiveConfigResolver:
             max_positions_per_asset=max_positions_per_asset,
             max_concurrent_positions=max_concurrent_positions,
             per_trade_loss_budget_cents=per_trade_loss_budget_cents,
+            per_trade_loss_budget_pct_of_equity=per_trade_loss_budget_pct_of_equity,
+            per_trade_loss_budget_floor_cents=per_trade_loss_budget_floor_cents,
+            per_trade_loss_budget_ceiling_cents=per_trade_loss_budget_ceiling_cents,
             strip_same_side_cap_frac=strip_same_side_cap_frac,
             min_entry_cents=min_entry,
             max_entry_cents=max_entry,

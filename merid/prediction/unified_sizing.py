@@ -603,29 +603,93 @@ def risk_scaled_sizing_enabled() -> bool:
     )
 
 
-def per_trade_loss_budget_cents() -> float:
+def _cached_total_equity_usd() -> Optional[float]:
+    """Freshness-bounded cached total account equity, or None when untrusted.
+
+    Uses the same canonical cache the router's risk sizing already consumes
+    (``get_equity_for_risk_calc_sync_cached``): None when the bankroll snapshot
+    is missing, in error, or stale — callers must treat None as
+    equity-unavailable and fall back conservatively rather than sizing off a
+    phantom number.
+    """
+    try:
+        from merid.event_venues.kalshi.bankroll_service_v2 import _BANKROLL_SERVICE_V2
+
+        svc = _BANKROLL_SERVICE_V2
+        if svc is None:
+            return None
+        fn = getattr(svc, "get_equity_for_risk_calc_sync_cached", None)
+        if not callable(fn):
+            return None
+        val = fn()
+        if val is None:
+            return None
+        out = float(val)
+        return out if out > 0 else None
+    except Exception:
+        return None
+
+
+def per_trade_loss_budget_cents(equity_usd: Optional[float] = None) -> float:
     """Maximum worst-case cash loss budget for one entry, in cents.
 
-    This is the operator-facing dollar-risk budget behind
-    ``MERID_RISK_SCALED_SIZING_ENABLED``.  It is intentionally independent of
-    the portfolio exposure cap: the exposure cap bounds aggregate inventory,
-    while this budget bounds one position's loss if it settles at zero.
+    2026-12-23: equity-scaled budget.  The operative budget is
+
+        clamp(equity_cents x pct_of_equity, floor_cents, ceiling_cents)
+
+    resolved through live config (defaults: 5% of equity, 25c floor, 500c
+    ceiling; env may only lower each).  Rationale: the legacy flat 50c
+    bounded-tuition ceiling bound at 100% utilization on every entry — at
+    90c+ prices positions were capped near 0.5ct regardless of edge, making
+    the fractional-Kelly sizing stack dead code and flattening conviction.
+    Scaling the worst-case budget with total equity keeps the risk envelope
+    proportional as the account grows or shrinks, while Kelly remains the
+    sizing engine underneath: positive-edge trades size to the Kelly ceiling
+    and only the tail-risk cap lives here.
+
+    When equity is unavailable (cache miss/stale) the budget falls back to
+    the legacy static resolved cents value — conservative continuity with the
+    audited 50c bounded-tuition envelope.
     """
+    pct = 0.05
+    floor_c = 25.0
+    ceiling_c = 500.0
+    static_fallback_c: Optional[float] = None
     try:
         from merid.config.live_config import get_resolved_live_config
 
         resolved = get_resolved_live_config(allow_unresolved=True)
         if getattr(resolved, "resolved", False):
-            return float(resolved.per_trade_loss_budget_cents)
+            static_fallback_c = float(resolved.per_trade_loss_budget_cents)
+            pct = float(getattr(resolved, "per_trade_loss_budget_pct_of_equity", pct) or pct)
+            floor_c = float(getattr(resolved, "per_trade_loss_budget_floor_cents", floor_c) or floor_c)
+            ceiling_c = float(getattr(resolved, "per_trade_loss_budget_ceiling_cents", ceiling_c) or ceiling_c)
     except Exception:
         pass
+    if static_fallback_c is None:
+        try:
+            static_fallback_c = min(50.0, float(os.environ.get("MERID_PER_TRADE_LOSS_BUDGET_CENTS", "50")))
+        except Exception:
+            static_fallback_c = 50.0
+    # Pre-resolution env clamps: env may lower but never raise the controls,
+    # mirroring the resolver's cap semantics.  Re-applying the min after a
+    # successful resolution is idempotent (the resolver already applied the
+    # same clamp); in the unresolved boot window it is the only enforcement.
     try:
-        # Before startup resolution, env may lower the conservative 50c
-        # fallback but must not raise it merely because the resolver has not
-        # run yet.  The resolved production ceiling is 50c.
-        return min(50.0, float(os.environ.get("MERID_PER_TRADE_LOSS_BUDGET_CENTS", "50")))
+        pct = min(pct, float(os.environ.get("MERID_PER_TRADE_LOSS_BUDGET_PCT_OF_EQUITY", str(pct))))
+        floor_c = min(floor_c, float(os.environ.get("MERID_PER_TRADE_LOSS_BUDGET_FLOOR_CENTS", str(floor_c))))
+        ceiling_c = min(ceiling_c, float(os.environ.get("MERID_PER_TRADE_LOSS_BUDGET_CEILING_CENTS", str(ceiling_c))))
     except Exception:
-        return 50.0
+        pass
+
+    eq = equity_usd if equity_usd is not None else _cached_total_equity_usd()
+    if eq is not None and eq > 0:
+        try:
+            budget = float(eq) * 100.0 * float(pct)
+            return float(min(max(budget, floor_c), ceiling_c))
+        except Exception:
+            pass
+    return float(static_fallback_c)
 
 
 def risk_scaled_contracts_for_price(
@@ -1670,6 +1734,9 @@ def compute_order_size(
             risk_scaled_max_contracts = risk_scaled_contracts_for_price(
                 float(price_cents),
                 fee_cents=_budget_fee_cents,
+                loss_budget_cents=per_trade_loss_budget_cents(
+                    equity_usd=float(bankroll_usd)
+                ),
             )
             _risk_scaled_count = Decimal(str(risk_scaled_max_contracts))
             if _risk_scaled_count < contract_count:

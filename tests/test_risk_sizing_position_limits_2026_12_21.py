@@ -103,6 +103,13 @@ def _isolate_compute_order_size(monkeypatch):
     monkeypatch.setenv("MERID_STRIP_CONC_MAX_SAME_SIDE_USD", "0")
     monkeypatch.setenv("MERID_RISK_SCALED_SIZING_ENABLED", "1")
     monkeypatch.setenv("MERID_PER_TRADE_LOSS_BUDGET_CENTS", "50")
+    # 2026-12-23: the loss budget is equity-scaled in production
+    # (equity x pct clamped to [floor, ceiling]).  These tests predate the
+    # scaling and assert the 50c math specifically; pinning the ceiling at
+    # 50c reproduces that contract exactly since every scenario's scaled
+    # budget exceeds it.
+    monkeypatch.setenv("MERID_PER_TRADE_LOSS_BUDGET_FLOOR_CENTS", "50")
+    monkeypatch.setenv("MERID_PER_TRADE_LOSS_BUDGET_CEILING_CENTS", "50")
     monkeypatch.setenv("MERID_KELLY_DR_KELLY_ENABLED", "0")
 
 
@@ -1164,3 +1171,36 @@ def test_deployment_safety_model_distance_uses_cross_leg_held_outcome_cost(monke
     reason = _validate_deployment_safety(intent)
     assert reason is not None
     assert "model_prob_distance_exceeded" in reason
+
+
+
+def test_loss_budget_scales_with_equity(monkeypatch):
+    """2026-12-23: the operative per-trade loss budget is equity x pct
+    clamped to [floor, ceiling] — the flat 50c tuition ceiling is gone."""
+    from merid.prediction.unified_sizing import per_trade_loss_budget_cents
+
+    monkeypatch.setenv("MERID_PER_TRADE_LOSS_BUDGET_PCT_OF_EQUITY", "0.05")
+    monkeypatch.setenv("MERID_PER_TRADE_LOSS_BUDGET_FLOOR_CENTS", "25")
+    monkeypatch.setenv("MERID_PER_TRADE_LOSS_BUDGET_CEILING_CENTS", "500")
+
+    # $19.90 production-scale equity: 1990c x 5% = 99.5c — roughly double the
+    # legacy flat 50c tuition budget.
+    assert per_trade_loss_budget_cents(equity_usd=19.90) == pytest.approx(99.5)
+    # Growth scales linearly until the ceiling rail.
+    assert per_trade_loss_budget_cents(equity_usd=40.0) == pytest.approx(200.0)
+    assert per_trade_loss_budget_cents(equity_usd=200.0) == pytest.approx(500.0)
+    # Tiny equity is floored so sizing stays meaningful but bounded.
+    assert per_trade_loss_budget_cents(equity_usd=2.0) == pytest.approx(25.0)
+
+
+def test_loss_budget_falls_back_static_when_equity_unavailable(monkeypatch):
+    """Equity-unavailable must not produce a phantom scaled budget."""
+    from merid.prediction.unified_sizing import per_trade_loss_budget_cents
+
+    monkeypatch.setenv("MERID_PER_TRADE_LOSS_BUDGET_PCT_OF_EQUITY", "0.05")
+    monkeypatch.setenv("MERID_PER_TRADE_LOSS_BUDGET_CENTS", "50")
+    monkeypatch.setattr(
+        "merid.prediction.unified_sizing._cached_total_equity_usd", lambda: None
+    )
+    # None equity (no override arg, cache miss) -> static continuity fallback.
+    assert per_trade_loss_budget_cents() <= 50.0
