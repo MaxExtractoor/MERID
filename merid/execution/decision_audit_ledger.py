@@ -4167,6 +4167,41 @@ class DecisionAuditLedger:
                 # catch-up: a 2h chunk measured ~190s cold — borderline
                 # against the shared 300s deadline, the same livelock shape
                 # as the live cursor had.
+                # 2026-12-22 leading-edge coverage re-seed.  Neither cursor
+                # inherently covers the present while the live cursor lags:
+                # the forward grind takes hours to reach it, and the
+                # backfill cursor walks ever deeper into history.  Observed
+                # live after the audit-DB rotation: live_ts 5.7h back,
+                # backfill_hi 4.8 DAYS deep, newest extracted settlement
+                # stagnating 95+ minutes — evidence decayed DEGRADED -> STALE
+                # inside ten minutes even though both extraction loops were
+                # healthy and grinding.  While the live cursor lags, the
+                # leading edge is the most valuable extraction target in the
+                # window (data_asof freshness is set by it), so top the
+                # backfill cursor back up to the present and let the
+                # newest-first walk own it; deep-backlog progress continues
+                # within whatever budget remains.  The re-scan overlap is
+                # bounded by the refresh cadence and row_key dedup makes it
+                # cheap.  Once the live cursor catches up, no re-seeding
+                # occurs and the backfill walk is undisturbed.
+                _leading_lag_s = float(os.environ.get(
+                    "MERID_EVIDENCE_LEADING_EDGE_LAG_S", "3600"))
+                if (
+                    now - _scan_lo > _leading_lag_s
+                    and _ev_backfill_hi < now - _ev_chunk_s
+                ):
+                    logger.warning(
+                        "[DECISION-AUDIT-LEDGER] evidence backfill cursor "
+                        "re-seeded to leading edge (live_ts %.1fh behind, "
+                        "backfill_hi %.1fh back): newest settlements take "
+                        "priority over deep backlog while catching up",
+                        (now - _scan_lo) / 3600.0,
+                        (now - _ev_backfill_hi) / 3600.0,
+                    )
+                    _ev_backfill_hi = now
+                    _ev_store.state_set(
+                        _ev_sconn, "backfill_hi", repr(_ev_backfill_hi))
+                    _ev_sconn.commit()
                 _bf_min_budget = float(os.environ.get(
                     "MERID_EVIDENCE_BACKFILL_MIN_BUDGET_S", "60"))
                 _bf_iterations = 0
