@@ -97,6 +97,53 @@ Operational rules:
   against the production path while entries are down unless measured copy
   throughput proves the downtime acceptable.
 
+### Evidence-extraction livelock + isolation fix (2026-12-22 evening, commit e951dcee)
+
+Post-rotation, `data/live_entry_evidence.json` froze and evidence health fell
+to UNUSABLE for ~4h, blocking all evidence-dependent lanes.  Root cause
+chain:
+
+- `_refresh_live_entry_evidence` extraction scans the audit DB in chunks
+  bounded by `MERID_LIVE_EVIDENCE_QUERY_TIMEOUT_S` (300s).  On the production
+  spindle a dense-history chunk costs ~95s/hour scanned, so multi-hour
+  catch-up chunks hit the deadline and sqlite raised `query: interrupted`.
+  **Pre-fix, that exception aborted the entire refresh — including the cheap
+  artifact rebuild — even though the committed chunks were already durable.**
+- Meanwhile the multi-minute read snapshot pinned WAL frames and starved the
+  audit writer (observed depth 206, nothing served 114s), which deferred
+  checkpointing — the extraction/writer/checkpoint triangle livelocked on
+  the spindle.
+- The commit `e951dcee` fix isolates the extraction interrupt inside the
+  per-chunk loop: committed chunks stay durable and the refresh proceeds to
+  the artifact rebuild from whatever the store holds.  Regression coverage:
+  `tests/test_evidence_refresh_extraction_isolation_2026_12_22.py`.
+
+Operational facts learned (measured, not assumed):
+
+- **Evidence health tiers measure data currency, not file freshness.**  The
+  tier uses the worse of artifact build age and `data_asof_ts` (newest
+  extracted settlement).  Rebuilding the artifact file does nothing unless
+  extraction data currency also advances; extraction catch-up is the only
+  real unblock.  `MERID_EVIDENCE_PROMOTE_AFTER_S` (600s) hysteresis delays
+  promotion to healthier tiers.
+- **Extraction is write-bound, not scan-bound** (scan ~0.1s/15min chunk once
+  the audit file is cache-warm).  Bulk inserts into the 735MB store's TEXT
+  primary key are random-I/O on the spindle (~13-50 rows/s under cache
+  pressure).  Never run two extractors at once: interleaved scan+insert
+  phases convoy on the store write lock and both slow 100-300x.
+- Offline tooling in `scripts/dev/`: `_offline_evidence_rebuild.py` (rebuild
+  artifact from store contents without full extraction),
+  `_evidence_extraction_catchup.py` (forward cursor catch-up),
+  `_evidence_extraction_backward.py` (newest-first scan — preferred for
+  recovery, because recency-decayed cells and `data_asof` are dominated by
+  the newest settlements; INSERT OR IGNORE dedup makes ordering irrelevant
+  to correctness).  Backward workers must not move the `live_ts` cursor.
+- **Dirty-tree boot gate**: production live trading refuses to boot with
+  uncommitted changes in `LIVE_MONEY_PATH_FILES` — which includes
+  `data/probability_tail_calibration.json`.  Streaming refit writes re-dirty
+  this file and will block the next restart until committed.  Commit refits
+  before restarting production.
+
 ### Window-plan and settlement-PnL accounting repairs (2026-12-22)
 
 Live post-rotation replay exposed two accounting defects that are now part of
