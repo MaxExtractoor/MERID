@@ -2098,3 +2098,28 @@ def test_batch_begin_lock_failure_accounting_after_retry_budget(
     lines = failure_file.read_text(encoding="utf-8").strip().splitlines()
     assert len(lines) == 2
     assert all('"batch_commit: database is locked"' in line for line in lines)
+
+
+def test_side_ev_records_parent_structural_veto_when_edge_passes(tmp_db: Path) -> None:
+    os.environ["MERID_DECISION_AUDIT_LEDGER_ENABLED"] = "1"
+    ledger = DecisionAuditLedger(db_path=tmp_db)
+    dec = _no_trade_decision("moneyness_coin_flip_no")
+    dec.best_side = "no"
+    ledger.record_trade_decision(dec)
+
+    with sqlite3.connect(str(tmp_db)) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT side, passed_edge_gate, exclusion_reason, parent_no_trade_reason, "
+            "structural_veto_reason, terminal_exclusion_reason "
+            "FROM strategy_decision_side_ev WHERE decision_id = ?",
+            (dec.decision_id,),
+        ).fetchall()
+    by_side = {row["side"]: row for row in rows}
+    assert by_side["no"]["passed_edge_gate"] == 1
+    assert by_side["no"]["exclusion_reason"] is None
+    assert by_side["no"]["parent_no_trade_reason"] == "moneyness_coin_flip_no"
+    assert by_side["no"]["structural_veto_reason"] == "moneyness_coin_flip_no"
+    assert by_side["no"]["terminal_exclusion_reason"] == "moneyness_coin_flip_no"
+    assert by_side["yes"]["exclusion_reason"] is None
+    assert by_side["yes"]["parent_no_trade_reason"] == "moneyness_coin_flip_no"

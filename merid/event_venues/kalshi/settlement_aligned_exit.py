@@ -122,6 +122,16 @@ def _dec(value: Any) -> Decimal:
         return Decimal("0")
 
 
+def _safe_float_cents(value: Any) -> Optional[float]:
+    try:
+        if value is None:
+            return None
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if out == out else None
+
+
 # ── Exit-reason taxonomy ──────────────────────────────────────────────────────
 #
 # Single source of truth for exit-reason canonicalization and classification.
@@ -1834,6 +1844,8 @@ class CounterfactualPosition:
     exited_qty: Decimal = Decimal("0")
     exit_proceeds_cents: Decimal = Decimal("0")
     exit_fees_cents: Decimal = Decimal("0")
+    peak_price_cents: Optional[float] = None
+    worst_price_cents: Optional[float] = None
     settled: bool = False
 
 
@@ -1859,6 +1871,8 @@ class SettlementCounterfactualRecord:
     entry_basis_known: bool
     last_ev_decision: str
     last_ev_detail: str
+    peak_price_cents: Optional[float] = None
+    worst_price_cents: Optional[float] = None
     settlement_ts: Any = None
     ts: float = 0.0
 
@@ -1957,6 +1971,8 @@ class ExitEvaluationRegistry:
         quantity_contracts: Any = 0,
         entry_price_cents: Any = None,
         entry_fees_cents: Any = 0,
+        peak_price_cents: Any = None,
+        worst_price_cents: Any = None,
     ) -> CounterfactualPosition:
         """Register (or refresh) the entry state for counterfactual P&L."""
         mkey = canonical_market_key(market_key)
@@ -1978,6 +1994,16 @@ class ExitEvaluationRegistry:
             fees = _dec(entry_fees_cents)
             if fees > pos.entry_fees_cents:
                 pos.entry_fees_cents = fees
+            peak = _safe_float_cents(peak_price_cents)
+            if peak is not None and peak > 0:
+                pos.peak_price_cents = (
+                    peak if pos.peak_price_cents is None else max(pos.peak_price_cents, peak)
+                )
+            worst = _safe_float_cents(worst_price_cents)
+            if worst is not None and 0 < worst < 100:
+                pos.worst_price_cents = (
+                    worst if pos.worst_price_cents is None else min(pos.worst_price_cents, worst)
+                )
             return pos
 
     def register_position_from_eval(
@@ -1998,6 +2024,8 @@ class ExitEvaluationRegistry:
             quantity_contracts=getattr(position, "size", 0) or 0,
             entry_price_cents=entry_price,
             entry_fees_cents=0,
+            peak_price_cents=getattr(position, "high_watermark_cents", None),
+            worst_price_cents=getattr(position, "low_watermark_cents", None),
         )
 
     def record_exit_fill(
@@ -2129,6 +2157,8 @@ class ExitEvaluationRegistry:
                 entry_basis_known=entry_known,
                 last_ev_decision=last_eval.decision.value if last_eval else "",
                 last_ev_detail=last_eval.detail if last_eval else "",
+                peak_price_cents=pos.peak_price_cents,
+                worst_price_cents=pos.worst_price_cents,
                 settlement_ts=settlement_ts,
                 ts=time.time(),
             )

@@ -1972,6 +1972,41 @@ def _bump_stop_counter(key: str, reason: str = "") -> None:
     )
 
 
+def _register_exit_counterfactual_state(position: "Position", registry: Any = None) -> bool:
+    try:
+        if position is None or position.size <= 0 or getattr(position, "exited_at", None) is not None:
+            return False
+        if registry is None:
+            from merid.event_venues.kalshi.settlement_aligned_exit import (
+                get_exit_eval_registry,
+            )
+
+            registry = get_exit_eval_registry()
+        entry_price = (
+            getattr(position, "entry_fill_price_cents", None)
+            or getattr(position, "all_in_entry_basis_cents", None)
+            or getattr(position, "avg_entry_price_cents", None)
+        )
+        side_obj = getattr(position, "side", "")
+        held_side = getattr(side_obj, "value", side_obj)
+        registry.register_position(
+            market_key=getattr(position, "market_id", ""),
+            position_id=getattr(position, "position_id", ""),
+            held_side=held_side,
+            quantity_contracts=getattr(position, "size", 0) or 0,
+            entry_price_cents=entry_price,
+            entry_fees_cents=0,
+            peak_price_cents=getattr(position, "high_watermark_cents", None),
+            worst_price_cents=getattr(position, "low_watermark_cents", None),
+        )
+        return True
+    except Exception as exc:
+        logger.debug(
+            "[EV-EXIT] counterfactual position registration failed: %s", exc
+        )
+        return False
+
+
 class PositionMonitor:
     """
     Position monitor for swing trading exit management.
@@ -2202,6 +2237,8 @@ class PositionMonitor:
             self._open_positions[position.position_id] = position
             self._market_to_position[position.market_id] = position.position_id
             self._sweep_orphan_exit_registry(position.position_id)
+
+        _register_exit_counterfactual_state(position)
 
         # 2026-10-05: subscribe the hard-lock fast path immediately — waiting for
         # the next poll-cycle subscription reconcile leaves a fresh position
@@ -5350,6 +5387,7 @@ class PositionMonitor:
 
         # Update runtime state using the executable liquidation bid
         position.update_runtime_state(current_price_cents)
+        _register_exit_counterfactual_state(position)
 
         # 2026-11-09: stale-flag re-arm.  A terminal flag pair
         # (exit_triggered/exit_reason) with no in-flight intent means the last

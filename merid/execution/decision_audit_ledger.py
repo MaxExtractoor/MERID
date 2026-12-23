@@ -218,6 +218,9 @@ CREATE TABLE IF NOT EXISTS strategy_decision_side_ev (
     gate_ev_cents REAL,
     enforced_edge_bound_cents REAL,
     decision_lane TEXT,
+    parent_no_trade_reason TEXT,
+    structural_veto_reason TEXT,
+    terminal_exclusion_reason TEXT,
     PRIMARY KEY (decision_id, side)
 );
 
@@ -1534,6 +1537,9 @@ class DecisionAuditLedger:
         _add_column(conn, "strategy_decision_side_ev", "reserve_cohort_key", "TEXT")
         _add_column(conn, "strategy_decision_side_ev", "reserve_cohort_sample_count", "TEXT")
         _add_column(conn, "strategy_decision_side_ev", "reserve_estimator_version", "TEXT")
+        _add_column(conn, "strategy_decision_side_ev", "parent_no_trade_reason", "TEXT")
+        _add_column(conn, "strategy_decision_side_ev", "structural_veto_reason", "TEXT")
+        _add_column(conn, "strategy_decision_side_ev", "terminal_exclusion_reason", "TEXT")
 
         # Add the research/environment index now that the column is guaranteed to exist.
         conn.execute(
@@ -6029,8 +6035,9 @@ class DecisionAuditLedger:
                         effective_edge_gate_passed, reserve_snapshot_id,
                         reserve_artifact_hash, reserve_artifact_asof,
                         reserve_cohort_key, reserve_cohort_sample_count,
-                        reserve_estimator_version
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        reserve_estimator_version, parent_no_trade_reason,
+                        structural_veto_reason, terminal_exclusion_reason
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         decision_id,
@@ -6094,6 +6101,9 @@ class DecisionAuditLedger:
                         side_row.get("reserve_cohort_key"),
                         side_row.get("reserve_cohort_sample_count"),
                         side_row.get("reserve_estimator_version"),
+                        side_row.get("parent_no_trade_reason"),
+                        side_row.get("structural_veto_reason"),
+                        side_row.get("terminal_exclusion_reason"),
                     ),
                 )
 
@@ -6346,6 +6356,21 @@ def _build_side_ev_row(
     elif not passed_edge:
         exclusion_reason = "edge_below_threshold"
 
+    terminal_exclusion_reason = exclusion_reason
+    if best_side == side and no_trade_reason:
+        terminal_exclusion_reason = no_trade_reason
+    structural_veto_reason: Optional[str] = None
+    if best_side == side and no_trade_reason.startswith(
+        (
+            "moneyness_coin_flip",
+            "strike_orbiter",
+            "momentum_countertrend",
+            "spike_created",
+            "bookflow_",
+        )
+    ):
+        structural_veto_reason = no_trade_reason
+
     # Conservative lower-confidence bound: subtract uncertainty/reserves again.
     # This is intentionally conservative because the net edge already subtracted
     # these once; the LCB gives a stress estimate for downstream segmentation.
@@ -6397,6 +6422,9 @@ def _build_side_ev_row(
         "eligible_for_model": bool(eligible_for_model),
         "eligible_for_policy": bool(eligible_for_policy),
         "exclusion_reason": exclusion_reason,
+        "parent_no_trade_reason": no_trade_reason or None,
+        "structural_veto_reason": structural_veto_reason,
+        "terminal_exclusion_reason": terminal_exclusion_reason,
         "model_evaluated": bool(eligible_for_model),
         "policy_eligible": bool(eligible_for_policy),
         "executable": bool(executable),

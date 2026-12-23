@@ -8275,6 +8275,8 @@ def _compute_trade_decision_impl(
         "no_bookflow_block": _no_bookflow_block,
         "yes_coinflip_block": _yes_coinflip_eff,
         "no_coinflip_block": _no_coinflip_eff,
+        "coinflip_block_raw": _coinflip_block,
+        "coinflip_spot_z": _coinflip_spot_z,
         "yes_price_cap_block": _yes_price_cap_block,
         "no_price_cap_block": _no_price_cap_block,
         "moneyness_dist_frac": _dist_frac,

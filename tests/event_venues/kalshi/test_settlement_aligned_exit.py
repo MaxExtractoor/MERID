@@ -1269,3 +1269,52 @@ def test_no_held_tail_with_real_curve_is_not_provisional():
     assert ev.model_calibration_no_dual is False
     # Held price 20c maps onto the stub NO curve -> cap applied, not identity.
     assert ev.p_held_calibrated_cents == 20
+
+
+def test_counterfactual_position_tracks_peak_and_worst_prices():
+    registry = ExitEvaluationRegistry(persist_dir=None)
+    registry.register_position(
+        market_key=MARKET,
+        position_id="pos-watermark",
+        held_side="yes",
+        quantity_contracts=1,
+        entry_price_cents=60,
+        peak_price_cents=72,
+        worst_price_cents=55,
+    )
+    registry.register_position(
+        market_key=MARKET,
+        position_id="pos-watermark",
+        held_side="yes",
+        quantity_contracts=1,
+        entry_price_cents=60,
+        peak_price_cents=70,
+        worst_price_cents=48,
+    )
+
+    rec = registry.on_settlement(MARKET, "yes")
+    assert rec is not None
+    assert rec.peak_price_cents == 72
+    assert rec.worst_price_cents == 48
+
+
+def test_position_monitor_registers_counterfactual_watermarks():
+    from merid.position_management.position_monitor import (
+        _register_exit_counterfactual_state,
+    )
+
+    registry = ExitEvaluationRegistry(persist_dir=None)
+    position = _make_position(
+        side="yes",
+        entry=60,
+        exited_at=None,
+        high_watermark_cents=74,
+        low_watermark_cents=52,
+    )
+    assert _register_exit_counterfactual_state(position, registry=registry) is True
+    tracked = registry._positions[canonical_market_key(MARKET)]
+    assert tracked.position_id == "pos-evtest01"
+    assert tracked.held_side == "yes"
+    assert tracked.entry_price_cents == 60
+    assert tracked.peak_price_cents == 74
+    assert tracked.worst_price_cents == 52
