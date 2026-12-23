@@ -4089,11 +4089,37 @@ class DecisionAuditLedger:
                 _live_iterations = 0
                 while _scan_lo < now and _live_iterations < 400:
                     _scan_hi = min(now, _scan_lo + _live_chunk_cap_s)
-                    _ev_store.extract_range(
-                        conn, _ev_sconn,
-                        _scan_lo, _scan_hi,
-                        include_vetoes=_ev_include_vetoes,
-                    )
+                    # 2026-12-22: isolate the per-chunk extraction failure.
+                    # Before this guard, a deadline interrupt inside one
+                    # catch-up chunk propagated to the refresh's outer
+                    # handler and aborted the WHOLE refresh — including the
+                    # read_since/aggregation/artifact-write phases that run
+                    # on the small companion store and cost seconds.  Live
+                    # production after the audit-DB rotation showed exactly
+                    # this livelock: dense post-rotation extraction blew the
+                    # shared 300s deadline on every attempt, the artifact
+                    # aged into UNUSABLE, and evidence-dependent entries
+                    # failed closed for hours even though the store already
+                    # held a nearly-complete window.  Committed chunks stay
+                    # durable (per-chunk cursor commits below and the 500-row
+                    # batch commits inside extract_range), so breaking here
+                    # loses nothing: the refresh rebuilds the artifact from
+                    # whatever the store holds and catch-up resumes next time.
+                    try:
+                        _ev_store.extract_range(
+                            conn, _ev_sconn,
+                            _scan_lo, _scan_hi,
+                            include_vetoes=_ev_include_vetoes,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "[DECISION-AUDIT-LEDGER] live evidence catch-up "
+                            "chunk interrupted at live_ts=%.0f (%.1fh behind); "
+                            "committed chunks durable, artifact rebuild "
+                            "proceeds from store contents: %s",
+                            _scan_lo, (now - _scan_lo) / 3600.0, exc,
+                        )
+                        break
                     _ev_store.state_set(_ev_sconn, "live_ts", repr(_scan_hi))
                     # Persist the live cursor after EVERY chunk: a later
                     # chunk's timeout must not force re-scanning the chunks
