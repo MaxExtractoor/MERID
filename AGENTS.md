@@ -8799,3 +8799,106 @@ Graduation: CI lower > 0 at n>=60 -> consider ETH/XRP as separate probe.
 
 Regression coverage: `tests/test_canary_full_range_widening_2026_12_21.py`
 (probe gates, censorship repair behavioral pins, stamp export pins).
+
+## 2026-12-23 (pm) — zero-trade incident: audit-writer startup lock storms -> durable fail-closed latch; fix 5ea376b9 validated live
+
+**Symptom:** zero orders/fills for ~10h after the 07:24 UTC boot despite
+`LIVE_ENTRIES_ENABLED` and healthy evidence.  The immediately preceding
+process filled BTC YES@97.3 / SOL YES@96.1 settlement_convergence entries at
+05:43 UTC (both settled 100, winners), so strategy-side edge production was
+intact.
+
+**Root cause chain (confirmed from logs + durable records):**
+
+1. The prior process started 01:59-02:02 UTC into a hot 675-905MB
+   `decision_audit.db-wal`.  SQLite WAL-index recovery at connect held the
+   database write lock for minutes.
+2. Every audit-writer schema init and `BEGIN IMMEDIATE` batch failed
+   instantly with `database is locked` (~240 normal-priority telemetry rows
+   lost across batches of 3-42 items, 07:00:02-07:02:35Z).
+3. Each failed batch wrote durable failure records into
+   `data/decision_audit_writer_failures.jsonl`; the fail-closed latch then
+   blocked ALL entries in the next process with
+   `ENTRY_BLOCKED: audit_writer_unhealthy` — even though the lock storm was
+   a transient startup artifact and no write had ever been serviced inside a
+   transaction.
+4. Because the latch is durable, the outage propagated across restarts.
+
+**Fix (commit 5ea376b9, `merid/execution/decision_audit_ledger.py`):**
+
+- `BEGIN IMMEDIATE` retry loop with backoff for pre-service lock contention
+  (`MERID_AUDIT_BATCH_LOCK_MAX_ATTEMPTS`, default 0=unbounded;
+  `MERID_AUDIT_BATCH_LOCK_BACKOFF_S` 0.25).  Retrying before the first
+  serviced write is atomicity-safe — nothing in the batch has been applied,
+  so no partial-write accounting is corrupted.  Post-service lock failures
+  still count as durable batch loss (fail-closed semantics preserved;
+  regression-pinned).
+- Dequeued batches are exposed as in-flight while parked in lock retry, so
+  `writer_health` cannot report idle-healthy while work is stuck.
+- Sweep-backfill write transactions are chunked
+  (`MERID_SWEEP_BACKFILL_WRITE_CHUNK`, default 25 rows/txn) so maintenance
+  cannot hold the writer lock across a whole 500-row cold-page read chunk.
+- Regression coverage: `tests/test_decision_audit_ledger.py` — retry-before-
+  failure, budget-exhaustion accounting, in-flight visibility; full file
+  48/48 green.
+
+**Operational reconciliation:** the 240 stale failure records (all
+normal-priority telemetry, zero order/fill impact verified against the
+authoritative order-attempts + fills ledgers) were reconciled
+`accepted_loss` via the internal API on 2026-12-23T17:25:31Z, so a fresh
+process does not inherit the latch.  The reconcile records are durable in
+the same jsonl.
+
+**Live validation (run 20261223180553_2940_2ec11425, fixed build):**
+
+- Preflight passed 44s after lifespan entry; `LIVE_ENTRIES_ENABLED` at
+  13:06:37.  Zero `database is locked` occurrences all boot; zero new
+  failure records; writer steady-state depth 0-5 with oldest-required age
+  ~0s (batches of 78-114 draining the startup burst).  NOTE: the lock-retry
+  path was NOT exercised in production — the 64MB WAL recovered fast enough
+  that contention never materialized.  The retry is test-validated only.
+- Within 7 minutes: two settlement_convergence candidates (XRP YES@96-98c)
+  completed the full chain — lane admission -> allocator_selected ->
+  revalidation -> order_attempts rows -> router adjudication.  Both were
+  correctly rejected `reprice_would_cross` (ask over edge budget by 0.2-1.5c
+  in fast terminal tape; latency 9.6s on the warmup eval, 578ms on the
+  second).  Per the 2026-12 kill-chain record these rejections are race
+  economics, not suppression — the AGENTS.md line stands.
+
+**Remaining suppression layers — all verified correct-by-design or
+tape-dependent, NOT defects:**
+
+- Mid-window vetoes `no_positive_executable_edge` / `*_edge_below_threshold`
+  — model says negative or insufficient EV; correct.
+- `pinned_fav` inactive because tape has not presented YES 91-96c pins in
+  the TTE 600-899s admission window since the restart (prices mid-range
+  57-80c all windows observed).  Same tape-starvation verdict as 12-18.
+- cheap_no_settle: NO prices 33-45c but mostly out of the 37-39c validated
+  band or outside TTE>=600s window.
+- `MERID_CANARY_SHADOW_MODE=1` remains deliberately dominant per the 12-22
+  containment — do not disable.
+
+**Open performance issue (not fixed here, evidenced live):** episodic
+event-loop starvation — `Fills poll loop wake lag 5.39s`, clustered
+`BOOK_EVENT_TOO_OLD` (event ages 4-10s) and `BOOK_UPSTREAM_LAG`
+(upstream_wait growing 2.5->9s then draining) episodes, worst around
+eval-heavy/window-transition minutes.  Serial asset evals total 7-8.5s per
+sweep (BTC alone 2.4-6.8s; numpy/model CPU holds the GIL against executor
+threads).  This widens the decision->submit latency distribution and is the
+primary amplifier of `reprice_would_cross` race losses in terminal tape.
+Architectural mitigation (separate eval processes / loop isolation) is the
+next frontier; not a quick fix and deliberately not attempted mid-incident.
+
+**Operational notes:**
+
+- Next-boot WAL recovery risk persists while the hot WAL sits near the 64MB
+  journal_size_limit cap; recovery this boot was fast (preflight 44s), but a
+  larger WAL episode would now be SURVIVED by the retry fix rather than
+  fatal — that is the intended posture.
+- `data/risk_kill_switch.json` dirty in git is runtime-mutated state
+  (processed_pnl_event_keys); preflight passes with it.  Do not commit or
+  revert blindly.
+- Host is spindle-disk IO constrained: avoid full-scan sqlite queries
+  against `decision_audit.db` in production hours — even read-only scans
+  pin WAL frames and convoy with the writer.  Use rowid-windowed indexed
+  reads only.
