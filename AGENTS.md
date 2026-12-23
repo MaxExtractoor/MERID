@@ -217,6 +217,23 @@ this pipeline, compare the newest extracted row age against data_asof — a
 large gap means the artifact has not been rebuilt since rows landed, not that
 extraction is failing.
 
+### Refresh cadence is the FRESH-tier binding constraint (2026-12-22 late-night)
+
+`.env` carried `MERID_LIVE_EVIDENCE_REFRESH_S=600` (a spindle-era override;
+the code default and design intent is 120).  Evidence health tiers on the
+WORSE of artifact build age and grace-adjusted data age.  The data-age side
+is already correct by construction: settlement rows quantize at aligned
+quarter-hour closes, so raw data age sawtooths up to ~15min+latency even in
+a perfect pipeline, and `MERID_EVIDENCE_DATA_GRACE_S` (1800s) absorbs that
+entirely.  The binding component is therefore **build age**, which sawtooths
+0 -> refresh_cadence + refresh_duration.  At 600s cadence the build-age peak
+is 700-1000s — straddling the 900s FRESH/DEGRADED boundary every cycle, so
+the tier could never sustain the 600s sub-900 promotion clock: the system
+was structurally pinned in DEGRADED regardless of pipeline health.  Restored
+to 120s, build age peaks at ~120s + refresh duration (~60-180s) — deep
+sub-900 sustained.  Do not raise the cadence above ~300s without also
+re-deriving the 900/3600/10800 tier ladder; the two are coupled.
+
 ### Window-plan and settlement-PnL accounting repairs (2026-12-22)
 
 Live post-rotation replay exposed two accounting defects that are now part of
