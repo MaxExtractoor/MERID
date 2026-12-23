@@ -1142,10 +1142,10 @@ CANONICAL_YES_MIN_CENTS = 1
 CANONICAL_YES_MAX_CENTS = 99
 CANONICAL_NO_MIN_CENTS = 1
 CANONICAL_NO_MAX_CENTS = 99
-SIDE_AWARE_YES_MIN_CENTS = 1
-SIDE_AWARE_YES_MAX_CENTS = 99
-SIDE_AWARE_NO_MIN_CENTS = 1
-SIDE_AWARE_NO_MAX_CENTS = 99
+SIDE_AWARE_YES_MIN_CENTS = 10
+SIDE_AWARE_YES_MAX_CENTS = 95
+SIDE_AWARE_NO_MIN_CENTS = 25
+SIDE_AWARE_NO_MAX_CENTS = 95
 CRISIS_MIN_CENTS = 5
 CRISIS_MAX_CENTS = 99
 
@@ -1218,8 +1218,8 @@ def get_canonical_price_range(side: str) -> Tuple[int, int]:
     if _s is None:
         raise ValueError(f"unknown outcome side for canonical price range: {side!r}")
     if _s == "no":
-        return CANONICAL_NO_MIN_CENTS, CANONICAL_NO_MAX_CENTS
-    return CANONICAL_YES_MIN_CENTS, CANONICAL_YES_MAX_CENTS
+        return SIDE_AWARE_NO_MIN_CENTS, SIDE_AWARE_NO_MAX_CENTS
+    return SIDE_AWARE_YES_MIN_CENTS, SIDE_AWARE_YES_MAX_CENTS
 
 
 def is_price_in_crisis_range(price_cents: int, side: str) -> bool:

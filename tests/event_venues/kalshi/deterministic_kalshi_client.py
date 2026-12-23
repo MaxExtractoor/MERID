@@ -560,6 +560,16 @@ class DeterministicKalshiClient:
             {"USD": self._balance_usd, "locked": self._locked_usd}
         )
 
+    async def get_shard_balances(self) -> OperationResult[Dict[int, Decimal]]:
+        """Return deterministic per-shard balances for collateral-gate tests."""
+        available = max(
+            Decimal("0"),
+            self._balance_usd - self._locked_usd,
+        )
+        return OperationResult.ok(
+            {shard: available for shard in range(4)}
+        )
+
     # ---------------------------------------------------------------------
     # Market
     # ---------------------------------------------------------------------

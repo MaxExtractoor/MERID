@@ -94,6 +94,7 @@ class TestKillSwitchUnitTests(unittest.TestCase):
         """Test that recording P&L triggers kill switch on daily loss."""
         # Set daily loss limit
         self.controller.daily_loss_limit = 100.0
+        self.controller.daily_loss_enabled = True
         
         # Record loss exceeding limit
         self.controller.record_pnl(-150.0)
@@ -204,6 +205,7 @@ class TestKillSwitchIntegrationTests(unittest.TestCase):
         """Test that catastrophic PnL condition triggers kill switch."""
         # Simulate catastrophic PnL
         self.controller.daily_loss_limit = 1000.0
+        self.controller.daily_loss_enabled = True
         self.controller.record_pnl(-5000.0)
         
         # Should trigger

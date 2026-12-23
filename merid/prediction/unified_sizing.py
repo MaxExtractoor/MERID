@@ -2081,7 +2081,9 @@ def compute_order_size(
         "risk_scaled_sizing_enabled": risk_scaled_sizing_enabled(),
         "risk_scaled_applied": bool(risk_scaled_applied),
         "risk_scaled_max_contracts": risk_scaled_max_contracts,
-        "per_trade_loss_budget_cents": per_trade_loss_budget_cents(),
+        "per_trade_loss_budget_cents": per_trade_loss_budget_cents(
+            equity_usd=float(bankroll_usd)
+        ),
         "kelly_sizing_enabled": _kelly_sizing_enabled(),
         "kelly_sizing_applied": bool(kelly_sizing_applied),
         "kelly_contracts_sized": kelly_contracts_sized,

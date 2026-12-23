@@ -166,6 +166,12 @@ def client(monkeypatch) -> DeterministicKalshiClient:
         "merid.risk.profiles.crypto_15m_profile.get_active_profile",
         lambda: None,
     )
+    import merid.event_venues.kalshi.bankroll_service_v2 as _bankroll_module
+    _bankroll = SimpleNamespace(
+        get_equity_for_risk_calc_sync_cached=lambda: 10000.0,
+        get_available_cash_for_risk_calc_sync_cached=lambda: 10000.0,
+    )
+    monkeypatch.setattr(_bankroll_module, "_BANKROLL_SERVICE_V2", _bankroll)
     import merid.settings as _settings
     monkeypatch.setattr(_settings.settings, "MERID_EXECUTION_MODE", "normal")
 

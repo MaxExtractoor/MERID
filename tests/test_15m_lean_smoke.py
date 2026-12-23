@@ -107,7 +107,7 @@ class Test15mLeanSmoke:
         
         # Check schema version
         assert "schema_version" in data
-        assert data["schema_version"] == "1.0.0"
+        assert data["schema_version"] == "1.1.0"
         assert "initialized" in data
 
     def test_loop_status_endpoint(self):
