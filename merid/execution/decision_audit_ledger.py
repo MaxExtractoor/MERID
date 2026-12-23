@@ -4085,6 +4085,35 @@ class DecisionAuditLedger:
                     _ev_store.state_set(
                         _ev_sconn, "live_ts", repr(_ev_live_mark))
                     _ev_sconn.commit()
+                # 2026-12-22 (late): leading-edge extraction step.  While the
+                # live cursor lags, neither the forward grind (hours from the
+                # present) nor the depth-walking backfill covers new
+                # settlements — observed live as newest-row age growing
+                # unchecked past 100 minutes with evidence decaying to STALE
+                # even though both loops were healthy.  data_asof freshness
+                # — the dominant input to evidence health — is set entirely
+                # by the leading edge, so extract the most recent chunk
+                # FIRST, before any catch-up work, whenever the cursor lags.
+                # Cursor-independent by design: row_key dedup makes the
+                # overlap with the trickle/backfill idempotent, the re-scan
+                # cost is one chunk per refresh, and once the cursor catches
+                # up the step gates itself off.  Failure is isolated like
+                # the catch-up chunks: the rebuild proceeds regardless.
+                _leading_lag_s = float(os.environ.get(
+                    "MERID_EVIDENCE_LEADING_EDGE_LAG_S", "3600"))
+                if now - _ev_live_mark > _leading_lag_s:
+                    try:
+                        _ev_store.extract_range(
+                            conn, _ev_sconn,
+                            max(0.0, now - _live_chunk_cap_s), now,
+                            include_vetoes=_ev_include_vetoes,
+                        )
+                        _ev_sconn.commit()
+                    except Exception as exc:
+                        logger.warning(
+                            "[DECISION-AUDIT-LEDGER] leading-edge evidence "
+                            "extraction deferred (rebuild proceeds): %s", exc,
+                        )
                 _scan_lo = max(0.0, _ev_live_mark - 5.0)
                 _live_iterations = 0
                 while _scan_lo < now and _live_iterations < 400:
@@ -4167,34 +4196,31 @@ class DecisionAuditLedger:
                 # catch-up: a 2h chunk measured ~190s cold — borderline
                 # against the shared 300s deadline, the same livelock shape
                 # as the live cursor had.
-                # 2026-12-22 leading-edge coverage re-seed.  Neither cursor
-                # inherently covers the present while the live cursor lags:
-                # the forward grind takes hours to reach it, and the
-                # backfill cursor walks ever deeper into history.  Observed
-                # live after the audit-DB rotation: live_ts 5.7h back,
-                # backfill_hi 4.8 DAYS deep, newest extracted settlement
-                # stagnating 95+ minutes — evidence decayed DEGRADED -> STALE
-                # inside ten minutes even though both extraction loops were
-                # healthy and grinding.  While the live cursor lags, the
-                # leading edge is the most valuable extraction target in the
-                # window (data_asof freshness is set by it), so top the
-                # backfill cursor back up to the present and let the
-                # newest-first walk own it; deep-backlog progress continues
-                # within whatever budget remains.  The re-scan overlap is
-                # bounded by the refresh cadence and row_key dedup makes it
-                # cheap.  Once the live cursor catches up, no re-seeding
-                # occurs and the backfill walk is undisturbed.
+                # 2026-12-22 backward-walk re-seed.  Observed live after the
+                # audit-DB rotation: live_ts 5.7h back, backfill_hi 4.8 DAYS
+                # deep — below the window entirely, so the backward walk
+                # contributed nothing while the window's middle/backlog went
+                # uncovered.  When the walk has exhausted the window or met
+                # the forward cursor while catch-up is still in progress,
+                # restart the newest-first pass from the top: rows closer to
+                # the present dominate the recency-weighted cells.  The
+                # leading edge itself is owned by the dedicated step above
+                # (extracted first each refresh); this walk fills the middle
+                # and depth with whatever budget remains.  Once the live
+                # cursor catches up, no re-seeding occurs and steady state
+                # is undisturbed.
                 _leading_lag_s = float(os.environ.get(
                     "MERID_EVIDENCE_LEADING_EDGE_LAG_S", "3600"))
                 if (
                     now - _scan_lo > _leading_lag_s
-                    and _ev_backfill_hi < now - _ev_chunk_s
+                    and _ev_backfill_hi < max(since, _scan_lo)
                 ):
                     logger.warning(
                         "[DECISION-AUDIT-LEDGER] evidence backfill cursor "
-                        "re-seeded to leading edge (live_ts %.1fh behind, "
-                        "backfill_hi %.1fh back): newest settlements take "
-                        "priority over deep backlog while catching up",
+                        "re-seeded to window top (live_ts %.1fh behind, "
+                        "backfill_hi %.1fh back): backward walk had exhausted "
+                        "the window or met the forward cursor; restarting "
+                        "the newest-first pass over the catch-up region",
                         (now - _scan_lo) / 3600.0,
                         (now - _ev_backfill_hi) / 3600.0,
                     )
