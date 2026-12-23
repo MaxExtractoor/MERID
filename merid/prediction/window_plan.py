@@ -40,9 +40,14 @@ Knobs (all env-tunable):
   MERID_WINDOW_PLAN_BUDGET_USD         =MERID_FIXED_EXPOSURE_CAP_USD (2.50)
   MERID_WINDOW_PLAN_MAX_CONTRACTS      11    filled+resting+pending contracts
   MERID_WINDOW_PLAN_MAX_SUBMISSIONS    11    wire attempts per window
-  MERID_WINDOW_PLAN_ORDER_CAP_USD      0.50  per-order notional ceiling
+  MERID_WINDOW_PLAN_ORDER_CAP_USD      per-order notional ceiling — default
+                                             DERIVED from the equity-scaled
+                                             per-trade loss budget (same
+                                             economic bound for a binary buy);
+                                             explicit env overrides outright
   MERID_WINDOW_PLAN_MAX_QTY_CC         600   per-order contract ceiling
-  MERID_WINDOW_PLAN_PER_ASSET_CAP_USD  0.50  single-asset notional ceiling;
+  MERID_WINDOW_PLAN_PER_ASSET_CAP_USD  single-asset notional ceiling — same
+                                             derivation as the order cap;
                                              correlation cap does the spread
   MERID_WINDOW_PLAN_CORR_CAP_PCT       0.75  same-side committed <= 75% of
                                              budget — 5 crypto series
@@ -127,8 +132,44 @@ def plan_max_submissions() -> int:
     return int(_env_float("MERID_WINDOW_PLAN_MAX_SUBMISSIONS", 11.0))
 
 
+def _loss_budget_derived_cap_usd() -> Decimal:
+    """Per-order cap derived from the equity-scaled per-trade loss budget.
+
+    For a binary buy-to-open the worst-case loss IS the entry cost, so the
+    per-order notional ceiling and the per-trade loss budget are the same
+    economic quantity.  Keeping two independent static controls for it
+    guaranteed incoherence: 2026-12-23 post-deploy review found the plan's
+    static $0.50 order/asset caps silently resizing every entry back to the
+    old bounded-tuition sizes after the loss budget became equity-scaled
+    (count=1.02 -> 0.51 at 97c, room_usd=0.5000).  Deriving the cap from the
+    same budget makes the controls coherent by construction — including the
+    conservative static fallback when equity is unavailable.
+    """
+    try:
+        from merid.prediction.unified_sizing import per_trade_loss_budget_cents
+
+        return Decimal(str(per_trade_loss_budget_cents())) / Decimal("100")
+    except Exception:
+        return Decimal("0.50")
+
+
 def plan_order_cap_usd() -> Decimal:
-    return Decimal(str(_env_float("MERID_WINDOW_PLAN_ORDER_CAP_USD", 0.50)))
+    """Per-order notional ceiling.
+
+    Default DERIVES from the equity-scaled per-trade loss budget (for a
+    binary buy, worst-case loss = entry cost — one economic quantity, one
+    control).  An explicit MERID_WINDOW_PLAN_ORDER_CAP_USD overrides outright:
+    the loss budget is independently enforced upstream in decision/sizing,
+    so a higher explicit value cannot actually loosen per-trade worst-case
+    loss — the knob exists to tighten or to decouple for experiments.
+    """
+    raw = os.environ.get("MERID_WINDOW_PLAN_ORDER_CAP_USD")
+    if raw is not None:
+        try:
+            return Decimal(str(float(raw)))
+        except Exception:
+            pass
+    return _loss_budget_derived_cap_usd()
 
 
 def plan_max_qty_cc() -> int:
@@ -146,7 +187,19 @@ def plan_min_qty_cc() -> int:
 
 
 def plan_per_asset_cap_usd() -> Decimal:
-    return Decimal(str(_env_float("MERID_WINDOW_PLAN_PER_ASSET_CAP_USD", 0.50)))
+    """Single-asset notional ceiling.
+
+    Same derivation as the per-order cap: one full-budget order per asset per
+    window by default (the correlation cap spreads the remainder across the
+    other series).  Explicit env overrides outright, same as the order cap.
+    """
+    raw = os.environ.get("MERID_WINDOW_PLAN_PER_ASSET_CAP_USD")
+    if raw is not None:
+        try:
+            return Decimal(str(float(raw)))
+        except Exception:
+            pass
+    return _loss_budget_derived_cap_usd()
 
 
 def plan_corr_cap_usd() -> Decimal:

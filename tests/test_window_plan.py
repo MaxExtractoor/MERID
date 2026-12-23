@@ -534,3 +534,57 @@ def test_disabled_passthrough_not_used_here():
     # plan_enabled is checked by callers; module functions still behave when
     # invoked directly — the flag gates call sites, not the math.
     assert wp.plan_enabled() is True
+
+
+def test_order_and_asset_caps_derive_from_loss_budget_when_env_unset(monkeypatch):
+    """2026-12-23 regression: the static $0.50 per-order/per-asset pins silently
+    resized every entry back to bounded-tuition sizes after the per-trade loss
+    budget became equity-scaled (live: count=1.02 -> 0.51 at 97c,
+    room_usd=0.5000).  For a binary buy, worst-case loss = entry cost, so the
+    plan's notional ceilings must DERIVE from the same equity-scaled budget
+    when no explicit env override is set."""
+    monkeypatch.delenv("MERID_WINDOW_PLAN_ORDER_CAP_USD", raising=False)
+    monkeypatch.delenv("MERID_WINDOW_PLAN_PER_ASSET_CAP_USD", raising=False)
+
+    # Equity unavailable (cold cache): conservative static-50c fallback,
+    # matching the loss budget's own fallback semantics.
+    monkeypatch.setattr(
+        "merid.prediction.unified_sizing._cached_total_equity_usd", lambda: None
+    )
+    assert wp.plan_order_cap_usd() == Decimal("0.5")
+    assert wp.plan_per_asset_cap_usd() == Decimal("0.5")
+
+    # Warm equity: caps scale with the budget (clamped by floor/ceiling).
+    monkeypatch.setattr(
+        "merid.prediction.unified_sizing._cached_total_equity_usd", lambda: 19.97
+    )
+    order_cap = wp.plan_order_cap_usd()
+    asset_cap = wp.plan_per_asset_cap_usd()
+    assert order_cap == asset_cap
+    # 5% of $19.97 = $0.9985 — double the legacy static cap.
+    assert abs(float(order_cap) - 0.9985) < 1e-9
+
+    # Larger account: ceiling clamp at 500c = $5.00.
+    monkeypatch.setattr(
+        "merid.prediction.unified_sizing._cached_total_equity_usd", lambda: 200.0
+    )
+    assert wp.plan_order_cap_usd() == Decimal("5.0")
+
+    # Tiny account: floor clamp at 25c = $0.25.
+    monkeypatch.setattr(
+        "merid.prediction.unified_sizing._cached_total_equity_usd", lambda: 2.0
+    )
+    assert wp.plan_order_cap_usd() == Decimal("0.25")
+
+
+def test_order_cap_explicit_env_overrides_outright(monkeypatch):
+    """An explicit env value wins outright — the loss budget independently
+    binds upstream in decision/sizing, so the plan knob cannot actually
+    loosen per-trade worst-case loss; it exists to tighten or decouple."""
+    monkeypatch.setattr(
+        "merid.prediction.unified_sizing._cached_total_equity_usd", lambda: 19.97
+    )
+    monkeypatch.setenv("MERID_WINDOW_PLAN_ORDER_CAP_USD", "3.00")
+    monkeypatch.setenv("MERID_WINDOW_PLAN_PER_ASSET_CAP_USD", "0.30")
+    assert wp.plan_order_cap_usd() == Decimal("3.0")
+    assert wp.plan_per_asset_cap_usd() == Decimal("0.3")

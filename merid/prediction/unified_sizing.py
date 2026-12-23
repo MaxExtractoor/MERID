@@ -8,8 +8,10 @@ The sizing function:
 - Applies Kelly-criterion edge filtering (rejects no-edge trades)
 - Reads existing exposure from the global slot allocator (cap authority)
 - Allows up to the configured per-order max (6 in production) while staying inside the cap
-- Applies the 50c equal-worst-case-dollar-loss budget, so cheaper entries may
-  use more contracts and expensive entries fewer contracts
+- Applies the equity-scaled equal-worst-case-dollar-loss budget (default 5%
+  of total equity, clamped 25c-500c; static 50c fallback when equity is
+  unavailable), so cheaper entries may use more contracts and expensive
+  entries fewer contracts
 - Returns fractional contract count (centi-contract precision) and notional
 
 2026-07-16: All percentage-based sizing (bankroll_cap_pct, per-asset
@@ -1331,7 +1333,8 @@ def compute_order_size(
         5. Available exposure = cap - existing_exposure
         6. If available_exposure >= contract_cost, allow up to the configured
            per-order contract max (6 in production)
-        7. Clamp to the 50c equal-worst-case-loss budget for the entry price
+        7. Clamp to the equity-scaled equal-worst-case-loss budget for the
+           entry price (static 50c when equity is unavailable)
         8. Otherwise, reject (no slots available)
 
     Example with existing_exposure=$0.65, price_cents=35, cap=$2.50:

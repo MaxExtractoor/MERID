@@ -261,6 +261,33 @@ positions at the doubled size — lifting it requires the correlation-aware
 sizing stack, not just operator preference.  Regression coverage:
 `tests/test_risk_sizing_position_limits_2026_12_21.py` equity-scaling cases.
 
+### Window-plan notional caps derive from the loss budget (2026-12-23, completes the equity-scaling fix)
+
+Post-deploy verification of the equity-scaled loss budget (`7615565f`) found
+entries still sizing at exactly the old static-50c envelope (BTC 0.51ct@97c,
+SOL 0.5ct@99c).  Forensic chain: decision-time `compute_order_size` produced
+the correct scaled size (log: `contracts=1.02`), then
+`[WINDOW-PLAN] resize count=1.02 -> 0.51 (room_usd=0.5000)` clamped every
+entry back down — the plan's per-order and per-asset notional ceilings were
+static $0.50 pins (`MERID_WINDOW_PLAN_ORDER_CAP_USD`,
+`MERID_WINDOW_PLAN_PER_ASSET_CAP_USD`), economically the SAME control as the
+loss budget (for a binary buy-to-open, worst-case loss = entry cost).  Two
+independent static controls for one quantity guaranteed the incoherence.
+
+The caps now DERIVE from `per_trade_loss_budget_cents()/100` when the env
+vars are unset — scaling, floor/ceiling clamps, and the static fallback all
+inherited from the same function, so the controls can never diverge again.
+Explicit env values override outright (the loss budget independently binds
+upstream in decision/sizing, so a higher explicit plan cap cannot actually
+loosen per-trade worst-case loss; the knob only tightens or decouples for
+experiments).  The static pins were removed from `.env` — under the old
+semantics they would have silently re-imposed the 50c envelope.  The static
+$2.50 aggregate window budget (`MERID_WINDOW_PLAN_BUDGET_USD`) and the 75%
+correlation cap are unchanged: at the doubled per-order size the aggregate
+fits ~2 simultaneous full-size positions per window, which is the audited
+portfolio envelope.  Regression coverage:
+`tests/test_window_plan.py::test_order_and_asset_caps_derive_from_loss_budget_when_env_unset`.
+
 ### Window-plan and settlement-PnL accounting repairs (2026-12-22)
 
 Live post-rotation replay exposed two accounting defects that are now part of
