@@ -180,6 +180,43 @@ FRESH evidence health, pinning production in DEGRADED/UNUSABLE for hours:
   extraction workers alongside production except in a confirmed incident;
   even cooperative writers serialize on the single store write lock.
 
+### Leading-edge extraction priority inversion (2026-12-22 late-night, commits 16c5e1b9/ab11fe2c)
+
+Live verification of the pipeline repair exposed a second, subtler coverage
+defect: **neither extraction cursor inherently covers the present while the
+forward cursor lags.**  The forward catch-up grind consumes the entire shared
+query budget each refresh (hours of backlog at ~2.4h per refresh on the fixed
+pipeline), so the backward-walk backfill loop never started; meanwhile the
+backfill cursor itself had walked 4.8 DAYS deep into history — below the 24h
+aggregation window entirely — and the audit-DB rotation had reset neither
+cursor.  Observed effect: newest extracted settlement row age grew unchecked
+past 100 minutes while ~4,000 settlement outcomes per hour sat unextracted in
+the audit DB, and evidence decayed STALE even though both extraction loops
+were nominally healthy and the store was writable.
+
+The repair is two-part:
+
+- **Dedicated leading-edge step**: whenever the live cursor lags more than
+  `MERID_EVIDENCE_LEADING_EDGE_LAG_S` (default 3600s), the refresh extracts
+  the newest chunk FIRST, before any catch-up work.  `data_asof` freshness —
+  the dominant evidence-health input — is owned by this step.  It is
+  cursor-independent (row_key dedup makes overlap with trickle/backfill
+  idempotent), costs one chunk of scan per refresh, and gates itself off
+  once the cursor converges.  Failure is isolated like the catch-up chunks.
+- **Backward-walk reseed**: when the walk has exhausted the window or met
+  the forward cursor during catch-up, `backfill_hi` re-tops to the present
+  so the newest-first pass covers the middle of the window.  The reseed
+  condition is deliberately narrow — an earlier draft re-topped whenever the
+  walk descended one chunk, which would have thrashed overlap re-scans.
+
+Operational lesson: **extraction budget allocation is a priority ordering,
+not just a throughput question.**  Leading edge > forward convergence >
+backlog depth, because data_asof freshness dominates evidence health and the
+recency-weighted cells are dominated by the newest settlements.  When probing
+this pipeline, compare the newest extracted row age against data_asof — a
+large gap means the artifact has not been rebuilt since rows landed, not that
+extraction is failing.
+
 ### Window-plan and settlement-PnL accounting repairs (2026-12-22)
 
 Live post-rotation replay exposed two accounting defects that are now part of
