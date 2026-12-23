@@ -144,6 +144,42 @@ Operational facts learned (measured, not assumed):
   this file and will block the next restart until committed.  Commit refits
   before restarting production.
 
+### Evidence degradation contract relaxation + extraction pipeline repair (2026-12-22 late)
+
+The post-incident review found the system structurally unable to sustain
+FRESH evidence health, pinning production in DEGRADED/UNUSABLE for hours:
+
+- **Root pipeline defect (fixed in `extract_range`)**: the extraction scan
+  row-interleaved audit-DB reads with per-row store inserts, so the audit
+  read snapshot lived as long as the slow store writes (minutes per dense
+  chunk on the spindle), pinning WAL frames, starving the audit writer, and
+  convoying with any other store writer.  Extraction is now
+  scan-buffer-then-bulk-insert: the read snapshot releases when the cheap
+  scan completes (~0.1-25s), inserts run as executemany batches of 500 with
+  per-batch commits so concurrent writers interleave instead of convoying.
+- **Demotion hysteresis (`MERID_EVIDENCE_DEMOTE_AFTER_S`, default 240s)**:
+  demotion to a worse tier now requires the breach to persist, mirroring the
+  promotion side.  Before this, a single rebuild-sawtooth crossing at the
+  900s boundary demoted instantly and the emitted state oscillated —
+  production sat in DEGRADED at exactly age_s=900.  Boot pass-through is
+  unchanged: a process starting into a stale/missing artifact reads it
+  immediately, so the grace can never hide pipeline death across a restart.
+- **DEGRADED penalty relaxed**: `MERID_EVIDENCE_DEGRADED_MARGIN_C` 1.0 ->
+  0.25 and `MERID_EVIDENCE_DEGRADED_MAX_CONTRACTS` 2 -> 4 in `.env`.
+  Justification: cells aggregate a trailing-window row mass recency-weighted
+  with a 7-day halflife, so the newest settlement batch is ~4-5% of cell
+  mass and a sub-hour data lag moves cell EV estimates by a fraction of a
+  cent — the 1c uplift/2ct cap priced a pipeline-health signal as if it were
+  evidence-quality collapse.  The residual 0.25c covers regime-change lag.
+  The tier ladder itself (900/3600/10800) is unchanged: it is a dead-man
+  switch for the refresh pipeline, not an evidence-quality measurement.
+- **Failure backoff cap lowered** (`MERID_LIVE_EVIDENCE_MAX_BACKOFF_S`
+  1800 -> 480): with non-destructive refreshes, the 30-minute cap turned
+  transient lock failures into half-hour evidence outages.
+- Operational note: with the server extraction fixed, do NOT run offline
+  extraction workers alongside production except in a confirmed incident;
+  even cooperative writers serialize on the single store write lock.
+
 ### Window-plan and settlement-PnL accounting repairs (2026-12-22)
 
 Live post-rotation replay exposed two accounting defects that are now part of

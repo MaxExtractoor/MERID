@@ -297,7 +297,6 @@ class EvidenceOutcomeStore:
         _pad_s = float(os.environ.get(
             "MERID_EVIDENCE_DECISION_PAD_S", "21600"))
         params = (lo, hi, lo - _pad_s)
-        inserted = 0
         cols = [c for c in _ROW_COLS if c != "row_key"]
         insert_sql = (
             "INSERT OR IGNORE INTO evidence_outcome_rows "
@@ -313,29 +312,52 @@ class EvidenceOutcomeStore:
         # iterating inserts rows as they stream; a mid-scan interrupt now
         # leaves partial progress durably committed (row_key dedup makes
         # the retry idempotent) instead of zero progress.
-        insert_batch = 0
+        # 2026-12-22: scan-buffer-then-bulk-insert replaces row-interleaved
+        # streaming.  The interleave coupled the audit-DB read snapshot's
+        # lifetime to store-write throughput: inserts on the production
+        # spindle run minutes per dense chunk (worse under any write-lock
+        # contention), so the streaming scan held its read snapshot for the
+        # entire insert phase, pinned the audit WAL read-mark, starved the
+        # audit writer/checkpointer, and convoyed with every other store
+        # writer — observed live as the 2026-12-22 evidence outage.  The
+        # scan itself is cheap once cache-warm (measured ~0.1-0.3s per
+        # dense 15-minute chunk post-rotation, ~25s worst-case cold), and
+        # the 900s chunk cap already bounds worst-case scan loss to a
+        # fraction of the query deadline, so buffering sacrifices almost
+        # nothing: rows are re-derivable and dedup makes re-extraction
+        # idempotent.  Releasing the audit snapshot before inserting is
+        # what actually matters.
+        pending: list = []
         for sql in _QUERIES:
             if "'veto' AS src" in sql and not include_vetoes:
                 continue
-            for r in audit_conn.execute(sql, params):
+            # Buffer the full scan result before touching the store.  The
+            # cursor is fully consumed here, so the audit-DB read
+            # transaction/snapshot can end as soon as the caller's read
+            # transaction does — its lifetime no longer depends on how
+            # long the store inserts below take.
+            rows_buf = list(audit_conn.execute(sql, params))
+            for r in rows_buf:
                 keys = set(r.keys())
                 row_key = "|".join(
                     str(r[k]) for k in ("src", "decision_id", "side", "mkey")
                 )
-                cur = store_conn.execute(
-                    insert_sql,
-                    (row_key, *[r[c] if c in keys else None for c in cols]),
+                pending.append(
+                    (row_key, *[r[c] if c in keys else None for c in cols])
                 )
-                inserted += cur.rowcount
-                insert_batch += 1
-                if insert_batch >= 500:
-                    # Periodic commits bound the amount of work lost to an
-                    # interrupt and release the store's write lock so the
-                    # refresh's read_since/aggregation phases and other
-                    # readers are never starved behind one long transaction.
-                    store_conn.commit()
-                    insert_batch = 0
-        store_conn.commit()
+        # Bulk-insert in committed batches: executemany batches are far
+        # cheaper than per-row statements, the periodic commits bound the
+        # write-lock hold so concurrent refresh/rebuild writers interleave
+        # instead of convoying, and INSERT OR IGNORE keeps a batch boundary
+        # kill idempotent.  Insert count is the connection's total_changes
+        # delta: executemany rowcount aggregation is driver-version-
+        # dependent under OR IGNORE, while total_changes counts exactly
+        # the rows that did not dedup-skip.
+        _changes_before = store_conn.total_changes
+        for i in range(0, len(pending), 500):
+            store_conn.executemany(insert_sql, pending[i:i + 500])
+            store_conn.commit()
+        inserted = store_conn.total_changes - _changes_before
         return inserted
 
     # -- reads / maintenance ----------------------------------------------

@@ -298,11 +298,29 @@ def promote_after_s() -> float:
     """Sustained-health period required before promotion to a healthier tier.
 
     Research basis (oracle/circuit-breaker hysteresis, e.g. t+ consecutive-
-    fresh-update recovery): demotion is immediate, promotion must be earned
-    by a pipeline that stays healthy — a single lucky rebuild does not
-    restore full evidence trust.
+    fresh-update recovery): promotion must be earned by a pipeline that
+    stays healthy — a single lucky rebuild does not restore full evidence
+    trust.
     """
     return _env_float("MERID_EVIDENCE_PROMOTE_AFTER_S", 600.0)
+
+
+def demote_after_s() -> float:
+    """Sustained-breach period required before demotion to a worse tier.
+
+    2026-12-22 anti-flap: immediate demotion on a single threshold crossing
+    made the emitted state oscillate with the artifact rebuild sawtooth —
+    observed live as FRESH->DEGRADED at a one-second 900.0 crossing followed
+    by minutes of downsized entries even though the pipeline was healthy and
+    the next rebuild was already in flight.  Production staleness handling
+    (feature-store soft-TTL practice, oracle consecutive-breach circuit
+    breakers) requires the breach to persist before acting on it, exactly
+    mirroring the promotion side.  The magnitude is deliberately small:
+    pipeline death is still detected within minutes, and a process boot
+    bypasses the clock entirely (first assessment passes through), so a
+    restart can never hide a stale artifact behind the grace window.
+    """
+    return _env_float("MERID_EVIDENCE_DEMOTE_AFTER_S", 240.0)
 
 
 _STATE_RANK = {FRESH: 0, DEGRADED: 1, STALE: 2, UNUSABLE: 3}
@@ -310,26 +328,50 @@ _STATE_RANK = {FRESH: 0, DEGRADED: 1, STALE: 2, UNUSABLE: 3}
 # Sticky-tier bookkeeping: module-level so every assess() caller in the
 # process shares one view of the evidence pipeline's health trajectory.
 _sticky_lock = threading.Lock()
-_sticky: Dict[str, Any] = {"state": None, "healthy_since": None}
+_sticky: Dict[str, Any] = {
+    "state": None, "healthy_since": None, "worse_since": None}
 
 
 def _apply_sticky_tiers(age_state: str, now: float) -> str:
-    """Demote immediately, promote only after sustained health.
+    """Promote/demote only after the transition persists.
 
     ``age_state`` is the raw measurement.  A raw state healthier than the
     currently emitted one is held back until it persists for
-    ``promote_after_s()``; a raw state equal or worse is emitted at once.
-    First assessment after process start passes through directly — boot is
-    a legitimate full re-evaluation point.
+    ``promote_after_s()``; a raw state worse than the emitted one is held
+    back until the breach persists for ``demote_after_s()`` (2026-12-22
+    anti-flap — before this, demotion was immediate and the rebuild
+    sawtooth pinned production in DEGRADED quasi-permanently).  First
+    assessment after process start passes through directly — boot is a
+    legitimate full re-evaluation point.
     """
     with _sticky_lock:
         cur = _sticky["state"]
-        if cur is None or _STATE_RANK[age_state] >= _STATE_RANK[cur]:
-            # First assessment, or equal/worse: emit immediately.
+        if cur is None:
             _sticky["state"] = age_state
             _sticky["healthy_since"] = None
+            _sticky["worse_since"] = None
             return age_state
+        rank_raw = _STATE_RANK[age_state]
+        rank_cur = _STATE_RANK[cur]
+        if rank_raw == rank_cur:
+            # Stable: neither transition is pending.
+            _sticky["healthy_since"] = None
+            _sticky["worse_since"] = None
+            return cur
+        if rank_raw > rank_cur:
+            # Raw state is worse — demotion candidate, held back until the
+            # breach persists.
+            _sticky["healthy_since"] = None
+            if _sticky["worse_since"] is None:
+                _sticky["worse_since"] = now
+                return cur
+            if now - float(_sticky["worse_since"]) >= demote_after_s():
+                _sticky["state"] = age_state
+                _sticky["worse_since"] = None
+                return age_state
+            return cur
         # Raw state is healthier than the emitted one — promotion candidate.
+        _sticky["worse_since"] = None
         if _sticky["healthy_since"] is None:
             _sticky["healthy_since"] = now
             return cur

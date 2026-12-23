@@ -70,14 +70,62 @@ def test_degraded_controls(monkeypatch):
     # Pin the degraded cap so the assertion does not depend on the ambient
     # default (raised to 11 with the 2026-11-14 contract policy).
     monkeypatch.setenv("MERID_EVIDENCE_DEGRADED_MAX_CONTRACTS", "4")
+    monkeypatch.setenv("MERID_EVIDENCE_DEGRADED_MARGIN_C", "1.0")
+    # Per-tier static properties are verified through boot pass-through
+    # assessments (first assessment emits the raw state immediately);
+    # intra-process transition dynamics — including the 2026-12-22 demotion
+    # hysteresis — are covered by the dedicated sticky-tier tests below.
     fresh = eh.assess(_art(60), now=NOW)
+    eh._reset_for_tests()
     deg = eh.assess(_art(1800), now=NOW)
+    eh._reset_for_tests()
     stale = eh.assess(_art(7200), now=NOW)
     assert fresh.max_contracts is None and fresh.margin_uplift_frac == 0.0
     assert deg.max_contracts == 4
     assert deg.margin_uplift_frac == pytest.approx(0.01)
     assert deg.score_cells and fresh.score_cells
     assert not stale.score_cells and stale.max_contracts == 1
+
+
+def test_demotion_requires_sustained_breach(monkeypatch):
+    """2026-12-22 anti-flap: a raw state worse than the emitted tier is held
+    back until the breach persists for demote_after_s — one rebuild-sawtooth
+    crossing must not downsize entries."""
+    monkeypatch.setenv("MERID_EVIDENCE_DEMOTE_AFTER_S", "240")
+    monkeypatch.delenv("MERID_EVIDENCE_PROMOTE_AFTER_S", raising=False)
+    assert eh.assess(_art(60), now=NOW).state == eh.FRESH  # boot pass-through
+    # Breach begins: raw is DEGRADED but the emitted tier holds FRESH.
+    assert eh.assess(_art(1000), now=NOW + 100).state == eh.FRESH
+    assert eh.assess(_art(1100), now=NOW + 200).state == eh.FRESH
+    # Breach sustained past 240s: demotion lands.
+    assert eh.assess(_art(1200), now=NOW + 400).state == eh.DEGRADED
+
+
+def test_demotion_clock_cancels_on_recovery(monkeypatch):
+    """A brief excursion that heals before demote_after_s never demotes —
+    the rebuild-landed recovery path."""
+    monkeypatch.setenv("MERID_EVIDENCE_DEMOTE_AFTER_S", "240")
+    assert eh.assess(_art(60), now=NOW).state == eh.FRESH
+    assert eh.assess(_art(1000), now=NOW + 100).state == eh.FRESH
+    # Artifact rebuilt: raw returns to FRESH before the breach matures.
+    assert eh.assess(_art(200), now=NOW + 150).state == eh.FRESH
+    # A later breach restarts the clock from zero.
+    assert eh.assess(_art(1000), now=NOW + 300).state == eh.FRESH
+    assert eh.assess(_art(1000), now=NOW + 400).state == eh.FRESH
+    assert eh.assess(_art(1000), now=NOW + 600).state == eh.DEGRADED
+
+
+def test_promotion_still_requires_sustained_health(monkeypatch):
+    """The promotion side is unchanged: one lucky rebuild does not restore
+    full trust."""
+    monkeypatch.setenv("MERID_EVIDENCE_DEMOTE_AFTER_S", "240")
+    monkeypatch.setenv("MERID_EVIDENCE_PROMOTE_AFTER_S", "600")
+    eh._reset_for_tests()
+    assert eh.assess(_art(7200), now=NOW).state == eh.STALE  # boot pass-through
+    # Raw heals to FRESH but promotion holds at STALE.
+    assert eh.assess(_art(100), now=NOW + 100).state == eh.STALE
+    assert eh.assess(_art(100), now=NOW + 500).state == eh.STALE
+    assert eh.assess(_art(100), now=NOW + 700).state == eh.FRESH
 
 
 def test_operator_override_holds_unusable_at_stale_until_expiry(monkeypatch):
@@ -116,12 +164,17 @@ def test_transition_logged_once_per_state(monkeypatch):
     eh.assess(_art(60), now=NOW)
     eh.assess(_art(61), now=NOW + 1)
     assert [c[0] for c in calls] == ["info"]
+    # 2026-12-22 demotion hysteresis: a lone raw-state crossing is held back
+    # for demote_after_s, so the transition log fires only once the breach
+    # has persisted — assert no premature transition at the crossing itself.
     eh.assess(_art(1800), now=NOW + 2)
+    assert len(calls) == 1
+    eh.assess(_art(1800), now=NOW + 300)
     assert calls[-1][0] == "warning" and "[EVIDENCE_DEGRADED] transition" in calls[-1][1]
-    eh.assess(_art(1801), now=NOW + 3)
+    eh.assess(_art(1801), now=NOW + 301)
     assert len(calls) == 2
     # recurring reminder while non-FRESH
-    eh.assess(_art(2500), now=NOW + 700)
+    eh.assess(_art(2500), now=NOW + 998)
     assert "[EVIDENCE_DEGRADED] still" in calls[-1][1]
 
 
@@ -308,8 +361,26 @@ def test_build_age_still_tiers_when_data_is_fresh():
     assert h.state in (eh.DEGRADED, eh.STALE)
 
 
-def test_demotion_is_immediate():
+def test_missing_artifact_demotion_requires_sustained_breach(monkeypatch):
+    """2026-12-22: even artifact-missing demotion is hysteresis-covered.  On
+    Windows the exporter's atomic rewrite can collide with a concurrent
+    reader for milliseconds (sharing violation reads as unreadable); without
+    the grace a single unlucky assessment would fail entries closed for the
+    full 600s promotion window.  A genuinely dead exporter is still detected
+    within demote_after_s — trivially fast against the 10800s UNUSABLE
+    threshold the ladder was designed around.
+    """
+    monkeypatch.setenv("MERID_EVIDENCE_DEMOTE_AFTER_S", "240")
     assert eh.assess(_art_v2(60, 5 * 60), now=NOW).state == eh.FRESH
+    missing = {"artifact_missing": True, "generated_at": 0.0}
+    assert eh.assess(missing, now=NOW + 5).state == eh.FRESH
+    assert eh.assess(missing, now=NOW + 200).state == eh.FRESH
+    assert eh.assess(missing, now=NOW + 300).state == eh.UNUSABLE
+
+
+def test_boot_passthrough_reads_missing_artifact_immediately():
+    """A process booting into a missing artifact must never be shielded by
+    the demotion clock — first assessment passes through directly."""
     h = eh.assess({"artifact_missing": True, "generated_at": 0.0}, now=NOW)
     assert h.state == eh.UNUSABLE
 
