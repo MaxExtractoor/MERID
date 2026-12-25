@@ -6,6 +6,8 @@ import pytest
 from merid.execution.decision_audit_ledger import DecisionAuditLedger
 from merid.evidence_refresh_worker import (
     backoff_interval_s,
+    configured_io_priority,
+    lower_process_priority,
     refresh_once,
     make_server_backpressure_hook,
     server_audit_queue_depth,
@@ -36,6 +38,41 @@ def test_worker_backoff_matches_in_process_schedule():
     assert backoff_interval_s(300, 1, 480) == 480
     assert backoff_interval_s(120, 2, 480) == 480
     assert backoff_interval_s(120, 4, 480) == 480
+
+
+class _FakePriorityProcess:
+    def __init__(self):
+        self.nice_values = []
+        self.ionice_values = []
+
+    def nice(self, value):
+        self.nice_values.append(value)
+
+    def ionice(self, value):
+        self.ionice_values.append(value)
+
+
+def test_worker_io_priority_defaults_to_normal(monkeypatch):
+    import psutil
+
+    monkeypatch.delenv("MERID_EVIDENCE_WORKER_IO_PRIORITY", raising=False)
+    proc = _FakePriorityProcess()
+    monkeypatch.setattr(psutil, "Process", lambda: proc)
+    assert configured_io_priority() == "normal"
+    assert lower_process_priority() is True
+    assert proc.nice_values
+    assert proc.ionice_values == []
+
+
+def test_worker_io_priority_low_remains_opt_in(monkeypatch):
+    import psutil
+
+    monkeypatch.setenv("MERID_EVIDENCE_WORKER_IO_PRIORITY", "low")
+    proc = _FakePriorityProcess()
+    monkeypatch.setattr(psutil, "Process", lambda: proc)
+    assert configured_io_priority() == "low"
+    assert lower_process_priority() is True
+    assert len(proc.ionice_values) == 1
 
 
 def test_worker_heartbeat_write_is_atomic_json(tmp_path):

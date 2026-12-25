@@ -59,8 +59,14 @@ def backoff_interval_s(
     )
 
 
+def configured_io_priority() -> str:
+    return os.environ.get(
+        "MERID_EVIDENCE_WORKER_IO_PRIORITY", "normal"
+    ).strip().lower() or "normal"
+
+
 def lower_process_priority() -> bool:
-    """Best-effort CPU/IO priority reduction so routing wins contention."""
+    """Lower CPU priority; IO stays normal unless explicitly configured low."""
     lowered = False
     try:
         import psutil
@@ -74,15 +80,17 @@ def lower_process_priority() -> bool:
             lowered = True
         except Exception:
             pass
-        try:
-            if sys.platform.startswith("win") and hasattr(psutil, "IOPRIO_LOW"):
-                proc.ionice(psutil.IOPRIO_LOW)
-                lowered = True
-            elif hasattr(psutil, "IOPRIO_CLASS_IDLE"):
-                proc.ionice(psutil.IOPRIO_CLASS_IDLE)
-                lowered = True
-        except Exception:
-            pass
+        io_priority = configured_io_priority()
+        if io_priority in ("low", "idle"):
+            try:
+                if sys.platform.startswith("win") and hasattr(psutil, "IOPRIO_LOW"):
+                    proc.ionice(psutil.IOPRIO_LOW)
+                    lowered = True
+                elif hasattr(psutil, "IOPRIO_CLASS_IDLE"):
+                    proc.ionice(psutil.IOPRIO_CLASS_IDLE)
+                    lowered = True
+            except Exception:
+                pass
     except Exception:
         pass
     return lowered
@@ -378,8 +386,11 @@ def main() -> int:
     defer_depth = int(_env_float("MERID_LIVE_EVIDENCE_DEFER_QUEUE_DEPTH", 4000.0))
 
     _print_line(
-        "started pid=%d refresh_s=%.1f window_h=%.1f lock=%s priority_lowered=%s"
-        % (os.getpid(), refresh_s, window_hours, lock_path, priority_lowered)
+        "started pid=%d refresh_s=%.1f window_h=%.1f lock=%s priority_lowered=%s io_priority=%s"
+        % (
+            os.getpid(), refresh_s, window_hours, lock_path,
+            priority_lowered, configured_io_priority(),
+        )
     )
     try:
         last_server_wait_log = 0.0

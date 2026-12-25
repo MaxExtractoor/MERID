@@ -4103,6 +4103,8 @@ class DecisionAuditLedger:
             window_hours=window_hours,
         )
         conn: Optional[sqlite3.Connection] = None
+        _ev_store = None
+        _ev_prune_before_ts: Optional[float] = None
         try:
             conn = sqlite3.connect(str(self.db_path), timeout=30)
             conn.row_factory = sqlite3.Row
@@ -4432,7 +4434,7 @@ class DecisionAuditLedger:
                 _ev_backfill_hi = float(_ev_backfill_hi)
                 _ev_retention_s = float(os.environ.get(
                     "MERID_EVIDENCE_STORE_RETENTION_DAYS", "14")) * 86400.0
-                _ev_store.prune(_ev_sconn, now - _ev_retention_s)
+                _ev_prune_before_ts = now - _ev_retention_s
             finally:
                 _ev_sconn.close()
             rows = [r for r in _ev_all if r["src"] in ("fill", "veto")]
@@ -4976,6 +4978,29 @@ class DecisionAuditLedger:
                 fail_streak=self._evidence_refresh_strikes,
                 pid=os.getpid(),
             )
+
+        if _ev_store is not None and _ev_prune_before_ts is not None:
+            prune_conn: Optional[sqlite3.Connection] = None
+            try:
+                prune_conn = _ev_store._connect()
+                _ev_store.prune(
+                    prune_conn,
+                    _ev_prune_before_ts,
+                    batch_hook=io_hook,
+                    batch_size=max(1, int(os.environ.get(
+                        "MERID_EVIDENCE_STORE_PRUNE_BATCH", "500"))),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "[DECISION-AUDIT-LEDGER] evidence store prune deferred: %s",
+                    exc,
+                )
+            finally:
+                if prune_conn is not None:
+                    try:
+                        prune_conn.close()
+                    except Exception:
+                        pass
 
     def pending_unsettled_tickers(
         self,

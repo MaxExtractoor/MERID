@@ -210,6 +210,31 @@ def test_prune_and_state(tmp_path, audit_db):
     sconn.close()
 
 
+def test_prune_batches_and_invokes_hook(tmp_path, audit_db):
+    now = time.time()
+    audit = _rw(audit_db)
+    for idx in range(3):
+        _seed_market(audit, f"f{idx}", "BTC", "no", 55, now - 100, 0)
+    audit.commit()
+    audit.close()
+    store = EvidenceOutcomeStore(store_path_for(audit_db))
+    sconn = store._connect()
+    audit = _ro(audit_db)
+    store.extract_range(audit, sconn, now - 3600, now + 1)
+    audit.close()
+    calls = []
+    deleted = store.prune(
+        sconn,
+        now - 50,
+        batch_hook=lambda: calls.append("batch"),
+        batch_size=2,
+    )
+    assert deleted == 3
+    assert len(calls) == 2
+    assert store.read_since(sconn, 0) == []
+    sconn.close()
+
+
 def test_extract_range_invokes_batch_hook(tmp_path, audit_db):
     now = time.time()
     audit = _rw(audit_db)

@@ -429,10 +429,35 @@ class EvidenceOutcomeStore:
         ).fetchone()
         return row["m"] if row else None
 
-    def prune(self, conn: sqlite3.Connection, before_ts: float) -> int:
-        cur = conn.execute(
-            "DELETE FROM evidence_outcome_rows WHERE settled_at < ?",
-            (before_ts,),
-        )
-        conn.commit()
-        return cur.rowcount
+    def prune(
+        self,
+        conn: sqlite3.Connection,
+        before_ts: float,
+        batch_hook: Optional[Callable[[], None]] = None,
+        batch_size: int = 500,
+    ) -> int:
+        total = 0
+        batch_size = max(1, int(batch_size))
+        while True:
+            keys = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT row_key FROM evidence_outcome_rows "
+                    "WHERE settled_at < ? ORDER BY settled_at LIMIT ?",
+                    (before_ts, batch_size),
+                )
+            ]
+            if not keys:
+                break
+            conn.executemany(
+                "DELETE FROM evidence_outcome_rows WHERE row_key = ?",
+                [(k,) for k in keys],
+            )
+            conn.commit()
+            total += len(keys)
+            if batch_hook is not None:
+                try:
+                    batch_hook()
+                except Exception:
+                    pass
+        return total

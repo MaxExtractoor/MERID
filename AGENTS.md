@@ -234,6 +234,36 @@ to 120s, build age peaks at ~120s + refresh duration (~60-180s) — deep
 sub-900 sustained.  Do not raise the cadence above ~300s without also
 re-deriving the 900/3600/10800 tier ladder; the two are coupled.
 
+### Evidence-worker IO priority + prune ordering (2026-12-25 incident)
+
+The external evidence worker must not use low/idle IO priority as its normal
+mode on the production spindle.  Measured live: at low IO priority the
+replacement worker spent minutes merely importing dependencies and the prior
+worker sat in extraction for ~2.5h; after a manual one-process raise to
+normal IO priority the import completed immediately, the leading-edge scan
+advanced, extraction rows reached the companion store, and the refresh moved
+into `read_since`.  Windows low-priority IO is too easily starved by the
+server/archiver's continuous normal-priority small IO.  The correct control
+is **normal IO + below-normal CPU + explicit audit-writer backpressure at
+bounded batch boundaries**, not static idle IO.  `MERID_EVIDENCE_WORKER_IO_PRIORITY=low`
+remains as an emergency opt-in, but do not set it routinely.
+
+The same incident exposed a second ordering defect: evidence-store retention
+pruning ran between `read_since` and artifact aggregation/write.  That prune
+was a single unbounded DELETE, outside the backpressure hook, and coincided
+with a 28s event-loop stall plus ~123s oldest-required audit-write age.
+Retention maintenance must never delay or endanger the evidence artifact:
+prune only after the artifact write, in bounded row batches (default 500)
+with the same writer-backpressure hook, so partial progress is durable and
+the writer can drain between batches.  If a pre-fix worker is already inside
+the legacy unbounded prune, lowering its process IO priority is only a
+manual throttle; killing it discards the completed in-memory read/artifact
+work, so prefer throttling while the audit writer remains inside budget.
+
+For focused local pytest runs on the production box, use
+`MERID_TEST_SKIP_DURABLE_SCAN=1`; otherwise `tests/conftest.py` fingerprints
+the large live `data/` tree before running even one test.
+
 ### Equity-scaled per-trade loss budget (2026-12-23, supersedes the flat 50c tuition ceiling)
 
 The 2026-12-21 flat 50c per-trade worst-case-loss budget was a hardcoded
