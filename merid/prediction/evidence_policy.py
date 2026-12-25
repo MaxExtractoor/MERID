@@ -1884,6 +1884,143 @@ def evaluate(
 # Artifact builder (shared by the audit-ledger refresh and offline replays)
 # ---------------------------------------------------------------------------
 
+def build_cells_multi(
+    rows: List[Dict[str, Any]],
+    half_life_days_values,
+    now: Optional[float] = None,
+    recent_days: float = 14.0,
+    epoch_ts: float = 0.0,
+) -> Dict[float, Dict[str, Dict[str, Any]]]:
+    """Build evidence cells for multiple half-lives in one pass.
+
+    This is the exact multi-output equivalent of calling :func:`build_cells`
+    once per half-life.  The production artifact always needs the responsive
+    and stable variants; grouping rows, deriving row/cell identity, and
+    walking every market twice cost several seconds of GIL time on the live
+    15m host.  Keeping the row iteration shared removes that duplicate work
+    without changing accumulation order within any one half-life.
+
+    Half-life values are returned under their float key.  Duplicate inputs
+    are computed once.
+    """
+    now = time.time() if now is None else float(now)
+    half_specs = []
+    seen_halves = set()
+    for h in half_life_days_values:
+        hv = float(h)
+        if hv in seen_halves:
+            continue
+        seen_halves.add(hv)
+        half_specs.append((hv, math.log(2.0) / max(hv, 0.25)))
+
+    rows_by_market: Dict[str, List[Dict[str, Any]]] = {}
+    for row in rows:
+        entry_cents = row.get("entry_cents")
+        if entry_cents is None or not (0 < int(entry_cents) <= 100):
+            continue
+        mkey = str(
+            row.get("mkey")
+            or row.get("ticker")
+            or row.get("decision_id")
+            or id(row)
+        )
+        rows_by_market.setdefault(mkey, []).append(row)
+
+    cells_by_half: Dict[float, Dict[str, Dict[str, Any]]] = {
+        hv: {} for hv, _half in half_specs
+    }
+    for mkey, mrows in rows_by_market.items():
+        decay_plans = {}
+        for hv, half in half_specs:
+            decay_cache: Dict[float, float] = {}
+            decays = []
+            for r in mrows:
+                settled_at = float(r.get("settled_at") or now)
+                if settled_at not in decay_cache:
+                    decay_cache[settled_at] = math.exp(
+                        -half * max(0.0, now - settled_at) / 86400.0
+                    )
+                decays.append(decay_cache[settled_at])
+            tot = sum(decays) or 1.0
+            decay_plans[hv] = (decays, max(decays), tot)
+
+        for row_idx, r in enumerate(mrows):
+            entry_cents = float(r["entry_cents"])
+            asset = (str(r.get("asset") or "").upper()) or "UNKNOWN"
+            side = str(r.get("side") or "").lower()
+            won = 1.0 if ((side == "yes") == bool(r.get("settled_yes"))) else 0.0
+            ck = cell_key(asset, side, entry_cents, r.get("seconds_to_close"))
+            settled_at = float(r.get("settled_at") or now)
+            # Epoch membership is judged on when the candidate was
+            # *decided* — the code that evaluated it — not when the market
+            # happened to settle.  A pre-fix decision settling after the
+            # boundary is still old-regime evidence.
+            epoch_ref = float(r.get("decision_ts") or settled_at)
+            post_epoch = epoch_ref >= float(epoch_ts or 0.0)
+            is_recent = now - settled_at <= recent_days * 86400.0
+            row_src = r.get("src")
+            row_is_fill = row_src == "fill"
+            row_has_observed_fill = r.get("fill_px_cents") is not None
+
+            for hv, _half in half_specs:
+                decays, mweight, tot = decay_plans[hv]
+                dec = decays[row_idx]
+                rw = dec * mweight / tot
+                cells = cells_by_half[hv]
+                c = cells.setdefault(
+                    ck,
+                    {"w": 0.0, "l": 0.0, "n_eff": 0.0, "n_raw": 0,
+                     "_markets": set(), "entry_wsum": 0.0,
+                     "recent_w": 0.0, "recent_l": 0.0, "recent_n": 0,
+                     "n_veto": 0, "n_fill": 0, "n_observed_fill": 0,
+                     "w_post": 0.0, "l_post": 0.0, "n_eff_post": 0.0,
+                     "n_raw_post": 0, "entry_wsum_post": 0.0,
+                     "_obs_fill_markets": set()},
+                )
+                c["w"] += rw * won
+                c["l"] += rw * (1.0 - won)
+                c["n_eff"] += rw
+                c["n_raw"] += 1
+                if row_src == "veto":
+                    c["n_veto"] += 1
+                elif row_is_fill:
+                    c["n_fill"] += 1
+                    # 'fill' rows are settled ENTER decisions; only those
+                    # with an actual_fill_price_cents are observed executions
+                    # -- the rest are executable-price counterfactuals
+                    # (see evidence_outcome_store._FILL_SQL).
+                    if row_has_observed_fill:
+                        c["n_observed_fill"] += 1
+                        c["_obs_fill_markets"].add(mkey)
+                c["_markets"].add(mkey)
+                c["entry_wsum"] += rw * entry_cents
+                if post_epoch:
+                    c["w_post"] += rw * won
+                    c["l_post"] += rw * (1.0 - won)
+                    c["n_eff_post"] += rw
+                    c["n_raw_post"] += 1
+                    c["entry_wsum_post"] += rw * entry_cents
+                if is_recent:
+                    c["recent_w"] += won
+                    c["recent_l"] += 1.0 - won
+                    c["recent_n"] += 1
+
+    def _finalized(cells: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+        return {
+            k: {
+                kk: (round(vv, 4) if isinstance(vv, float) else vv)
+                for kk, vv in c.items()
+                if kk not in ("_markets", "_obs_fill_markets")
+            } | {
+                "n_markets": len(c["_markets"]),
+                "n_observed_fill_markets": len(c["_obs_fill_markets"]),
+            }
+            for k, c in cells.items()
+        }
+
+    return {hv: _finalized(cells) for hv, cells in cells_by_half.items()}
+
+
 def build_cells(
     rows: List[Dict[str, Any]],
     half_life_days: float,
@@ -1902,93 +2039,10 @@ def build_cells(
     Returns ``{cell_key: {w, l, n_eff, n_raw, n_markets, entry_wsum,
     recent_w, recent_l, recent_n}}``.
     """
-    now = time.time() if now is None else float(now)
-    half = math.log(2.0) / max(float(half_life_days), 0.25)
-    rows_by_market: Dict[str, List[Dict[str, Any]]] = {}
-    for row in rows:
-        entry_cents = row.get("entry_cents")
-        if entry_cents is None or not (0 < int(entry_cents) <= 100):
-            continue
-        mkey = str(
-            row.get("mkey")
-            or row.get("ticker")
-            or row.get("decision_id")
-            or id(row)
-        )
-        rows_by_market.setdefault(mkey, []).append(row)
-
-    cells: Dict[str, Dict[str, Any]] = {}
-    for mkey, mrows in rows_by_market.items():
-        decays = [
-            math.exp(
-                -half * max(0.0, now - float(r.get("settled_at") or now)) / 86400.0
-            )
-            for r in mrows
-        ]
-        tot = sum(decays) or 1.0
-        mweight = max(decays)
-        for r, dec in zip(mrows, decays):
-            entry_cents = float(r["entry_cents"])
-            asset = (str(r.get("asset") or "").upper()) or "UNKNOWN"
-            side = str(r.get("side") or "").lower()
-            won = 1.0 if ((side == "yes") == bool(r.get("settled_yes"))) else 0.0
-            rw = dec * mweight / tot
-            ck = cell_key(asset, side, entry_cents, r.get("seconds_to_close"))
-            c = cells.setdefault(
-                ck,
-                {"w": 0.0, "l": 0.0, "n_eff": 0.0, "n_raw": 0,
-                 "_markets": set(), "entry_wsum": 0.0,
-                 "recent_w": 0.0, "recent_l": 0.0, "recent_n": 0,
-                 "n_veto": 0, "n_fill": 0, "n_observed_fill": 0,
-                 "w_post": 0.0, "l_post": 0.0, "n_eff_post": 0.0,
-                 "n_raw_post": 0, "entry_wsum_post": 0.0,
-                 "_obs_fill_markets": set()},
-            )
-            c["w"] += rw * won
-            c["l"] += rw * (1.0 - won)
-            c["n_eff"] += rw
-            c["n_raw"] += 1
-            if r.get("src") == "veto":
-                c["n_veto"] += 1
-            elif r.get("src") == "fill":
-                c["n_fill"] += 1
-                # 'fill' rows are settled ENTER decisions; only those
-                # with an actual_fill_price_cents are observed executions
-                # -- the rest are executable-price counterfactuals
-                # (see evidence_outcome_store._FILL_SQL).
-                if r.get("fill_px_cents") is not None:
-                    c["n_observed_fill"] += 1
-                    c["_obs_fill_markets"].add(mkey)
-            c["_markets"].add(mkey)
-            c["entry_wsum"] += rw * entry_cents
-            settled_at = float(r.get("settled_at") or now)
-            # Epoch membership is judged on when the candidate was
-            # *decided* — the code that evaluated it — not when the market
-            # happened to settle.  A pre-fix decision settling after the
-            # boundary is still old-regime evidence.
-            epoch_ref = float(r.get("decision_ts") or settled_at)
-            if epoch_ref >= float(epoch_ts or 0.0):
-                c["w_post"] += rw * won
-                c["l_post"] += rw * (1.0 - won)
-                c["n_eff_post"] += rw
-                c["n_raw_post"] += 1
-                c["entry_wsum_post"] += rw * entry_cents
-            if now - settled_at <= recent_days * 86400.0:
-                c["recent_w"] += won
-                c["recent_l"] += 1.0 - won
-                c["recent_n"] += 1
-
-    return {
-        k: {
-            kk: (round(vv, 4) if isinstance(vv, float) else vv)
-            for kk, vv in c.items()
-            if kk not in ("_markets", "_obs_fill_markets")
-        } | {
-            "n_markets": len(c["_markets"]),
-            "n_observed_fill_markets": len(c["_obs_fill_markets"]),
-        }
-        for k, c in cells.items()
-    }
+    hv = float(half_life_days)
+    return build_cells_multi(
+        rows, [hv], now=now, recent_days=recent_days, epoch_ts=epoch_ts
+    )[hv]
 
 
 # ---------------------------------------------------------------------------

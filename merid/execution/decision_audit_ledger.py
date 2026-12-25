@@ -4365,6 +4365,8 @@ class DecisionAuditLedger:
             finally:
                 _ev_sconn.close()
             rows = [r for r in _ev_all if r["src"] in ("fill", "veto")]
+            if rows and not isinstance(rows[0], dict):
+                rows = [{k: r[k] for k in r.keys()} for r in rows]
             ebias_rows: List[Dict[str, Any]] = [
                 r for r in _ev_all if r["src"] == "ebias"
             ]
@@ -4418,9 +4420,7 @@ class DecisionAuditLedger:
         # watermark-deduped, so running it here is ordering-safe.
         try:
             from merid.prediction import streaming_calibration as _sc
-            _sc.update_from_rows(
-                [{k: r[k] for k in r.keys()} for r in rows], now=time.time()
-            )
+            _sc.update_from_rows(rows, now=time.time())
         except Exception as exc:
             logger.warning(
                 "[DECISION-AUDIT-LEDGER] streaming calibration update failed: %s",
@@ -4530,15 +4530,15 @@ class DecisionAuditLedger:
             # kept in the audit rollups above but must not write cells.
             _cf_ok = {None, "FULLY_EXECUTABLE", "PARTIALLY_EXECUTABLE"}
             dict_rows = [
-                {k: r[k] for k in r.keys()}
-                for r in rows
+                r for r in rows
                 if r["src"] != "veto" or r["cf_status"] in _cf_ok
             ]
+            cells_multi = _ep.build_cells_multi(
+                dict_rows, (h1, h2), now=now,
+                recent_days=recent_days, epoch_ts=epoch_ts,
+            )
             for h in (h1, h2):
-                cells_by_halflife[f"{h:g}"] = _ep.build_cells(
-                    dict_rows, h, now=now,
-                    recent_days=recent_days, epoch_ts=epoch_ts,
-                )
+                cells_by_halflife[f"{h:g}"] = cells_multi[float(h)]
 
         # Rolling calibration monitor: per-asset ECE / Brier / signed bias on
         # deduped candidates (one obs per market-side).  Vetoes count the

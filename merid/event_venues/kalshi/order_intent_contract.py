@@ -1532,11 +1532,17 @@ def validate_canonical_intent(
             if _ev_floor_c < 0:
                 _min_ev_extreme = _ev_floor_c
             # 2026-11-21: taker lanes with a stamped positive lane bound
-            # (settlement_convergence) already price fees/reserves inside
+            # already price fees/reserves inside
             # ev_net_cents; the generic 2.5x-fee surcharge is unreachable at
             # 95c+ (max gross edge <=5c) and dead-letters every late favorite
             # the lane admitted.  Use the lane's own bound as the floor.
-            if i.decision_lane == "settlement_convergence":
+            _lane_floor_lanes = {
+                x.strip() for x in os.environ.get(
+                    "MERID_EXTREME_EV_LANE_FLOOR_LANES",
+                    "settlement_convergence,pinned_fav",
+                ).split(",") if x.strip()
+            }
+            if i.decision_lane in _lane_floor_lanes:
                 _mre_lane = getattr(i, "min_required_edge", None)
                 if _mre_lane is not None:
                     _min_ev_extreme = max(0.0, float(_mre_lane) * 100.0)

@@ -9123,16 +9123,16 @@ def _compute_trade_decision_impl(
         "settlement_lane_pre_window"
     )
 
-    # 2026-12-21: Counterfactual cohort scan on n=21,641 settled coin-flip vetoed
-    # candidates proved the adequate-edge cohort realized +2.97c/ct (+4.23c at 55-70c).
-    # When a candidate clears its dynamic edge threshold and entry price is <= 65c,
-    # lift the coin-flip veto so adequate-edge candidates are not vetoed on standard lanes.
-    if os.environ.get("MERID_COINFLIP_ADEQUATE_EDGE_EXEMPT", "1").strip().lower() in ("1", "true", "yes"):
-        # 2026-12-21: decoupled from the canary probe cap.  The adequate-edge
-        # exemption is evidence-backed (n=21,641 settled CF scan) while the
-        # canary cap governs the *marginal* probe cohort — widening one must
-        # not silently widen the other.  Falls back to the canary var so
-        # existing deployments keep their resolved behavior unless the
+    # 2026-12-25: the 2026-12-21 n=21,641 adequate-edge claim was
+    # evaluation-frequency-weighted and is not robust independent market-level
+    # evidence.  Keep the exemption disabled by default pending the clustered
+    # out-of-sample measurement plan; an explicit operator env opt-in can still
+    # re-enable it for a bounded probe.
+    if os.environ.get("MERID_COINFLIP_ADEQUATE_EDGE_EXEMPT", "0").strip().lower() in ("1", "true", "yes"):
+        # Decoupled from the canary probe cap: the adequate-edge exemption and
+        # the marginal canary cohort have different risk envelopes, so widening
+        # one must not silently widen the other.  Falls back to the canary var
+        # so existing deployments keep their resolved behavior unless the
         # dedicated var is set explicitly.
         _cf_adequate_cap = float(os.environ.get(
             "MERID_COINFLIP_ADEQUATE_EDGE_EXEMPT_MAX_PRICE_C",

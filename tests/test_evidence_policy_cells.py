@@ -1011,3 +1011,52 @@ def test_pinned_scored_sparse_adverse_not_soft_probed(monkeypatch):
     )
     assert d.allowed is False
     assert d.code == "CELL_EVIDENCE_INSUFFICIENT"
+
+
+def test_build_cells_multi_matches_single_builder_outputs():
+    now = time.time()
+    rows = [
+        {"asset": "SOL", "side": "no", "ticker": "T1", "mkey": "T1|no",
+         "entry_cents": 35, "settled_yes": 0, "settled_at": now - 7200,
+         "seconds_to_close": 400, "decision_ts": now - 7500,
+         "src": "veto"},
+        {"asset": "SOL", "side": "no", "ticker": "T1", "mkey": "T1|no",
+         "entry_cents": 36, "settled_yes": 0, "settled_at": now - 7200,
+         "seconds_to_close": 390, "decision_ts": now - 7400,
+         "src": "veto"},
+        {"asset": "SOL", "side": "yes", "ticker": "T2", "mkey": "T2|yes",
+         "entry_cents": 93, "settled_yes": 1, "settled_at": now - 3600,
+         "seconds_to_close": 700, "decision_ts": now - 3700,
+         "src": "fill", "fill_px_cents": 93},
+    ]
+    multi = ep.build_cells_multi(rows, (7.0, 21.0), now=now, epoch_ts=now - 4000)
+    assert multi[7.0] == ep.build_cells(rows, 7.0, now=now, epoch_ts=now - 4000)
+    assert multi[21.0] == ep.build_cells(rows, 21.0, now=now, epoch_ts=now - 4000)
+    assert set(multi) == {7.0, 21.0}
+
+
+def test_build_cells_multi_caches_repeated_settlement_decays(monkeypatch):
+    now = time.time()
+    rows = [
+        {"asset": "BTC", "side": "yes", "ticker": "T1", "mkey": "T1|yes",
+         "entry_cents": 50 + (idx % 3), "settled_yes": 1,
+         "settled_at": now - 1000, "seconds_to_close": 500,
+         "decision_ts": now - 1100 + idx, "src": "veto"}
+        for idx in range(30)
+    ]
+    real_exp = ep.math.exp
+    calls = []
+    def counting_exp(x):
+        calls.append(x)
+        return real_exp(x)
+    monkeypatch.setattr(ep.math, "exp", counting_exp)
+    ep.build_cells_multi(rows, (7.0, 21.0), now=now)
+    assert len(calls) == 2
+
+
+def test_build_cells_multi_duplicate_halflife_computed_once():
+    now = time.time()
+    rows = [{"asset": "BTC", "side": "yes", "ticker": "T1",
+             "entry_cents": 60, "settled_yes": 1, "settled_at": now - 100,
+             "seconds_to_close": 500, "decision_ts": now - 200}]
+    assert set(ep.build_cells_multi(rows, (7.0, 7.0), now=now)) == {7.0}

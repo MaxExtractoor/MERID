@@ -555,3 +555,40 @@ def test_legacy_count_not_aligned_to_centi_grid_is_rejected_not_rounded_up():
     """A 0.005ct legacy count must not silently become an executable 0.01ct order."""
     with pytest.raises(OrderIntentValidationError, match="invalid_count_not_aligned_to_0.01"):
         normalize_order(_make_intent(count=0.005), exchange_position_cc=0)
+
+
+class TestExtremeEvLaneFloor:
+    def _validate_pinned(self, monkeypatch, ev_cents):
+        monkeypatch.setenv("MERID_PINNED_FAV_PRICE_LO", "91")
+        monkeypatch.setenv("MERID_PINNED_FAV_PRICE_HI", "96")
+        monkeypatch.setenv("MERID_PINNED_FAV_MAKER_LO", "91")
+        monkeypatch.setenv("MERID_PINNED_FAV_MAKER_HI", "96")
+        intent = _make_intent(
+            side="yes",
+            action="buy",
+            price_cents=95,
+            count=1,
+            decision_lane="pinned_fav",
+            ev_net_cents=ev_cents,
+            min_required_edge=0.005,
+            estimated_fee_cents=0,
+            time_to_expiry_seconds=700.0,
+        )
+        canonical = normalize_order(intent, exchange_position_cc=0)
+        return validate_canonical_intent(canonical, exchange_position_cc=0)
+
+    def test_pinned_fav_extreme_uses_stamped_lane_floor(self, monkeypatch):
+        monkeypatch.delenv("MERID_EXTREME_EV_LANE_FLOOR_LANES", raising=False)
+        assert self._validate_pinned(monkeypatch, 0.72) is None
+
+    def test_pinned_fav_extreme_still_enforces_lane_floor(self, monkeypatch):
+        monkeypatch.delenv("MERID_EXTREME_EV_LANE_FLOOR_LANES", raising=False)
+        with pytest.raises(OrderIntentValidationError, match="insufficient_ev_extreme"):
+            self._validate_pinned(monkeypatch, 0.40)
+
+    def test_extreme_lane_floor_list_is_a_kill_switch(self, monkeypatch):
+        monkeypatch.setenv(
+            "MERID_EXTREME_EV_LANE_FLOOR_LANES", "settlement_convergence"
+        )
+        with pytest.raises(OrderIntentValidationError, match="insufficient_ev_extreme"):
+            self._validate_pinned(monkeypatch, 0.72)
