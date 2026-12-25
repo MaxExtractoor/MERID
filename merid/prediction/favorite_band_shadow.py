@@ -57,6 +57,7 @@ PROMOTION_BAR = {
     "concentration_share_semantics": "positive_day_or_market_net_contribution_divided_by_positive_total_net_pnl; losing_episodes_inflate_shares",
     "dominance_tests_apply_to_multi_asset_cohorts_only": True,
     "edge_inversion_fail_condition": "realized_mean_cents decreases monotonically as claimed_edge_bucket rises",
+    "preimplementation_review_required": "stratify fade-shaped rows and review downstream portfolio/router/fade-gate attrition before any live threshold change",
     "walkforward": "out-of-sample data after 2026-12-25 only; no post-hoc cohort edits",
 }
 
@@ -118,6 +119,8 @@ def _emit_plan_once() -> None:
                 "tte_domain_semantics": "inclusive_lower_exclusive_upper",
                 "min_gross_edge_cents": MIN_GROSS_EDGE_CENTS,
                 "net_edge_domain": "positive_conservative_net_edge",
+                "required_edge_semantics": "effective_gate_edge_cents_after_marginal_band_and_midwin_relief compared with gate_ev_cents; route_required_edge_cents_and_raw_net_shortfall_retained_for_diagnostics",
+                "downstream_gate_scope": "decision-internal gates only; fade/portfolio/router/risk-allocator attrition is not simulated and must be reviewed before promotion",
                 "edge_bucket_boundaries_cents": [0.0, 0.5, 1.0, 1.5],
                 "persistence_horizons_ms": list(PERSISTENCE_HORIZONS_MS),
                 "persistence_semantics": "executable_same_or_better_side_ask_with_positive_touch_depth_at_horizon",
@@ -588,11 +591,33 @@ def maybe_log_from_decision(
         ):
             return False
 
-        required_edge_cents = _float_or_none(indicators.get(f"{side}_route_required_edge_cents"))
+        route_required_edge_cents = _float_or_none(indicators.get(f"{side}_route_required_edge_cents"))
+        effective_required_edge_cents = _float_or_none(indicators.get(f"{side}_effective_required_edge_cents"))
+        effective_gate_edge_cents = _float_or_none(indicators.get(f"{side}_effective_gate_edge_cents"))
+        # ``route_required`` is the unslackened post-caution policy bound.
+        # The admission comparison itself uses ``effective_gate_edge`` after
+        # marginal-band/midwin relief; measuring shortfall against the former
+        # would overstate the incremental relaxation cohort whenever those
+        # reliefs already apply.
+        required_edge_cents = effective_gate_edge_cents
+        if required_edge_cents is None:
+            required_edge_cents = effective_required_edge_cents
+        if required_edge_cents is None:
+            required_edge_cents = route_required_edge_cents
         if required_edge_cents is None:
             required_edge_cents = _float_or_none(getattr(decision, "edge_threshold", None))
             required_edge_cents = required_edge_cents * 100.0 if required_edge_cents is not None else None
+        gate_ev_cents = _float_or_none(indicators.get(f"{side}_gate_ev_cents"))
+        if gate_ev_cents is None:
+            gate_ev_cents = _float_or_none(indicators.get(f"{side}_epc_eff_edge_cents"))
+        if gate_ev_cents is None:
+            gate_ev_cents = net_edge_cents
         threshold_shortfall_cents = (
+            required_edge_cents - gate_ev_cents
+            if required_edge_cents is not None and gate_ev_cents is not None
+            else None
+        )
+        raw_net_threshold_shortfall_cents = (
             required_edge_cents - net_edge_cents
             if required_edge_cents is not None
             else None
@@ -707,6 +732,14 @@ def maybe_log_from_decision(
         spread = None
         if side_ask_input is not None and side_bid_input is not None:
             spread = float(side_ask_input) - float(side_bid_input)
+        market_lean_cents = _float_or_none(indicators.get("market_lean_cents"))
+        fade_shaped = None
+        if market_lean_cents is not None:
+            opposing = (
+                (side == "yes" and market_lean_cents < 0.0)
+                or (side == "no" and market_lean_cents > 0.0)
+            )
+            fade_shaped = bool(opposing and abs(market_lean_cents) >= 10.0)
         spot_fields = _spot_feed_fields(asset, _float_or_none(rti_age_ms))
         record = {
             "type": "favorite_band_threshold_shadow_eval",
@@ -753,6 +786,8 @@ def maybe_log_from_decision(
                 else None
             ),
             "z_score": _float_or_none(indicators.get("z_score")),
+            "market_lean_cents": market_lean_cents,
+            "fade_shaped_10c": fade_shaped,
             "spot_price": _float_or_none(indicators.get("bachelier_spot")),
             "strike_price": _float_or_none(indicators.get("strike")),
             "seconds_to_expiry": tte,
@@ -772,7 +807,12 @@ def maybe_log_from_decision(
             "net_edge_cents": net_edge_cents,
             "edge_bucket": edge_bucket_name,
             "required_edge_cents": required_edge_cents,
+            "route_required_edge_cents": route_required_edge_cents,
+            "effective_required_edge_cents": effective_required_edge_cents,
+            "effective_gate_edge_cents": effective_gate_edge_cents,
+            "gate_ev_cents": gate_ev_cents,
             "threshold_shortfall_cents": threshold_shortfall_cents,
+            "raw_net_threshold_shortfall_cents": raw_net_threshold_shortfall_cents,
             "edge_shortfall_bucket": edge_shortfall_bucket(threshold_shortfall_cents),
             "edge_gate_below_current_bound": edge_gate_below_current_bound,
             "entry_fee_cents": (

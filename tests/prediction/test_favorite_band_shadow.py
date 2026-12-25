@@ -48,7 +48,9 @@ def _decision(
         no_edge_breakdown=_breakdown(net_edge=net_edge, gross_edge=gross_edge, price=price),
         yes_edge_breakdown=_breakdown(net_edge=net_edge, gross_edge=gross_edge, price=price),
         indicators={
-            "no_route_required_edge_cents": required_edge_cents,
+            "no_route_required_edge_cents": 4.0,
+            "no_effective_required_edge_cents": required_edge_cents,
+            "no_effective_gate_edge_cents": required_edge_cents,
             "no_evidence_ok": evidence_ok,
             "side_verdicts": {
                 "no": {
@@ -142,6 +144,8 @@ def test_primary_terminal_edge_cohort_logs_predeclared_fields(monkeypatch, tmp_p
     assert row["net_edge_cents"] == 0.6
     assert row["gross_edge_cents"] == 2.6
     assert row["required_edge_cents"] == 2.0
+    assert row["route_required_edge_cents"] == 4.0
+    assert row["effective_gate_edge_cents"] == 2.0
     assert row["threshold_shortfall_cents"] == 1.4
     assert row["edge_shortfall_bucket"] == "1.0_1.5"
     assert row["price_bucket"] == "75_80"

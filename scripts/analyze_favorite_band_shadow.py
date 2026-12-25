@@ -324,6 +324,7 @@ def build_report(rows: list[dict[str, Any]], skipped: dict[str, int] | None = No
             "tte_bucket": group_summary(execution_adjusted, lambda row: row.get("tte_bucket")),
             "edge_bucket": group_summary(execution_adjusted, lambda row: row.get("edge_bucket")),
             "edge_shortfall_bucket": group_summary(execution_adjusted, lambda row: row.get("edge_shortfall_bucket")),
+            "fade_shaped_10c": group_summary(execution_adjusted, lambda row: row.get("fade_shaped_10c")),
             "utc_day": group_summary(execution_adjusted, lambda row: row.get("utc_day")),
         },
         "promotion_checks": promotion_checks,
