@@ -131,6 +131,27 @@ def _base_python() -> str:
     return sys.executable
 
 
+def is_worker_script_arg(part: Any) -> bool:
+    """True only for the worker script argument itself.
+
+    Substring matching is not safe here: pytest invocations of
+    ``tests/test_evidence_refresh_worker.py`` and shell command lines about
+    the worker also contain the worker filename, and ``respawn_worker`` must
+    never terminate those unrelated processes.
+    """
+    text = str(part).strip().strip('"').replace("/", "\\").lower()
+    if (
+        not text.endswith("\\evidence_refresh_worker.py")
+        and text != "evidence_refresh_worker.py"
+    ):
+        return False
+    return (
+        text == "evidence_refresh_worker.py"
+        or text == "scripts\\evidence_refresh_worker.py"
+        or "\\scripts\\evidence_refresh_worker.py" in text
+    )
+
+
 def worker_processes() -> list:
     procs = []
     if psutil is None:
@@ -138,7 +159,7 @@ def worker_processes() -> list:
     for proc in psutil.process_iter(attrs=["pid", "cmdline"]):
         try:
             cmdline = proc.info.get("cmdline") or []
-            if any("evidence_refresh_worker.py" in str(part) for part in cmdline):
+            if any(is_worker_script_arg(part) for part in cmdline):
                 procs.append(proc)
         except Exception:
             continue

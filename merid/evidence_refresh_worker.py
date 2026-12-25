@@ -121,6 +121,22 @@ def server_startup_completed(timeout_s: float = 2.0) -> Optional[bool]:
         return None
 
 
+def server_audit_writer_health(timeout_s: float = 1.0) -> Optional[Dict[str, Any]]:
+    """Best-effort read of the trading server's audit-writer health."""
+    try:
+        import json
+        import urllib.request
+
+        host = os.environ.get("MERID_SERVER_HOST", "127.0.0.1")
+        port = int(os.environ.get("MERID_HTTP_PORT", "8011"))
+        url = f"http://{host}:{port}/api/v1/audit-writer-health"
+        with urllib.request.urlopen(url, timeout=timeout_s) as resp:
+            writer = json.loads(resp.read().decode("utf-8"))
+        return writer if isinstance(writer, dict) else None
+    except Exception:
+        return None
+
+
 def server_audit_queue_depth(timeout_s: float = 1.0) -> Optional[int]:
     """Best-effort read of the trading server's audit-writer backlog.
 
@@ -131,21 +147,93 @@ def server_audit_queue_depth(timeout_s: float = 1.0) -> Optional[int]:
     completed the worker treats that as a transient congestion signal and
     defers rather than adding disk pressure blind.
     """
+    writer = server_audit_writer_health(timeout_s)
+    if writer is None:
+        return None
     try:
-        import json
-        import urllib.request
-
-        host = os.environ.get("MERID_SERVER_HOST", "127.0.0.1")
-        port = int(os.environ.get("MERID_HTTP_PORT", "8011"))
-        url = f"http://{host}:{port}/api/v1/audit-writer-health"
-        with urllib.request.urlopen(url, timeout=timeout_s) as resp:
-            writer = json.loads(resp.read().decode("utf-8"))
         depth = writer.get("queue_depth")
         return int(depth) if depth is not None else None
     except Exception:
         return None
 
-def refresh_once(ledger: Any, window_hours: float) -> Dict[str, float]:
+
+def make_server_backpressure_hook(
+    heartbeat_state: Optional[Dict[str, Any]] = None,
+) -> Any:
+    """Return an IO hook that yields while the server audit writer is behind.
+
+    SQLite store writes and large artifact reads do not become harmless merely
+    because they run in another process: they still share the production
+    spindle with the audit writer.  The worker therefore treats evidence
+    maintenance as strictly lower priority than decision durability.  This
+    hook is invoked at store batch/read boundaries and waits with hysteresis
+    until the server's required-write backlog is safely below its lag budget.
+    """
+    pause_depth = int(_env_float(
+        "MERID_EVIDENCE_WORKER_BACKPRESSURE_DEPTH", 200.0))
+    pause_oldest_s = _env_float(
+        "MERID_EVIDENCE_WORKER_BACKPRESSURE_OLDEST_S", 60.0)
+    resume_depth = int(_env_float(
+        "MERID_EVIDENCE_WORKER_BACKPRESSURE_RESUME_DEPTH", 100.0))
+    resume_oldest_s = _env_float(
+        "MERID_EVIDENCE_WORKER_BACKPRESSURE_RESUME_OLDEST_S", 30.0)
+    poll_s = max(1.0, _env_float(
+        "MERID_EVIDENCE_WORKER_BACKPRESSURE_POLL_S", 5.0))
+    pressured = False
+    next_probe_at = 0.0
+
+    def _set_phase(phase: str) -> None:
+        if heartbeat_state is not None:
+            heartbeat_state["phase"] = phase
+
+    def hook() -> None:
+        nonlocal pressured, next_probe_at
+        if not pressured and time.monotonic() < next_probe_at:
+            return
+        while True:
+            writer = server_audit_writer_health()
+            next_probe_at = time.monotonic() + poll_s
+            if writer is None:
+                # After startup the lightweight probe being unreachable is
+                # treated as congestion: do not add blind spindle pressure
+                # while the server may be restarting or event-loop starved.
+                _set_phase("io_backpressure_probe_unavailable")
+                time.sleep(poll_s)
+                continue
+            try:
+                depth = int(writer.get("queue_depth") or 0)
+            except Exception:
+                depth = 0
+            try:
+                oldest = float(writer.get("oldest_required_age_s") or 0.0)
+            except Exception:
+                oldest = 0.0
+            unhealthy = bool(writer.get("unhealthy"))
+            if pressured:
+                pressured = (
+                    unhealthy or depth >= resume_depth or oldest >= resume_oldest_s
+                )
+            else:
+                pressured = (
+                    unhealthy or depth >= pause_depth or oldest >= pause_oldest_s
+                )
+            if not pressured:
+                if heartbeat_state is not None and str(
+                    heartbeat_state.get("phase", "")
+                ).startswith("io_backpressure"):
+                    _set_phase("refreshing")
+                return
+            _set_phase("io_backpressure")
+            time.sleep(poll_s)
+
+    return hook
+
+
+def refresh_once(
+    ledger: Any,
+    window_hours: float,
+    io_hook: Optional[Any] = None,
+) -> Dict[str, float]:
     """Run one refresh and preserve the in-process outer failure contract.
 
     ``DecisionAuditLedger._refresh_live_entry_evidence`` internally catches
@@ -156,7 +244,12 @@ def refresh_once(ledger: Any, window_hours: float) -> Dict[str, float]:
     """
     started = time.time()
     try:
-        ledger._refresh_live_entry_evidence(started, window_hours)
+        if io_hook is None:
+            ledger._refresh_live_entry_evidence(started, window_hours)
+        else:
+            ledger._refresh_live_entry_evidence(
+                started, window_hours, io_hook=io_hook
+            )
     except Exception as exc:
         finished = time.time()
         strikes = int(getattr(ledger, "_evidence_refresh_strikes", 0) or 0) + 1
@@ -251,7 +344,11 @@ def main() -> int:
     lock_path = Path(os.environ.get(
         "MERID_EVIDENCE_WORKER_LOCK_PATH", str(_DEFAULT_LOCK_PATH)
     ))
-    lock_wait_s = _env_float("MERID_EVIDENCE_WORKER_LOCK_WAIT_S", 600.0)
+    # A fallback/one-shot refresh can legitimately occupy the lock for longer
+    # than ten minutes on the spindle.  Waiting workers are almost free and
+    # their heartbeat tells the watchdog/fallback that a replacement exists;
+    # exiting too early only creates respawn churn in exactly that window.
+    lock_wait_s = _env_float("MERID_EVIDENCE_WORKER_LOCK_WAIT_S", 1800.0)
     lock = ProcessLock(lock_path)
     lock_wait_started = time.monotonic()
     while True:
@@ -325,7 +422,8 @@ def main() -> int:
                 time.sleep(defer_sleep_s)
                 continue
             heartbeat_state["phase"] = "refreshing"
-            result = refresh_once(ledger, window_hours)
+            io_hook = make_server_backpressure_hook(heartbeat_state)
+            result = refresh_once(ledger, window_hours, io_hook=io_hook)
             strikes = int(getattr(ledger, "_evidence_refresh_strikes", 0) or 0)
             interval = backoff_interval_s(refresh_s, strikes, max_backoff_s)
             sleep_s = max(0.0, interval - float(result["duration_s"]))

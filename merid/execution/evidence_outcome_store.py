@@ -21,7 +21,7 @@ import os
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 _STORE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS evidence_outcome_rows (
@@ -271,6 +271,7 @@ class EvidenceOutcomeStore:
         lo: float,
         hi: float,
         include_vetoes: bool = True,
+        batch_hook: Optional[Callable[[], None]] = None,
     ) -> int:
         """Extract evidence rows for settlements in ``[lo, hi]``.
 
@@ -357,6 +358,11 @@ class EvidenceOutcomeStore:
         for i in range(0, len(pending), 500):
             store_conn.executemany(insert_sql, pending[i:i + 500])
             store_conn.commit()
+            if batch_hook is not None:
+                try:
+                    batch_hook()
+                except Exception:
+                    pass
         inserted = store_conn.total_changes - _changes_before
         return inserted
 
@@ -367,6 +373,7 @@ class EvidenceOutcomeStore:
         conn: sqlite3.Connection,
         since_ts: float,
         include_vetoes: bool = True,
+        row_hook: Optional[Callable[[], None]] = None,
     ) -> List[Dict[str, Any]]:
         sql = (
             "SELECT * FROM evidence_outcome_rows WHERE settled_at >= ?"
@@ -375,7 +382,14 @@ class EvidenceOutcomeStore:
         if not include_vetoes:
             sql += " AND src != 'veto'"
         sql += " ORDER BY settled_at"
-        rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+        rows: List[Dict[str, Any]] = []
+        for _row_idx, _row in enumerate(conn.execute(sql, params), 1):
+            rows.append(dict(_row))
+            if row_hook is not None and _row_idx % 500 == 0:
+                try:
+                    row_hook()
+                except Exception:
+                    pass
         for r in rows:
             # Read-time canonical override: grouping identity is
             # derived from authoritative ticker+side columns, not the

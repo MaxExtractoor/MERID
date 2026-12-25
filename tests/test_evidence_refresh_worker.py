@@ -1,4 +1,5 @@
 import json
+import time
 
 import pytest
 
@@ -6,11 +7,13 @@ from merid.execution.decision_audit_ledger import DecisionAuditLedger
 from merid.evidence_refresh_worker import (
     backoff_interval_s,
     refresh_once,
+    make_server_backpressure_hook,
     server_audit_queue_depth,
     server_startup_completed,
     write_worker_heartbeat,
 )
 from merid.utils.evidence_worker_watchdog import (
+    is_worker_script_arg,
     refresh_observability,
     status_pid_is_worker,
 )
@@ -74,6 +77,10 @@ def _patch_refresh_environment(monkeypatch, tmp_path):
     monkeypatch.setenv(
         "MERID_EVIDENCE_WORKER_LOCK_PATH", str(tmp_path / "worker.lock")
     )
+    monkeypatch.setenv(
+        "MERID_EVIDENCE_WORKER_HEARTBEAT_PATH",
+        str(tmp_path / "worker.heartbeat.json"),
+    )
 
 
 def test_in_process_refresh_can_be_disabled(monkeypatch, tmp_path):
@@ -104,6 +111,23 @@ def test_in_process_refresh_skips_while_external_worker_holds_lock(monkeypatch, 
         ledger._maybe_refresh_live_entry_evidence(background=False)
     finally:
         external.release()
+    assert called == []
+
+
+def test_in_process_refresh_skips_while_external_worker_heartbeat_live(
+    monkeypatch, tmp_path
+):
+    _patch_refresh_environment(monkeypatch, tmp_path)
+    hb = tmp_path / "worker.heartbeat.json"
+    hb.write_text(json.dumps({"ts": time.time(), "pid": 9999, "phase": "waiting_for_lock"}))
+    ledger = DecisionAuditLedger(db_path=tmp_path / "audit.db")
+    called = []
+    monkeypatch.setattr(
+        ledger,
+        "_refresh_live_entry_evidence",
+        lambda now, window_hours: called.append((now, window_hours)),
+    )
+    ledger._maybe_refresh_live_entry_evidence(background=False)
     assert called == []
 
 
@@ -151,6 +175,35 @@ def test_worker_server_probes_use_lightweight_endpoints(monkeypatch):
     assert server_audit_queue_depth() == 17
 
 
+def test_worker_io_backpressure_hook_waits_for_audit_drain(monkeypatch):
+    import merid.evidence_refresh_worker as worker_mod
+
+    monkeypatch.setenv("MERID_EVIDENCE_WORKER_BACKPRESSURE_DEPTH", "100")
+    monkeypatch.setenv("MERID_EVIDENCE_WORKER_BACKPRESSURE_OLDEST_S", "50")
+    monkeypatch.setenv("MERID_EVIDENCE_WORKER_BACKPRESSURE_RESUME_DEPTH", "40")
+    monkeypatch.setenv("MERID_EVIDENCE_WORKER_BACKPRESSURE_RESUME_OLDEST_S", "20")
+    monkeypatch.setenv("MERID_EVIDENCE_WORKER_BACKPRESSURE_POLL_S", "1")
+    responses = [
+        {"queue_depth": 150, "oldest_required_age_s": 10.0, "unhealthy": False},
+        {"queue_depth": 20, "oldest_required_age_s": 5.0, "unhealthy": False},
+    ]
+    monkeypatch.setattr(
+        worker_mod,
+        "server_audit_writer_health",
+        lambda: responses.pop(0),
+    )
+    sleeps = []
+    monkeypatch.setattr(worker_mod.time, "sleep", lambda s: sleeps.append(s))
+    heartbeat = {"phase": "refreshing"}
+
+    hook = make_server_backpressure_hook(heartbeat)
+    hook()
+
+    assert sleeps == [1.0]
+    assert heartbeat["phase"] == "refreshing"
+    assert responses == []
+
+
 def test_watchdog_refresh_observability_reads_sidecar_and_artifact(monkeypatch, tmp_path):
     artifact = tmp_path / "evidence.json"
     status = tmp_path / "evidence.refresh.json"
@@ -175,6 +228,16 @@ def test_watchdog_refresh_observability_reads_sidecar_and_artifact(monkeypatch, 
     assert obs["heartbeat_age_s"] == pytest.approx(25.0)
     assert obs["heartbeat_pid"] == 123
     assert obs["heartbeat_phase"] == "sleeping"
+
+
+def test_watchdog_worker_process_match_excludes_tests_and_shell_text():
+    assert is_worker_script_arg(r"scripts\evidence_refresh_worker.py")
+    assert is_worker_script_arg(r"C:\Dev\MERID\scripts\evidence_refresh_worker.py")
+    assert is_worker_script_arg("scripts/evidence_refresh_worker.py")
+    assert not is_worker_script_arg(r"tests\test_evidence_refresh_worker.py")
+    assert not is_worker_script_arg(
+        "python -m pytest tests/test_evidence_refresh_worker.py"
+    )
 
 
 def test_watchdog_hang_detection_is_scoped_to_live_worker_pid():

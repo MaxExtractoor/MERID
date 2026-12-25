@@ -3898,6 +3898,32 @@ class DecisionAuditLedger:
         # MERID_LIVE_EVIDENCE_PATH redirect may write during tests.
         if "MERID_LIVE_EVIDENCE_PATH" not in os.environ and _is_test_context():
             return
+        # A live external worker is primary even when it is momentarily not
+        # holding the singleton lock (for example while waiting for a legacy
+        # one-shot or replacing a crashed copy).  Without this heartbeat
+        # check, the fallback can win the lock in the gap and re-import the
+        # multi-minute IO/CPU burden into the trading process — precisely the
+        # failure mode the external worker exists to prevent.
+        try:
+            _hb_default = str(
+                Path(__file__).resolve().parent.parent.parent
+                / "data"
+                / "evidence_refresh_worker.heartbeat.json"
+            )
+            _hb_path = Path(os.environ.get(
+                "MERID_EVIDENCE_WORKER_HEARTBEAT_PATH", _hb_default
+            ))
+            _hb = json.loads(_hb_path.read_text())
+            _hb_age = time.time() - float(_hb.get("ts") or 0.0)
+            _hb_stale_s = float(os.environ.get(
+                "MERID_EVIDENCE_WORKER_HEARTBEAT_STALE_S", "120"))
+            if (
+                0.0 <= _hb_age <= _hb_stale_s
+                and not str(_hb.get("phase") or "").startswith("exiting")
+            ):
+                return
+        except Exception:
+            pass
         now = time.time()
         refresh_s = float(os.environ.get("MERID_LIVE_EVIDENCE_REFRESH_S", "120"))
         # 2026-10-17: failure backoff + writer backpressure.  On 2026-10-16/17 a
@@ -4049,7 +4075,12 @@ class DecisionAuditLedger:
         except Exception:
             pass
 
-    def _refresh_live_entry_evidence(self, now: float, window_hours: float) -> None:
+    def _refresh_live_entry_evidence(
+        self,
+        now: float,
+        window_hours: float,
+        io_hook: Optional[Callable[[], None]] = None,
+    ) -> None:
         """Query settled ENTER outcomes and atomically rewrite the artifact.
 
         Runs on its own query-only connection and never takes ``self._lock``:
@@ -4235,6 +4266,7 @@ class DecisionAuditLedger:
                             conn, _ev_sconn,
                             max(0.0, now - _live_chunk_cap_s), now,
                             include_vetoes=_ev_include_vetoes,
+                            batch_hook=io_hook,
                         )
                         _ev_sconn.commit()
                     except Exception as exc:
@@ -4267,6 +4299,7 @@ class DecisionAuditLedger:
                             conn, _ev_sconn,
                             _scan_lo, _scan_hi,
                             include_vetoes=_ev_include_vetoes,
+                            batch_hook=io_hook,
                         )
                     except Exception as exc:
                         logger.warning(
@@ -4368,6 +4401,7 @@ class DecisionAuditLedger:
                         _ev_store.extract_range(
                             conn, _ev_sconn, _ev_chunk_lo, _ev_backfill_hi,
                             include_vetoes=_ev_include_vetoes,
+                            batch_hook=io_hook,
                         )
                         _ev_store.state_set(
                             _ev_sconn, "backfill_hi", repr(_ev_chunk_lo))
@@ -4392,7 +4426,8 @@ class DecisionAuditLedger:
                         "deferred (cursor unchanged, will retry): %s", exc)
                 _ev_sconn.commit()
                 _ev_all = _ev_store.read_since(
-                    _ev_sconn, since, include_vetoes=_ev_include_vetoes)
+                    _ev_sconn, since, include_vetoes=_ev_include_vetoes,
+                    row_hook=io_hook)
                 _ev_key_version = _ev_store.key_version(_ev_sconn)
                 _ev_backfill_hi = float(_ev_backfill_hi)
                 _ev_retention_s = float(os.environ.get(

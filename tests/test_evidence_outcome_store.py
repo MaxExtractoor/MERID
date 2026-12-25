@@ -208,3 +208,22 @@ def test_prune_and_state(tmp_path, audit_db):
     sconn.commit()
     assert store.state_get(sconn, "live_ts") == "123.5"
     sconn.close()
+
+
+def test_extract_range_invokes_batch_hook(tmp_path, audit_db):
+    now = time.time()
+    audit = _rw(audit_db)
+    _seed_market(audit, "f1", "BTC", "no", 55, now - 100, 0)
+    audit.commit()
+    audit.close()
+    store = EvidenceOutcomeStore(store_path_for(audit_db))
+    sconn = store._connect()
+    audit = _ro(audit_db)
+    calls = []
+    store.extract_range(
+        audit, sconn, now - 3600, now + 1,
+        batch_hook=lambda: calls.append("batch"),
+    )
+    audit.close()
+    assert calls == ["batch"]
+    sconn.close()
