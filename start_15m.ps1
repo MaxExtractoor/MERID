@@ -506,6 +506,60 @@ if ($archiverRunning) {
         Write-Host "[start_15m] WARN: rti_archiver launch failed: $_" -ForegroundColor Yellow
     }
 }
+# 2026-12-25: external evidence-refresh worker supervision.  The worker owns
+# the IO/CPU-heavy extraction and artifact rebuild outside the trading server's
+# Python GIL.  If the boot-time launch fails, keep the in-process exporter as a
+# fallback for this boot; the shared singleton lock prevents overlap if the
+# server watchdog later succeeds in spawning the external worker.
+$evidenceWorkerEnabled = $false
+$evidenceWorkerEnabledRaw = [Environment]::GetEnvironmentVariable("MERID_LIVE_EVIDENCE_WORKER_ENABLED", "Process")
+if ($evidenceWorkerEnabledRaw) {
+    $evidenceWorkerEnabled = @("1", "true", "yes", "on") -contains $evidenceWorkerEnabledRaw.Trim().ToLowerInvariant()
+}
+$evidenceWorkerActive = $false
+if ($evidenceWorkerEnabled) {
+    $evidenceWorkerRunning = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match 'evidence_refresh_worker\.py' } |
+        Select-Object -First 1
+    if ($evidenceWorkerRunning) {
+        Write-Host "[start_15m] evidence_refresh_worker already running (PID $($evidenceWorkerRunning.ProcessId))" -ForegroundColor DarkGreen
+        $evidenceWorkerActive = $true
+    } else {
+        try {
+            $evidenceWorkerLog = Join-Path "logs" "evidence_refresh_worker_console.log"
+            $evidenceWorkerProc = Start-Process -FilePath $python -ArgumentList @("scripts\evidence_refresh_worker.py") -NoNewWindow -PassThru `
+                -RedirectStandardOutput $evidenceWorkerLog -RedirectStandardError "$evidenceWorkerLog.err"
+            Start-Sleep -Milliseconds 1500
+            if ($evidenceWorkerProc.HasExited) {
+                Write-Host "[start_15m] WARN: evidence_refresh_worker exited immediately (code $($evidenceWorkerProc.ExitCode)); in-process fallback remains armed" -ForegroundColor Yellow
+            } else {
+                Write-Host "[start_15m] evidence_refresh_worker launched: pid=$($evidenceWorkerProc.Id) -> $evidenceWorkerLog" -ForegroundColor Green
+                $evidenceWorkerActive = $true
+            }
+        } catch {
+            Write-Host "[start_15m] WARN: evidence_refresh_worker launch failed: $_" -ForegroundColor Yellow
+        }
+    }
+}
+$existingInProcessRefresh = [Environment]::GetEnvironmentVariable("MERID_LIVE_EVIDENCE_IN_PROCESS_REFRESH", "Process")
+$inProcessRefreshDisabled = $false
+if ($existingInProcessRefresh) {
+    $inProcessRefreshDisabled = @("0", "false", "no", "off") -contains $existingInProcessRefresh.Trim().ToLowerInvariant()
+}
+if ($evidenceWorkerEnabled -and $evidenceWorkerActive -and $inProcessRefreshDisabled) {
+    Write-Host "[start_15m] evidence refresh externalized in strict mode: in-process fallback disabled by env" -ForegroundColor Cyan
+} else {
+    if ($evidenceWorkerEnabled -and -not $evidenceWorkerActive) {
+        Write-Host "[start_15m] WARN: evidence worker unavailable; falling back to in-process refresh for this boot" -ForegroundColor Yellow
+    }
+    if ($inProcessRefreshDisabled) {
+        Write-Host "[start_15m] WARN: MERID_LIVE_EVIDENCE_IN_PROCESS_REFRESH was disabled without an active worker; overriding to preserve evidence freshness" -ForegroundColor Yellow
+    }
+    $env:MERID_LIVE_EVIDENCE_IN_PROCESS_REFRESH = "1"
+    if ($evidenceWorkerEnabled -and $evidenceWorkerActive) {
+        Write-Host "[start_15m] evidence refresh externalized: worker owns the singleton lock; in-process fallback remains armed behind it" -ForegroundColor Cyan
+    }
+}
 # Launch via Start-Process -PassThru so the serving PID is recorded in the
 # fingerprint trail (previously the blocking call gave us no PID until exit).
 $uvicornArgs = @("-m","uvicorn","web.main_15m_lean:app","--host","$ServerHost","--port","$Port","--log-level","info")

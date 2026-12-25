@@ -1,24 +1,21 @@
 #!/usr/bin/env python3
-"""External refresh of data/live_entry_evidence.json.
+"""One-shot external refresh of data/live_entry_evidence.json.
 
-Runs the decision-audit-ledger evidence query in a separate process on a
-query_only WAL connection - never takes the ledger writer lock and cannot
-starve the audit pipeline.  Use this instead of MERID_LIVE_EVIDENCE_EXPORT=1
-on hosts where the 48h join takes tens of minutes against the multi-GB
-audit DB.
+This is the scheduled-task/manual recovery counterpart to the long-running
+``scripts/evidence_refresh_worker.py`` daemon.  Both paths share
+``data/evidence_refresh_worker.lock`` with the in-process fallback refresh, so
+a stale scheduled invocation cannot race the production worker or split the
+companion evidence-store write lock.
 
-Schedule it out-of-process (Windows Task Scheduler, cron, etc.) at a
-cadence well inside the evidence FRESH tier, e.g. every 12h:
-
-    schtasks /create /tn "MERID live evidence refresh" /sc hourly /mo 12 ^
-        /tr "C:\\Dev\\MERID\\.venv\\Scripts\\python.exe C:\\Dev\\MERID\\scripts\\live_evidence_refresh.py"
+Use this instead of running ad-hoc ledger extraction snippets.  It performs
+the audit-DB extraction and artifact rebuild in a separate process at reduced
+CPU priority; the trading process only reads the resulting artifact.
 
 Usage:
-    python scripts/live_evidence_refresh.py [--hours 48] [--db data/decision_audit.db]
+    python scripts/live_evidence_refresh.py [--hours 24] [--db data/decision_audit.db]
 """
 
 import argparse
-import json
 import os
 import sys
 import time
@@ -38,7 +35,7 @@ def main():
     ap.add_argument(
         "--hours",
         type=float,
-        default=float(os.environ.get("MERID_LIVE_EVIDENCE_WINDOW_HOURS", "48.0")),
+        default=float(os.environ.get("MERID_LIVE_EVIDENCE_WINDOW_HOURS", "24.0")),
         help="trailing window of settled outcomes to aggregate",
     )
     ap.add_argument("--db", default="data/decision_audit.db")
@@ -47,33 +44,53 @@ def main():
 
     os.environ["MERID_LIVE_EVIDENCE_PATH"] = args.path
 
-    from merid.execution.decision_audit_ledger import DecisionAuditLedger
+    from merid.evidence_refresh_worker import (
+        _DEFAULT_LOCK_PATH,
+        _print_line,
+        lower_process_priority,
+        refresh_once,
+    )
+    from merid.utils.process_lock import ProcessLock, ProcessLockError
 
-    t0 = time.time()
-    ledger = DecisionAuditLedger(db_path=args.db)
-    ledger._refresh_live_entry_evidence(t0, args.hours)
-    elapsed = time.time() - t0
-    print(f"refresh completed in {elapsed:.1f}s")
-
-    if os.path.exists(args.path):
-        with open(args.path) as f:
-            art = json.load(f)
-        n = sum(
-            rec["n"] for sides in art.get("assets", {}).values()
-            for rec in sides.values())
-        print(f"artifact: generated_at={art.get('generated_at'):.0f} "
-              f"window_hours={art.get('window_hours')} rows_aggregated={n}")
-        # _refresh_live_entry_evidence stamps generated_at with the start
-        # time; restamp at completion so freshness tiers measure correctly.
-        art["generated_at"] = time.time()
-        tmp = args.path + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(art, f)
-        os.replace(tmp, args.path)
-        print("restamped generated_at -> now")
+    lock_path = os.environ.get(
+        "MERID_EVIDENCE_WORKER_LOCK_PATH", str(_DEFAULT_LOCK_PATH)
+    )
+    try:
+        lock = ProcessLock(lock_path).acquire()
+    except ProcessLockError:
+        _print_line(f"evidence refresh already active; lock held: {lock_path}")
         return 0
-    print("ERROR: artifact not written")
-    return 1
+
+    try:
+        lower_process_priority()
+        from merid.execution.decision_audit_ledger import DecisionAuditLedger
+
+        t0 = time.time()
+        ledger = DecisionAuditLedger(db_path=args.db)
+        result = refresh_once(ledger, args.hours)
+        elapsed = time.time() - t0
+        print(
+            f"refresh completed in {elapsed:.1f}s "
+            f"(worker measured {float(result['duration_s']):.1f}s)",
+            flush=True,
+        )
+
+        if os.path.exists(args.path):
+            import json
+
+            with open(args.path) as f:
+                art = json.load(f)
+            print(
+                f"artifact: generated_at={float(art.get('generated_at') or 0.0):.0f} "
+                f"window_hours={art.get('window_hours')} "
+                f"rows_in_window={art.get('rows_in_window')}",
+                flush=True,
+            )
+            return 0
+        print("ERROR: artifact not written", flush=True)
+        return 1
+    finally:
+        lock.release()
 
 
 if __name__ == "__main__":

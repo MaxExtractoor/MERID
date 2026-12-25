@@ -478,6 +478,9 @@ data/evidence_rehab_probes.json
 data/exit_attempts.json
 data/exit_decision_ledger.json
 data/live_entry_evidence.refresh.json
+data/evidence_refresh_worker.lock
+data/evidence_refresh_worker.heartbeat.json
+data/evidence_refresh_worker.heartbeat.json.tmp
 data/maker_bid_lane.json
 data/pinned_fav_fills.json
 data/position_exit_state.json

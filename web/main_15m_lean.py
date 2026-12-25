@@ -1028,6 +1028,16 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             logger.warning(f"[LIFESPAN] Step 7c: archiver watchdog unavailable: {e} - continuing without it")
 
+        # Step 7d: external evidence-worker watchdog.  The worker owns the
+        # write/aggregation-heavy evidence refresh outside the trading GIL;
+        # this supervision is outcome/hang based and must never block startup.
+        try:
+            from merid.utils.evidence_worker_watchdog import start_evidence_worker_watchdog
+            start_evidence_worker_watchdog(logger)
+            logger.info("[LIFESPAN] Step 7d: evidence worker watchdog started")
+        except Exception as e:
+            logger.warning(f"[LIFESPAN] Step 7d: evidence worker watchdog unavailable: {e} - continuing without it")
+
         logger.info("[LIFESPAN] Step 8: P2.x startup continuing; preflight already completed in Step 3b")
         logger.info("[LIFESPAN] Step 8: Startup complete, yielding to application")
         
@@ -1542,6 +1552,28 @@ async def startup_check():
         "startup_completed": startup_completed,
         "error": startup_state.error,
     }
+
+
+@app.get("/api/v1/audit-writer-health")
+async def audit_writer_health_check():
+    """Lightweight decision-audit writer lag/health probe.
+
+    The external evidence-refresh worker uses this to preserve writer
+    backpressure without paying for the much heavier aggregate risk snapshot.
+    It exposes the same non-secret queue-health shape already present there.
+    """
+    try:
+        from merid.execution.decision_audit_ledger import get_decision_audit_ledger
+
+        return get_decision_audit_ledger().writer_health()
+    except Exception as exc:
+        return {
+            "writer_started": False,
+            "writer_alive": False,
+            "queue_depth": None,
+            "unhealthy": True,
+            "error": str(exc),
+        }
 
 @app.get("/api/v1/ws-bridge-status")
 async def ws_bridge_status():

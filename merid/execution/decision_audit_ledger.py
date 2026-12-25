@@ -3888,6 +3888,10 @@ class DecisionAuditLedger:
             "yes",
         ):
             return
+        if os.environ.get(
+            "MERID_LIVE_EVIDENCE_IN_PROCESS_REFRESH", "1"
+        ).strip().lower() not in ("1", "true", "yes"):
+            return
         # Hermetic-test guard (same convention as _load_live_evidence in
         # trade_decision): under pytest a test-scoped ledger must never
         # rewrite the production evidence artifact — only an explicit
@@ -3926,10 +3930,32 @@ class DecisionAuditLedger:
                 self._write_queue.qsize(), defer_depth,
             )
             return
-        self._last_evidence_refresh = now
         window_hours = float(os.environ.get("MERID_LIVE_EVIDENCE_WINDOW_HOURS", "48"))
+        try:
+            from merid.utils.process_lock import ProcessLock, ProcessLockError
+        except Exception:
+            refresh_lock = None
+        else:
+            try:
+                _lock_default = str(
+                    Path(__file__).resolve().parent.parent.parent
+                    / "data"
+                    / "evidence_refresh_worker.lock"
+                )
+                refresh_lock = ProcessLock(
+                    os.environ.get("MERID_EVIDENCE_WORKER_LOCK_PATH", _lock_default)
+                ).acquire()
+            except ProcessLockError:
+                return
+            except Exception:
+                refresh_lock = None
+        self._last_evidence_refresh = now
         if not background:
-            self._refresh_live_entry_evidence(now, window_hours)
+            try:
+                self._refresh_live_entry_evidence(now, window_hours)
+            finally:
+                if refresh_lock is not None:
+                    refresh_lock.release()
             return
         # 2026-10-05: single-flight background refresh.  The query previously
         # ran inline on the settlement thread while holding ``self._lock``;
@@ -3938,6 +3964,8 @@ class DecisionAuditLedger:
         # behind the lock — the strategy loop froze after each settlement.
         with self._evidence_refresh_guard:
             if self._evidence_refresh_inflight:
+                if refresh_lock is not None:
+                    refresh_lock.release()
                 return
             self._evidence_refresh_inflight = True
 
@@ -3959,6 +3987,8 @@ class DecisionAuditLedger:
                     pid=os.getpid(),
                 )
             finally:
+                if refresh_lock is not None:
+                    refresh_lock.release()
                 with self._evidence_refresh_guard:
                     self._evidence_refresh_inflight = False
                 # The refresh's read snapshot pins WAL frames while it runs;
@@ -3972,9 +4002,15 @@ class DecisionAuditLedger:
                 except Exception:
                     pass
 
-        threading.Thread(
-            target=_run, name="live-evidence-refresh", daemon=True
-        ).start()
+        try:
+            threading.Thread(
+                target=_run, name="live-evidence-refresh", daemon=True
+            ).start()
+        except Exception:
+            if refresh_lock is not None:
+                refresh_lock.release()
+            with self._evidence_refresh_guard:
+                self._evidence_refresh_inflight = False
 
     def _wal_size_bytes(self) -> Optional[int]:
         try:
