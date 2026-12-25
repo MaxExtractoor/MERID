@@ -113,6 +113,7 @@ def _emit_plan_once() -> None:
                 "event_ts_utc": datetime.now(timezone.utc).isoformat(),
                 "universe_assets": sorted(UNIVERSE_ASSETS),
                 "route": "taker",
+                "entry_price_basis": "ask",
                 "price_domain_cents": [PRICE_LO_CENTS, PRICE_HI_CENTS],
                 "price_domain_semantics": "inclusive_lower_exclusive_upper",
                 "tte_domain_seconds": [TTE_MIN_SECONDS, TTE_MAX_SECONDS],
@@ -541,6 +542,7 @@ def maybe_log_from_decision(
     *,
     decision: Any,
     route: str,
+    price_basis: str = "ask",
     market_state: Any = None,
     yes_bid_cents: Optional[float] = None,
     yes_ask_cents: Optional[float] = None,
@@ -555,7 +557,11 @@ def maybe_log_from_decision(
     book_initialized: Optional[bool] = None,
     cfb_execution_eligible: Optional[bool] = None,
 ) -> bool:
-    if not _enabled() or str(route or "") != "taker":
+    if (
+        not _enabled()
+        or str(route or "") != "taker"
+        or str(price_basis or "ask").lower() != "ask"
+    ):
         return False
     try:
         indicators = getattr(decision, "indicators", None) or {}
@@ -762,6 +768,7 @@ def maybe_log_from_decision(
             "asset": asset,
             "ticker": ticker,
             "route": route,
+            "entry_price_basis": str(price_basis or "ask").lower(),
             "side": side,
             "decision_selected_outcome": selected_outcome,
             "decision_no_trade_reason": no_trade_reason,

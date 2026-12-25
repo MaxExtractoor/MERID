@@ -9819,6 +9819,7 @@ class LeanAgent15m:
                 _fb_shadow.maybe_log_from_decision(
                     decision=decision,
                     route=route,
+                    price_basis=price_basis,
                     market_state=market_state,
                     yes_bid_cents=float(yes_bid) if yes_bid > 0 else None,
                     yes_ask_cents=float(yes_ask) if yes_ask > 0 else None,

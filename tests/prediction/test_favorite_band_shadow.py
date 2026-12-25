@@ -133,6 +133,8 @@ def test_primary_terminal_edge_cohort_logs_predeclared_fields(monkeypatch, tmp_p
     row = rows[0]
     assert row["plan_version"] == shadow.PLAN_VERSION
     assert row["asset"] == "XRP"
+    assert row["route"] == "taker"
+    assert row["entry_price_basis"] == "ask"
     assert row["side"] == "no"
     assert row["shadow_resolution"] == "terminal_edge_gate"
     assert row["terminal_edge_gate"] is True
@@ -203,6 +205,14 @@ def test_positive_net_and_two_cent_gross_floor_are_required(monkeypatch, tmp_pat
 def test_non_taker_routes_are_not_logged(monkeypatch, tmp_path):
     path = _configure(monkeypatch, tmp_path)
     assert shadow.maybe_log_from_decision(decision=_decision(), route="maker", market_state=_state()) is False
+    assert _eval_rows(path) == []
+
+
+def test_bid_priced_taker_pass_is_not_logged(monkeypatch, tmp_path):
+    path = _configure(monkeypatch, tmp_path)
+    assert shadow.maybe_log_from_decision(
+        decision=_decision(), route="taker", price_basis="bid", market_state=_state()
+    ) is False
     assert _eval_rows(path) == []
 
 
