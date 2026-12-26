@@ -9836,6 +9836,28 @@ class LeanAgent15m:
                 )
             except Exception as _fb_shadow_err:
                 logger.debug("[FAVORITE-BAND-SHADOW] emit failed: %s", _fb_shadow_err)
+            try:
+                from merid.prediction import orbiter_yes_shadow as _orb_shadow
+                _orb_shadow.maybe_log_from_decision(
+                    decision=decision,
+                    route=route,
+                    price_basis=price_basis,
+                    market_state=market_state,
+                    yes_bid_cents=float(yes_bid) if yes_bid > 0 else None,
+                    yes_ask_cents=float(yes_ask) if yes_ask > 0 else None,
+                    no_bid_cents=float(no_bid) if no_bid > 0 else None,
+                    no_ask_cents=float(no_ask) if no_ask > 0 else None,
+                    yes_depth_visible_contracts=float(yes_depth_cc or 0.0) / 100.0,
+                    no_depth_visible_contracts=float(no_depth_cc or 0.0) / 100.0,
+                    quote_age_ms=_quote_age_ms_for_decision,
+                    rti_age_ms=_rti_age_ms_for_decision,
+                    rti_book_skew_ms=_rti_book_skew_ms_for_decision,
+                    book_sequence_confirmed=getattr(market_state, "live_sequence_confirmed", None),
+                    book_initialized=getattr(market_state, "book_initialized", None),
+                    cfb_execution_eligible=getattr(cfb_observation, "execution_eligible", None),
+                )
+            except Exception as _orb_shadow_err:
+                logger.debug("[ORBITER-YES-SHADOW] emit failed: %s", _orb_shadow_err)
             # P1a: scheduled-shadow opportunities (additive, read-only).
             # Due contract x horizon targets are re-evaluated on this same
             # frozen input bundle under side-effect suppression; emitted
