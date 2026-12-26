@@ -317,6 +317,16 @@ still not streaming aggregation; it is a constant-factor memory reduction
 intended to keep full-window coverage from pushing the worker into several
 GB of RSS before the larger redesign.
 
+First deployed validation of the slotted-row fix (worker pid 11560): a full
+refresh completed with 377,560 rows and intact artifact keys/cells.  Windows
+`peak_wset` was ~594MB versus ~1.49GB for the pre-fix worker at a slightly
+smaller row count, and current RSS fell back below ~180MB after aggregation.
+The refresh took 471.6s because extraction repeatedly yielded to the audit
+writer; the memory target is therefore validated even though cadence remains
+extraction/backpressure-bound.  One ~2.8s event-loop stall was observed
+during the cycle, much smaller than the earlier multi-second/12s stalls but
+still a reason not to treat disk contention as solved.
+
 For focused local pytest runs on the production box, use
 `MERID_TEST_SKIP_DURABLE_SCAN=1`; otherwise `tests/conftest.py` fingerprints
 the large live `data/` tree before running even one test.
