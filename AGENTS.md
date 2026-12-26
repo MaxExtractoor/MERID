@@ -327,6 +327,20 @@ extraction/backpressure-bound.  One ~2.8s event-loop stall was observed
 during the cycle, much smaller than the earlier multi-second/12s stalls but
 still a reason not to treat disk contention as solved.
 
+A second evidence-freshness clock defect became visible once refresh duration
+exceeded ~450s: `generated_at` was stamped from the refresh-attempt `now`,
+not the artifact-write completion.  After a 1,022s backpressured refresh the
+artifact file was only ~323s old by mtime while `generated_at` was already
+~1,272s old, so evidence health read DEGRADED from birth even though
+`data_asof_ts` was still inside the quarter-hour grace window.  That is a
+measurement bug, not a safety feature: extraction/data age is already owned
+by `data_asof_ts`, while build age is supposed to answer whether the writer
+is still completing artifacts.  The artifact now stamps `generated_at`
+immediately before serialization.  Large row-reference lists are also
+dropped before JSON serialization so artifact-string construction does not
+overlap the full row materialization; this is another constant-factor peak
+memory reduction, not streaming aggregation.
+
 For focused local pytest runs on the production box, use
 `MERID_TEST_SKIP_DURABLE_SCAN=1`; otherwise `tests/conftest.py` fingerprints
 the large live `data/` tree before running even one test.

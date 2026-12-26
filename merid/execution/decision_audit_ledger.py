@@ -4596,6 +4596,7 @@ class DecisionAuditLedger:
         # Hard-block evidence epoch: rows settled before this boundary are
         # retained as priors but cannot sustain a toxic-cell veto.
         epoch_ts = float(os.environ.get("MERID_EVIDENCE_EPOCH_TS", "0") or 0.0)
+        dict_rows: List[Any] = []
         if _ep is not None:
             # Counterfactual hygiene: a vetoed candidate only generates
             # outcome evidence when the fill it implies could actually have
@@ -4871,6 +4872,7 @@ class DecisionAuditLedger:
             if rows
             else None
         )
+        _rows_in_window = len(rows)
         out: Dict[str, Any] = {
             "version": 2,
             "generated_at": now,
@@ -4886,7 +4888,7 @@ class DecisionAuditLedger:
             # over an empty window carries data_asof_ts=None — the honest
             # "no evidence" signal, never a freshness reset.
             "data_asof_ts": _data_asof,
-            "rows_in_window": len(rows),
+            "rows_in_window": _rows_in_window,
             # Canonical market-side key version (v2 = ticker|side for all
             # sources) and honest backfill coverage: newest-first chunks
             # mean a FRESH leading edge does not imply full-window history.
@@ -4950,6 +4952,8 @@ class DecisionAuditLedger:
             "recent_days_effective": recent_days,
             "cf_status_filter": "executable_only",
         }
+        out["generated_at"] = time.time()
+        del rows, _ev_all, ebias_rows, dict_rows, cal_rows, cal_by_asset
 
         path = Path(
             os.environ.get("MERID_LIVE_EVIDENCE_PATH", "data/live_entry_evidence.json")
@@ -4964,7 +4968,7 @@ class DecisionAuditLedger:
             self._write_evidence_refresh_status(
                 event="success", ok=True, attempt_at=t0,
                 finished_at=time.time(), duration_s=time.time() - t0,
-                rows=len(rows), fail_streak=0, pid=os.getpid(),
+                rows=_rows_in_window, fail_streak=0, pid=os.getpid(),
             )
         except Exception as exc:
             logger.warning(

@@ -9,6 +9,7 @@ rebuilds the artifact from the small companion store.
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 import sys
 import time
@@ -16,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from merid.execution.decision_audit_ledger import DecisionAuditLedger
 from merid.execution.evidence_outcome_store import (
     EvidenceOutcomeStore,
     EvidenceRow,
@@ -317,3 +319,19 @@ def test_read_since_uses_slotted_rows_without_row_key(tmp_path, audit_db):
     assert first["ticker"] is second["ticker"]
     assert first["ticker"] is sys.intern(dynamic_ticker)
     sconn.close()
+
+
+def test_refresh_stamps_artifact_at_completion(tmp_path, audit_db, monkeypatch):
+    artifact = tmp_path / "live_entry_evidence.json"
+    status = tmp_path / "live_entry_evidence.refresh.json"
+    monkeypatch.setenv("MERID_LIVE_EVIDENCE_PATH", str(artifact))
+    monkeypatch.setenv("MERID_LIVE_EVIDENCE_STATUS_PATH", str(status))
+    monkeypatch.setenv("MERID_LIVE_EVIDENCE_QUERY_TIMEOUT_S", "5")
+
+    ledger = DecisionAuditLedger(audit_db)
+    window_now = time.time() - 120.0
+    ledger._refresh_live_entry_evidence(window_now, 1.0)
+
+    data = json.loads(artifact.read_text())
+    assert data["generated_at"] > window_now + 60.0
+    assert time.time() - data["generated_at"] < 30.0
