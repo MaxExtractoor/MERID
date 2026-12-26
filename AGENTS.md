@@ -295,6 +295,16 @@ dedup makes chunk/row ordering semantically irrelevant.  Validate deployed
 refresh duration, audit-writer lag, and memory before deciding whether the
 larger streaming/incremental redesign is still necessary.
 
+First deployed validation of the scan/insert ordering fix: worker pid 3464
+completed a full refresh in 467.5s versus 1863s for the pre-fix worker.  The
+catch-up extraction phase still consumed its full 300s query budget, so the
+companion-store read + aggregation + artifact-write tail was roughly 167s;
+the artifact was written before prune and the writer stayed far inside its
+300s durability budget.  RSS still peaked around 1.49GB because the row-list
+materialization is unchanged.  Treat the IO-ordering fix as validated but
+incomplete: memory amplification and rolling/incremental aggregation remain
+the architectural follow-up.
+
 For focused local pytest runs on the production box, use
 `MERID_TEST_SKIP_DURABLE_SCAN=1`; otherwise `tests/conftest.py` fingerprints
 the large live `data/` tree before running even one test.
@@ -9043,3 +9053,9 @@ Pre-registered analysis arms:
 3. `execution_adjusted` primary: otherwise-admissible rows whose executable same-side ask remains same-or-better with positive touch depth after 500ms.  Missing quote-persistence probes count as nonpersistent.
 
 Promotion requires at least 150 independent market-side clusters, at least 5 distinct UTC days, positive 95% cluster-bootstrap lower bound after realistic entry costs, 500ms quote persistence at least 40%, bounded day/market concentration, and no claimed-edge inversion.  The shadow measures decision-internal gates only; before implementation, stratify `fade_shaped_10c` rows and review downstream fade/portfolio/router/risk-allocator attrition rather than treating the shadow mean as a guaranteed realized harvest.  `matching_toxic_cell` and hard safety blocks are never bypassed.  The analyzer is `scripts/analyze_favorite_band_shadow.py`; logs go to `logs/favorite_band_threshold_shadow.jsonl`.  Runtime rollback is `MERID_FAVORITE_BAND_SHADOW_ENABLED=0`; quote probes can be disabled independently with `MERID_FAVORITE_BAND_SHADOW_PERSISTENCE_ENABLED=0`.  This does not change live admission and does not weaken the prior verdict rejecting blanket YES/NO threshold cuts.
+
+## 2026-12-26 — favorite-band shadow instrumentation validation
+
+Rows emitted before the corrected ask-basis/effective-gate instrumentation was deployed are not valid promotion evidence even when they happen to share the same plan version.  The analyzer now enforces measurement compliance before joining outcomes: schema v1, exact plan version, route `taker`, `entry_price_basis=ask`, and non-null `effective_gate_edge_cents`/`gate_ev_cents`.  Rows failing those checks are counted under `skipped.noncompliant_measurement_schema` or `skipped.missing_effective_gate_fields`; this is an instrumentation-validity filter, not a cohort rewrite.
+
+First post-fix production validation found that the absence of quote-persistence rows was expected rather than a probe failure: every post-restart terminal-edge row was raw-only because economics passed but evidence was `HARD_BLOCK` or `INSUFFICIENT:CHALLENGE_INSUFFICIENT`, with concurrent `orbiter` (and in one case `trendside`) structural blocks.  No row satisfied `otherwise_admissible_pre_quote`, so no primary episode was claimed and no probe could schedule.  The probe worker itself is unit-covered end-to-end.  The first schema-compliant settled raw diagnostic row (XRP NO 79c, 2026-12-26T00:07:45Z) won and was +19.79c after entry fee, but it is explicitly not promotion evidence: hard evidence + orbiter blocks excluded it from the primary arm.  Do not treat raw-screen wins as validation of threshold relaxation; wait for primary rows with joinable quote probes.

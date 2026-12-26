@@ -16,6 +16,10 @@ def _eval(
 ):
     return {
         "type": "favorite_band_threshold_shadow_eval",
+        "schema_version": 1,
+        "plan_version": analyzer.PLAN_VERSION,
+        "route": "taker",
+        "entry_price_basis": "ask",
         "event_ts_utc": event_ts,
         "ticker": ticker,
         "side": side,
@@ -26,6 +30,8 @@ def _eval(
         "net_edge_cents": 0.6,
         "gross_edge_cents": 2.6,
         "required_edge_cents": 2.0,
+        "effective_gate_edge_cents": 2.0,
+        "gate_ev_cents": 0.6,
         "episode_key": f"{ticker}|{side}",
         "raw_episode_member": raw,
         "primary_episode_member": otherwise,
@@ -79,6 +85,23 @@ def test_prepare_rows_skips_unsettled_and_missing_entry_fee():
     assert rows == []
     assert skipped["unsettled"] == 1
     assert skipped["missing_cost_basis"] == 1
+
+
+def test_prepare_rows_excludes_rows_that_cannot_prove_corrected_instrumentation():
+    legacy = _eval(ticker="KXLEGACY")
+    legacy.pop("entry_price_basis")
+    wrong_basis = _eval(ticker="KXWRONGBASIS")
+    wrong_basis["entry_price_basis"] = "bid"
+    missing_gate = _eval(ticker="KXMISSINGGATE")
+    missing_gate["effective_gate_edge_cents"] = None
+    rows, skipped = analyzer.prepare_rows(
+        [legacy, wrong_basis, missing_gate],
+        {},
+        {"KXLEGACY": 0, "KXWRONGBASIS": 0, "KXMISSINGGATE": 0},
+    )
+    assert rows == []
+    assert skipped["noncompliant_measurement_schema"] == 2
+    assert skipped["missing_effective_gate_fields"] == 1
 
 
 def test_raw_diagnostic_and_primary_admissible_episodes_are_independent_clocks():

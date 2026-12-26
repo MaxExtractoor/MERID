@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable
 
 EDGE_BUCKET_ORDER = ("0.0_0.5", "0.5_1.0", "1.0_1.5", "gte1.5")
+PLAN_VERSION = "favorite_band_threshold_shadow_v1_2026-12-25"
 
 
 def _f(value: Any, default: float | None = None) -> float | None:
@@ -101,6 +102,20 @@ def prepare_rows(
         resolved = outcomes.get(ticker)
         if not ticker or side not in ("yes", "no"):
             skipped["bad_identity"] += 1
+            continue
+        if (
+            raw.get("schema_version") != 1
+            or raw.get("plan_version") != PLAN_VERSION
+            or str(raw.get("route") or "") != "taker"
+            or str(raw.get("entry_price_basis") or "") != "ask"
+        ):
+            skipped["noncompliant_measurement_schema"] += 1
+            continue
+        if (
+            _f(raw.get("effective_gate_edge_cents")) is None
+            or _f(raw.get("gate_ev_cents")) is None
+        ):
+            skipped["missing_effective_gate_fields"] += 1
             continue
         if resolved is None:
             skipped["unsettled"] += 1
@@ -300,7 +315,14 @@ def build_report(rows: list[dict[str, Any]], skipped: dict[str, int] | None = No
     )
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "plan_version": "favorite_band_threshold_shadow_v1_2026-12-25",
+        "plan_version": PLAN_VERSION,
+        "measurement_compliance_filter": {
+            "schema_version": 1,
+            "route": "taker",
+            "entry_price_basis": "ask",
+            "requires_effective_gate_fields": True,
+            "reason": "rows that predate or fail the corrected instrumentation cannot prove they measure the frozen ask-priced taker estimand",
+        },
         "skipped": skipped or {},
         "counts": {
             "settled_emission_rows": len(rows),
