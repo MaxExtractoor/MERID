@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable
 
 PLAN_VERSION = "orbiter_yes_shadow_v1_2026-12-26"
+PLAN_VERSION_V2 = "orbiter_yes_shadow_v2_2026-12-26"
 SCHEMA_VERSION = 1
 HORIZONS_MS = (250, 500, 1000, 1500, 2000, 3500)
 PRIMARY_HORIZON_MS = 2000
@@ -42,6 +43,96 @@ MIN_CLUSTERS = 150
 MIN_DISTINCT_DAYS = 5
 MAX_SINGLE_DAY_SHARE = 0.60
 MAX_SINGLE_MARKET_SHARE = 0.25
+
+
+def clopper_pearson_upper_loss_rate(losses: int, n: int, alpha: float = 0.05) -> float | None:
+    """One-sided (1-alpha) upper confidence bound on a binomial loss rate.
+
+    Frozen v2 tail-honesty machinery.  Exact Clopper-Pearson: the smallest
+    loss rate q such that observing ``losses`` or fewer losses in n trials
+    has probability <= alpha under q.  Solved by bisection on the binomial
+    tail; handles the zero-loss case exactly (q = 1 - alpha^(1/n)).
+    """
+    if n <= 0:
+        return None
+    if losses >= n:
+        return 1.0
+
+    def cdf_at_most(k: int, nn: int, q: float) -> float:
+        # P(X <= k) for X ~ Bin(nn, q), computed via recurrence on the pmf.
+        if q <= 0.0:
+            return 1.0
+        if q >= 1.0:
+            return 0.0
+        pmf = (1.0 - q) ** nn
+        total = pmf if k >= 0 else 0.0
+        for i in range(1, k + 1):
+            pmf *= (nn - i + 1) / i * q / (1.0 - q)
+            total += pmf
+        return total
+
+    lo, hi = 0.0, 1.0
+    for _ in range(80):
+        mid = (lo + hi) / 2.0
+        if cdf_at_most(losses, n, mid) > alpha:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2.0
+
+
+def tail_honesty_gate(rows: list[dict[str, Any]], value_key: str, alpha: float = 0.05) -> dict[str, Any]:
+    """Frozen v2 gate: worst-case mean CF at the CP upper loss-rate bound.
+
+    At 90c+ entries the payoff is asymmetric: a win gains ~(100-price-fee)
+    while a loss costs -(price+fee).  A zero-loss small sample is statistically
+    consistent with zero or negative edge, and a row-resampled bootstrap
+    cannot express that tail.  This gate instead inverts the binomial: take
+    the one-sided 95% upper bound U on the true loss rate from observed
+    win/loss counts, then score every row's per-row worst-case CF as
+    (1-U)*cf_win + U*cf_loss using that row's own entry economics.  The gate
+    passes only if the mean of those worst-case CFs is positive.
+    """
+    if not rows:
+        return {"n": 0, "applicable": False, "pass": False}
+    # Loss incidence is execution-independent: a filled position either
+    # settles or it doesn't.  Fills are detected from the persistence probe
+    # matching the horizon encoded in value_key — a missed fill scores zero
+    # and carries no tail even when the underlying market resolved in the
+    # row's favor, so zero-CF rows must not be mistaken for losses or wins.
+    horizon_token = ""
+    for horizon in HORIZONS_MS:
+        if f"_{horizon}ms_" in str(value_key):
+            horizon_token = str(horizon)
+            break
+    fills = [
+        row
+        for row in rows
+        if row.get(f"quote_persistent_{horizon_token}ms") is True
+    ]
+    n_fills = len(fills)
+    if n_fills == 0:
+        return {"n": len(rows), "fills": 0, "applicable": False, "pass": False}
+    losses = sum(1 for row in fills if not row.get("won"))
+    upper = clopper_pearson_upper_loss_rate(losses, n_fills, alpha=alpha)
+    worst_case_cfs: list[float] = []
+    for row in fills:
+        price = float(row.get("held_price_cents") or 0.0)
+        fee = float(row.get("entry_fee_cents") or 0.0)
+        cf_win = 100.0 - price - fee
+        cf_loss = -(price + fee)
+        worst_case_cfs.append((1.0 - (upper or 1.0)) * cf_win + (upper or 1.0) * cf_loss)
+    mean_worst = statistics.mean(worst_case_cfs)
+    return {
+        "n": len(rows),
+        "fills": n_fills,
+        "observed_losses": losses,
+        "applicable": True,
+        "alpha": alpha,
+        "cp_upper_loss_rate_bound": round(upper, 5) if upper is not None else None,
+        "mean_worst_case_cf_c": round(mean_worst, 3),
+        "pass": bool(mean_worst > 0.0),
+    }
 
 
 def _f(value: Any, default: float | None = None) -> float | None:
@@ -373,6 +464,65 @@ def build_report(rows: list[dict[str, Any]], skipped: dict[str, int] | None = No
             "chase": summarize(primary, value_key=f"cf_chase_{horizon}ms_c", bootstrap_iters=1000),
         }
 
+    # --- v2 deep-favorite cohort (pre-registered amendment) ---
+    # Rows emitted before the v2 amendment deployed carry no deepfav episode
+    # fields at all, so they can never enter these arms — the membership
+    # flags are the measurement-compliance boundary for the cohort.
+    deepfav_raw_candidates = [row for row in rows if row.get("deepfav_raw_episode_member") is True]
+    deepfav_primary_candidates = [row for row in rows if row.get("deepfav_primary_episode_member") is True]
+    deepfav_raw = first_per_episode(deepfav_raw_candidates)
+    deepfav_primary = first_per_episode(deepfav_primary_candidates)
+
+    deepfav_strict_summary = summarize(deepfav_primary, value_key=strict_key)
+    deepfav_chase_summary = summarize(deepfav_primary, value_key=chase_key)
+    deepfav_stress_summary = summarize(deepfav_primary, value_key=strict_stress_key)
+    deepfav_concentration = concentration_metrics(deepfav_primary, strict_key)
+    deepfav_tail = tail_honesty_gate(deepfav_primary, strict_key)
+
+    deepfav_ci_lo = deepfav_strict_summary.get("ci_lo")
+    deepfav_promotion_checks = {
+        "minimum_independent_market_side_clusters": {
+            "required": MIN_CLUSTERS,
+            "actual": len(deepfav_primary),
+            "pass": len(deepfav_primary) >= MIN_CLUSTERS,
+        },
+        "minimum_distinct_utc_days": {
+            "required": MIN_DISTINCT_DAYS,
+            "actual": deepfav_strict_summary.get("distinct_utc_days", 0),
+            "pass": int(deepfav_strict_summary.get("distinct_utc_days", 0) or 0) >= MIN_DISTINCT_DAYS,
+        },
+        "primary_endpoint_strict_2000ms_ci_lo_positive": {
+            "actual_ci_lo": deepfav_ci_lo,
+            "pass": deepfav_ci_lo is not None and float(deepfav_ci_lo) > 0.0,
+        },
+        "adverse_selection_robustness_chase_2000ms_mean_positive": {
+            "actual_mean": deepfav_chase_summary.get("mean_cf_c"),
+            "pass": bool((deepfav_chase_summary.get("mean_cf_c") or 0.0) > 0.0),
+        },
+        "latency_stress_strict_3500ms_mean_positive": {
+            "actual_mean": deepfav_stress_summary.get("mean_cf_c"),
+            "pass": bool((deepfav_stress_summary.get("mean_cf_c") or 0.0) > 0.0),
+        },
+        "tail_honesty_gate": deepfav_tail,
+        "concentration": deepfav_concentration,
+    }
+    deepfav_promotion_pass = bool(
+        deepfav_promotion_checks["minimum_independent_market_side_clusters"]["pass"]
+        and deepfav_promotion_checks["minimum_distinct_utc_days"]["pass"]
+        and deepfav_promotion_checks["primary_endpoint_strict_2000ms_ci_lo_positive"]["pass"]
+        and deepfav_promotion_checks["adverse_selection_robustness_chase_2000ms_mean_positive"]["pass"]
+        and deepfav_promotion_checks["latency_stress_strict_3500ms_mean_positive"]["pass"]
+        and deepfav_tail.get("pass")
+        and deepfav_concentration.get("concentration_pass")
+    )
+
+    deepfav_horizon_execution: dict[str, Any] = {}
+    for horizon in HORIZONS_MS:
+        deepfav_horizon_execution[str(horizon)] = {
+            "strict": summarize(deepfav_primary, value_key=f"cf_strict_{horizon}ms_c", bootstrap_iters=1000),
+            "chase": summarize(deepfav_primary, value_key=f"cf_chase_{horizon}ms_c", bootstrap_iters=1000),
+        }
+
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "plan_version": PLAN_VERSION,
@@ -436,6 +586,35 @@ def build_report(rows: list[dict[str, Any]], skipped: dict[str, int] | None = No
         },
         "promotion_checks": promotion_checks,
         "promotion_pass": promotion_pass,
+        "deepfav_v2": {
+            "plan_version": PLAN_VERSION_V2,
+            "amendment_note": (
+                "deep-favorite 88-99c cohort pre-registered 2026-12-26 after v1 "
+                "forward rows migrated deep-favorite; rows predating the v2 "
+                "deployment carry no deepfav episode fields and never enter "
+                "these arms"
+            ),
+            "counts": {
+                "raw_screen": len(deepfav_raw),
+                "otherwise_admissible_primary": len(deepfav_primary),
+            },
+            "arms": {
+                "raw_screen_optimistic_upper_diagnostic": summarize(deepfav_raw),
+                "primary_strict_2000ms": deepfav_strict_summary,
+                "primary_chase_2000ms": deepfav_chase_summary,
+                "stress_strict_3500ms": deepfav_stress_summary,
+            },
+            "execution_by_horizon": deepfav_horizon_execution,
+            "persistence_curve": persistence_curve(deepfav_primary),
+            "tail_honesty_gate": deepfav_tail,
+            "primary_breakdowns_strict_2000ms": {
+                "orbiter_family": group_summary(deepfav_primary, lambda row: row.get("orbiter_family"), value_key=strict_key),
+                "asset": group_summary(deepfav_primary, lambda row: row.get("asset"), value_key=strict_key),
+                "utc_day": group_summary(deepfav_primary, lambda row: row.get("utc_day"), value_key=strict_key),
+            },
+            "promotion_checks": deepfav_promotion_checks,
+            "promotion_pass": deepfav_promotion_pass,
+        },
     }
 
 

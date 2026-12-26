@@ -9858,6 +9858,34 @@ class LeanAgent15m:
                 )
             except Exception as _orb_shadow_err:
                 logger.debug("[ORBITER-YES-SHADOW] emit failed: %s", _orb_shadow_err)
+            try:
+                from merid.prediction import drift_calibration_shadow as _dc_shadow
+                _dc_rti_returns = None
+                try:
+                    _dc_snap = (
+                        self._feature_snapshot.by_asset.get(asset)
+                        if getattr(self, "_feature_snapshot", None) is not None
+                        else None
+                    )
+                    if _dc_snap is not None:
+                        _dc_rti_returns = _dc_snap.rti_returns
+                except Exception:
+                    _dc_rti_returns = None
+                _dc_shadow.maybe_log_from_decision(
+                    decision=decision,
+                    asset=asset,
+                    ticker=ticker,
+                    spot_price=float(bachelier_spot_price) if bachelier_spot_price else None,
+                    strike_price=float(strike) if strike else None,
+                    seconds_to_expiry=seconds_to_expiry,
+                    annualized_vol=annualized_vol,
+                    p_yes_driftless=p_yes,
+                    yes_bid_cents=float(yes_bid) if yes_bid > 0 else None,
+                    yes_ask_cents=float(yes_ask) if yes_ask > 0 else None,
+                    rti_returns=_dc_rti_returns,
+                )
+            except Exception as _dc_shadow_err:
+                logger.debug("[DRIFT-CALIB-SHADOW] emit failed: %s", _dc_shadow_err)
             # P1a: scheduled-shadow opportunities (additive, read-only).
             # Due contract x horizon targets are re-evaluated on this same
             # frozen input bundle under side-effect suppression; emitted

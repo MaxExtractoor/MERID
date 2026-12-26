@@ -417,3 +417,120 @@ def test_quote_persistence_worker_emits_joinable_result(monkeypatch, tmp_path):
     assert row["horizons"]["5"]["same_or_better"] is True
     assert row["horizons"]["5"]["chase_executable"] is True
     assert row["chase_cap_cents"] == 2.0
+
+
+def _deepfav_decision(**overrides):
+    """A 91c deep-favorite terminal orbiter YES row — the v2 cohort shape."""
+    defaults = dict(price=0.91, ticker="KXETH15M-26DEC261300-45", decision_id="cand-df-1:taker")
+    defaults.update(overrides)
+    return _decision(**defaults)
+
+
+def test_v2_deepfav_row_marks_both_cohorts(monkeypatch, tmp_path):
+    """91c rows join the deepfav raw/primary arms, never the v1 primary arm."""
+    path = _configure(monkeypatch, tmp_path)
+    emitted = shadow.maybe_log_from_decision(
+        decision=_deepfav_decision(),
+        route="taker",
+        market_state=_state(),
+        yes_bid_cents=89,
+        yes_ask_cents=91,
+        no_bid_cents=8,
+        no_ask_cents=10,
+        yes_depth_visible_contracts=5.0,
+        no_depth_visible_contracts=8.0,
+        quote_age_ms=120,
+        rti_age_ms=900,
+    )
+    assert emitted is True
+    rows = _eval_rows(path)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["primary_price_band"] is False  # outside frozen v1 50-80c
+    assert row["primary_episode_member"] is False
+    assert row["raw_episode_member"] is True  # broad raw screen still applies
+    assert row["deepfav_price_band"] is True
+    assert row["deepfav_raw_episode_member"] is True
+    assert row["deepfav_primary_episode_member"] is True
+    assert row["deepfav_otherwise_admissible_pre_quote"] is True
+    assert row["plan_version"] == shadow.PLAN_VERSION  # v1 frozen, unchanged
+    assert row["plan_version_v2"] == shadow.PLAN_VERSION_V2
+
+
+def test_v2_plan_row_emitted_once_with_tail_gate(monkeypatch, tmp_path):
+    path = _configure(monkeypatch, tmp_path)
+    shadow.maybe_log_from_decision(
+        decision=_deepfav_decision(),
+        route="taker",
+        market_state=_state(),
+        yes_depth_visible_contracts=5.0,
+    )
+    plans = _rows(path, "orbiter_yes_shadow_plan_v2")
+    assert len(plans) == 1
+    plan = plans[0]
+    assert plan["plan_version"] == shadow.PLAN_VERSION_V2
+    assert plan["deepfav_price_domain_cents"] == [88.0, 100.0]
+    assert "clopper_pearson" in plan["promotion_bar"]["tail_honesty_gate"]
+    assert "every emitted row" in plan["probe_coverage_change"]
+    # v1 plan row still emitted, unchanged
+    v1_plans = _rows(path, "orbiter_yes_shadow_plan")
+    assert len(v1_plans) == 1
+    assert v1_plans[0]["primary_price_domain_cents"] == [50.0, 80.0]
+
+
+def test_v2_deepfav_primary_respects_evidence_and_blocks(monkeypatch, tmp_path):
+    """Deepfav primary requires the same non-price gates as v1 primary."""
+    path = _configure(monkeypatch, tmp_path)
+    blocked = _deepfav_decision(evidence_ok=False, evidence_verdict="INSUFFICIENT")
+    assert shadow.maybe_log_from_decision(decision=blocked, route="taker", market_state=_state()) is True
+    row = _eval_rows(path)[0]
+    assert row["deepfav_raw_episode_member"] is True
+    assert row["deepfav_primary_episode_member"] is False
+    assert row["deepfav_otherwise_admissible_pre_quote"] is False
+
+
+def test_v2_deepfav_band_edges(monkeypatch, tmp_path):
+    """88c inclusive lower, 100c exclusive upper, matching v1 semantics."""
+    path = _configure(monkeypatch, tmp_path)
+    at88 = _deepfav_decision(price=0.88, decision_id="cand-88:taker", ticker="KXBTC15M-T1-00")
+    assert shadow.maybe_log_from_decision(decision=at88, route="taker", market_state=_state()) is True
+    row = _eval_rows(path)[0]
+    assert row["deepfav_price_band"] is True
+    shadow.reset_for_tests()
+    path.unlink(missing_ok=True)
+    at87 = _deepfav_decision(price=0.879, decision_id="cand-87:taker", ticker="KXBTC15M-T2-00")
+    assert shadow.maybe_log_from_decision(decision=at87, route="taker", market_state=_state()) is True
+    row = _eval_rows(path)[0]
+    assert row["deepfav_price_band"] is False
+    assert row["deepfav_raw_episode_member"] is False
+
+
+def test_v2_probes_attach_to_raw_only_rows(monkeypatch, tmp_path):
+    """The v2 coverage fix: probes schedule even for non-primary rows."""
+    path = _configure(monkeypatch, tmp_path)
+    monkeypatch.setenv("MERID_ORBITER_YES_SHADOW_PERSISTENCE_ENABLED", "1")
+    # 91c row is never v1-primary (outside 50-80c) — pre-v2 it carried no probe.
+    assert shadow.maybe_log_from_decision(
+        decision=_deepfav_decision(),
+        route="taker",
+        market_state=_state(),
+        yes_depth_visible_contracts=5.0,
+    ) is True
+    row = _eval_rows(path)[0]
+    assert row["primary_episode_member"] is False
+    assert row["persistence_probe_scheduled"] is True
+    assert row["persistence_probe_id"]
+
+
+def test_v1_primary_band_semantics_unchanged(monkeypatch, tmp_path):
+    """v1 frozen contract: 68c rows still join v1 primary, not deepfav."""
+    path = _configure(monkeypatch, tmp_path)
+    assert shadow.maybe_log_from_decision(
+        decision=_decision(ticker="KXBTC15M-V1CHECK-00"),
+        route="taker",
+        market_state=_state(),
+    ) is True
+    row = _eval_rows(path)[0]
+    assert row["primary_episode_member"] is True
+    assert row["deepfav_price_band"] is False
+    assert row["deepfav_primary_episode_member"] is False

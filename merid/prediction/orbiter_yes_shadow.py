@@ -59,6 +59,7 @@ from utils.logger import get_logger
 logger = get_logger("merid.prediction.orbiter_yes_shadow")
 
 PLAN_VERSION = "orbiter_yes_shadow_v1_2026-12-26"
+PLAN_VERSION_V2 = "orbiter_yes_shadow_v2_2026-12-26"
 SCHEMA_VERSION = 1
 UNIVERSE_ASSETS = frozenset(("BTC", "ETH", "SOL", "XRP", "DOGE"))
 SIDE = "yes"
@@ -70,6 +71,21 @@ BROAD_PRICE_LO_CENTS = 50.0
 BROAD_PRICE_HI_CENTS = 100.0  # exclusive
 PRIMARY_PRICE_LO_CENTS = 50.0
 PRIMARY_PRICE_HI_CENTS = 80.0  # exclusive — forward test of the 50-79c band
+# v2 amendment (pre-registered 2026-12-26 before any v2-cohort analysis):
+# the first ~18h of v1 forward rows landed overwhelmingly at 90c+ (17 rows
+# 91-93.7c, 5 rows 98.5-99.5c, 6 rows pinned exactly at the 79c v1 boundary,
+# 1 knife-edge row at 51c) rather than inside the retrospectively discovered
+# 50-79c primary band.  That migration is itself regime evidence: in the
+# post-Christmas vol collapse, orbiter-terminal YES rows concentrate in the
+# deep-favorite zone.  v2 adds a parallel measurement cohort for the
+# deep-favorite domain WITHOUT altering the frozen v1 cohorts, and extends
+# quote-persistence probes to every emitted row (raw screens included),
+# because the execution-feasibility question the latency literature raises
+# applies to the whole diagnostic screen, not only otherwise-admissible
+# rows.  Rows emitted before this amendment deployed are excluded from v2
+# analysis by the analyzer's plan-version gate.
+DEEPFAV_PRICE_LO_CENTS = 88.0
+DEEPFAV_PRICE_HI_CENTS = 100.0  # exclusive
 PERSISTENCE_HORIZONS_MS = (250, 500, 1000, 1500, 2000, 3500)
 PRIMARY_HORIZON_MS = 2000
 STRESS_HORIZON_MS = 3500
@@ -116,6 +132,41 @@ PROMOTION_BAR = {
         "single day or market concentration breach",
     ],
 }
+
+# v2 deep-favorite cohort promotion bar.  Everything inherited from v1 plus
+# the tail-honesty gate the 90c+ price domain demands: at 90c+ entries the
+# win/loss asymmetry (win ~5-9c, lose ~90c+) means a zero-loss sample is
+# statistically consistent with zero or negative edge — under the
+# market-accurate null, 19/19 wins occurs with probability ~25%.  A plain
+# row-resampled bootstrap cannot express that tail when no loss has been
+# observed yet, so v2 adds a frozen Clopper-Pearson worst-case gate: compute
+# the one-sided 95% upper confidence bound on the true loss rate from the
+# observed win/loss counts, then require the implied worst-case mean cf
+# (wins paying the observed mean win, losses costing the observed mean loss)
+# to remain positive.  With zero losses the bound is exact and
+# sample-driven, so promotion remains possible but only after enough
+# independent zero-loss rows accrue to pin the tail.
+PROMOTION_BAR_V2 = dict(
+    PROMOTION_BAR,
+    plan_version=PLAN_VERSION_V2,
+    cohort_price_domain_cents=[DEEPFAV_PRICE_LO_CENTS, DEEPFAV_PRICE_HI_CENTS],
+    cohort_description=(
+        "YES-side terminal orbiter rows priced 88-99c; parallel measurement "
+        "cohort added 2026-12-26 after v1 forward rows migrated deep-favorite; "
+        "v1 50-79c cohort continues frozen and unchanged"
+    ),
+    tail_honesty_gate=(
+        "clopper_pearson_one_sided_95pct_upper_bound_on_loss_rate; "
+        "worst_case_mean_cf_at_that_bound_must_be_positive_using_observed_"
+        "mean_win_and_mean_loss_magnitudes; applied to the strict primary "
+        "execution-adjusted cohort"
+    ),
+    probe_coverage_note=(
+        "v2 amendment extends quote-persistence probes to every emitted row "
+        "(raw screens included); rows emitted before v2 deployed carry no "
+        "probe coverage and are excluded from v2 analysis regardless"
+    ),
+)
 
 _DEFAULT_PATH = os.path.join("logs", "orbiter_yes_shadow.jsonl")
 _EPSILON_CENTS = 1e-6
@@ -227,6 +278,50 @@ def _emit_plan_once() -> None:
                     "execution_adjusted": "otherwise-admissible rows scored under the strict/chase execution estimands at the pre-registered horizons",
                 },
                 "promotion_bar": PROMOTION_BAR,
+            }
+        )
+        _writer().append(
+            {
+                "type": "orbiter_yes_shadow_plan_v2",
+                "schema_version": SCHEMA_VERSION,
+                "plan_version": PLAN_VERSION_V2,
+                "event_ts_utc": datetime.now(timezone.utc).isoformat(),
+                "amendment": (
+                    "deep-favorite cohort added after v1 forward rows migrated "
+                    "to 90c+ in the post-Christmas low-vol regime; pre-registered "
+                    "before any v2-cohort analysis; v1 cohorts unchanged"
+                ),
+                "universe_assets": sorted(UNIVERSE_ASSETS),
+                "side": SIDE,
+                "route": "taker",
+                "entry_price_basis": "ask",
+                "deepfav_price_domain_cents": [DEEPFAV_PRICE_LO_CENTS, DEEPFAV_PRICE_HI_CENTS],
+                "price_domain_semantics": "inclusive_lower_exclusive_upper",
+                "deepfav_raw_arm": (
+                    "first terminal orbiter YES row per market+side priced "
+                    "88-99c, diagnostic continuity arm, probes attached"
+                ),
+                "deepfav_primary_arm": (
+                    "first otherwise-admissible terminal orbiter YES row per "
+                    "market+side priced 88-99c: economics PASS, evidence_ok, "
+                    "no hard safety block, no concurrent non-orbiter measured "
+                    "structural block, depth >= 1 contract; strict/chase "
+                    "execution estimands at the frozen horizons apply"
+                ),
+                "probe_coverage_change": (
+                    "from v2 deployment onward, quote-persistence probes attach "
+                    "to every emitted row (all arms, both price bands); the "
+                    "execution-feasibility question applies to the whole "
+                    "diagnostic screen"
+                ),
+                "asymmetric_payoff_warning": (
+                    "at 90c+ entries wins pay ~5-9c and losses cost ~90c; "
+                    "zero-loss small samples are statistically consistent with "
+                    "zero or negative edge (under market-accurate null 19/19 "
+                    "wins has probability ~25%); the Clopper-Pearson tail gate "
+                    "is a hard promotion requirement, not a diagnostic"
+                ),
+                "promotion_bar": PROMOTION_BAR_V2,
             }
         )
     except Exception as exc:
@@ -774,27 +869,49 @@ def maybe_log_from_decision(
             or (_float_or_none(side_touch_depth) or 0.0) >= 1.0
         )
         selected_live = bool(selected_outcome == side)
-        otherwise_admissible = bool(
-            primary_price_band
-            and not selected_live
+        # Gate profile shared by both price cohorts; the price band is applied
+        # per-cohort so deepfav rows are not excluded by the frozen v1 band.
+        gates_clear = bool(
+            not selected_live
             and economics_verdict == "PASS"
             and evidence_ok
             and not hard_safety_block
             and not concurrent_non_orbiter_blocks
             and depth_ok
         )
+        deepfav_in_band = bool(
+            DEEPFAV_PRICE_LO_CENTS <= price_cents < DEEPFAV_PRICE_HI_CENTS
+        )
+        otherwise_admissible = bool(primary_price_band and gates_clear)
+        deepfav_otherwise_admissible = bool(deepfav_in_band and gates_clear)
 
         # Separate episode clocks, same pattern as the favorite-band shadow:
         # the raw terminal screen is diagnostic continuity with the audit,
         # while the primary clock waits for the first row a relaxed-orbiter
-        # live system could actually have entered.
+        # live system could actually have entered.  v2 adds parallel deep-
+        # favorite episode clocks for the 88-99c cohort; v1 clocks unchanged.
+        deepfav_price_band = deepfav_in_band
         raw_dedupe_key = f"{episode_key}|raw_terminal"
         primary_dedupe_key = f"{episode_key}|primary_admissible"
+        deepfav_raw_dedupe_key = f"{episode_key}|deepfav_raw_terminal"
+        deepfav_primary_dedupe_key = f"{episode_key}|deepfav_primary_admissible"
         raw_episode_member = _DEDUPER.claim(raw_dedupe_key)
         primary_episode_member = bool(
             otherwise_admissible and _DEDUPER.claim(primary_dedupe_key)
         )
-        if not raw_episode_member and not primary_episode_member:
+        deepfav_raw_episode_member = bool(
+            deepfav_price_band and _DEDUPER.claim(deepfav_raw_dedupe_key)
+        )
+        deepfav_primary_episode_member = bool(
+            deepfav_otherwise_admissible
+            and _DEDUPER.claim(deepfav_primary_dedupe_key)
+        )
+        if not (
+            raw_episode_member
+            or primary_episode_member
+            or deepfav_raw_episode_member
+            or deepfav_primary_episode_member
+        ):
             return False
         if raw_episode_member and primary_episode_member:
             episode_role = "raw_and_primary_first"
@@ -809,20 +926,22 @@ def maybe_log_from_decision(
         else:
             shadow_resolution = "terminal_orbiter"
 
-        probe_id = None
-        if primary_episode_member:
-            probe_id = schedule_quote_persistence_probe(
-                probe_id=f"orbp-{uuid.uuid4().hex[:16]}",
-                decision_id=decision_id,
-                candidate_id=candidate_id,
-                dedupe_key=dedupe_key,
-                asset=asset,
-                ticker=ticker,
-                side=side,
-                initial_ask_cents=price_cents,
-                initial_touch_depth_contracts=side_touch_depth,
-                market_state=market_state,
-            )
+        # v2 amendment: probes attach to every emitted row regardless of arm.
+        # The execution-feasibility measurement is a property of the market at
+        # emission time, not of admissibility — raw-screen rows are exactly
+        # where the latency/adverse-selection question bites hardest.
+        probe_id = schedule_quote_persistence_probe(
+            probe_id=f"orbp-{uuid.uuid4().hex[:16]}",
+            decision_id=decision_id,
+            candidate_id=candidate_id,
+            dedupe_key=dedupe_key,
+            asset=asset,
+            ticker=ticker,
+            side=side,
+            initial_ask_cents=price_cents,
+            initial_touch_depth_contracts=side_touch_depth,
+            market_state=market_state,
+        )
 
         spread = None
         if side_ask_input is not None and side_bid_input is not None:
@@ -862,6 +981,13 @@ def maybe_log_from_decision(
             "primary_price_band": primary_price_band,
             "otherwise_admissible_pre_quote": otherwise_admissible,
             "raw_screen_member": raw_episode_member,
+            "deepfav_price_band": deepfav_price_band,
+            "deepfav_otherwise_admissible_pre_quote": deepfav_otherwise_admissible,
+            "deepfav_raw_episode_member": deepfav_raw_episode_member,
+            "deepfav_primary_episode_member": deepfav_primary_episode_member,
+            "deepfav_raw_dedupe_key": deepfav_raw_dedupe_key,
+            "deepfav_primary_dedupe_key": deepfav_primary_dedupe_key,
+            "plan_version_v2": PLAN_VERSION_V2,
             "economics_verdict": economics_verdict,
             "evidence_verdict": evidence_verdict,
             "exploration_verdict": exploration_verdict,

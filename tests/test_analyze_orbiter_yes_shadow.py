@@ -1,4 +1,5 @@
 """Tests for the orbiter-YES shadow report builder."""
+import pytest
 
 from scripts import analyze_orbiter_yes_shadow as analyzer
 
@@ -207,3 +208,132 @@ def test_raw_exclusion_reason_breakdown_categories():
     assert "outside_primary_price_band" in reasons
     assert "evidence_or_hard_block" in reasons
     assert "concurrent_non_orbiter_structural" in reasons
+
+
+def _deepfav_eval(
+    *,
+    ticker="KXETH15M-26DEC261300-45",
+    decision_id="cand-df-1:taker",
+    event_ts="2026-12-26T13:00:00+00:00",
+    price=91.0,
+    won=True,
+):
+    ev = _eval(
+        ticker=ticker,
+        decision_id=decision_id,
+        event_ts=event_ts,
+        price=price,
+        otherwise=False,
+        primary_band=False,
+    )
+    ev.update(
+        deepfav_price_band=True,
+        deepfav_raw_episode_member=True,
+        deepfav_primary_episode_member=True,
+        deepfav_otherwise_admissible_pre_quote=True,
+        plan_version_v2=analyzer.PLAN_VERSION_V2,
+    )
+    return ev
+
+
+def test_clopper_pearson_zero_loss_exact():
+    import math
+    bound = analyzer.clopper_pearson_upper_loss_rate(0, 19)
+    assert bound == pytest.approx(1 - 0.05 ** (1 / 19), abs=1e-4)
+    bound150 = analyzer.clopper_pearson_upper_loss_rate(0, 150)
+    assert bound150 == pytest.approx(1 - 0.05 ** (1 / 150), abs=1e-4)
+
+
+def test_clopper_pearson_monotone_in_losses_and_n():
+    # More observed losses -> higher upper bound
+    assert analyzer.clopper_pearson_upper_loss_rate(5, 100) > analyzer.clopper_pearson_upper_loss_rate(1, 100)
+    # More zero-loss rows -> lower upper bound
+    assert analyzer.clopper_pearson_upper_loss_rate(0, 200) < analyzer.clopper_pearson_upper_loss_rate(0, 20)
+
+
+def test_tail_gate_blocks_small_zero_loss_sample_at_93c():
+    """The exact mirage scenario: 19/19 wins at 93c must NOT pass."""
+    rows = [
+        {
+            "held_price_cents": 93.0,
+            "entry_fee_cents": 1.0,
+            "won": True,
+            "quote_persistent_2000ms": True,
+        }
+        for _ in range(19)
+    ]
+    gate = analyzer.tail_honesty_gate(rows, "cf_strict_2000ms_c")
+    assert gate["applicable"] is True
+    assert gate["pass"] is False
+    assert gate["mean_worst_case_cf_c"] < 0.0
+
+
+def test_tail_gate_passes_large_zero_loss_sample():
+    rows = [
+        {
+            "held_price_cents": 93.0,
+            "entry_fee_cents": 1.0,
+            "won": True,
+            "quote_persistent_2000ms": True,
+        }
+        for _ in range(152)
+    ]
+    gate = analyzer.tail_honesty_gate(rows, "cf_strict_2000ms_c")
+    assert gate["pass"] is True
+    assert gate["mean_worst_case_cf_c"] > 0.0
+
+
+def test_tail_gate_ignores_missed_fills():
+    """Missed fills (no position) must not count as losses or wins."""
+    rows = [
+        {"held_price_cents": 93.0, "entry_fee_cents": 1.0, "won": False, "quote_persistent_2000ms": False}
+        for _ in range(10)
+    ]
+    gate = analyzer.tail_honesty_gate(rows, "cf_strict_2000ms_c")
+    assert gate["fills"] == 0
+    assert gate["applicable"] is False
+    assert gate["pass"] is False
+
+
+def test_tail_gate_counts_observed_losses():
+    rows = [
+        {"held_price_cents": 93.0, "entry_fee_cents": 1.0, "won": True, "quote_persistent_2000ms": True}
+        for _ in range(18)
+    ] + [
+        {"held_price_cents": 93.0, "entry_fee_cents": 1.0, "won": False, "quote_persistent_2000ms": True}
+    ]
+    gate = analyzer.tail_honesty_gate(rows, "cf_strict_2000ms_c")
+    assert gate["observed_losses"] == 1
+    # 1 loss in 19 fills at 93c: observed loss rate 5.3% already exceeds
+    # breakeven ~6.4% margin thinly; worst-case bound is far higher.
+    assert gate["pass"] is False
+
+
+def test_build_report_includes_deepfav_v2_section():
+    evals = []
+    probes = {}
+    outcomes = {}
+    for i in range(6):
+        ticker = f"KXETH15M-T{i}-45"
+        decision_id = f"cand-df-{i}:taker"
+        evals.append(_deepfav_eval(ticker=ticker, decision_id=decision_id))
+        probes[decision_id] = _probe(decision_id, persistent=True, chase=True, horizon_ask=91.0)
+        outcomes[ticker] = 1
+    rows, skipped = analyzer.prepare_rows(evals, probes, outcomes)
+    report = analyzer.build_report(rows, skipped)
+    section = report["deepfav_v2"]
+    assert section["plan_version"] == analyzer.PLAN_VERSION_V2
+    assert section["counts"]["otherwise_admissible_primary"] == 6
+    assert section["tail_honesty_gate"]["applicable"] is True
+    assert "tail_honesty_gate" in section["promotion_checks"]
+    assert section["promotion_pass"] is False  # tiny sample blocks
+
+
+def test_pre_v2_rows_never_enter_deepfav_arms():
+    """Rows without deepfav episode fields (pre-amendment) are excluded."""
+    ev = _eval(price=91.0, otherwise=False, primary_band=False)  # no deepfav keys
+    outcome = {"KXBTC15M-26DEC261200-00": 1}
+    rows, skipped = analyzer.prepare_rows([ev], {}, outcome)
+    report = analyzer.build_report(rows, skipped)
+    assert report["deepfav_v2"]["counts"]["otherwise_admissible_primary"] == 0
+    assert report["deepfav_v2"]["counts"]["raw_screen"] == 0
