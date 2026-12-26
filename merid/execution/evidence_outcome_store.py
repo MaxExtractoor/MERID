@@ -19,9 +19,11 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import sys
 import time
+from collections.abc import MutableMapping
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 _STORE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS evidence_outcome_rows (
@@ -173,6 +175,49 @@ _ROW_COLS = (
     "decision_ts", "exclusion_reason", "passed_edge_gate", "cf_status",
     "net_ev", "esrc", "q_assumed", "cf_yes", "cf_no",
 )
+_EVIDENCE_ROW_DERIVED_COLS = (
+    "stored_mkey", "evidence_kind", "price_source", "execution_observed",
+)
+_EVIDENCE_ROW_KEYS = _ROW_COLS + _EVIDENCE_ROW_DERIVED_COLS
+_EVIDENCE_ROW_KEY_SET = frozenset(_EVIDENCE_ROW_KEYS)
+_EVIDENCE_ROW_INTERN_COLS = frozenset((
+    "src", "asset", "side", "ticker", "mkey", "lane",
+    "cf_status", "esrc",
+))
+
+
+class EvidenceRow(MutableMapping):
+    __slots__ = _EVIDENCE_ROW_KEYS
+
+    def __init__(self, row: Any) -> None:
+        for col in _ROW_COLS:
+            value = row[col]
+            if isinstance(value, str) and col in _EVIDENCE_ROW_INTERN_COLS:
+                value = sys.intern(value)
+            setattr(self, col, value)
+        self.stored_mkey = None
+        self.evidence_kind = None
+        self.price_source = None
+        self.execution_observed = None
+
+    def __getitem__(self, key: str) -> Any:
+        if key not in _EVIDENCE_ROW_KEY_SET:
+            raise KeyError(key)
+        return getattr(self, key)
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        if key not in _EVIDENCE_ROW_KEY_SET:
+            raise KeyError(key)
+        setattr(self, key, value)
+
+    def __delitem__(self, key: str) -> None:
+        raise TypeError("EvidenceRow fields cannot be deleted")
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(_EVIDENCE_ROW_KEYS)
+
+    def __len__(self) -> int:
+        return len(_EVIDENCE_ROW_KEYS)
 
 
 def store_path_for(db_path: Any) -> Path:
@@ -375,16 +420,17 @@ class EvidenceOutcomeStore:
         since_ts: float,
         include_vetoes: bool = True,
         row_hook: Optional[Callable[[], None]] = None,
-    ) -> List[Dict[str, Any]]:
+    ) -> List[EvidenceRow]:
         sql = (
-            "SELECT * FROM evidence_outcome_rows NOT INDEXED WHERE settled_at >= ?"
+            f"SELECT {','.join(_ROW_COLS)} FROM evidence_outcome_rows "
+            "NOT INDEXED WHERE settled_at >= ?"
         )
         params: List[Any] = [since_ts]
         if not include_vetoes:
             sql += " AND src != 'veto'"
-        rows: List[Dict[str, Any]] = []
+        rows: List[EvidenceRow] = []
         for _row_idx, _row in enumerate(conn.execute(sql, params), 1):
-            rows.append(dict(_row))
+            rows.append(EvidenceRow(_row))
             if row_hook is not None and _row_idx % 500 == 0:
                 try:
                     row_hook()
@@ -401,7 +447,7 @@ class EvidenceOutcomeStore:
             _tk, _sd = r.get("ticker"), r.get("side")
             if _tk and _sd:
                 r["stored_mkey"] = r.get("mkey")
-                r["mkey"] = f"{_tk}|{_sd}"
+                r["mkey"] = sys.intern(f"{_tk}|{_sd}")
             if r.get("src") == "fill":
                 observed = r.get("fill_px_cents") is not None
                 # ENTER decisions carry no order-type field, so an

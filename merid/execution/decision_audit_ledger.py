@@ -4162,6 +4162,7 @@ class DecisionAuditLedger:
             # restarts resume mid-backfill.
             from merid.execution.evidence_outcome_store import (
                 EvidenceOutcomeStore,
+                EvidenceRow,
                 store_path_for,
             )
             _ev_store = EvidenceOutcomeStore(store_path_for(self.db_path))
@@ -4438,7 +4439,7 @@ class DecisionAuditLedger:
             finally:
                 _ev_sconn.close()
             rows = [r for r in _ev_all if r["src"] in ("fill", "veto")]
-            if rows and not isinstance(rows[0], dict):
+            if rows and not isinstance(rows[0], (dict, EvidenceRow)):
                 rows = [{k: r[k] for k in r.keys()} for r in rows]
             ebias_rows: List[Dict[str, Any]] = [
                 r for r in _ev_all if r["src"] == "ebias"

@@ -305,6 +305,18 @@ materialization is unchanged.  Treat the IO-ordering fix as validated but
 incomplete: memory amplification and rolling/incremental aggregation remain
 the architectural follow-up.
 
+The first memory-reduction step keeps the same row semantics but changes the
+materialization container: `read_since` now returns slotted `EvidenceRow`
+mapping objects, selects only the columns consumers use (dropping the large
+redundant `row_key`), and interns bounded categorical/ticker strings.  A
+1,000-row production-store sample measured ~1,612 bytes/row as dicts versus
+~477 bytes/row as slotted rows (~70% reduction).  `exclusion_reason` is
+deliberately not interned because some values embed dynamic numeric gate
+parameters and global interning would become an unbounded leak.  This is
+still not streaming aggregation; it is a constant-factor memory reduction
+intended to keep full-window coverage from pushing the worker into several
+GB of RSS before the larger redesign.
+
 For focused local pytest runs on the production box, use
 `MERID_TEST_SKIP_DURABLE_SCAN=1`; otherwise `tests/conftest.py` fingerprints
 the large live `data/` tree before running even one test.

@@ -10,6 +10,7 @@ rebuilds the artifact from the small companion store.
 from __future__ import annotations
 
 import sqlite3
+import sys
 import time
 from pathlib import Path
 
@@ -17,6 +18,7 @@ import pytest
 
 from merid.execution.evidence_outcome_store import (
     EvidenceOutcomeStore,
+    EvidenceRow,
     store_path_for,
 )
 
@@ -281,4 +283,37 @@ def test_read_since_sorts_after_unordered_table_scan(tmp_path, audit_db):
     assert selects
     assert all("ORDER BY SETTLED_AT" not in stmt for stmt in selects)
     assert any("EVIDENCE_OUTCOME_ROWS NOT INDEXED" in stmt for stmt in selects)
+    sconn.close()
+
+
+def test_read_since_uses_slotted_rows_without_row_key(tmp_path, audit_db):
+    now = time.time()
+    audit = _rw(audit_db)
+    _seed_market(audit, "f1", "BTC", "no", 55, now - 100, 0)
+    audit.commit()
+    audit.close()
+    store = EvidenceOutcomeStore(store_path_for(audit_db))
+    sconn = store._connect()
+    audit = _ro(audit_db)
+    store.extract_range(audit, sconn, now - 3600, now + 1)
+    audit.close()
+
+    rows = store.read_since(sconn, now - 3600)
+    row = rows[0]
+    assert isinstance(row, EvidenceRow)
+    assert "row_key" not in row
+    assert row["src"] == "fill"
+    assert row.get("mkey") == "KXBTC15M-f1|no"
+    assert dict(row)["evidence_kind"] == "counterfactual_taker"
+    assert sys.getsizeof(row) < sys.getsizeof(dict(row)) * 0.5
+
+    dynamic_ticker = "".join(("KXBTC15M-", "shared"))
+    raw = {col: None for col in row.keys()}
+    raw["ticker"] = dynamic_ticker
+    first = EvidenceRow(raw)
+    raw_copy = dict(raw)
+    raw_copy["ticker"] = "".join(("KXBTC15M-", "shared"))
+    second = EvidenceRow(raw_copy)
+    assert first["ticker"] is second["ticker"]
+    assert first["ticker"] is sys.intern(dynamic_ticker)
     sconn.close()
