@@ -136,23 +136,29 @@ def bootstrap_market_ci(rows: list[dict[str, Any]], iters: int = 2000) -> dict[s
     by_market: dict[str, list[float]] = defaultdict(list)
     for row in rows:
         by_market[str(row["ticker"])].append(float(row["cf_c"]))
-    vals = [statistics.mean(v) for v in by_market.values()]
-    if len(vals) < 15:
+    groups = list(by_market.values())
+    if len(groups) < 15:
         return {}
+    sums = [sum(group) for group in groups]
+    counts = [len(group) for group in groups]
     try:
         import numpy as np
 
-        arr = np.asarray(vals, dtype=float)
+        sums_arr = np.asarray(sums, dtype=float)
+        counts_arr = np.asarray(counts, dtype=float)
         rng = np.random.default_rng(42)
-        idx = rng.integers(0, len(vals), size=(iters, len(vals)))
-        means_arr = arr[idx].mean(axis=1)
+        idx = rng.integers(0, len(groups), size=(iters, len(groups)))
+        means_arr = sums_arr[idx].sum(axis=1) / counts_arr[idx].sum(axis=1)
         means_arr.sort()
         means = means_arr.tolist()
     except Exception:
         rng = random.Random(42)
         means = []
         for _ in range(iters):
-            means.append(sum(vals[rng.randrange(len(vals))] for _ in vals) / len(vals))
+            sampled = [rng.randrange(len(groups)) for _ in groups]
+            means.append(
+                sum(sums[i] for i in sampled) / sum(counts[i] for i in sampled)
+            )
         means.sort()
     return {
         "ci_lo": round(means[int(0.025 * iters)], 2),
