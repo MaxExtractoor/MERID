@@ -341,6 +341,17 @@ dropped before JSON serialization so artifact-string construction does not
 overlap the full row materialization; this is another constant-factor peak
 memory reduction, not streaming aggregation.
 
+First deployed validation of the completion-timestamp fix (worker pid 9384):
+the post-fix cycle completed in 480.3s with 373,022 rows, 240 primary cells,
+and coverage_fraction ~0.193.  Artifact `generated_at` age matched file
+mtime age within measurement noise rather than leading it by the refresh
+duration; raw data age was ~673s, inside the 1,800s quarter-hour grace.
+Worker peak working set stayed ~589MB and RSS fell to ~154MB after the
+write.  Audit-writer oldest-required age briefly reached ~126s during the
+post-write prune/checkpoint window but remained inside the 300s budget and
+then drained; the backpressure hook is still load-bearing, and checkpoint /
+prune IO remains the main unsmoothed tail cost.
+
 For focused local pytest runs on the production box, use
 `MERID_TEST_SKIP_DURABLE_SCAN=1`; otherwise `tests/conftest.py` fingerprints
 the large live `data/` tree before running even one test.
