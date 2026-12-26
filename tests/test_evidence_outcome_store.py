@@ -252,3 +252,33 @@ def test_extract_range_invokes_batch_hook(tmp_path, audit_db):
     audit.close()
     assert calls == ["batch"]
     sconn.close()
+
+
+def test_read_since_sorts_after_unordered_table_scan(tmp_path, audit_db):
+    now = time.time()
+    audit = _rw(audit_db)
+    _seed_market(audit, "old", "BTC", "no", 55, now - 2000, 0)
+    _seed_market(audit, "new", "BTC", "no", 55, now - 1000, 1)
+    audit.commit()
+    audit.close()
+    store = EvidenceOutcomeStore(store_path_for(audit_db))
+    sconn = store._connect()
+    audit = _ro(audit_db)
+    store.extract_range(audit, sconn, now - 1500, now + 1)
+    store.extract_range(audit, sconn, now - 3600, now - 1500)
+    audit.close()
+
+    statements = []
+    sconn.set_trace_callback(statements.append)
+    rows = store.read_since(sconn, now - 3600)
+    sconn.set_trace_callback(None)
+
+    assert [r["decision_id"] for r in rows] == ["old", "new"]
+    selects = [
+        stmt.upper() for stmt in statements
+        if "FROM EVIDENCE_OUTCOME_ROWS" in stmt.upper()
+    ]
+    assert selects
+    assert all("ORDER BY SETTLED_AT" not in stmt for stmt in selects)
+    assert any("EVIDENCE_OUTCOME_ROWS NOT INDEXED" in stmt for stmt in selects)
+    sconn.close()

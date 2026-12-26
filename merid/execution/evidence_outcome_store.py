@@ -355,6 +355,7 @@ class EvidenceOutcomeStore:
         # dependent under OR IGNORE, while total_changes counts exactly
         # the rows that did not dedup-skip.
         _changes_before = store_conn.total_changes
+        pending.sort(key=lambda row: row[0])
         for i in range(0, len(pending), 500):
             store_conn.executemany(insert_sql, pending[i:i + 500])
             store_conn.commit()
@@ -376,12 +377,11 @@ class EvidenceOutcomeStore:
         row_hook: Optional[Callable[[], None]] = None,
     ) -> List[Dict[str, Any]]:
         sql = (
-            "SELECT * FROM evidence_outcome_rows WHERE settled_at >= ?"
+            "SELECT * FROM evidence_outcome_rows NOT INDEXED WHERE settled_at >= ?"
         )
         params: List[Any] = [since_ts]
         if not include_vetoes:
             sql += " AND src != 'veto'"
-        sql += " ORDER BY settled_at"
         rows: List[Dict[str, Any]] = []
         for _row_idx, _row in enumerate(conn.execute(sql, params), 1):
             rows.append(dict(_row))
@@ -421,6 +421,7 @@ class EvidenceOutcomeStore:
                 r["evidence_kind"] = "counterfactual_taker"
                 r["price_source"] = "counterfactual_executable"
                 r["execution_observed"] = False
+        rows.sort(key=lambda r: float(r.get("settled_at") or 0.0))
         return rows
 
     def max_settled_at(self, conn: sqlite3.Connection) -> Optional[float]:

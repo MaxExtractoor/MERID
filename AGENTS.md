@@ -260,6 +260,41 @@ the legacy unbounded prune, lowering its process IO priority is only a
 manual throttle; killing it discards the completed in-memory read/artifact
 work, so prefer throttling while the audit writer remains inside budget.
 
+### Companion-store scan amplification + insert ordering (2026-12-26)
+
+The first fixed-priority worker did complete the full refresh and write a
+fresh artifact before the now-protected prune, but the refresh was still far
+too slow: success duration 1863s (cycle 1978s), `read_since` alone occupied
+roughly ten minutes, and worker RSS peaked near 1.48GB before Python released
+the row list at the end of the refresh.  Audit-writer backpressure remained
+healthy through the protected prune (about 22 rows/6s oldest-required age
+during prune, and 64 rows/19s in the next extraction, both far inside the
+300s budget), so the remaining bottleneck was store layout/read
+amplification, not writer shedding.
+
+The read-side root cause was `ORDER BY settled_at`: SQLite satisfied it
+through the settled-at index, but rows are inserted newest-first/backfill in
+chunks rather than clustered by settlement time, so hundreds of thousands of
+indexed row lookups became scattered random reads of the ~1.2GB table.
+`read_since` therefore uses a `NOT INDEXED` sequential table scan, applies
+the `settled_at >= since` predicate while scanning, and stable-sorts the
+materialized rows in Python before returning them.  Do not re-add SQL
+`ORDER BY settled_at` there.  Streaming calibration still requires ascending
+settlement order because it folds decayed state sequentially; sorting before
+return preserves that contract.  This is a tactical fix: it removes random
+row lookups, but does not solve the row-list memory amplification or the
+cost of scanning rows outside the 24h artifact window.  Streaming or
+incremental aggregation remains the architectural follow-up if deployed
+read time is still material.
+
+The write-side companion fix is narrower: `extract_range` sorts each
+buffered chunk by `row_key` before bulk insert.  Row keys are effectively
+random hashes/text, so unsorted insertion random-writes the primary-key
+B-tree; sorted insertion preserves insertion locality.  `INSERT OR IGNORE`
+dedup makes chunk/row ordering semantically irrelevant.  Validate deployed
+refresh duration, audit-writer lag, and memory before deciding whether the
+larger streaming/incremental redesign is still necessary.
+
 For focused local pytest runs on the production box, use
 `MERID_TEST_SKIP_DURABLE_SCAN=1`; otherwise `tests/conftest.py` fingerprints
 the large live `data/` tree before running even one test.
