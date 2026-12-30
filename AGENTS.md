@@ -9154,3 +9154,24 @@ The 2026-12-26 entry-drought dissection isolated the system's structural fill-ra
 **Frozen analysis discipline.**  Proper scoring rules only: log-loss primary, Brier secondary.  The estimand is the PAIRED per-row loss difference (variant minus driftless) cluster-bootstrapped by market — unpaired score tables are descriptive only.  Primary comparisons pre-declared: `mom60` vs driftless, `rev60` vs driftless; all others secondary/hypothesis-generating.  Minimum 30 distinct UTC days before any conclusion; interim reads diagnostic.  A calibration win is NOT tradeable edge by itself — the market may price the same information — so the market-mid benchmark is scored alongside, and any live-pricing application requires a separate pre-registered pricing-gap analysis plus its own shadow.  No post-hoc variant edits; new variants require a new plan version.
 
 Regression coverage: `tests/prediction/test_drift_calibration_shadow.py`, `tests/test_analyze_drift_calibration_shadow.py`.
+
+## 2026-12-30 — spindle-livelock wedge postmortem, hot-store rotation, watchdog boot-failure backoff
+
+**Incident.**  2026-12-29 23:49:45 UTC the trading server's event loop wedged permanently mid-normal-operation (last drift-shadow eval 23:49:42, all 5 markets active; no traceback, no WER event — nothing "crashed" in the software sense).  The external watchdog's loop-status probe timed out and it hard-killed the wedged process at 23:51:16 — correct supervisor behavior.  The server then stayed down ~14h because the streaming tail-calibration refit had re-dirtied `data/probability_tail_calibration.json` during 3+ days of runtime and every watchdog relaunch died in the dirty-tree preflight gate — the documented trap, realized at scale.
+
+**Root cause of the wedge — resource collapse, not an application bug.**  Decisive evidence: escalating event-loop stalls in the final 90 minutes (38.8s at 22:16 → 52.9s at 23:04 → 66.6s at 23:30 → permanent), and the 23:30 freeze hit the INDEPENDENT rti_archiver in the same minute (it restarted 23:30:25) — simultaneous cross-process stalls are machine-level I/O collapse.  Two compounding drivers, both measured:
+
+- **Audit DB doubled 6.8 -> 14.5GB in 4 days** (~2GB/day decision-row volume vs 7-day hot retention = structurally guaranteed ~14GB equilibrium — the documented livelock geometry).  Final-hour audit writer was saturated: continuous AUDIT-Q-SHED at depth 120-146.
+- **Memory growth across the process fleet on 16GB RAM**: kalshi_book_archiver 22MB -> 852MB in 6 days, evidence worker 470 -> 602MB in 5, server itself growing.  Paging onto the spindle multiplies random-I/O collapse.
+
+**Fixes applied.**
+
+- Refit committed (`ff4a0c21`) — the documented resolution, never revert-and-lose-calibration.  Server restarted healthy on the bloated store, then a controlled rotation window followed.
+- **Hot-store rotation executed 2026-12-30 ~20:00 UTC**: with server and evidence worker stopped, `decision_audit.db`/`-wal`/`-shm` (14.6GB/67MB/1.6MB) renamed together to `data/archive/decision_audit_legacy_20261230.db*` — nothing checkpointed or deleted, WAL preserved for offline recovery/backfill.  Gap row `audit_db_rotation_2026_12_30_spindle_livelock` hardcoded in `_register_known_gaps`.  The 14h extraction backlog inside the legacy DB can be backfilled offline with the backward-scan tooling; evidence health recovers from the leading edge because data_asof dominates.
+- **Watchdog boot-failure backoff** (`scripts/merid_server_watchdog.ps1`): a relaunch that never produces a healthy server increments a consecutive-failure counter and the relaunch gap scales 2^n (300s base, capped at 2^4 = 80min); alerts extract the actual boot-failure cause from the timestamped err log (dirty-tree signature included).  Genuine crashes after a healthy boot are unaffected — health resets the counter.  Parse-checked via `scripts/_watchdog_parse_check.ps1`.  NOTE: the watchdog script file must stay pure ASCII — a UTF-8 em-dash byte sequence decodes as a phantom smart-quote string delimiter under PowerShell 5.1 ANSI reading and breaks the script.
+
+**Operational traps now documented by direct observation.**
+
+- The watchdog had silently died hours before the incident (last log 07:28) — nothing supervised the server during the final day.  Watchdog liveness itself is unmonitored; check `logs/watchdog.log` freshness when verifying production health.
+- Streaming refits re-dirty the calibration artifact CONTINUOUSLY during multi-day runs — ANY restart after more than a few hours of uptime will hit the dirty-tree gate unless refits are committed regularly.  Consider committing refits as part of routine operations rather than at restart time.
+- sqlite WAL recovery of the unclean 67MB WAL is automatic on first open; the legacy store remains fully readable offline.
