@@ -9175,3 +9175,41 @@ Regression coverage: `tests/prediction/test_drift_calibration_shadow.py`, `tests
 - The watchdog had silently died hours before the incident (last log 07:28) — nothing supervised the server during the final day.  Watchdog liveness itself is unmonitored; check `logs/watchdog.log` freshness when verifying production health.
 - Streaming refits re-dirty the calibration artifact CONTINUOUSLY during multi-day runs — ANY restart after more than a few hours of uptime will hit the dirty-tree gate unless refits are committed regularly.  Consider committing refits as part of routine operations rather than at restart time.
 - sqlite WAL recovery of the unclean 67MB WAL is automatic on first open; the legacy store remains fully readable offline.
+
+## 2026-12-30 (pm) — structural hardening program: containment, supervision, overlay (operator-directed)
+
+The postmortem fixes above treated the symptoms; this program (commits `c164f201`, `2a0d05cc`, `361ae72c`) closes the four structural defects as one problem, per the operator's consolidated directive.
+
+### Tail-calibration runtime overlay — boot-gate conflict ended
+
+The dirty-tree boot gate pins `data/probability_tail_calibration.json` while the scheduled refit machinery rewrote that same file continuously — structurally irreconcilable, and the sole reason the wedge became a 15h outage.  Now:
+
+- The committed baseline **stays under the gate** as the always-valid floor.
+- Scheduled refits promote into the **non-gated overlay** `data/runtime/tail_calibration_overlay.json` + `.meta.json` sidecar (sha256 content hash, schema version, provenance), both atomic tmp+replace.  `data/runtime/` is gitignored.
+- `tail_calibrator.load_tail_calibrator` resolves overlay-first via `merid/risk/probability/tail_calibration_overlay.py`; ANY validation failure (missing meta, schema mismatch, hash mismatch, shape invalid) fails closed to baseline.  Validation is mtime-keyed cached — hot path costs two stat() calls.
+- Provenance digest hashes the effective artifact; overlay digests carry an `ov-` prefix.
+- Refit bootstrap: no overlay -> health report stale -> refit fires on the first maintenance tick.  An operator baseline refresh remains a deliberate commit.
+- CRITICAL: never re-add a runtime-written calibration artifact to LIVE_MONEY_PATH_FILES.  Runtime artifacts belong outside the gate by construction.
+
+### Process memory containment (both measured wedge drivers)
+
+- `kalshi_book_archiver`: RSS ceiling `MERID_BOOK_MAX_RSS_MB` (default 500) — heartbeat-thread check, graceful self-exit through the unified shutdown path; the Task Scheduler 1-minute trigger relaunches.  `rss_mb`/`rss_ceiling_mb` in heartbeat telemetry.  Shutdown restructured: main loop runs on `while not stop.is_set()`, unified post-loop cleanup (KeyboardInterrupt and ceiling share it).
+- Evidence worker cycling: age bound `MERID_EVIDENCE_WORKER_MAX_AGE_S` (default 21600=6h) + RSS ceiling `MERID_EVIDENCE_WORKER_MAX_RSS_MB` (default 800).  Checked BETWEEN refreshes so in-flight extraction always completes; cursors/artifact state are durable on disk — restart loses nothing.  Extraction/aggregation leaks are untreated at the source; cycling is the bounded containment, profiling is the follow-up.
+
+### Supervision lattice
+
+- **Watchdog -> evidence worker**: nothing supervised it intra-boot before.  The watchdog now relaunches it on sustained absence (2+ checks) with a 120s minimum gap, WMI-detached, same shape as the server relaunch.  Worker cycling exits are therefore self-healing by design.
+- **Watchdog heartbeat**: `data/watchdog.heartbeat.json` rewritten atomically every poll cycle (ts, pid, server_healthy, consecutive_boot_failures).
+- **Dead-supervisor hole closed**: `scripts/install_watchdog_task.ps1` registers `MERID-ServerWatchdog` — the task action IS the watchdog process, so IgnoreNew makes the 1-minute repeat trigger a no-op while alive and relaunches within 60s when dead.  A **single-instance mutex** (`MERIDServerWatchdogSingleInstance`, use `[System.Threading.Mutex]::new` — `New-Object` mishandles `[ref]`) prevents manual+task double-supervision; abandoned-release means a hard death never blocks the next instance.
+- **data_asof staleness alert**: watchdog logs `ALERT: evidence data_asof stale` when >120min, rate-limited hourly.  Rate-limit state must be initialized ONCE outside the poll loop — a python replace-all injection put resets inside the loop and the limiter never engaged (fixed in `361ae72c`); when editing this file, verify init-count exactly one.
+
+### Store hygiene
+
+- Hot retention cut 7d -> 2d in `.env`.  Rationale: ~2GB/day write volume makes 7d a guaranteed ~14GB hot store — the livelock geometry itself.  2d holds ~4GB.  Deep history lives in archives/evidence store regardless.
+- WAL checkpoint escalation RESTART -> TRUNCATE: after reader-drain the file physically shrinks instead of lingering at high-water mark.  (journal_size_limit, synchronous=NORMAL, PASSIVE scheduling already existed.)
+- sqlite version note: python3.11 bundled sqlite is 3.45.1 — predates the 2026-03 WAL-reset corruption fix (3.51.3+).  Upgrade path is an open environment decision; WAL truncation hygiene reduces exposure.
+- SSD migration of the hot stores remains the correct hardware fix and is an operator decision.
+
+### PowerShell ASCII contract (enforced)
+
+All supervision-critical scripts (`merid_server_watchdog.ps1`, `_launch_watchdog.ps1`, `install_watchdog_task.ps1`, `start_15m.ps1`) are pure ASCII + tokenize-clean, enforced in CI by `scripts/check_powershell_scripts.py`.  Reason: a BOM-less UTF-8 em-dash (E2 80 94) decodes under PS 5.1 ANSI reading as `â€` + U+201D — a phantom smart-quote string delimiter — and breaks parsing.  Legacy scripts with non-ASCII comments survive only by luck of byte position; never add non-ASCII to the supervision set.
