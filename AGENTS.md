@@ -64,6 +64,76 @@ deployment must set these explicitly.
   `audit_writer_unhealthy` still gates entries — readiness is earned by
   draining, never by relaxing the gate.
 
+### SQLite 3.55.0 library replacement + WAL-fix boot gate (2026-12-30)
+
+The Python 3.11 install bundled SQLite **3.45.1**, exposed to the upstream
+WAL-reset corruption bug (present in every release 3.7.0 through 3.51.2:
+a rare race between a checkpoint and a concurrent write transaction can
+skip frames still needed in the main DB — silent corruption, reported in
+production by Tailscale).  MERID's exposure is above average: multiple
+WAL writers/readers on shared files plus offline checkpoints, exactly the
+trigger geometry.  Fix vehicles upstream: 3.51.3+ mainline, backports
+3.50.7 / 3.44.6.
+
+Deployed resolution (operator-approved priority order):
+
+- `Python311\DLLs\sqlite3.dll` replaced with upstream **3.55.0** x64,
+  SHA3-256 verified against sqlite.org, functionally validated before
+  deployment (concurrent writer + TRUNCATE checkpointer stress, integrity
+  invariant).  Original preserved at
+  `tmp/sqlite_upgrade/sqlite3.dll.backup-3.45.1` and in-tree as
+  `DLLs\sqlite3.dll.replaced-3.45.1` on the production host.
+- **Rollback**: restore the backup DLL over `DLLs\sqlite3.dll` (rename the
+  in-use file aside first — Windows permits renaming a mapped DLL) and set
+  `MERID_SQLITE_WAL_FIX_OVERRIDE=1` only as a documented emergency bridge.
+- `validate_sqlite_wal_fix` in `merid/startup_validations.py` fails
+  production live startup when the loaded library predates the fix, so a
+  Python reinstall/upgrade cannot silently regress the mitigation.  The
+  override env var exists for controlled rollback drills only.
+- File format and WAL format are unchanged across the swap; no migration.
+  integrity_check verified `ok` on the hot audit DB through the new
+  library post-swap.
+
+Related audit-ops hardening from the same program:
+
+- Scheduled TRUNCATE checkpoint every `MERID_AUDIT_WAL_TRUNCATE_EVERY_S`
+  (default 21600s) — PASSIVE merges frames but rarely zeroes the file in
+  continuous operation; on-disk WAL footprint now resets on a cadence.
+- Watchdog alerts: audit WAL sustained >100MB/10min and C: free <20GB,
+  hourly rate-limited — the 2026-12-29 livelock built gradually and size
+  drift is now a supervised signal.
+- `MERID_AUDIT_RETENTION_DAYS=2` (`.env`) holds the hot store near ~4GB.
+
+### Kalshi book archiver RETIRED (2026-12-30)
+
+`MERID-KalshiBookArchiver` scheduled task is **disabled** and the process
+stopped.  Evidence for retirement: 12.5M dropped frames in its final
+session (capture was never usable at this write rate on the spindle),
+memory balloon 22MB → 852MB in 6 days pre-containment, 1GB
+checkpoint-starved WAL requiring offline recovery, and discovery 429s
+competing with the live trading API budget.  No active research consumer
+exists (`coverage_matrix`/`execution_consistency`/`forecast_audit` treat
+archive files as optional offline inputs; last research use was a month
+prior).  The 427.8MB archive (`data/kalshi_book_archive_live3.db`) is
+checkpoint-complete and preserved; the collector code is unchanged.
+Re-enabling is a one-command task enable, but per operator policy only
+after: hot stores move off the spindle, a concrete use (slippage/fill
+modeling) is defined, and capture is scoped (sampled snapshots, not full
+frames).
+
+### Hardware constraint: the production host has NO SSD
+
+`Get-PhysicalDisk`: single **WDC WD10EZEX 1TB 7200rpm** SATA spindle —
+OS, Python, and all hot stores share it.  The operator-preferred SSD/NVMe
+migration for hot DBs is **hardware-blocked** until a drive is physically
+installed.  Consequence: write-volume reduction and writer count matter
+more, not less.  Write-volume measurement (2026-12-30, hot audit DB):
+~9,485 decision rows/hour (~60MB/h, ~1.4GB/day); **`gate_results_json`
+averages 4.4KB/row — ~83% of decision-row width, ~1GB/day alone**.
+Compressed sidecar storage for that one column is the highest-yield
+deferred write-volume change; `strategy_decision_events` is second
+(~180MB/day).
+
 ### Audit DB hot rotation (2026-12-22)
 
 The post-2026-12-02 hot `decision_audit.db` grew to ~20GB on the production
