@@ -1751,6 +1751,21 @@ class DecisionAuditLedger:
                 "process_version": os.environ.get("MERID_BUILD_SHA", "unknown"),
                 "detected_ts": 1788320813.0,
             },
+            {
+                "gap_id": "audit_db_rotation_2026_12_30_spindle_livelock",
+                "start_ts": 1798660600.0,
+                "end_ts": 1798664200.0,
+                "cause": (
+                    "hot-store rotation after the 2026-12-29 23:49 UTC event-loop wedge: "
+                    "audit db doubled to 14.5GB in 4 days on the spindle, writer saturation "
+                    "plus cross-process paging stalls wedged the loop; legacy db/wal/shm "
+                    "preserved under data/archive/decision_audit_legacy_20261230*"
+                ),
+                "disposition": "exclude from completeness-rate denominator; legacy rows backfilled offline",
+                "affected_decisions_estimate": None,
+                "process_version": os.environ.get("MERID_BUILD_SHA", "unknown"),
+                "detected_ts": 1798660600.0,
+            },
         ]
         for gap in _KNOWN_GAPS:
             conn.execute(
