@@ -447,6 +447,15 @@ def _spawn_refit(spec: Dict[str, Any]) -> bool:
         logger.warning("[CALIB-HEALTH] refit script missing: %s", script)
         return False
     artifact = _ROOT / _promote_target(spec)
+    try:
+        # Overlay targets live in data/runtime/, which nothing else creates —
+        # without this the first overlay refit ever can never spawn: the lock
+        # acquisition open(O_CREAT|O_EXCL) fails with FileNotFoundError on the
+        # missing parent, propagating out of the maintenance tick (observed
+        # 2026-12-30: bootstrap refit silently never ran).
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
     lock_path = _refit_lock_path(artifact)
     started_at = time.time()
     tmp_out = artifact.with_name(
