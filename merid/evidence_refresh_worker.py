@@ -310,6 +310,8 @@ def write_worker_heartbeat(path: Path, state: Dict[str, Any]) -> None:
         "pid": os.getpid(),
         "phase": state.get("phase", "unknown"),
     }
+    if state.get("rss_mb") is not None:
+        payload["rss_mb"] = state["rss_mb"]
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")
@@ -384,6 +386,38 @@ def main() -> int:
     window_hours = _env_float("MERID_LIVE_EVIDENCE_WINDOW_HOURS", 48.0)
     max_backoff_s = _env_float("MERID_LIVE_EVIDENCE_MAX_BACKOFF_S", 480.0)
     defer_depth = int(_env_float("MERID_LIVE_EVIDENCE_DEFER_QUEUE_DEPTH", 4000.0))
+    # 2026-12-30 worker cycling (post-livelock memory containment): this
+    # process grew 470 -> 602MB across 5 days — slow unbounded growth on a
+    # 16GB host, one of the measured drivers of the 2026-12-29 paging
+    # collapse.  Graceful self-exit after the current refresh completes when
+    # either bound trips: age past MERID_EVIDENCE_WORKER_MAX_AGE_S or RSS past
+    # MERID_EVIDENCE_WORKER_MAX_RSS_MB.  Extraction cursors/artifact state are
+    # durable on disk, so a restart loses nothing; the watchdog's worker
+    # supervision relaunches it.  0 disables either bound.
+    worker_max_age_s = _env_float("MERID_EVIDENCE_WORKER_MAX_AGE_S", 21600.0)
+    worker_max_rss_bytes = int(
+        _env_float("MERID_EVIDENCE_WORKER_MAX_RSS_MB", 800.0) * 1024 * 1024
+    )
+    worker_started_mono = time.monotonic()
+
+    def _cycle_exit_reason() -> Optional[str]:
+        if worker_max_age_s > 0 and (
+            time.monotonic() - worker_started_mono >= worker_max_age_s
+        ):
+            return "max age %.0fs reached" % worker_max_age_s
+        if worker_max_rss_bytes > 0:
+            try:
+                import psutil
+
+                rss = psutil.Process(os.getpid()).memory_info().rss
+                heartbeat_state["rss_mb"] = round(rss / 1e6, 1)
+                if rss > worker_max_rss_bytes:
+                    return "RSS %.1fMB exceeds ceiling %.0fMB" % (
+                        rss / 1e6, worker_max_rss_bytes / 1e6,
+                    )
+            except Exception:
+                pass
+        return None
 
     _print_line(
         "started pid=%d refresh_s=%.1f window_h=%.1f lock=%s priority_lowered=%s io_priority=%s"
@@ -396,6 +430,15 @@ def main() -> int:
         last_server_wait_log = 0.0
         ledger = None
         while True:
+            exit_reason = _cycle_exit_reason()
+            if exit_reason is not None:
+                # Graceful cycle exit: checked only between refreshes, so the
+                # in-flight extraction always completes and its cursor/batch
+                # commits stay durable.  The watchdog worker supervision
+                # relaunches a fresh process; coverage gap is one poll cycle.
+                _print_line("worker cycling: %s — exiting for relaunch" % exit_reason)
+                heartbeat_state["phase"] = "cycling_exit"
+                return 0
             if server_startup_completed() is not True:
                 heartbeat_state["phase"] = "waiting_for_server"
                 now_mono = time.monotonic()

@@ -39,6 +39,13 @@ jobs:
       - name: Verify kill switch persistence default (repo policy)
         run: python scripts/check_kill_switch_default.py
 
+      # 2026-12-30: PowerShell supervision-script integrity — a UTF-8
+      # em-dash in the server watchdog decoded as a phantom string
+      # delimiter under PowerShell 5.1 ANSI reading and broke the script.
+      # The supervision set is held to pure-ASCII + tokenize-clean.
+      - name: Verify PowerShell supervision scripts (parse + ASCII)
+        run: python scripts/check_powershell_scripts.py
+
       - name: Install dependencies
         run: |
           pip install --upgrade pip

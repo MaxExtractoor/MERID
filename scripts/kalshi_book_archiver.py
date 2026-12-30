@@ -123,6 +123,14 @@ _STATS_EVERY_S = 60.0
 # without bound again (21.6GB/24GB incidents, 2026-11).
 _WAL_CEILING_BYTES = int(
     os.environ.get("MERID_BOOK_WAL_CEILING_MB", "512")) * 1024 * 1024
+# 2026-12-30 RSS ceiling (post-livelock parasite containment): this
+# collector grew 22MB -> 852MB in 6 days on a 16GB host — measured driver
+# of the 2026-12-29 paging-collapse wedge.  Past the ceiling the heartbeat
+# thread requests graceful self-exit through the unified shutdown path;
+# the Task Scheduler 1-minute repeat trigger relaunches within ~60s.
+# 0 disables.
+_MAX_RSS_BYTES = int(
+    os.environ.get("MERID_BOOK_MAX_RSS_MB", "500")) * 1024 * 1024
 # 2026-12-14: hard backpressure cap — when the WAL exceeds this multiple of
 # the soft ceiling, the writer pauses to let the checkpoint thread catch up.
 # Without this the writer outruns any checkpoint cadence on a slow disk and
@@ -710,8 +718,30 @@ def main() -> int:
     def heartbeat_loop():
         import shutil
 
+        rss_mb = None
         while not stop.is_set():
             stop.wait(_HEARTBEAT_S)
+            # RSS ceiling self-exit (2026-12-30): checked ahead of the write
+            # so the final heartbeat still lands with the reason visible.
+            if _MAX_RSS_BYTES > 0:
+                try:
+                    import psutil
+
+                    rss_now = psutil.Process(os.getpid()).memory_info().rss
+                    rss_mb = round(rss_now / 1e6, 1)
+                    if rss_now > _MAX_RSS_BYTES:
+                        print(
+                            f"[book-archiver] RSS {rss_mb}MB exceeds ceiling "
+                            f"{int(_MAX_RSS_BYTES / 1e6)}MB — graceful self-exit; "
+                            "Task Scheduler relaunches within ~60s",
+                            flush=True,
+                        )
+                        stop.set()
+                        break
+                except ImportError:
+                    pass
+                except Exception:
+                    pass
             now_ns = time.time_ns()
             cov_summary = {}
             for (_, _, t), rec in tracker.records.items():
@@ -744,6 +774,8 @@ def main() -> int:
                 "db_path": _DB_PATH,
                 "db_size_mb": db_mb,
                 "disk_free_mb": free_mb,
+                "rss_mb": rss_mb,
+                "rss_ceiling_mb": int(_MAX_RSS_BYTES / 1e6) if _MAX_RSS_BYTES else 0,
                 "queue_depth": ingest.depth,
                 "overflow_total": ingest.overflow_total,
                 "dropped_total": ingest.dropped_total,
@@ -916,27 +948,36 @@ def main() -> int:
           flush=True)
 
     try:
-        while True:
+        # 2026-12-30: loop on the stop event, not just KeyboardInterrupt —
+        # the heartbeat thread's memory ceiling (MERID_BOOK_MAX_RSS_MB)
+        # self-exits through the same graceful path.  This process is a
+        # documented unbounded-growth parasite (22MB -> 852MB in 6 days,
+        # one of the two measured drivers of the 2026-12-29 spindle
+        # livelock); the ceiling converts slow leakage into a bounded
+        # supervised restart, and the Task Scheduler 1-minute repeat
+        # trigger relaunches it automatically.
+        while not stop.is_set():
             time.sleep(1)
     except KeyboardInterrupt:
-        stop.set()
-        stream.stop()
-        for t in threads:
-            t.join(timeout=5)
-        # Final session close.
-        if stream.connection_id:
-            db.close_session(
-                stream.connection_id,
-                disconnect_utc_ns=time.time_ns(),
-                reason="collector_shutdown",
-                msgs_received=msgs_by_conn.get(stream.connection_id, 0),
-                subscription_map={},
-            )
-        db.close()
-        try:
-            Path(_LOCK_PATH).unlink(missing_ok=True)
-        except Exception:
-            pass
+        pass
+    stop.set()
+    stream.stop()
+    for t in threads:
+        t.join(timeout=5)
+    # Final session close.
+    if stream.connection_id:
+        db.close_session(
+            stream.connection_id,
+            disconnect_utc_ns=time.time_ns(),
+            reason="collector_shutdown",
+            msgs_received=msgs_by_conn.get(stream.connection_id, 0),
+            subscription_map={},
+        )
+    db.close()
+    try:
+        Path(_LOCK_PATH).unlink(missing_ok=True)
+    except Exception:
+        pass
     return 0
 
 

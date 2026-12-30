@@ -5426,6 +5426,13 @@ class DecisionAuditLedger:
                     # (the 8.6GB-WAL failure mode).  RESTART waits up to
                     # busy_timeout for those readers to drain, then resets
                     # the log — bounded cost vs unbounded WAL growth.
+                    # 2026-12-30: escalation upgraded RESTART -> TRUNCATE.
+                    # TRUNCATE is strictly stronger — same reader-wait
+                    # semantics, but additionally zeroes the -wal file so the
+                    # on-disk footprint actually shrinks after the merge
+                    # instead of lingering at its high-water mark.  The
+                    # 2026-12-29 spindle-livelock postmortem requires
+                    # explicit WAL truncation hygiene.
                     if (
                         _wal_now > _WAL_CHECKPOINT_ESCALATE_BYTES
                         and self._ckpt_passive_deferrals
@@ -5435,11 +5442,11 @@ class DecisionAuditLedger:
                         logger.warning(
                             "[DECISION-AUDIT-LEDGER] wal %.1fMB pinned by "
                             "readers across %d PASSIVE deferrals — "
-                            "escalating to RESTART checkpoint",
+                            "escalating to TRUNCATE checkpoint",
                             _wal_now / 1048576.0,
                             _WAL_CHECKPOINT_DEFERRALS,
                         )
-                        if not self.wal_checkpoint("RESTART"):
+                        if not self.wal_checkpoint("TRUNCATE"):
                             self._last_wal_checkpoint = now
 
     def prune_old_rows(self, retention_days: Optional[float] = None,

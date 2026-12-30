@@ -24,10 +24,56 @@ $MinRelaunchGapSeconds = 300
 $HangThresholdSeconds = 240
 # A server process younger than this is still booting -- don't count as down.
 $BootGraceSeconds = 180
+# Evidence-worker supervision (2026-12-30): the worker self-exits on a
+# memory/age cycling ceiling by design, and nothing relaunched it intra-boot
+# before -- a dead worker silently decayed evidence health until entries
+# fail-closed.  The watchdog now owns relaunch with its own minimum gap.
+$WorkerScriptRel    = "scripts\\evidence_refresh_worker.py"
+$WorkerMinRelaunchGapSeconds = 120
+$WorkerPython = "C:\Users\Chris\AppData\Local\Programs\Python\Python311\python.exe"
+if ($env:MERID_WATCHDOG_WORKER_PYTHON) { $WorkerPython = $env:MERID_WATCHDOG_WORKER_PYTHON }
+
+# Single-instance guard (2026-12-30): the Task Scheduler supervision entry
+# (scripts\install_watchdog_task.ps1) relaunches the watchdog whenever
+# no live instance exists -- but manual WMI launches are invisible to the
+# task, so process-level dedupe must live here.  Two concurrent supervisors
+# would double-kill/double-relaunch the server in a failure window.
+# The mutex is abandoned-release on hard process death, so a dead watchdog
+# never blocks the next instance.
+$script:watchdogMutex = $null
+try {
+    $created = $false
+    $script:watchdogMutex = [System.Threading.Mutex]::new($true, 'MERIDServerWatchdogSingleInstance', [ref]$created)
+    if (-not $created) {
+        exit 0
+    }
+} catch {
+    # Mutex construction failure must never prevent supervision.
+}
 
 function Log($msg) {
     $line = "{0} | watchdog_pid={1} | {2}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $PID, $msg
     try { Add-Content -Path $LogFile -Value $line } catch {}
+}
+
+# Supervisor heartbeat (2026-12-30): the watchdog itself died silently hours
+# before the 2026-12-29 wedge and nothing noticed.  Every poll cycle rewrites
+# this file atomically so ops/server telemetry can alert on a dead supervisor,
+# and the Task Scheduler entry (scripts\install_watchdog_task.ps1) uses process
+# presence to relaunch it.
+$HeartbeatFile = Join-Path $RepoRoot "data\watchdog.heartbeat.json"
+function Write-WatchdogHeartbeat($serverHealthy, $bootFailures) {
+    try {
+        $payload = @{
+            ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0
+            pid = $PID
+            server_healthy = [bool]$serverHealthy
+            consecutive_boot_failures = [int]$bootFailures
+        } | ConvertTo-Json -Compress
+        $tmp = $HeartbeatFile + '.tmp'
+        Set-Content -Path $tmp -Value $payload -Encoding ascii
+        Move-Item -Force -Path $tmp -Destination $HeartbeatFile
+    } catch {}
 }
 
 function Get-ServerProcesses {
@@ -113,6 +159,52 @@ function Get-BootFailureHint {
     return $null
 }
 
+function Test-EvidenceWorkerRunning {
+    # True when any python process runs the external evidence refresh worker.
+    # Match the script-path token and a python image name so query shells
+    # (whose command lines mention the script in text) cannot false-positive.
+    $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -match 'evidence_refresh_worker\.py' -and $_.Name -match '^python' }
+    return [bool](@($procs).Count -gt 0)
+}
+
+function Start-EvidenceWorker {
+    # WMI-detached relaunch mirroring the server relaunch path.  The worker
+    # self-queues behind server startup and dedupes on its own process lock,
+    # so a spawn while one is mid-exit is harmless.
+    try {
+        # No inner quotes: nested quoting inside cmd /c "..." is fragile, and
+        # the default interpreter path has no spaces (same shape as the
+        # proven server-relaunch command line).
+        $cmd = 'cd /d ' + $RepoRoot + ' && ' + $WorkerPython + ' ' + $WorkerScriptRel + ' >> logs\evidence_refresh_worker_console.log 2>&1'
+        $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+            CommandLine = 'cmd /c "' + $cmd + '"'
+            CurrentDirectory = $RepoRoot
+        }
+        if ($r.ReturnValue -eq 0) {
+            Log "evidence worker relaunch spawned via WMI pid=$($r.ProcessId)"
+            return $true
+        }
+        Log "evidence worker WMI relaunch failed: ReturnValue=$($r.ReturnValue)"
+    } catch {
+        Log "evidence worker relaunch exception: $($_.Exception.Message)"
+    }
+    return $false
+}
+
+function Test-EvidenceDataAsOfFresh {
+    # 2026-12-30 operator directive: alert when the evidence pipeline's
+    # data_asof stops advancing.  Tier demotion already fail-closes entries,
+    # but a silently-converging pipeline deserves an explicit supervision
+    # trail.  Returns staleness in minutes, or -1 when unreadable.
+    try {
+        $ev = Get-Content (Join-Path $RepoRoot 'data\live_entry_evidence.json') -Raw -ErrorAction Stop | ConvertFrom-Json
+        if (-not $ev.data_asof_ts) { return -1 }
+        $ageS = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [double]$ev.data_asof_ts
+        return [math]::Round($ageS / 60.0, 1)
+    } catch { return -1 }
+}
+
 Log "watchdog started; monitoring port $Port (health=loop-status, hang>${HangThresholdSeconds}s)"
 $fails = 0
 $lastRelaunch = [DateTime]::MinValue
@@ -126,6 +218,9 @@ $lastRelaunch = [DateTime]::MinValue
 # healthy) are unaffected because health resets the counter.
 $consecutiveBootFailures = 0
 $relaunchPendingOutcome = $false
+$lastWorkerRelaunch = [DateTime]::MinValue
+$workerDownSince = $null
+$lastAsofAlert = [DateTime]::MinValue
 $MaxBackoffShift = 4  # 300s * 2^4 = 80min cap; still supervised, not abandoned
 
 # A supervisor must never die silently: trap terminating errors into the log
@@ -135,6 +230,7 @@ trap { Log "watchdog fatal: $($_.Exception.Message)"; break }
 while ($true) {
     try {
     $healthy = Test-LoopHealthy
+    Write-WatchdogHeartbeat $healthy $consecutiveBootFailures
     if ($healthy) {
         if ($fails -ge $FailThreshold) { Log "server recovered on port $Port" }
         if ($relaunchPendingOutcome) { Log "relaunch succeeded: server healthy" }
@@ -193,6 +289,46 @@ while ($true) {
                 }
             }
         }
+    }
+    # Evidence-worker supervision: independent of server health handling --
+    # even a healthy server decays evidence when the worker is dead.  The
+    # worker cycling self-exit is intentional, so a single missed check can
+    # be a slow graceful shutdown; relaunch only after it stays missing
+    # across the observation window, rate-limited by its own gap.
+    try {
+        if (Test-EvidenceWorkerRunning) {
+            $workerDownSince = $null
+$lastAsofAlert = [DateTime]::MinValue
+        } else {
+            if ($null -eq $workerDownSince) {
+                $workerDownSince = Get-Date
+                Log "evidence worker missing (check 1); watching before relaunch"
+            } else {
+                $downFor = (New-TimeSpan -Start $workerDownSince -End (Get-Date)).TotalSeconds
+                $workerGap = (New-TimeSpan -Start $lastWorkerRelaunch -End (Get-Date)).TotalSeconds
+                if ($downFor -ge ($PollSeconds * 2) -and $workerGap -ge $WorkerMinRelaunchGapSeconds) {
+                    $lastWorkerRelaunch = Get-Date
+                    Log "evidence worker missing for $([int]$downFor)s - relaunching"
+                    if (Start-EvidenceWorker) { $workerDownSince = $null
+$lastAsofAlert = [DateTime]::MinValue }
+                }
+            }
+        }
+    # data_asof staleness alert: rate-limited to one log per hour.  Threshold
+    # 120min is far beyond the FRESH/DEGRADED ladder, so firing means the
+    # pipeline is genuinely converging-broken, not sawtoothing.
+    try {
+        $asofMin = Test-EvidenceDataAsOfFresh
+        if ($asofMin -gt 120) {
+            $sinceAlert = (New-TimeSpan -Start $lastAsofAlert -End (Get-Date)).TotalMinutes
+            if ($sinceAlert -ge 60) {
+                $lastAsofAlert = Get-Date
+                Log "ALERT: evidence data_asof stale ${asofMin}min (>120) -- extraction pipeline not converging; check worker/extraction"
+            }
+        }
+    } catch {}
+    } catch {
+        Log "worker-supervision exception (continuing): $($_.Exception.Message)"
     }
     } catch {
         Log "poll-cycle exception (continuing): $($_.Exception.Message)"

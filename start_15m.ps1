@@ -41,7 +41,7 @@ $env:MERID_SERVER_HOST = "$ServerHost"
 
 # 0.0c Crash forensics: dump interpreter tracebacks on fatal signals
 # (SIGSEGV/SIGABRT/...) so a silent server exit cannot vanish without evidence
-# again — three unrecorded exits on 2026-10-31 and watchdog coverage gaps.
+# again -- three unrecorded exits on 2026-10-31 and watchdog coverage gaps.
 $env:PYTHONFAULTHANDLER = "1"
 
 # 0.1 Load .env file so the observe-only guard and all other settings are
@@ -219,7 +219,7 @@ Write-Host "[start_15m] MERID_KALSHI_WS_CLIENT=$($env:MERID_KALSHI_WS_CLIENT)" -
 # 1.4 Operator directive UPDATED (2026-10-05): the automatic exit policy is
 # REQUIRED.  Incident forensics showed MERID_DISABLE_EXIT_POLICY=1 suppressed
 # trail + 99c triggers on a realizable 92-99c executable bid and the contract
-# settled at zero — the kill-switch converts profitable marks into
+# settled at zero -- the kill-switch converts profitable marks into
 # all-or-nothing settlement exposure.  It must never be set in the live
 # startup path again; the unified-sizing daily/weekly loss cap remains
 # disabled per the earlier directive (profile already sets
@@ -396,16 +396,16 @@ Write-Host "[start_15m] MERID_LOOP_DIAG_FILE=$($env:MERID_LOOP_DIAG_FILE) - loop
 $env:MERID_GRID_CYCLE_HANG_DUMP_S = "80"
 Write-Host "[start_15m] MERID_GRID_CYCLE_HANG_DUMP_S=$($env:MERID_GRID_CYCLE_HANG_DUMP_S) - stall dumps at 80s" -ForegroundColor Cyan
 
-# 4c. Periodic faulthandler stack sampler — DISABLED 2026-10-13: correlates
+# 4c. Periodic faulthandler stack sampler -- DISABLED 2026-10-13: correlates
 # with three python311.dll 0xc0000005 crashes that day (WER event 1000, dump
 # file write timestamp = crash second). CORRECTION 2026-10-28: the unsafe
-# mechanism was dump_traceback_later, not a plain Python thread — its C
+# mechanism was dump_traceback_later, not a plain Python thread -- its C
 # watchdog walks every thread's frame chain WITHOUT the GIL and dereferences
 # recycled frames on busy threads (stable fault offset, crashes persisted
 # 10/14-10/28 after this sampler was off). All dump_traceback_later call
 # sites are now replaced by merid.utils.stack_dump_timer.StackDumpTimer,
 # which issues faulthandler.dump_traceback from a GIL-holding Python thread.
-# This env-gated sampler stays off anyway — belt and suspenders.
+# This env-gated sampler stays off anyway -- belt and suspenders.
 $env:MERID_FH_PERIODIC_DUMP_S = "0"
 Write-Host "[start_15m] MERID_FH_PERIODIC_DUMP_S=$($env:MERID_FH_PERIODIC_DUMP_S) - periodic stack sampler DISABLED (crash risk)" -ForegroundColor Cyan
 
@@ -486,7 +486,7 @@ if (Test-Path $venvPython) {
 # 2026-12-19: RTI tick archiver supervision.  The standalone collector
 # (scripts/rti_archiver.py -> data/cf_rti_ticks.db) feeds settlement-replay
 # and parameter-sweep measurement (doom-salvage etc.).  It died silently on
-# 2026-12-11 and stayed dead 8 days because nothing restarted it — no
+# 2026-12-11 and stayed dead 8 days because nothing restarted it -- no
 # trading impact (the live path reads RTI fresh), but measurement coverage
 # silently stopped.  Relaunch it here whenever it is not running; use the
 # same base-python resolution as uvicorn so it does not inherit the venv
@@ -563,7 +563,7 @@ if ($evidenceWorkerEnabled -and $evidenceWorkerActive -and $inProcessRefreshDisa
 # Launch via Start-Process -PassThru so the serving PID is recorded in the
 # fingerprint trail (previously the blocking call gave us no PID until exit).
 $uvicornArgs = @("-m","uvicorn","web.main_15m_lean:app","--host","$ServerHost","--port","$Port","--log-level","info")
-# 2026-10-29: durable console capture — the 10/29 crash-loop died silently
+# 2026-10-29: durable console capture -- the 10/29 crash-loop died silently
 # five times ~30-60s after RSA auth with no artifact anywhere: -NoNewWindow
 # sent all child output to the console window only, so interpreter-level
 # failures (import/DLL crashes, deaths before faulthandler.enable, external
@@ -579,12 +579,12 @@ $proc = Start-Process -FilePath $python -ArgumentList $uvicornArgs -NoNewWindow 
 Write-Host "[start_15m] uvicorn launched: pid=$($proc.Id) exe=$((Resolve-Path $python -ErrorAction SilentlyContinue).Path) at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" -ForegroundColor Green
 Write-Host "[start_15m] child streams -> $stdoutLog | $stderrLog" -ForegroundColor Green
 $proc.WaitForExit()
-# 2026-09-23: capture the exit path — the server has died silently twice with
+# 2026-09-23: capture the exit path -- the server has died silently twice with
 # no traceback.  If uvicorn exits cleanly we get its code here; if this line
 # never appears in the console log, the process was terminated externally.
 $exitCode = $proc.ExitCode
 Write-Host "[start_15m] uvicorn process exited: LASTEXITCODE=$exitCode at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" -ForegroundColor Red
-# 2026-10-29: durable lifecycle record — survives the console itself dying.
+# 2026-10-29: durable lifecycle record -- survives the console itself dying.
 # One JSONL row per server exit: pid, exit code, captured stream paths, and
 # the stderr tail so a crash-loop leaves diagnosis on disk.
 try {
