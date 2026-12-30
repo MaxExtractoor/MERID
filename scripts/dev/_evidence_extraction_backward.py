@@ -66,14 +66,15 @@ def main() -> None:
     # spindle seek (~13 rows/s measured).  cache-warm inserts are orders of
     # magnitude faster.
     sconn.execute("PRAGMA cache_size = -524288")
-    aconn = sqlite3.connect("file:data/decision_audit.db?mode=ro", uri=True, timeout=30)
+    AUDIT_DB = sys.argv[3] if len(sys.argv) > 3 else "data/decision_audit.db"
+    aconn = sqlite3.connect("file:" + AUDIT_DB + "?mode=ro", uri=True, timeout=30)
     aconn.row_factory = sqlite3.Row
     live_ts = float(store.state_get(sconn, "live_ts") or 0.0)
     print(f"backward start: live_ts lag_h={(time.time()-live_ts)/3600:.2f}", flush=True)
     now = time.time()
     # Cover the trailing 26h newest-first, stopping at the forward cursor.
-    hi = now
-    floor = max(live_ts, now - 26 * 3600.0)
+    hi = float(sys.argv[4]) if len(sys.argv) > 4 else now
+    floor = float(sys.argv[5]) if len(sys.argv) > 5 else max(live_ts, hi - 26 * 3600.0)
     chunks = 0
     inserted_total = 0
     while hi > floor:
