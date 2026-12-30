@@ -480,13 +480,24 @@ def current_calibration_version() -> str:
         return _CALIB_VERSION_CACHE["v"] or "none"
     digest: Optional[str] = None
     try:
-        path = os.environ.get("MERID_TAIL_CALIBRATION_PATH") or os.path.join(
-            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-            "data", "probability_tail_calibration.json",
-        )
+        # 2026-12-30: hash the EFFECTIVE artifact (validated runtime overlay
+        # when present, else the committed baseline) so the provenance chain
+        # records what actually prices contracts, not the static floor.
+        # Overlay digests carry an ``ov-`` prefix so provenance readers can
+        # distinguish overlay-priced decisions from baseline-priced ones.
+        source = "baseline"
+        if os.environ.get("MERID_TAIL_CALIBRATION_PATH"):
+            path = os.environ["MERID_TAIL_CALIBRATION_PATH"]
+        else:
+            from merid.risk.probability.tail_calibration_overlay import effective_artifact
+
+            eff_path, _mtime, source = effective_artifact()
+            path = str(eff_path)
         if os.path.exists(path):
             with open(path, "rb") as fh:
                 digest = hashlib.sha256(fh.read()).hexdigest()[:12]
+            if source == "overlay" and digest:
+                digest = "ov-" + digest
     except Exception:
         digest = None
     _CALIB_VERSION_CACHE["v"] = digest

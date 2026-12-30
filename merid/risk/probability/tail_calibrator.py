@@ -594,15 +594,82 @@ def load_tail_calibrator(
     the 23-day-stale artifact kept gating live decisions.  A refit now
     hot-loads on the next call; a torn/invalid rewrite simply fails to
     parse and the previous curve stays cached.
+
+    2026-12-30 overlay resolution: when no explicit path is given, the
+    effective artifact is the validated runtime overlay
+    (``data/runtime/tail_calibration_overlay.json`` + sha256/schema sidecar)
+    when present and valid, else the committed baseline.  The overlay is
+    where scheduled refits promote; the baseline stays under the dirty-tree
+    boot gate as the always-valid floor.  Overlay validation failures are
+    fail-closed to baseline — a torn/corrupt overlay can never price.
     """
     global _cached_calibrator, _cached_calibrator_mtime, _cached_calibrator_path
 
-    if path is None:
-        env_path = os.environ.get("MERID_TAIL_CALIBRATION_PATH")
-        if env_path:
-            path = Path(env_path)
-        else:
-            path = _default_calibration_path()
+    if path is not None or os.environ.get("MERID_TAIL_CALIBRATION_PATH"):
+        # Explicit override (tests, manual tooling): legacy single-path
+        # semantics, no overlay resolution.
+        if path is None:
+            path = Path(os.environ["MERID_TAIL_CALIBRATION_PATH"])
+        return _load_from_path(path)
+
+    from merid.risk.probability.tail_calibration_overlay import (
+        effective_artifact,
+        read_validated_overlay,
+    )
+
+    eff_path, eff_mtime, source = effective_artifact()
+    if eff_mtime is None:
+        return _cached_calibrator
+
+    cache_key = f"{source}:{eff_path}"
+    if (
+        _cached_calibrator is not None
+        and _cached_calibrator_mtime == eff_mtime
+        and _cached_calibrator_path == cache_key
+    ):
+        return _cached_calibrator
+
+    if source == "overlay":
+        ov = read_validated_overlay()
+        data = ov[2] if ov is not None else None
+    else:
+        try:
+            with open(eff_path, "r") as f:
+                data = json.load(f)
+        except Exception as exc:
+            logger.warning(
+                "[TAIL-CALIBRATOR] reload of %s failed (%s); keeping prior curve",
+                eff_path,
+                exc,
+            )
+            return _cached_calibrator
+    if data is None:
+        return _cached_calibrator
+    try:
+        calibrator = TailProbabilityCalibrator.from_dict(data)
+    except Exception as exc:
+        logger.warning(
+            "[TAIL-CALIBRATOR] parse of %s failed (%s); keeping prior curve",
+            eff_path,
+            exc,
+        )
+        return _cached_calibrator
+
+    _cached_calibrator = calibrator
+    _cached_calibrator_mtime = eff_mtime
+    _cached_calibrator_path = cache_key
+    if calibrator.no_curve_is_dual:
+        logger.warning(
+            "[TAIL-CALIBRATOR] NO curve is the YES dual (1 - p_yes) from %s; "
+            "treat NO-side tail caps as provisional until re-fit on real NO-held data.",
+            eff_path,
+        )
+    return _cached_calibrator
+
+
+def _load_from_path(path: Path) -> Optional[TailProbabilityCalibrator]:
+    """Legacy explicit-path loader (test/manual override semantics)."""
+    global _cached_calibrator, _cached_calibrator_mtime, _cached_calibrator_path
 
     try:
         mtime = path.stat().st_mtime

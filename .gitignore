@@ -550,3 +550,7 @@ web/react/test-results/
 web/react/build_out.txt
 web/react/tsc_out*.txt
 .audit_tmp/
+
+# 2026-12-30: runtime overlay artifacts (tail-calibration refit target,
+# non-gated by design - see merid/risk/probability/tail_calibration_overlay.py)
+data/runtime/

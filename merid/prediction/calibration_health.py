@@ -49,6 +49,13 @@ _ARTIFACTS: List[Dict[str, Any]] = [
     {
         "name": "tail_calibration",
         "path": "data/probability_tail_calibration.json",
+        # 2026-12-30 overlay redirect (post-livelock boot-gate conflict):
+        # the committed baseline above stays under the dirty-tree boot gate
+        # as the always-valid floor; scheduled refits promote into the
+        # non-gated runtime overlay instead, with a sha256/schema sidecar.
+        # Loaders resolve overlay-first and fail closed to baseline — see
+        # merid/risk/probability/tail_calibration_overlay.py.
+        "overlay_path": "data/runtime/tail_calibration_overlay.json",
         "max_age_env": "MERID_TAIL_CALIBRATION_MAX_AGE_S",
         "max_age_default_s": 7 * 86400.0,
         "refit": {
@@ -113,6 +120,74 @@ def _max_age_s(spec: Dict[str, Any]) -> float:
         return float(spec["max_age_default_s"])
 
 
+def _promote_target(spec: Dict[str, Any]) -> str:
+    """Where a successful refit is promoted for this artifact.
+
+    Specs with ``overlay_path`` (2026-12-30 tail-calibration boot-gate fix)
+    promote into the non-gated runtime overlay; everything else promotes
+    onto the canonical artifact path as before.  The overlay target resolves
+    through the overlay module so the writer, readers, and this scheduler
+    always agree on one location (incl. env override).
+    """
+    if spec.get("overlay_path"):
+        try:
+            from merid.risk.probability.tail_calibration_overlay import overlay_path
+
+            return str(overlay_path().relative_to(_ROOT))
+        except Exception:
+            return spec["overlay_path"]
+    return spec["path"]
+
+
+def _is_overlay_spec(spec: Dict[str, Any]) -> bool:
+    return bool(spec.get("overlay_path"))
+
+
+def _spec_for_artifact_name(name: str) -> Optional[Dict[str, Any]]:
+    for spec in _ARTIFACTS:
+        if spec.get("name") == name:
+            return spec
+    return None
+
+
+def _promote_refit_output(tmp_path: Path, artifact: Path, spec: Optional[Dict[str, Any]]) -> bool:
+    """Promote a finished refit's tmp output onto its target.
+
+    Overlay artifacts (2026-12-30 tail calibration) are written through the
+    integrity-sealed overlay writer — payload + sha256/schema sidecar, both
+    atomic — so a promoted overlay is always either fully valid or fully
+    absent to readers.  Everything else keeps the historical bare rename.
+    """
+    if spec is not None and _is_overlay_spec(spec):
+        try:
+            from merid.risk.probability.tail_calibration_overlay import (
+                write_overlay_atomic,
+            )
+
+            data = json.loads(tmp_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not data:
+                logger.warning("[CALIB-HEALTH] overlay refit output empty/not-object; not promoted")
+                return False
+            ok = write_overlay_atomic(
+                data, source="refit:" + str((spec.get("refit") or {}).get("script", "unknown"))
+            )
+            if ok:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            return ok
+        except Exception as exc:
+            logger.warning("[CALIB-HEALTH] overlay promote failed: %s", exc)
+            return False
+    try:
+        os.replace(tmp_path, artifact)
+        return True
+    except Exception as exc:
+        logger.warning("[CALIB-HEALTH] promote failed: %s", exc)
+        return False
+
+
 def artifact_health_report(now: Optional[float] = None) -> Dict[str, Any]:
     """Per-artifact freshness report.
 
@@ -124,9 +199,15 @@ def artifact_health_report(now: Optional[float] = None) -> Dict[str, Any]:
     now_ts = now if now is not None else time.time()
     out: Dict[str, Any] = {}
     for spec in _ARTIFACTS:
-        path = _ROOT / spec["path"]
+        # Overlay-backed artifacts (2026-12-30 tail calibration): freshness is
+        # tracked on the promote target, since that is the file refits must
+        # keep current and the file pricing actually reads.  The committed
+        # baseline is deliberately static — its age is not a health signal.
+        target_rel = _promote_target(spec) if spec.get("refit") else spec["path"]
+        path = _ROOT / target_rel
         entry: Dict[str, Any] = {
-            "path": spec["path"],
+            "path": target_rel,
+            "baseline_path": spec["path"] if spec.get("overlay_path") else None,
             "max_age_s": _max_age_s(spec),
             "exists": False,
             "age_s": None,
@@ -258,7 +339,7 @@ def _promote_or_clear_dead_refit_lock(spec: Dict[str, Any], now_ts: float) -> bo
     complete JSON tmp artifact it left behind (the writer emits json.dump only
     at the end) or clear the stale lock so a later tick can retry.
     """
-    artifact = _ROOT / spec["path"]
+    artifact = _ROOT / _promote_target(spec)
     script = _ROOT / (spec.get("refit") or {}).get("script", "")
     lock_path = _refit_lock_path(artifact)
     if not lock_path.exists():
@@ -282,13 +363,13 @@ def _promote_or_clear_dead_refit_lock(spec: Dict[str, Any], now_ts: float) -> bo
         try:
             data = json.loads(tmp_out.read_text(encoding="utf-8"))
             if isinstance(data, dict) and data:
-                os.replace(tmp_out, artifact)
-                promoted = True
-                logger.info(
-                    "[CALIB-HEALTH] promoted orphaned refit artifact %s -> %s",
-                    spec.get("name"),
-                    artifact.name,
-                )
+                if _promote_refit_output(tmp_out, artifact, spec):
+                    promoted = True
+                    logger.info(
+                        "[CALIB-HEALTH] promoted orphaned refit artifact %s -> %s",
+                        spec.get("name"),
+                        artifact.name,
+                    )
         except Exception:
             pass
     if not promoted and tmp_out is not None:
@@ -324,16 +405,16 @@ def _poll_refit_procs() -> None:
         tmp_path = Path(job["tmp"])
         artifact = Path(job["artifact"])
         if rc == 0 and tmp_path.exists():
-            try:
-                os.replace(tmp_path, artifact)
+            if _promote_refit_output(tmp_path, artifact, _spec_for_artifact_name(name)):
                 logger.info(
                     "[CALIB-HEALTH] promoted refit artifact %s -> %s",
                     name,
                     artifact.name,
                 )
-            except Exception as exc:
+            else:
                 logger.warning(
-                    "[CALIB-HEALTH] promote failed for %s: %s", name, exc
+                    "[CALIB-HEALTH] promote failed for %s; keeping prior artifact",
+                    name,
                 )
         else:
             logger.warning(
@@ -365,7 +446,7 @@ def _spawn_refit(spec: Dict[str, Any]) -> bool:
     if not script.exists():
         logger.warning("[CALIB-HEALTH] refit script missing: %s", script)
         return False
-    artifact = _ROOT / spec["path"]
+    artifact = _ROOT / _promote_target(spec)
     lock_path = _refit_lock_path(artifact)
     started_at = time.time()
     tmp_out = artifact.with_name(
