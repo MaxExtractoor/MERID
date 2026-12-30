@@ -253,6 +253,82 @@ def validate_dirty_tree() -> None:
         raise StartupValidationError(issues[0])
 
 
+# Minimum SQLite library version carrying the WAL-reset corruption fix
+# (2026-03-13).  The bug is a rare race between a checkpoint and a
+# concurrent write transaction in WAL mode, present in every release from
+# 3.7.0 through 3.51.2; a checkpoint can skip frames still needed in the
+# main database file, silently corrupting it.  MERID's exposure is above
+# average: several WAL writers and readers on shared files plus offline
+# checkpoints.  Upstream fix vehicles: 3.51.3+ mainline, or the 3.50.7 /
+# 3.44.6 backport series.  MERID deploys 3.55.0 via DLL replacement.
+_MIN_SQLITE_WAL_FIX = (3, 51, 3)
+# Backport series floor: a 3.50.x >= 3.50.7 or 3.44.x >= 3.44.6 library also
+# carries the fix even though it sorts below 3.51.3.
+_SQLITE_WAL_FIX_BACKPORTS = ((3, 50, 7), (3, 44, 6))
+
+
+def _sqlite_version_tuple() -> tuple:
+    import sqlite3
+
+    parts = []
+    for piece in sqlite3.sqlite_version.split("."):
+        digits = "".join(ch for ch in piece if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3])
+
+
+def _sqlite_has_wal_fix() -> bool:
+    ver = _sqlite_version_tuple()
+    if ver >= _MIN_SQLITE_WAL_FIX:
+        return True
+    for base in _SQLITE_WAL_FIX_BACKPORTS:
+        if ver[:2] == base[:2] and ver >= base:
+            return True
+    return False
+
+
+def validate_sqlite_wal_fix() -> None:
+    """Fail closed when the loaded SQLite library predates the WAL-reset fix.
+
+    Live-only, mirroring the dirty-tree gate: corruption risk is a live-money
+    integrity issue, and an unintended regression of the deployed DLL must
+    stop unattended restart rather than silently re-expose the fleet.
+    MERID_SQLITE_WAL_FIX_OVERRIDE=1 bypasses with a loud log (for controlled
+    rollback drills only).
+    """
+    env = os.getenv("MERID_ENV", "").strip().lower()
+    if env not in ("prod", "production"):
+        return
+    if not _is_live_trading_intent():
+        return
+
+    import sqlite3
+
+    if _sqlite_has_wal_fix():
+        logger.info(
+            "[SQLITE-WAL-FIX] OK: sqlite library %s carries the WAL-reset fix",
+            sqlite3.sqlite_version,
+        )
+        return
+
+    msg = (
+        "CRITICAL SAFETY VIOLATION: production live trading startup loaded "
+        f"SQLite library {sqlite3.sqlite_version}, which predates the WAL-reset "
+        "corruption fix (3.51.3+, or backports 3.50.7/3.44.6).  The deployed "
+        "sqlite3.dll replacement is missing or regressed -- restore it before "
+        "running live entries, or set MERID_SQLITE_WAL_FIX_OVERRIDE=1 with "
+        "documented approval."
+    )
+    override = os.getenv("MERID_SQLITE_WAL_FIX_OVERRIDE", "").strip().lower() in ("1", "true", "yes")
+    if override:
+        logger.critical("[SQLITE-WAL-FIX] OVERRIDE: %s", msg)
+        return
+    logger.critical(msg)
+    raise StartupValidationError(msg)
+
+
 def is_kalshi_15m_profile() -> bool:
     """Check if the active profile is kalshi_crypto_15m_v2.
     
@@ -541,6 +617,13 @@ def validate_production_startup() -> None:
 
     # Live money path must not contain uncommitted changes in production live mode.
     forbidden.extend(_check_dirty_tree())
+
+    # SQLite library must carry the WAL-reset corruption fix; a regressed or
+    # missing DLL replacement must block unattended live restart.
+    try:
+        validate_sqlite_wal_fix()
+    except StartupValidationError as exc:
+        forbidden.append(str(exc))
 
     if forbidden:
         error_msg = (

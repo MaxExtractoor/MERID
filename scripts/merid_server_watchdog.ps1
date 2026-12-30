@@ -221,6 +221,15 @@ $relaunchPendingOutcome = $false
 $lastWorkerRelaunch = [DateTime]::MinValue
 $workerDownSince = $null
 $lastAsofAlert = [DateTime]::MinValue
+$lastWalAlert = [DateTime]::MinValue
+$lastDiskAlert = [DateTime]::MinValue
+$walBreachSince = $null
+# 2026-12-30 postmortem follow-up: the 2026-12-29 livelock built up GRADUALLY
+# -- the WAL pinned and grew for hours before the wedge, and the legacy store
+# rotated out with 67MB unmerged.  Size alerts catch the drift phase.
+$WalAlertBytes = 104857600   # 100MB audit WAL
+$WalBreachMinutes = 10       # sustained breach before alerting
+$DiskFreeAlertBytes = 21474836480  # 20GB free floor (write volume ~2GB/day + archives)
 $MaxBackoffShift = 4  # 300s * 2^4 = 80min cap; still supervised, not abandoned
 
 # A supervisor must never die silently: trap terminating errors into the log
@@ -322,6 +331,35 @@ while ($true) {
             if ($sinceAlert -ge 60) {
                 $lastAsofAlert = Get-Date
                 Log "ALERT: evidence data_asof stale ${asofMin}min (>120) -- extraction pipeline not converging; check worker/extraction"
+            }
+        }
+    } catch {}
+    # audit WAL size alert: sustained breach only -- a checkpoint lag spike
+    # that clears within minutes is normal operation.
+    try {
+        $walFile = Join-Path $RepoRoot "data\decision_audit.db-wal"
+        $walNow = 0
+        if (Test-Path $walFile) { $walNow = (Get-Item $walFile).Length }
+        if ($walNow -ge $WalAlertBytes) {
+            if ($null -eq $walBreachSince) { $walBreachSince = Get-Date }
+            $breachMin = (New-TimeSpan -Start $walBreachSince -End (Get-Date)).TotalMinutes
+            $sinceWalAlert = (New-TimeSpan -Start $lastWalAlert -End (Get-Date)).TotalMinutes
+            if ($breachMin -ge $WalBreachMinutes -and $sinceWalAlert -ge 60) {
+                $lastWalAlert = Get-Date
+                Log "ALERT: audit WAL $([int]($walNow/1MB))MB sustained ${breachMin}min -- checkpoints not resetting the log; check pinned readers"
+            }
+        } else {
+            $walBreachSince = $null
+        }
+    } catch {}
+    # disk-free alert: write volume plus archives consume the spindle steadily.
+    try {
+        $free = (Get-PSDrive -Name C).Free
+        if ($free -lt $DiskFreeAlertBytes) {
+            $sinceDiskAlert = (New-TimeSpan -Start $lastDiskAlert -End (Get-Date)).TotalMinutes
+            if ($sinceDiskAlert -ge 60) {
+                $lastDiskAlert = Get-Date
+                Log "ALERT: disk free $([int]($free/1GB))GB below floor $([int]($DiskFreeAlertBytes/1GB))GB -- archives/write volume consuming the spindle"
             }
         }
     } catch {}

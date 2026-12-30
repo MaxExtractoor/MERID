@@ -381,6 +381,20 @@ _WAL_CHECKPOINT_DEFERRALS = int(
     os.environ.get("MERID_AUDIT_WAL_CHECKPOINT_DEFERRALS", "3")
 )
 
+# Scheduled full-reset cadence (2026-12-30 postmortem follow-up): PASSIVE
+# checkpoints merge frames but the -wal file itself is only zeroed when a
+# checkpoint completes with no readers mid-use — which in continuous
+# operation can stay rare indefinitely even when merges succeed, so the file
+# never physically shrinks.  Every _WAL_TRUNCATE_INTERVAL_S the scheduled
+# checkpoint uses TRUNCATE instead of PASSIVE, guaranteeing the on-disk WAL
+# footprint is reset on a cadence rather than depending on auto-checkpoint
+# luck or the oversized-WAL escalation path.  Cost is bounded: TRUNCATE
+# waits at most busy_timeout for readers, and post-2026-12-22 extraction
+# readers are short-lived scan-buffer bursts.  <=0 disables.
+_WAL_TRUNCATE_INTERVAL_S = float(
+    os.environ.get("MERID_AUDIT_WAL_TRUNCATE_EVERY_S", "21600")
+)
+
 # VM instructions between progress-handler callbacks on the evidence-refresh
 # read connection (sqlite3_progress_handler N parameter).  Small enough that a
 # runaway query is aborted promptly after its deadline, large enough that the
@@ -478,6 +492,10 @@ class DecisionAuditLedger:
         self._ckpt_exec_lock = threading.Lock()
         self._cycle_stats: Dict[str, Dict[str, Any]] = {}
         self._last_wal_checkpoint = 0.0
+        # Armed at boot time (not 0.0) so the first TRUNCATE-cadence checkpoint
+        # fires one interval into the process lifetime rather than competing
+        # with boot-time warmup/extraction catch-up load.
+        self._last_wal_truncate = time.time()
         self._ckpt_passive_deferrals = 0
         self._startup_checkpoint_done = False
         self._last_evidence_refresh = 0.0
@@ -5415,7 +5433,27 @@ class DecisionAuditLedger:
                 # checkpoint leaves the timestamp stale so the size trigger
                 # retries on the next heartbeat instead of waiting a full
                 # interval while the WAL keeps growing.
-                _deferred = self.wal_checkpoint("PASSIVE")
+                # 2026-12-30: when the TRUNCATE cadence is due, the scheduled
+                # slot uses TRUNCATE instead of PASSIVE — see
+                # _WAL_TRUNCATE_INTERVAL_S.  A deferred TRUNCATE falls back to
+                # the normal PASSIVE/escalation machinery; the cadence simply
+                # retries next slot.
+                _truncate_due = (
+                    _WAL_TRUNCATE_INTERVAL_S > 0
+                    and now - self._last_wal_truncate >= _WAL_TRUNCATE_INTERVAL_S
+                )
+                if _truncate_due:
+                    logger.info(
+                        "[DECISION-AUDIT-LEDGER] scheduled TRUNCATE checkpoint "
+                        "(cadence %.0fs, wal %.1fMB)",
+                        _WAL_TRUNCATE_INTERVAL_S,
+                        _wal_now / 1048576.0,
+                    )
+                _deferred = self.wal_checkpoint(
+                    "TRUNCATE" if _truncate_due else "PASSIVE"
+                )
+                if _truncate_due and not _deferred:
+                    self._last_wal_truncate = now
                 if not _deferred:
                     self._last_wal_checkpoint = now
                     self._ckpt_passive_deferrals = 0
