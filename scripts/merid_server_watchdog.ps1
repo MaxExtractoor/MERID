@@ -298,7 +298,6 @@ while ($true) {
     try {
         if (Test-EvidenceWorkerRunning) {
             $workerDownSince = $null
-$lastAsofAlert = [DateTime]::MinValue
         } else {
             if ($null -eq $workerDownSince) {
                 $workerDownSince = Get-Date
@@ -309,8 +308,7 @@ $lastAsofAlert = [DateTime]::MinValue
                 if ($downFor -ge ($PollSeconds * 2) -and $workerGap -ge $WorkerMinRelaunchGapSeconds) {
                     $lastWorkerRelaunch = Get-Date
                     Log "evidence worker missing for $([int]$downFor)s - relaunching"
-                    if (Start-EvidenceWorker) { $workerDownSince = $null
-$lastAsofAlert = [DateTime]::MinValue }
+                    if (Start-EvidenceWorker) { $workerDownSince = $null }
                 }
             }
         }

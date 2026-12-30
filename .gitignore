@@ -554,3 +554,4 @@ web/react/tsc_out*.txt
 # 2026-12-30: runtime overlay artifacts (tail-calibration refit target,
 # non-gated by design - see merid/risk/probability/tail_calibration_overlay.py)
 data/runtime/
+data/watchdog.heartbeat.json
