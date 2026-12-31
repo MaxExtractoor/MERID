@@ -214,14 +214,17 @@ class TestOrderStateMachine:
     
     @pytest.fixture
     def state_machine(self):
-        from merid.event_venues.kalshi.order_state_machine import get_order_state_machine
-        return get_order_state_machine()
+        from merid.event_venues.kalshi.order_state_machine import OrderStateMachine
+        OrderStateMachine._instance = None
+        OrderStateMachine._initialized = False
+        sm = OrderStateMachine()
+        return sm
     
     def test_allowed_transition_new_to_submitted(self, state_machine):
         """Test allowed transition NEW → SUBMITTED."""
         from merid.event_venues.kalshi.order_state_machine import OrderState, TransitionResult
         result = state_machine.attempt_transition(
-            order_id="order_123",
+            order_id="order_allowed_new_to_sub",
             to_state=OrderState.SUBMITTED,
             filled_qty=0
         )
@@ -230,9 +233,9 @@ class TestOrderStateMachine:
     def test_allowed_transition_submitted_to_partially_filled(self, state_machine):
         """Test allowed transition SUBMITTED → PARTIALLY_FILLED."""
         from merid.event_venues.kalshi.order_state_machine import OrderState, TransitionResult
-        state_machine.initialize_order("order_123", OrderState.SUBMITTED)
+        state_machine.initialize_order("order_sub_to_part", OrderState.SUBMITTED)
         result = state_machine.attempt_transition(
-            order_id="order_123",
+            order_id="order_sub_to_part",
             to_state=OrderState.PARTIALLY_FILLED,
             filled_qty=5
         )
@@ -241,10 +244,10 @@ class TestOrderStateMachine:
     def test_allowed_transition_partially_filled_to_filled(self, state_machine):
         """Test allowed transition PARTIALLY_FILLED → FILLED."""
         from merid.event_venues.kalshi.order_state_machine import OrderState, TransitionResult
-        state_machine.initialize_order("order_123", OrderState.PARTIALLY_FILLED)
-        state_machine._order_filled_qty["order_123"] = 5
+        state_machine.initialize_order("order_part_to_filled", OrderState.PARTIALLY_FILLED)
+        state_machine._order_filled_qty["order_part_to_filled"] = 5
         result = state_machine.attempt_transition(
-            order_id="order_123",
+            order_id="order_part_to_filled",
             to_state=OrderState.FILLED,
             filled_qty=10
         )
@@ -253,9 +256,9 @@ class TestOrderStateMachine:
     def test_rejected_transition_filled_to_partially_filled(self, state_machine):
         """Test rejected transition FILLED → PARTIALLY_FILLED (terminal regression)."""
         from merid.event_venues.kalshi.order_state_machine import OrderState, TransitionResult
-        state_machine.initialize_order("order_123", OrderState.FILLED)
+        state_machine.initialize_order("order_filled_to_part", OrderState.FILLED)
         result = state_machine.attempt_transition(
-            order_id="order_123",
+            order_id="order_filled_to_part",
             to_state=OrderState.PARTIALLY_FILLED,
             filled_qty=5
         )
@@ -265,10 +268,10 @@ class TestOrderStateMachine:
     def test_late_fill_after_cancelled(self, state_machine):
         """Test late fill after CANCELLED state."""
         from merid.event_venues.kalshi.order_state_machine import OrderState, TransitionResult
-        state_machine.initialize_order("order_123", OrderState.CANCELLED)
+        state_machine.initialize_order("order_cancelled_to_filled", OrderState.CANCELLED)
         # Transition to FILLED from CANCELLED is a late fill
         result = state_machine.attempt_transition(
-            order_id="order_123",
+            order_id="order_cancelled_to_filled",
             to_state=OrderState.FILLED,
             filled_qty=10
         )
@@ -278,10 +281,10 @@ class TestOrderStateMachine:
     def test_monotonicity_violation(self, state_machine):
         """Test monotonicity violation (filled_qty decreases)."""
         from merid.event_venues.kalshi.order_state_machine import OrderState, TransitionResult
-        state_machine.initialize_order("order_123", OrderState.PARTIALLY_FILLED)
-        state_machine._order_filled_qty["order_123"] = 10
+        state_machine.initialize_order("order_monotonicity_test", OrderState.PARTIALLY_FILLED)
+        state_machine._order_filled_qty["order_monotonicity_test"] = 10
         result = state_machine.attempt_transition(
-            order_id="order_123",
+            order_id="order_monotonicity_test",
             to_state=OrderState.PARTIALLY_FILLED,
             filled_qty=5
         )

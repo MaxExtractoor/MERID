@@ -65,7 +65,7 @@ jobs:
         MERID_PROFILE: kalshi_crypto_15m_v2
         MERID_TEST_MODE: 1
       run: |
-        pytest tests/kalshi_15m/ -m kalshi_15m -v --tb=short
+        python -m pytest tests/kalshi_15m/ -m kalshi_15m -v --tb=short
     
     - name: Run Kalshi venue tests
       env:

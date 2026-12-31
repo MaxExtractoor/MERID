@@ -3257,8 +3257,11 @@ _SEV0_SHADOW_LAST_LOG_TS = 0.0
 # the stale condition holds, so a healthy system emits NOTHING — indistinguishable
 # from the check never executing.  Count evaluations and emit a heartbeat so the
 # shadow rollout has positive evidence of execution before the enforce flip.
+# Also track heartbeat staleness: after the first evaluation has been observed,
+# if no heartbeat is emitted within 7200s (2x hourly period), emit an explicit alert.
 _SEV0_EVAL_COUNT = 0
 _SEV0_HEARTBEAT_LAST_TS = 0.0
+_SEV0_STALENESS_ALERT_LAST_TS = 0.0
 
 # In-flight order idempotency.  The same client_order_id must not be routed
 # concurrently; a second coroutine sees a duplicate and returns immediately.
@@ -17367,7 +17370,7 @@ async def _route_live_impl(
                     stale_series.append(series)
 
         if _ks_mode != "off":
-            global _SEV0_EVAL_COUNT, _SEV0_HEARTBEAT_LAST_TS
+            global _SEV0_EVAL_COUNT, _SEV0_HEARTBEAT_LAST_TS, _SEV0_STALENESS_ALERT_LAST_TS
             _SEV0_EVAL_COUNT += 1
             _hb_now = _time.monotonic()
             if _SEV0_EVAL_COUNT == 1:
@@ -17381,6 +17384,13 @@ async def _route_live_impl(
                 logger.info(
                     "[SEV-0-SHADOW-HEARTBEAT] evaluations=%d mode=%s current_stale=%d/%d",
                     _SEV0_EVAL_COUNT, _ks_mode, stale_count, total_count,
+                )
+            # Heartbeat-staleness alert: if evaluating orders for >2h without an hourly heartbeat, alert explicitly
+            if _SEV0_EVAL_COUNT > 1 and (_hb_now - _SEV0_HEARTBEAT_LAST_TS >= 7200.0) and (_hb_now - _SEV0_STALENESS_ALERT_LAST_TS >= 1800.0):
+                _SEV0_STALENESS_ALERT_LAST_TS = _hb_now
+                logger.error(
+                    "[SEV-0-SHADOW-HEARTBEAT-STALE] evaluations=%d but last heartbeat was %.0fs ago (>7200s threshold)",
+                    _SEV0_EVAL_COUNT, (_hb_now - _SEV0_HEARTBEAT_LAST_TS)
                 )
 
         if _ks_mode != "off" and total_count > 0 and (stale_count / total_count) >= _ks_threshold:

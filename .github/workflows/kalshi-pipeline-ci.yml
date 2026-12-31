@@ -187,7 +187,9 @@ jobs:
       run: |
         # 2026-10-18: dropped tests/test_kalshi_market_consensus.py - the
         # consensus module was deleted in Phase 1 (d30e2178).
-        pytest tests/test_formulas_source_of_truth.py tests/test_sprint_bc.py -v --cov=merid.formulas --cov-report=xml
+        # 2026-12-31: dropped tests/test_sprint_bc.py - the development-sprint
+        # completion-witness suites were deliberately deleted in 3eaa0bd2.
+        pytest tests/test_formulas_source_of_truth.py -v --cov=merid.formulas --cov-report=xml
     
     - name: Upload coverage
       uses: codecov/codecov-action@v4
