@@ -3202,6 +3202,37 @@ def validate_15m_series_availability() -> None:
         raise StartupValidationError(f"15m series availability validation failed: {e}")
 
 
+def _iter_effective_route_paths(routes, prefix: str = "", depth: int = 0):
+    """Yield effective route paths across fastapi/starlette route-shape versions.
+
+    Older fastapi/starlette flatten ``include_router`` into individual routes
+    exposing ``.path`` directly on ``app.routes``.  Newer versions (fastapi
+    >=0.162 / starlette 1.x) insert a nested ``_IncludedRouter`` object whose
+    routes live under ``original_router.routes`` with the include-time prefix
+    in ``include_context.prefix``.  starlette ``Mount`` objects nest further
+    routes under ``.app.routes``.  Iterating ``app.routes`` naively is blind
+    to every included route in the new shape, so isolation validation must
+    resolve both shapes.
+    """
+    if depth > 6:
+        return
+    for route in routes:
+        path = getattr(route, "path", None) or getattr(route, "path_format", None)
+        if isinstance(path, str):
+            yield prefix + path
+        original = getattr(route, "original_router", None)
+        if original is not None and hasattr(original, "routes"):
+            sub_prefix = getattr(getattr(route, "include_context", None), "prefix", "") or ""
+            yield from _iter_effective_route_paths(original.routes, prefix + sub_prefix, depth + 1)
+            continue
+        if not isinstance(path, str) and hasattr(route, "routes"):
+            yield from _iter_effective_route_paths(route.routes, prefix, depth + 1)
+            continue
+        mounted_app = getattr(route, "app", None)
+        if isinstance(path, str) and mounted_app is not None and hasattr(mounted_app, "routes"):
+            yield from _iter_effective_route_paths(mounted_app.routes, prefix + path, depth + 1)
+
+
 def check_router_isolation(application=None) -> None:
     """Validate that only allowed routers are registered for kalshi_crypto_15m_v2 profile.
 
@@ -3324,13 +3355,14 @@ def check_router_isolation(application=None) -> None:
             "/api/v1/domain-priority",
         ]
 
-        # Check all registered routes
+        # Check all registered routes (shape-agnostic across fastapi versions:
+        # fastapi >=0.162/starlette 1.x nest included routers as objects rather
+        # than flattening them into application.routes)
         violations = []
-        for route in application.routes:
-            if hasattr(route, 'path'):
-                for forbidden_prefix in forbidden_prefixes:
-                    if route.path.startswith(forbidden_prefix):
-                        violations.append(route.path)
+        for route_path in _iter_effective_route_paths(application.routes):
+            for forbidden_prefix in forbidden_prefixes:
+                if route_path.startswith(forbidden_prefix):
+                    violations.append(route_path)
 
         if violations:
             raise StartupValidationError(
