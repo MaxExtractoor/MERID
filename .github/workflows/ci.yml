@@ -681,7 +681,7 @@ jobs:
             --ignore=tests/ChatGPT --ignore=tests/Grok --ignore=tests/Perplexity --ignore=tests/Final_Draft \
             -v --tb=line --timeout=30 \
             --junitxml=reports/full-discovery.xml \
-            -x --maxfail=50 \
+            --maxfail=300 \
             > reports/full-discovery-pytest.log 2>&1 &
           TPID=$!
           ( sleep 1500; kill -KILL -- "-$TPID" 2>/dev/null; pkill -KILL -f "ci_pytest_hard_exit" 2>/dev/null ) &
