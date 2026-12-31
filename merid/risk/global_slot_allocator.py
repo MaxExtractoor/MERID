@@ -507,7 +507,7 @@ class GlobalSlotAllocator:
     # Hard limits (env-overridable only in the safer direction)
     MAX_EXPOSURE_USD = float(get_fixed_exposure_cap_usd())
     MIN_ENTRY_CENTS = max(25, _env_int_or_default("MERID_MIN_ENTRY_CENTS", 25))
-    MAX_ENTRY_CENTS = min(80, _env_int_or_default("MERID_MAX_ENTRY_CENTS", 80))
+    MAX_ENTRY_CENTS = min(89, _env_int_or_default("MERID_MAX_ENTRY_CENTS", 89))
     MAX_CONTRACTS_PER_ORDER = int(get_max_contracts_per_order())
     MAX_POSITIONS_PER_ASSET = int(get_max_positions_per_asset())
 

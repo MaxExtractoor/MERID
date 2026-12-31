@@ -501,7 +501,7 @@ def trendside_guard_enabled() -> bool:
 
 def _trend_min_label_age_s() -> float:
     """Seconds a confirmed label must persist before trend-side entries."""
-    return _env_float("MERID_REGIME_TREND_MIN_AGE_S", 60.0)
+    return _env_float("MERID_REGIME_TREND_MIN_AGE_S", 15.0)
 
 
 def _trend_extreme_z() -> float:
@@ -994,6 +994,9 @@ def strike_orbiter_block(
         return "strike_orbiter_unverified(bad_inputs)" if fail_closed else None
     # 50c is the breakeven price of a literal coin flip before costs; the
     # old 55c floor left the 50-54.99c knife-edge pocket unguarded.
+    max_tte = _env_float("MERID_ORBITER_MAX_TTE_S", 0.0)
+    if max_tte > 0 and tte is not None and math.isfinite(tte) and tte > max_tte:
+        return None
     if price < _env_float("MERID_ORBITER_MIN_PRICE_C", 50.0):
         return None
     try:
@@ -1007,7 +1010,7 @@ def strike_orbiter_block(
         return "strike_orbiter_unverified(rti_history_error)" if fail_closed else None
     if not obs or len(obs) < 10:
         return "strike_orbiter_unverified(insufficient_rti_history)" if fail_closed else None
-    min_crossings = int(_env_float("MERID_ORBITER_MIN_CROSSINGS", 2.0))
+    min_crossings = int(_env_float("MERID_ORBITER_MIN_CROSSINGS", 3.0))
     # 2026-12-15 (XRP knife-edge death replay): near-strike residence
     # fraction.  The crossing counter above only sees literal straddles —
     # but KXXRP15M-26DEC151400-00 (NO@60, settled YES, -60c) died in a
@@ -1022,10 +1025,10 @@ def strike_orbiter_block(
     # scale-free: fraction of trailing-window ticks within
     # ``MERID_ORBITER_NEAR_BP`` (default 15bp) of the strike.  Vetoes
     # when that fraction reaches ``MERID_ORBITER_NEAR_FRAC_MAX``
-    # (default 0.5).  Stable pins — the profitable converged cohort —
+    # (default 0.70).  Stable pins — the profitable converged cohort —
     # sit far from the strike the whole window and score ~0.
     near_bp = _env_float("MERID_ORBITER_NEAR_BP", 15.0)
-    near_frac_max = _env_float("MERID_ORBITER_NEAR_FRAC_MAX", 0.5)
+    near_frac_max = _env_float("MERID_ORBITER_NEAR_FRAC_MAX", 0.70)
     crossings = 0
     last_sign = 0
     near_ticks = 0

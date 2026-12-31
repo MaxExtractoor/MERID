@@ -7311,9 +7311,22 @@ async def _run_loop(self) -> None:
                     "KXDOGE": "DOGE",
                 }
                 
-                # Sum up notional exposure per asset
+                # Sum up notional exposure per asset (excluding expired markets)
+                from merid.event_venues.kalshi.market_filter import parse_expiry_from_ticker
+                _now_exp_ts = time.time()
+                _exp_buf_s = float(os.environ.get("MERID_SLOT_EXPIRY_BUFFER_SECONDS", "15"))
                 for market_id, position in all_positions.items():
                     if position.contracts > 0:
+                        try:
+                            _pos_exp_ts = parse_expiry_from_ticker(market_id)
+                        except Exception:
+                            _pos_exp_ts = 0.0
+                        if _pos_exp_ts > 0 and _now_exp_ts > _pos_exp_ts + _exp_buf_s:
+                            logger.debug(
+                                "[15m-LOOP] Skipping expired position notional: market=%s expiry=%.0f now=%.0f",
+                                market_id, _pos_exp_ts, _now_exp_ts,
+                            )
+                            continue
                         # Extract asset from ticker prefix
                         asset = None
                         for prefix, asset_name in asset_map.items():
@@ -11329,9 +11342,22 @@ async def _run_agent_grid_with_timeout(self, tick: int, trading_ready: bool = Tr
                 "KXDOGE": "DOGE",
             }
             
-            # Sum up notional exposure per asset
+            # Sum up notional exposure per asset (excluding expired markets)
+            from merid.event_venues.kalshi.market_filter import parse_expiry_from_ticker
+            _now_exp_ts2 = time.time()
+            _exp_buf_s2 = float(os.environ.get("MERID_SLOT_EXPIRY_BUFFER_SECONDS", "15"))
             for market_id, position in all_positions.items():
                 if position.contracts > 0:
+                    try:
+                        _pos_exp_ts2 = parse_expiry_from_ticker(market_id)
+                    except Exception:
+                        _pos_exp_ts2 = 0.0
+                    if _pos_exp_ts2 > 0 and _now_exp_ts2 > _pos_exp_ts2 + _exp_buf_s2:
+                        logger.debug(
+                            "[15M-LOOP] Skipping expired position notional: market=%s expiry=%.0f now=%.0f",
+                            market_id, _pos_exp_ts2, _now_exp_ts2,
+                        )
+                        continue
                     # Extract asset from ticker prefix
                     asset = None
                     for prefix, asset_name in asset_map.items():

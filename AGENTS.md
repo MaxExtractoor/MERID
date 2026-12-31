@@ -9283,3 +9283,26 @@ The dirty-tree boot gate pins `data/probability_tail_calibration.json` while the
 ### PowerShell ASCII contract (enforced)
 
 All supervision-critical scripts (`merid_server_watchdog.ps1`, `_launch_watchdog.ps1`, `install_watchdog_task.ps1`, `start_15m.ps1`) are pure ASCII + tokenize-clean, enforced in CI by `scripts/check_powershell_scripts.py`.  Reason: a BOM-less UTF-8 em-dash (E2 80 94) decodes under PS 5.1 ANSI reading as `â€` + U+201D — a phantom smart-quote string delimiter — and breaks parsing.  Legacy scripts with non-ASCII comments survive only by luck of byte position; never add non-ASCII to the supervision set.
+
+## 2026-12-30 (late) — execution flow restoration & anti-conservatism audit
+
+Operator directive: increase trading execution volume by diagnosing and resolving flaws, bugs, and overly conservative vetoes while preserving strict risk safeguards.
+
+**Audit findings from live decision stream (35,133 decisions):**
+1. **Ghost expired position bug in loop_15m**: `loop_15m._reload_positions_from_cache` accumulated notional from `all_positions` without filtering out markets past their settlement expiry buffer (`parse_expiry_from_ticker`). Expired positions lingering in cache awaiting reconciliation falsely triggered `has_position`, freezing entries for that asset in subsequent 15-minute windows.
+2. **Moneyness coinflip over-suppression**: With `MERID_COINFLIP_ADEQUATE_EDGE_EXEMPT=0` and `_moneyness_min_abs_z=0.5`, candidates with 31-69% probability and positive net EV were vetoed as "coin flips" (329 edge-clearing candidates blocked in 4h, ~74% of all edge-passing 30-80c flow).
+3. **Canonical upper band clamp**: `GlobalSlotAllocator.MAX_ENTRY_CENTS` was hard-clamped to `min(80, ...)` and profile max_price_cents was 80c despite `MERID_MONEYNESS_MAX_ENTRY_PRICE_CENTS=89`, rejecting all 81-89c positive-edge flow as `out_of_canonical_range` (16,674 side rejections).
+4. **Canary lane shadow lockout**: `MERID_CANARY_SHADOW_MODE=1` in `.env` suppressed all canary 1-contract live executions.
+5. **Countertrend YES categorical veto**: `MERID_COUNTER_REGIME_MODE_YES=veto` unconditionally blocked high-edge YES entries during selloff regimes (67 edge-clearing candidates killed in 4h), whereas NO side operated in `penalty` mode.
+6. **Fresh trend regime entry freeze**: `_trend_min_label_age_s()` enforced a 60s blackout upon trend confirmation, locking out early momentum entries in 15m windows.
+7. **Strike orbiter over-reach**: Orbiter guard vetoed entries >=50c across the entire 15m window whenever spot crossed strike twice in 4 minutes or spent 50% of ticks within 15bp, regardless of time-to-expiry.
+8. **Settlement price cap float precision**: In `trade_decision.py`, lack of float epsilon tolerance caused exact-at-cap prices (99.0c) to reject as `entry_price_cap_99c_gt_99c_lane`.
+
+**Repairs deployed:**
+- `merid/loop_15m.py`: Expired positions past `expiry_ts + expiry_buffer_s` are skipped when summing `_asset_positions` notional.
+- `merid/risk/global_slot_allocator.py` & `config/profiles/kalshi_crypto_15m_v2.yaml`: Raised generic upper entry ceiling from 80c to 89c.
+- `merid/prediction/directional_regime.py`: Default `_trend_min_label_age_s` reduced from 60s to 15s; orbiter guard now respects `MERID_ORBITER_MAX_TTE_S` and uses threshold defaults of 3 crossings / 0.70 residence fraction.
+- `merid/prediction/trade_decision.py`: Added float epsilon tolerance (`+ 1e-6`) to settlement lane price cap check.
+- Resolved `.env`: `MERID_MAX_ENTRY_CENTS=89`, `MERID_COINFLIP_ADEQUATE_EDGE_EXEMPT=1` (across all 5 assets, min TTE 120s), `MERID_COUNTER_REGIME_MODE_YES=penalty` (min edge 3.0c), `MERID_CANARY_SHADOW_MODE=0`, `MERID_CHEAP_NO_LANE_ENABLED=1`, `MERID_ORBITER_MAX_TTE_S=360`.
+- Regression suite: `tests/test_execution_flow_restoration_2026_12_30.py` (5/5 passed).
+

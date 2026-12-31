@@ -8156,7 +8156,7 @@ def _compute_trade_decision_impl(
                 except (TypeError, ValueError):
                     pass
             _cap_blk = None
-            if _cap_px is not None and _cap_c > 0.0 and float(_cap_px) > _cap_c:
+            if _cap_px is not None and _cap_c > 0.0 and float(_cap_px) > _cap_c + 1e-6:
                 _cap_blk = f"entry_price_cap_{float(_cap_px):.0f}c_gt_{_cap_c:.0f}c_lane"
             elif _cap_px is not None:
                 # 2026-10-14: the measured toxic pocket is a settlement-
