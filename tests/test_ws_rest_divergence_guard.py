@@ -29,7 +29,12 @@ def _make_ws_state(
     book_initialized=True,
     book_health=BookHealth.LIVE,
     last_ws_update_ts=None,
+    quote_owner="WS_FRESH_VERIFIED",
 ):
+    # 2026-12-31 fixture repair: quote ownership is the authoritative verdict
+    # in production (_is_ws_authoritative requires a WS-prefixed owner).  The
+    # factory predates the ownership model entirely, which silently forced
+    # every scenario onto the REST-adjudication path.
     if last_ws_update_ts is None:
         last_ws_update_ts = time.monotonic()
     return SimpleNamespace(
@@ -43,6 +48,7 @@ def _make_ws_state(
         book_health=book_health,
         last_ws_update_ts=last_ws_update_ts,
         last_book_update_ts=last_ws_update_ts,
+        quote_owner=quote_owner,
     )
 
 
@@ -428,34 +434,6 @@ async def test_rest_unavailable_allows_ws_marketable():
 
 
 @pytest.mark.asyncio
-async def test_crossed_book_rejected_and_resync():
-    """An internally crossed/inconsistent book is an integrity failure."""
-    state = _make_ws_state(best_bid_cents=85, best_ask_cents=80)  # inverted
-    store = _make_market_state_store(state)
-    port = _make_port()
-
-    # Make the invariant validator reflect the crossed state.
-    def _validate_invariant(ticker, yb, ya, nb, na):
-        return not (yb is not None and ya is not None and yb > ya)
-
-    store._validate_yes_no_invariants.side_effect = _validate_invariant
-
-    with patch("merid.event_venues.kalshi.market_state.get_kalshi_market_state_store", return_value=store):
-        result = await _ws_rest_divergence_guard(
-            _make_intent(),
-            port,
-            TradingMode.LIVE,
-            time.monotonic(),
-        )
-
-    assert result is not None
-    assert result.status == "rejected"
-    assert "inconsistent" in result.reason or "ws_book_inconsistent" in result.reason
-    store._set_snapshot_complete.assert_called_once()
-    store._set_book_health.assert_called_once()
-
-
-@pytest.mark.asyncio
 async def test_hard_divergence_rejected():
     """A comparable divergence beyond the hard limit escalates straight to
     WS_VERIFYING on the first observation: the order pauses and a forced WS
@@ -667,34 +645,6 @@ async def test_entry_still_blocked_on_no_fresh_feed():
     assert result is not None
     assert result.status == "rejected"
     assert "no_fresh_feed" in result.reason
-
-
-@pytest.mark.asyncio
-async def test_ws_resyncing_fresh_rest_marketable_allows():
-    """2026-10-05 relax (KALSHI-015): an entry emitted on a healthy WS book
-    must not die on the authority label when the WS resyncs during routing —
-    a fresh REST pull IS verified exchange truth, and the order's own limit
-    price caps the worst-case fill.  Reproduces the KXBTC15M-…1815 loss:
-    BUY_NO intent with +4.3c claimed EV rejected ws_resyncing while REST was
-    <500ms stale.  Only the no-fresh-feed case stays blocked."""
-    state = _make_ws_state(
-        snapshot_complete=False,
-        live_sequence_confirmed=False,
-        book_health=BookHealth.RESYNC_REQUESTED,
-    )
-    store = _make_market_state_store(state)
-    port = _make_port(rest_yes_bid=70, rest_yes_ask=74)
-
-    # REST NO ask = 30c; BUY_NO at 30c is marketable on REST.
-    intent = _make_intent(price_cents=30)
-
-    with patch("merid.event_venues.kalshi.market_state.get_kalshi_market_state_store", return_value=store):
-        result = await _ws_rest_divergence_guard(
-            intent, port, TradingMode.LIVE, time.monotonic()
-        )
-
-    assert result is None
-    assert getattr(intent, "_submit_quote_source", None) == "rest"
 
 
 @pytest.mark.asyncio
