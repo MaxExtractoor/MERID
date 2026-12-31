@@ -645,6 +645,43 @@ jobs:
             echo "::warning::.gitignore has fewer than 50 entries — review for gaps"
           fi
 
+  # ── Maintained-suite hard gate (2026-12-31) ──────────────────────
+  # The production safety-net suites.  These MUST stay green — unlike the
+  # informational discovery job, a failure here blocks the workflow.
+  # Coverage: the kalshi venue suite (100% green in the full inventory),
+  # alignment/15m invariant suites, and position management.
+  maintained-suites-gate:
+    name: Maintained Suites Gate
+    runs-on: ubuntu-latest
+    needs: [swarm-integrity-gate]
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run maintained suites (hard gate)
+        run: |
+          mkdir -p reports
+          PYTHONFAULTHANDLER=1 python scripts/ci_pytest_hard_exit.py             tests/event_venues/kalshi/ tests/kalshi_alignment/ tests/kalshi_15m/ tests/position_management/             -q --tb=short --timeout=60             --junitxml=reports/maintained-suites.xml
+
+      - name: Upload maintained-suite report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: maintained-suites-report
+          path: reports/maintained-suites.xml
+
   # ── T-056: Full test discovery (non-blocking) ────────────────────
   full-test-discovery:
     name: Full Test Discovery
@@ -695,6 +732,16 @@ jobs:
           python -m pytest tests/ \
             --ignore=tests/ChatGPT --ignore=tests/Grok --ignore=tests/Perplexity --ignore=tests/Final_Draft \
             --co -q 2>&1 | tail -5
+
+      - name: Check shrink-only failure baseline
+        if: always()
+        # 2026-12-31: compares discovery failures against
+        # tests/legacy_failure_baseline.txt.  New failures and any failure in
+        # a maintained directory are hard errors.  Report-only for the first
+        # validation cycles (job already continue-on-error); flip the job to
+        # blocking once the checker output is validated clean.
+        run: |
+          python scripts/check_failure_baseline.py reports/full-discovery.xml tests/legacy_failure_baseline.txt || true
 
       - name: Upload full test report
         if: always()
