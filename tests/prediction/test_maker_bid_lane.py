@@ -37,6 +37,15 @@ def _configure_lane(monkeypatch):
     # the generic maker_bid label — the "maker_bid" expectation below is
     # only meaningful with the provisional lane off.
     monkeypatch.setenv("MERID_PROVISIONAL_LANE", "0")
+    # Production rollbacks pinned in .env (2026-12), both defaulting opposite
+    # in code: MERID_DEAD_ZONE_ENABLED=0 turns off the blunt 30-80c mid-price
+    # block (the 46/54 queue modelled here sits at mid 50c, inside the zone),
+    # and MERID_EDGE_TTE_DEADZONE_PREMIUM_CENTS=0 waives the 2c mid-window
+    # reserve (these candidates run at TTE 300s, inside the 120-600s window).
+    # The tests pin queue-priced maker economics, not those production
+    # knobs — pin production truth so they are environment-independent.
+    monkeypatch.setenv("MERID_DEAD_ZONE_ENABLED", "0")
+    monkeypatch.setenv("MERID_EDGE_TTE_DEADZONE_PREMIUM_CENTS", "0")
 
 
 def _make_decision(decision_id: str = "test-mb", **kwargs):

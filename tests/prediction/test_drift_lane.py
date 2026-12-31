@@ -62,6 +62,12 @@ def _iso(tmp_path, monkeypatch):
     # (the cheap_no cohort 37-39c sits entirely inside the zone), so they
     # pin the production setting explicitly to stay environment-independent.
     monkeypatch.setenv("MERID_DEAD_ZONE_ENABLED", "0")
+    # Production runs MERID_LIVE_ENTRY_MAX_TTE_S=840 (.env) while the code
+    # default is 600s: the lane-admission cohorts under test sit at TTE
+    # 650-700s — inside the live window, outside the default — so the
+    # orthogonal TTE ceiling vetoed them in credential-free CI.  Module
+    # global read at call time, so setattr pins it regardless of import order.
+    monkeypatch.setattr(_td, "MERID_LIVE_ENTRY_MAX_TTE_S", 840.0)
     yield
 
 
