@@ -2,12 +2,12 @@
 # Python 3.11+
 
 # ── Core Framework ──────────────────────────────────────────────
-fastapi==0.162.0
+fastapi==0.135.1  # 2026-12-31 repinned DOWN to match production reality (operator directive); upgrade tracked as dated task in AGENTS.md
 uvicorn[standard]==0.54.0
 pydantic[email]==2.12.5
 pydantic-settings==2.16.2
 python-multipart==0.0.33
-starlette==1.10.0
+starlette==0.52.1  # matches production; CVE analysis in AGENTS.md upgrade task
 
 # ── Social Media / Notification Bots ───────────────────────────
 # X/Twitter OAuth 1.0a posting

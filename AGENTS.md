@@ -14,6 +14,60 @@ live_authorization_artifact: this file's front matter + resolved .env — both a
 
 # MERID Agent Notes
 
+## Dated task: fastapi/starlette upgrade — deadline 2026-02-28 (after SQLite stability window)
+
+2026-12-31 operator directive: test/CI repinned DOWN to production reality
+(fastapi 0.135.1 / starlette 0.52.1) so tests exercise what actually runs.
+The upgrade back to the 1.x line is a SCHEDULED task, not forgotten work.
+
+Security analysis performed 2026-12-31 (input to upgrade priority):
+
+- **CVE-2026-152758 (Low 3.7)**: Windows NTFS StaticFiles ADS read.  MERID
+  IS shape-applicable — Windows host, `web/main_15m_lean.py` mounts
+  StaticFiles at /assets and serves FileResponse.  Mitigating facts:
+  inspection of `web/react/dist` found ZERO alternate data streams in the
+  served tree (no exploit payload exists today), the dashboard binds
+  localhost with TrustedHostMiddleware DNS-rebinding protection, and impact
+  is limited to reading ADS metadata.  Residual risk: future served files
+  could acquire ADS (downloaded artifacts copied into dist/).
+- **CVE-2026-156195 (5.9)**: compound-parameter route regex DoS — NOT
+  applicable, no multi-parameter path segments in any production route.
+- **GHSA-7f5h-v6xp-fcq8 (High 7.5)**: Range-header FileResponse DoS — NOT
+  applicable, affects starlette <=0.49.0 only.
+- Both applicable-class CVEs are fixed only in starlette **1.11.2+** — the
+  0.x line receives no backport.  This is the upgrade driver.
+
+Upgrade prerequisites: (1) SQLite 3.55.0 replacement settled with no
+incidents; (2) the fastapi-1.x route-shape handling shipped in
+`_iter_effective_route_paths` (startup_validations) already covers the
+`include_router` nesting change — verify no OTHER code iterates app.routes
+at upgrade time; (3) full test pass on the repinned baseline first, then
+the upgrade in its own change with its own test pass.  If a served file
+ever appears with ADS attached, or the dashboard binding widens beyond
+localhost, this upgrade becomes urgent regardless of the calendar.
+
+## Kill-switch enforce-flip criteria (MERID_NO_LIVE_DATA_KILL_SWITCH) — pre-agreed 2026-12-31
+
+Operator directive: flip on evidence, not calendar.  ALL of:
+
+1. At least 3-5 days of shadow telemetry after the production restart that
+   first carries the shadow code (telemetry starts at restart; the clock
+   does not run before that).
+2. Coverage of at least one thin overnight session in the sample.
+3. Zero `[SEV-0-SHADOW]` would-reject events that human review judges to
+   be false positives (legitimately quiet markets misread as stale data).
+
+If shadow data shows would-rejects on genuinely quiet series: make the
+threshold PER-SERIES from typical update cadence (per-series cadence is
+measurable from the same telemetry) — do NOT just raise the global 5s.
+If shadow stays noisy: enforce on the priority series first, widen later.
+Asymmetry to keep in view: a false reject costs missed entries; a missing
+kill switch costs real money on stale data.
+
+After enforce: alert on reject counts so a misbehaving threshold surfaces
+within minutes (wire into the existing watchdog alert path).
+
+
 You are a senior Python engineer reviewing, modifying, debugging, validating, or operating the MERID Kalshi crypto 15-minute trading system.
 
 `auto_execution_mode: 1` is an explicit durable operator instruction to enable live Kalshi trading at the next production server restart. On every production startup, the system must perform the required startup preflight automatically. If preflight passes, it must transition to `LIVE_ENTRIES_ENABLED` and begin executing eligible trade decisions without requiring a separate approval token, manual release action, dashboard click, CLI command, or per-run operator confirmation.

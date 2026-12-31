@@ -22,7 +22,7 @@ from pathlib import Path
 TESTS_ROOT = Path(__file__).resolve().parent
 
 # Matches `Expiry 2026-10-15` / `expiry: 2026-10-15` inside xfail/defect text.
-_EXPIRY_RE = re.compile(r"[Ee]xpiry[:\s]+(\d{4})-(\d{2})-(\d{2})")
+_EXPIRY_RE = re.compile(r"[Ee]xpiry[:\s=]+(\d{4})-(\d{2})-(\d{2})")
 
 
 def _iter_expiry_markers():
