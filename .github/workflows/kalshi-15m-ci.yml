@@ -87,8 +87,10 @@ jobs:
         TPID=$!
         ( sleep 2700; kill -KILL -- "-$TPID" 2>/dev/null; pkill -KILL -f "pytest.*event_venues" 2>/dev/null ) &
         WPID=$!
-        wait $TPID
-        ec=$?
+        # Capture without tripping bash -e: a bare failing `wait` kills the
+        # shell before the diagnostic tail runs — hiding failure output.
+        ec=0
+        wait $TPID || ec=$?
         kill "$WPID" 2>/dev/null || true
         tail -60 venue-tests.log
         exit $ec
@@ -116,8 +118,8 @@ jobs:
         TPID=$!
         ( sleep 1200; kill -KILL -- "-$TPID" 2>/dev/null; pkill -KILL -f "ci_pytest_hard_exit" 2>/dev/null ) &
         WPID=$!
-        wait $TPID
-        ec=$?
+        ec=0
+        wait $TPID || ec=$?
         kill "$WPID" 2>/dev/null || true
         tail -40 recon-risk-tests.log
         exit $ec
