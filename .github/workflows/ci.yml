@@ -673,7 +673,7 @@ jobs:
       - name: Run maintained suites (hard gate)
         run: |
           mkdir -p reports
-          PYTHONFAULTHANDLER=1 python scripts/ci_pytest_hard_exit.py             tests/event_venues/kalshi/ tests/kalshi_alignment/ tests/kalshi_15m/ tests/position_management/             -q --tb=short --timeout=60             --junitxml=reports/maintained-suites.xml
+          PYTHONFAULTHANDLER=1 python scripts/ci_pytest_hard_exit.py             tests/event_venues/kalshi/ tests/kalshi_alignment/ tests/kalshi_15m/ tests/position_management/             -q --tb=short --timeout=60 -p randomly             --junitxml=reports/maintained-suites.xml
 
       - name: Upload maintained-suite report
         if: always()

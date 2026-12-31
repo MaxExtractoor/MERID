@@ -896,6 +896,35 @@ def reset_scalper_env_vars(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _restore_environ_after_test():
+    """Hermetic process environment per test.
+
+    The 2026-12 pollution inventory found diffuse env leakage: dozens of
+    tests write os.environ directly instead of using monkeypatch, and the
+    writes propagate into unrelated later tests in shared runs (inverse-
+    fragile passes, phantom credential availability, profile bleed).
+    Rather than converting every legacy write individually, snapshot and
+    restore the full environment around each test — in-test mutations stop
+    propagating by construction.  Module-import-time writes are unaffected
+    by design (they happen at collection, before any snapshot exists).
+    """
+    before = dict(os.environ)
+    yield
+    after = os.environ
+    for key in list(after.keys()):
+        if key not in before:
+            try:
+                del after[key]
+            except KeyError:
+                pass
+        elif after[key] != before[key]:
+            after[key] = before[key]
+    for key, value in before.items():
+        if key not in after:
+            after[key] = value
+
+
+@pytest.fixture(autouse=True)
 def _isolate_applied_fill_ids(tmp_path, monkeypatch):
     """Per-test applied-fill-id journal.
 
