@@ -12,7 +12,7 @@ This test validates the critical fixes applied on 2026-07-31 and 2026-08-22 to e
 """
 
 import pytest
-from merid.risk.global_slot_allocator import GlobalSlotAllocator, AllocationRequest
+from merid.risk.global_slot_allocator import GlobalSlotAllocator, AllocationRequest, get_max_contracts_per_order
 from merid.risk.profiles.global_allocator import GlobalAllocator, OrderCandidate
 
 
@@ -20,7 +20,13 @@ class Test1ContractAllocationRule:
     """Test suite for $1 allocation rule with 1 contract per asset enforcement."""
     
     def test_allocation_request_count_validation_entry(self):
-        """Test that AllocationRequest validates count in [1, 2] for entry orders."""
+        """Test that AllocationRequest validates count within the per-order cap for entry orders.
+
+        The cap is read from get_max_contracts_per_order() so the test stays
+        correct if the production cap is retuned (3 -> 6 happened in 2026).
+        """
+        max_contracts = get_max_contracts_per_order()
+
         # Valid entry order with count=1 should pass
         valid_request = AllocationRequest(
             agent_id="test_agent",
@@ -35,8 +41,8 @@ class Test1ContractAllocationRule:
         )
         assert valid_request.count == 1
 
-        # Valid entry order with count=3 should pass (2026-10-06: max 3 contracts per order)
-        valid_request_3 = AllocationRequest(
+        # Valid entry order at the cap should pass
+        valid_request_max = AllocationRequest(
             agent_id="test_agent",
             asset="BTC",
             ticker="KXBTC15M-TEST",
@@ -45,11 +51,11 @@ class Test1ContractAllocationRule:
             spread_cents=2,
             confidence=0.8,
             is_exit_order=False,
-            count=3
+            count=max_contracts
         )
-        assert valid_request_3.count == 3
+        assert valid_request_max.count == max_contracts
 
-        # Invalid entry order with count=4 should raise ValueError
+        # Invalid entry order one above the cap should raise ValueError
         with pytest.raises(ValueError) as exc_info:
             invalid_request = AllocationRequest(
                 agent_id="test_agent",
@@ -60,10 +66,10 @@ class Test1ContractAllocationRule:
                 spread_cents=2,
                 confidence=0.8,
                 is_exit_order=False,
-                count=4
+                count=max_contracts + 1
             )
-        assert "and 3" in str(exc_info.value)
-    
+        assert f"and {max_contracts}" in str(exc_info.value)
+
     def test_allocation_request_count_validation_exit(self):
         """Test that AllocationRequest allows count>1 for exit orders."""
         # Valid exit order with count=1 should pass
@@ -170,8 +176,10 @@ class Test1ContractAllocationRule:
 
         allocator.release_slot(slot_id_3)
 
-        # Invalid entry order with count=4 should raise ValueError at creation time
-        # (validation happens in AllocationRequest.__post_init__)
+        # Invalid entry order one above the cap should raise ValueError at
+        # creation time (validation happens in AllocationRequest.__post_init__).
+        # The cap is read dynamically so the test survives future retuning.
+        max_contracts = get_max_contracts_per_order()
         with pytest.raises(ValueError) as exc_info:
             invalid_request = AllocationRequest(
                 agent_id="test_agent",
@@ -182,10 +190,10 @@ class Test1ContractAllocationRule:
                 spread_cents=2,
                 confidence=0.8,
                 is_exit_order=False,
-                count=4
+                count=max_contracts + 1
             )
-        assert "and 3" in str(exc_info.value)
-    
+        assert f"and {max_contracts}" in str(exc_info.value)
+
     def test_global_slot_allocator_exit_order_bypass(self):
         """Test that exit orders bypass count validation in slot allocator."""
         allocator = GlobalSlotAllocator()
@@ -208,8 +216,15 @@ class Test1ContractAllocationRule:
         assert slot_id is None
     
     def test_global_allocator_count_filtering(self):
-        """Test that GlobalAllocator filters candidates with count outside [0.01, 3]."""
-        allocator = GlobalAllocator(venue_cap_usd=1.00, min_edge_pct=0.01)
+        """Test that GlobalAllocator filters candidates above the per-order count cap.
+
+        The cap is read from get_max_contracts_per_order() (production moved
+        3 -> 6 in 2026) so the test survives retuning.  Prices sit inside the
+        canonical admission band so only the COUNT stage can filter.
+        """
+        max_contracts = get_max_contracts_per_order()
+        # Generous venue cap: the knapsack must not interfere with count filtering.
+        allocator = GlobalAllocator(venue_cap_usd=5.00, min_edge_pct=0.01)
 
         candidates = [
             OrderCandidate(
@@ -229,8 +244,8 @@ class Test1ContractAllocationRule:
                 ticker="KXETH15M-TEST",
                 side="yes",
                 action="buy",
-                price_cents=10,
-                count=4,  # Invalid - exceeds max 3, should be filtered
+                price_cents=50,
+                count=max_contracts + 1,  # Invalid - exceeds cap, should be filtered
                 edge_pct=4.0,
                 confidence=0.7,
                 model_prob=0.55,
@@ -241,7 +256,7 @@ class Test1ContractAllocationRule:
                 ticker="KXSOL15M-TEST",
                 side="yes",
                 action="buy",
-                price_cents=20,
+                price_cents=50,
                 count=1,  # Valid
                 edge_pct=3.0,
                 confidence=0.6,
@@ -252,16 +267,16 @@ class Test1ContractAllocationRule:
 
         chosen = allocator.allocate(candidates, current_positions={})
 
-        # Only BTC and SOL should be chosen (ETH filtered due to count=4)
+        # Only BTC and SOL should be chosen (ETH filtered at the COUNT stage)
         assert len(chosen) == 2
         assets = [c.asset for c in chosen]
         assert "BTC" in assets
         assert "SOL" in assets
         assert "ETH" not in assets
 
-        # Verify all chosen have count within the per-order cap [0.01, 3]
+        # Verify all chosen have count within the per-order cap
         for candidate in chosen:
-            assert 1 <= candidate.count <= 3
+            assert 1 <= candidate.count <= max_contracts
     
     def test_position_slot_contracts_tracking(self):
         """Test that PositionSlot tracks contract count correctly."""

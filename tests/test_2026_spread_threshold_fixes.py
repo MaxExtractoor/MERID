@@ -56,7 +56,8 @@ def test_order_router_default_spread_threshold_20c():
         no_ask_cents=55,  # 20c NO spread
         yes_depth=5,
         no_depth=5,
-        min_depth_usd=0.0  # Disable depth check for this test
+        min_depth_usd=0.0,  # Disable depth check for this test
+        min_total_depth=0  # 2026-07-23 OBI depth gate: also disabled (parameter postdates the test)
     )
     
     # Should pass with 20c spread (default)
@@ -70,7 +71,8 @@ def test_order_router_default_spread_threshold_20c():
         no_ask_cents=55,  # 20c NO spread
         yes_depth=5,
         no_depth=5,
-        min_depth_usd=0.0  # Disable depth check for this test
+        min_depth_usd=0.0,  # Disable depth check for this test
+        min_total_depth=0  # 2026-07-23 OBI depth gate: also disabled (parameter postdates the test)
     )
     
     assert not result, "Should fail with 21c spread"
