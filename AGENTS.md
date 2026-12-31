@@ -50,10 +50,13 @@ localhost, this upgrade becomes urgent regardless of the calendar.
 
 Operator directive: flip on evidence, not calendar.  ALL of:
 
-1. At least 3-5 days of shadow telemetry after the production restart that
-   first carries the shadow code (telemetry starts at restart; the clock
-   does not run before that).
-2. Coverage of at least one thin overnight session in the sample.
+1. At least 3-5 days of shadow telemetry **starting from the first
+   `[SEV-0-SHADOW-ACTIVE]` marker** in the production logs.  The shadow code
+   loads at restart (2026-12-31 16:19 UTC), but the clock only starts when an
+   order actually reaches `_route_live_impl`.  In thin conditions this may
+   take hours; the window does not run before the marker appears.
+2. Coverage of at least one thin overnight session **that includes real router
+   traffic** in the sample.
 3. Zero `[SEV-0-SHADOW]` would-reject events that human review judges to
    be false positives (legitimately quiet markets misread as stale data).
 

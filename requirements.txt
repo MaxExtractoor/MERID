@@ -62,7 +62,7 @@ cachetools==5.5.0
 # ── System Monitoring ───────────────────────────────────────────
 psutil==7.2.2
 # ── Additional Observability ───────────────────────────────────
-prometheus-fastapi-instrumentator==8.1.0
+prometheus-fastapi-instrumentator==7.0.0  # repinned down for starlette 0.52.1 compat (8.x requires starlette>=1.0.0; upgrade with starlette)
 
 # ── CLI ─────────────────────────────────────────────────────────
 click==8.3.1
