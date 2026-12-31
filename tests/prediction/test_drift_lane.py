@@ -56,6 +56,12 @@ def _iso(tmp_path, monkeypatch):
     # economics — these floor-composition contracts are orthogonal to
     # calibration, and the fresh 2026-12-18 artifact shifted net edges.
     monkeypatch.setattr(_td, "MERID_TAIL_CALIBRATION_ENABLED", False)
+    # Production runs MERID_DEAD_ZONE_ENABLED=0 (.env, 2026-12): the blunt
+    # 30-80c mid-price block is disabled live, while the code default is on.
+    # These tests pin lane admission logic, not the dead-zone interaction
+    # (the cheap_no cohort 37-39c sits entirely inside the zone), so they
+    # pin the production setting explicitly to stay environment-independent.
+    monkeypatch.setenv("MERID_DEAD_ZONE_ENABLED", "0")
     yield
 
 

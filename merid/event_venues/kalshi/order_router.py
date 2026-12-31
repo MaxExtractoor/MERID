@@ -24474,7 +24474,10 @@ async def _route_order_async_impl(intent: OrderIntent) -> OrderResult:
     # lane/profile-owned upstream; a hard 10c floor would silently re-veto the
     # canary lane's full-range measurement domain after those gates passed.
     is_exit = getattr(intent, "reduce_only", False) or getattr(intent, "is_exit_order", False) or getattr(intent, "entry_or_exit", None) == "exit"
-    if intent.price_cents < 1 and intent.source != "hedge_engine" and not is_exit:
+    # Compare the validated numeric form, not the raw attribute: the canonical
+    # contract deliberately coerces numeric strings, and a raw str < int
+    # comparison crashes the router instead of rejecting cleanly.
+    if _async_price < 1 and intent.source != "hedge_engine" and not is_exit:
         latency = (_time.monotonic() - t0) * 1000
         logger.error(
             f"[MIN-PRICE-VIOLATION] Order rejected: price_cents={intent.price_cents} below 1c venue minimum | "

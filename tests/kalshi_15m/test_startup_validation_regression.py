@@ -80,7 +80,7 @@ class TestSpotServiceReadinessValidation:
     
     def test_spot_service_readiness_timeout(self):
         """Test that spot service readiness has a timeout."""
-        max_wait = 30.0  # 30s timeout as implemented
+        max_wait = 0.2  # fast timeout for unit tests (production uses 30s)
         
         # Simulate spot service never becoming ready
         spot_service = Mock()
@@ -97,7 +97,7 @@ class TestSpotServiceReadinessValidation:
             time.sleep(0.01)  # Small sleep for testing
         
         assert ready is False, "Spot service should timeout if not ready"
-        assert time.time() - start >= max_wait - 0.1, "Should wait for max_wait seconds"
+        assert time.time() - start >= max_wait - 0.05, "Should wait for max_wait seconds"
 
 
 class TestMarketStateHealthCheck:

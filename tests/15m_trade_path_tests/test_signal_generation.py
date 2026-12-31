@@ -11,6 +11,9 @@ import yaml
 from pathlib import Path
 
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
 def test_signal_generation_happy_path(mock_agent, mock_market_state, mock_spot_service, generate_signal):
     """Test signal generation under healthy conditions.
     
@@ -188,7 +191,7 @@ def test_signal_market_id_format(mock_agent, mock_market_state, mock_spot_servic
 
 def test_agent_grid_signal_mode_momentum_fvg():
     """Test that agent grid uses momentum_fvg signal mode (CRITICAL FIX #1)."""
-    agent_grid_path = Path("c:/Dev/MERID/config/kalshi_agent_grid.yaml")
+    agent_grid_path = REPO_ROOT / "config" / "kalshi_agent_grid.yaml"
     
     with open(agent_grid_path, 'r', encoding='utf-8') as f:
         agent_grid = yaml.safe_load(f)
@@ -205,7 +208,7 @@ def test_agent_grid_signal_mode_momentum_fvg():
 
 def test_agent_grid_no_max_spot_to_strike_pct():
     """Test that agent grid does not have max_spot_to_strike_pct (CRITICAL FIX #2)."""
-    agent_grid_path = Path("c:/Dev/MERID/config/kalshi_agent_grid.yaml")
+    agent_grid_path = REPO_ROOT / "config" / "kalshi_agent_grid.yaml"
     
     with open(agent_grid_path, 'r', encoding='utf-8') as f:
         agent_grid = yaml.safe_load(f)
@@ -219,7 +222,7 @@ def test_agent_grid_no_max_spot_to_strike_pct():
 
 def test_agent_grid_no_min_edge_fields():
     """Test that agent grid does not have min_edge fields (HIGH FIX #3)."""
-    agent_grid_path = Path("c:/Dev/MERID/config/kalshi_agent_grid.yaml")
+    agent_grid_path = REPO_ROOT / "config" / "kalshi_agent_grid.yaml"
     
     with open(agent_grid_path, 'r', encoding='utf-8') as f:
         agent_grid = yaml.safe_load(f)
@@ -239,7 +242,7 @@ def test_agent_grid_no_min_edge_fields():
 
 def test_profile_per_trade_risk_pct_3_percent():
     """Test that profile per_trade_risk_pct is DISABLED (fixed $2 exposure model)."""
-    profile_path = Path("c:/Dev/MERID/config/profiles/kalshi_crypto_15m_v2.yaml")
+    profile_path = REPO_ROOT / "config" / "profiles" / "kalshi_crypto_15m_v2.yaml"
 
     with open(profile_path, 'r', encoding='utf-8') as f:
         profile = yaml.safe_load(f)
@@ -258,7 +261,7 @@ def test_profile_per_trade_risk_pct_3_percent():
 
 def test_profile_dynamic_sizing_multipliers():
     """Test that profile dynamic_sizing multipliers are 2.0/1.0 (HIGH FIX #4)."""
-    profile_path = Path("c:/Dev/MERID/config/profiles/kalshi_crypto_15m_v2.yaml")
+    profile_path = REPO_ROOT / "config" / "profiles" / "kalshi_crypto_15m_v2.yaml"
     
     with open(profile_path, 'r', encoding='utf-8') as f:
         profile = yaml.safe_load(f)
@@ -272,7 +275,7 @@ def test_profile_dynamic_sizing_multipliers():
 
 def test_profile_max_cycle_risk_pct_5_percent():
     """Test that profile max_cycle_risk_pct is DISABLED (fixed $1 exposure model)."""
-    profile_path = Path("c:/Dev/MERID/config/profiles/kalshi_crypto_15m_v2.yaml")
+    profile_path = REPO_ROOT / "config" / "profiles" / "kalshi_crypto_15m_v2.yaml"
     
     with open(profile_path, 'r', encoding='utf-8') as f:
         profile = yaml.safe_load(f)
@@ -286,7 +289,7 @@ def test_profile_max_cycle_risk_pct_5_percent():
 
 def test_profile_max_contracts_hierarchy():
     """Test that profile has max_contracts hierarchy (fixed $2 exposure model)."""
-    profile_path = Path("c:/Dev/MERID/config/profiles/kalshi_crypto_15m_v2.yaml")
+    profile_path = REPO_ROOT / "config" / "profiles" / "kalshi_crypto_15m_v2.yaml"
 
     with open(profile_path, 'r', encoding='utf-8') as f:
         profile = yaml.safe_load(f)
@@ -306,7 +309,7 @@ def test_profile_max_contracts_hierarchy():
 
 def test_profile_no_tier_based_depth_thresholds():
     """Test that profile does not have tier-based depth thresholds (MEDIUM FIX #9)."""
-    profile_path = Path("c:/Dev/MERID/config/profiles/kalshi_crypto_15m_v2.yaml")
+    profile_path = REPO_ROOT / "config" / "profiles" / "kalshi_crypto_15m_v2.yaml"
     
     with open(profile_path, 'r', encoding='utf-8') as f:
         profile = yaml.safe_load(f)

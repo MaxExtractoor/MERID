@@ -15,6 +15,33 @@ from typing import Optional
 import time
 
 
+@pytest.fixture(autouse=True)
+def _mock_kalshi_config():
+    """Mock verify_kalshi_config to report valid credentials in CI (no on-disk keys)."""
+    with patch(
+        'merid.event_venues.kalshi.kalshi_config.verify_kalshi_config',
+        return_value=(True, None, Mock()),
+    ):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _reset_health_snapshot_cache():
+    """Clear the module-level health snapshot cache between tests.
+
+    get_kalshi_health_snapshot defaults to use_cache=True and stores the
+    built snapshot in _HEALTH_SNAPSHOT_CACHE with a TTL.  Without a reset the
+    first test's snapshot (e.g. a stalled-WS degradation) is served to every
+    later test regardless of their mocks.
+    """
+    import merid.event_venues.kalshi.health_snapshot as _hs
+    _hs._HEALTH_SNAPSHOT_CACHE = None
+    _hs._HEALTH_SNAPSHOT_TS = 0.0
+    yield
+    _hs._HEALTH_SNAPSHOT_CACHE = None
+    _hs._HEALTH_SNAPSHOT_TS = 0.0
+
+
 class TestHealthSnapshotDegradedModes:
     """Tests for health snapshot with degraded mode simulation."""
     

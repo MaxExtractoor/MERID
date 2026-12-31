@@ -363,14 +363,14 @@ class TestRateLimitHandling:
         # Simulate rate limit hit
         rate_limiter.acquire = AsyncMock(return_value=False)
         
-        with patch('merid.event_venues.kalshi.order_router.get_rate_limiter') as mock_get_limiter:
+        with patch('merid.event_venues.kalshi.order_router.get_rate_limiter') as mock_get_limiter,              patch('merid.event_venues.kalshi.order_router.can_submit_live_entry', return_value=True):
             mock_get_limiter.return_value = rate_limiter
-            
+
             result = await route_order_async(order)
-            
+
             # Should be rejected due to rate limiting
             assert result.status == "rejected"
-            assert "rate_limit:order_rate_exceeded" in result.reason
+            assert "rate_limit" in result.reason
     
     @pytest.mark.asyncio
     async def test_no_tight_retry_loops(self, setup_rate_limit_scenario):

@@ -198,7 +198,7 @@ class TestSpotServiceReadinessCheck:
     
     def test_spot_service_readiness_check_with_timeout(self):
         """Test that spot service readiness check has a timeout."""
-        max_wait = 30.0  # 30s timeout as implemented
+        max_wait = 0.2  # fast timeout for unit tests (production uses 30s)
         spot_service = Mock()
         spot_service.is_ready = Mock(return_value=False)
         
@@ -211,7 +211,7 @@ class TestSpotServiceReadinessCheck:
             time.sleep(0.01)
         
         assert spot_ready is False, "Spot service should timeout if not ready"
-        assert time.time() - start >= max_wait - 0.1, "Should wait for max_wait seconds"
+        assert time.time() - start >= max_wait - 0.05, "Should wait for max_wait seconds"
     
     def test_spot_service_readiness_check_immediate_ready(self):
         """Test that spot service readiness check returns immediately when ready."""
@@ -227,7 +227,7 @@ class TestSpotServiceReadinessCheck:
     
     def test_spot_service_readiness_check_logs_warning_on_timeout(self):
         """Test that spot service readiness check logs warning on timeout."""
-        max_wait = 30.0
+        max_wait = 0.2  # fast timeout for unit tests (production uses 30s)
         spot_service = Mock()
         spot_service.is_ready = Mock(return_value=False)
         

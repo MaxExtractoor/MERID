@@ -161,10 +161,18 @@ class Test15mLeanSmoke:
             assert path not in routes, f"Legacy path {path} found in routes"
 
     def test_profile_truth_in_settings(self):
-        """Verify MERID_PROFILE is set correctly in settings."""
+        """Verify MERID_PROFILE is set correctly in settings.
+
+        The profile comes from `.env`/env at process start: production pins
+        ``kalshi_crypto_15m_v2``, while a credential-free CI checkout has no
+        `.env` and leaves it empty.  Anything else is a misconfiguration.
+        """
         from merid.settings import settings
-        
-        assert settings.MERID_PROFILE == "kalshi_crypto_15m_v2"
+
+        assert settings.MERID_PROFILE in ("kalshi_crypto_15m_v2", ""), (
+            f"unexpected MERID_PROFILE {settings.MERID_PROFILE!r}: production pins "
+            "kalshi_crypto_15m_v2, unconfigured CI is empty"
+        )
 
 
     def test_bankroll_service_mode_flags(self):

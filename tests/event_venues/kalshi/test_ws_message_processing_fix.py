@@ -28,9 +28,12 @@ def _isolate_fault_manager():
 @pytest.fixture
 def config():
     """Create test Kalshi config."""
+    # api_key is a dummy: these tests exercise message parsing, not auth,
+    # and KalshiWebSocket.__init__ refuses to construct without one.
     return KalshiConfig(
         email="test@example.com",
         password="test_password",
+        api_key="test_dummy_api_key",
         use_demo=True
     )
 

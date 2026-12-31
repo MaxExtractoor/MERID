@@ -265,14 +265,14 @@ class TestPairCostArbitrage:
 class TestConfigChanges:
     """Test configuration file changes."""
     
-    def test_signal_mode_hybrid(self):
-        """Test that signal_mode is set to hybrid in config."""
+    def test_signal_mode_bachelier(self):
+        """Test that signal_mode is set to bachelier in config (production model)."""
         import yaml
         
         with open("config/profiles/kalshi_crypto_15m_v2.yaml", "r", encoding="utf-8") as f:
             config = yaml.safe_load(f)
         
-        assert config["signal_mode"] == "hybrid"
+        assert config["signal_mode"] == "bachelier"
         
     def test_arbitrage_pair_cost_threshold(self):
         """Test that arbitrage uses pair_cost_threshold_cents in config."""
@@ -322,16 +322,15 @@ class TestConfigChanges:
         assert config["risk_policy"]["per_asset_atr_multiplier"]["BTC"] == 1.5
         
     def test_correlation_tracking_btc_bias(self):
-        """Test that correlation tracking is enabled with BTC sentiment biasing."""
+        """Test correlation tracking configuration in profile."""
         import yaml
         
         with open("config/profiles/kalshi_crypto_15m_v2.yaml", "r", encoding="utf-8") as f:
             config = yaml.safe_load(f)
         
         assert "correlation_tracking" in config
-        assert config["correlation_tracking"]["enabled"] is True
-        assert config["correlation_tracking"]["btc_sentiment_bias_enabled"] is True
-        assert config["correlation_tracking"]["btc_bias_threshold"] == 0.60
+        # Disabled in production profile: placeholder for future implementation
+        assert config["correlation_tracking"]["enabled"] is False
 
 
 class TestProfileDefaults:

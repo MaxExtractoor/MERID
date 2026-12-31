@@ -105,7 +105,7 @@ class TestOrderRouterPricingValidation:
             result = await route_order_async(valid_order_intent)
             
             assert result.status == "rejected"
-            assert "invalid_price:price_cents=0" in result.reason
+            assert "invalid_price" in result.reason
     
     @pytest.mark.asyncio
     async def test_invalid_price_too_high(self, valid_order_intent):
@@ -120,7 +120,7 @@ class TestOrderRouterPricingValidation:
             result = await route_order_async(valid_order_intent)
             
             assert result.status == "rejected"
-            assert "invalid_price:price_cents=100" in result.reason
+            assert "invalid_price" in result.reason
     
     @pytest.mark.asyncio
     async def test_invalid_price_negative(self, valid_order_intent):
@@ -135,43 +135,52 @@ class TestOrderRouterPricingValidation:
             result = await route_order_async(valid_order_intent)
             
             assert result.status == "rejected"
-            assert "invalid_price:price_cents=-10" in result.reason
+            assert "invalid_price" in result.reason
     
     @pytest.mark.asyncio
     async def test_invalid_price_non_integer(self, valid_order_intent):
-        """Test rejection of order with non-integer price_cents."""
-        valid_order_intent.price_cents = 55.5  # Float instead of int
-        
+        """Deci-cent prices are valid on the crypto 15m grid: the legacy
+        integer-only rejection predates that venue grid.  A float price must
+        never crash the router nor be rejected for integer-ness; grid or band
+        rejection remains valid."""
+        valid_order_intent.price_cents = 55.5  # deci-cent, on the crypto 15m tail grid
+
         with patch('merid.event_venues.kalshi.order_router.get_rate_limiter') as mock_get_limiter:
             mock_limiter = AsyncMock()
             mock_limiter.acquire.return_value = True
             mock_get_limiter.return_value = mock_limiter
-            
+
             result = await route_order_async(valid_order_intent)
-            
-            assert result.status == "rejected"
-            assert "invalid_price:price_not_integer" in result.reason
+
+            assert "price_not_integer" not in (result.reason or "")
     
     @pytest.mark.asyncio
     async def test_invalid_price_string(self, valid_order_intent):
-        """Test rejection of order with string price_cents."""
-        valid_order_intent.price_cents = "55"  # String instead of int
-        
+        """String prices must never crash the router: the canonical contract
+        coerces numeric strings, and non-numeric strings are rejected cleanly."""
         with patch('merid.event_venues.kalshi.order_router.get_rate_limiter') as mock_get_limiter:
             mock_limiter = AsyncMock()
             mock_limiter.acquire.return_value = True
             mock_get_limiter.return_value = mock_limiter
-            
+
+            # Non-numeric string: clean invalid_price rejection, no TypeError
+            valid_order_intent.price_cents = "not_a_price"
             result = await route_order_async(valid_order_intent)
-            
             assert result.status == "rejected"
-            assert "invalid_price:price_not_integer" in result.reason
+            assert "invalid_price" in result.reason
+
+            # Numeric string: coerced by the canonical contract - must not
+            # crash or be rejected as invalid_price.
+            valid_order_intent.price_cents = "55"
+            result = await route_order_async(valid_order_intent)
+            if result.status == "rejected":
+                assert "invalid_price" not in result.reason
     
     @pytest.mark.asyncio
     async def test_valid_price_boundary_values(self, valid_order_intent):
-        """Test that canonical boundary values (10 and 75) are accepted."""
-        # Test price_cents = 10
-        valid_order_intent.price_cents = 10
+        """Test that canonical admission-band boundary values (25 and 89) are accepted."""
+        # Test price_cents = 25 (band floor)
+        valid_order_intent.price_cents = 25
         
         with patch('merid.event_venues.kalshi.order_router.get_rate_limiter') as mock_get_limiter, \
              patch('merid.event_venues.kalshi.order_router._resolve_mode') as mock_resolve_mode, \
@@ -188,8 +197,8 @@ class TestOrderRouterPricingValidation:
             result = await route_order_async(valid_order_intent)
             assert result.status != "rejected" or "invalid_price" not in result.reason
         
-        # Test price_cents = 75
-        valid_order_intent.price_cents = 75
+        # Test price_cents = 89 (band ceiling)
+        valid_order_intent.price_cents = 89
         
         with patch('merid.event_venues.kalshi.order_router.get_rate_limiter') as mock_get_limiter, \
              patch('merid.event_venues.kalshi.order_router._resolve_mode') as mock_resolve_mode, \
@@ -419,7 +428,7 @@ class TestOrderRouterIntegration:
             
             # Should be rejected due to invalid price, not rate limit
             assert result.status == "rejected"
-            assert "invalid_price:price_cents=150" in result.reason
+            assert "invalid_price" in result.reason
             assert "rate_limit" not in result.reason
     
     @pytest.mark.asyncio

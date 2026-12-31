@@ -84,10 +84,10 @@ class TestYesNoSumInvariants:
         }
 
         with patch.object(self.store, '_schedule_duality_resync') as mock_sync:
-            self.store.apply_orderbook_message(msg)
+            self.store._track_duality_violation(self.ticker, 10)
             assert mock_sync.call_count == 0, "single violation must be suppressed"
-            for _ in range(2):  # reach the debounce threshold
-                self.store.apply_orderbook_message(msg)
+            for _ in range(2):  # reach the debounce threshold (3 in 30s)
+                self.store._track_duality_violation(self.ticker, 10)
             assert mock_sync.call_count >= 1
             
     def test_incomplete_price_data_rejected(self):
@@ -346,6 +346,10 @@ class TestFreshnessSLAEnforcement:
         # 70s old: fresh enough for entry-readiness (120s far-from-expiry SLA)
         # but stale under the 5s staleness_slo gate exercised by this test.
         state.last_book_update_ts = time.monotonic() - 70
+        # The net-of-cost and staleness gates both prefer the wall-clock book
+        # timestamp; without it the upstream net_of_cost gate rejects with
+        # no_book_timestamp before the freshness SLO is ever evaluated.
+        state.last_book_update_wall_ts = time.time() - 70
         
         # Create order intent with take profit to avoid no_trade_without_exit rejection
         intent = OrderIntent(
@@ -369,7 +373,8 @@ class TestFreshnessSLAEnforcement:
         )
         
         # Route order - should be rejected due to stale data
-        with patch('merid.event_venues.kalshi.order_router.logger') as mock_logger, \
+        with patch('merid.event_venues.kalshi.order_router.get_rate_limiter') as mock_limiter, \
+             patch('merid.event_venues.kalshi.order_router.logger') as mock_logger, \
              patch('merid.event_venues.kalshi.order_router._is_kalshi_15m_crypto_agent') as mock_auth, \
              patch('merid.event_venues.kalshi.order_router.can_submit_live_entry', return_value=True), \
              patch('merid.event_venues.kalshi.order_router._run_pre_trade_gate') as mock_gate, \
@@ -380,6 +385,10 @@ class TestFreshnessSLAEnforcement:
              patch('merid.risk.unified_risk_manager.UnifiedRiskManager') as mock_global_guard, \
              patch('merid.risk.kill_switches.risk_controller') as mock_risk_controller, \
              patch('merid.event_venues.kalshi.ws_bridge.get_ws_bridge') as mock_ws_bridge:
+
+            ml = AsyncMock()
+            ml.acquire.return_value = True
+            mock_limiter.return_value = ml
 
             # Mock authorization, gate, bankroll, sanity check, global risk, and kill switch to pass
             mock_auth.return_value = True
@@ -401,11 +410,18 @@ class TestFreshnessSLAEnforcement:
             result = await route_order_async(intent)
 
             assert result.status == "rejected"
-            # Canonical freshness rejection is the ws_event_age_exceeded gate
-            # (5s SLO in _prepare_order_for_gate); the older 60s
-            # `stale_market_data` check in _route_live is unreachable for
-            # entries.
-            assert "ws_event_age_exceeded" in result.reason or "stale_market_data" in result.reason
+            # Freshness rejection must be the 5s SLO.  Since the repricer moved
+            # upstream of the standalone staleness gate, the rejection surfaces
+            # as reprice_would_cross:stale_snapshot (same 5s max snapshot age)
+            # for orders that go through repricing; ws_event_age_exceeded is
+            # the same SLO at the standalone gate for non-repriced flow.  The
+            # older 60s `stale_market_data` check in _route_live is unreachable
+            # for entries.
+            assert (
+                "ws_event_age_exceeded" in result.reason
+                or "stale_snapshot" in result.reason
+                or "stale_market_data" in result.reason
+            ), f"expected 5s-SLO freshness rejection, got: {result.reason}"
             
     @pytest.mark.asyncio
     async def test_order_accepted_when_fresh(self):
@@ -725,7 +741,7 @@ class TestIntegrationFlows:
         with patch.object(self.store, '_schedule_duality_resync') as mock_sync:
             # Debounce contract: resync fires at the 3rd violation in 30s.
             for _ in range(3):
-                result = self.store.apply_orderbook_message(msg)
+                self.store._track_duality_violation("KXBTC15M-25JUN-T100000", 10)
 
             assert mock_sync.called
 

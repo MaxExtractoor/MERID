@@ -119,12 +119,14 @@ def test_bid_basis_reserve_is_charged(monkeypatch):
         fee_per_contract_cents=0.5,
         entry_price_basis="bid",
         adverse_selection_reserve=0.0,
+        p_yes_model=0.59,
     )
     hair = _make_decision(
         decision_id="test-mb-r2",
         fee_per_contract_cents=0.5,
         entry_price_basis="bid",
         adverse_selection_reserve=0.02,
+        p_yes_model=0.59,
     )
     assert float(hair.net_edge) == pytest.approx(
         float(base.net_edge) - 0.015, abs=1e-6  # max(0,0.5c)=0.5c vs 2c
@@ -139,12 +141,14 @@ def test_bid_basis_reserve_is_charged(monkeypatch):
         fee_per_contract_cents=0.5,
         entry_price_basis="bid",
         adverse_selection_reserve=0.02,
+        p_yes_model=0.59,
     )
     zero = _make_decision(
         decision_id="test-mb-r4",
         fee_per_contract_cents=0.5,
         entry_price_basis="bid",
         adverse_selection_reserve=0.0,
+        p_yes_model=0.59,
     )
     # max(prior, measured) = 3c for both -> identical net edge.
     assert float(meas.net_edge) == pytest.approx(
@@ -168,6 +172,7 @@ def test_candidate_economics_carry_authoritative_maker_costs(monkeypatch):
         fee_per_contract_cents=0.5,
         entry_price_basis="bid",
         adverse_selection_reserve=0.02,
+        p_yes_model=0.59,
     )
 
     import merid.prediction.agent_grid_15m as agent_grid
