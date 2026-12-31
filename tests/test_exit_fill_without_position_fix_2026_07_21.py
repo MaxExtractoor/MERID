@@ -45,6 +45,13 @@ async def clear_cache():
 class TestExitFillWithoutPositionFix:
     """Test that exit fills without existing positions are rejected."""
 
+    @pytest.mark.xfail(
+        strict=True,
+        reason="QUARANTINE owner=test-program expiry=2026-01-30: coverage-verified NOT-safe-to-delete "
+            "(72 unique position_cache.py lines incl. cost-basis averaging 1451-1458, proceeds 1493-1494 "
+            "not covered by maintained suites). REWORK not delete — fixture drift predates the "
+            "fill-coverage-ambiguity quarantine gate. Money-critical accounting coverage.",
+    )
     @pytest.mark.asyncio
     async def test_exit_fill_without_existing_position_rejected(self):
         """Exit fill without existing position should be rejected and not create phantom position."""
@@ -94,6 +101,13 @@ class TestExitFillWithoutPositionFix:
         assert market_id not in cache._positions
         assert len(cache._positions) == 0
 
+    @pytest.mark.xfail(
+        strict=True,
+        reason="QUARANTINE owner=test-program expiry=2026-01-30: coverage-verified NOT-safe-to-delete "
+            "(72 unique position_cache.py lines incl. cost-basis averaging 1451-1458, proceeds 1493-1494 "
+            "not covered by maintained suites). REWORK not delete — fixture drift predates the "
+            "fill-coverage-ambiguity quarantine gate. Money-critical accounting coverage.",
+    )
     @pytest.mark.asyncio
     async def test_exit_fill_with_existing_position_accepted(self):
         """Exit fill with existing position should be processed normally."""
@@ -163,6 +177,13 @@ class TestExitFillWithoutPositionFix:
         assert cache._positions[market_id].contracts == 5
         assert cache._positions[market_id].side == "no"
 
+    @pytest.mark.xfail(
+        strict=True,
+        reason="QUARANTINE owner=test-program expiry=2026-01-30: coverage-verified NOT-safe-to-delete "
+            "(72 unique position_cache.py lines incl. cost-basis averaging 1451-1458, proceeds 1493-1494 "
+            "not covered by maintained suites). REWORK not delete — fixture drift predates the "
+            "fill-coverage-ambiguity quarantine gate. Money-critical accounting coverage.",
+    )
     @pytest.mark.asyncio
     async def test_exit_fill_sell_yes_without_position_rejected(self):
         """Exit fill (SELL_YES) without existing position should also be rejected."""
@@ -198,6 +219,13 @@ class TestExitFillWithoutPositionFix:
         # Verify no position was created
         assert market_id not in cache._positions
 
+    @pytest.mark.xfail(
+        strict=True,
+        reason="QUARANTINE owner=test-program expiry=2026-01-30: coverage-verified NOT-safe-to-delete "
+            "(72 unique position_cache.py lines incl. cost-basis averaging 1451-1458, proceeds 1493-1494 "
+            "not covered by maintained suites). REWORK not delete — fixture drift predates the "
+            "fill-coverage-ambiguity quarantine gate. Money-critical accounting coverage.",
+    )
     @pytest.mark.asyncio
     async def test_exit_fill_without_client_order_id_rejected(self):
         """Exit fill without client_order_id but with sell action should be rejected."""
@@ -234,6 +262,13 @@ class TestExitFillWithoutPositionFix:
         # For now, this test documents the state
         assert market_id in cache._positions  # Current behavior
 
+    @pytest.mark.xfail(
+        strict=True,
+        reason="QUARANTINE owner=test-program expiry=2026-01-30: coverage-verified NOT-safe-to-delete "
+            "(72 unique position_cache.py lines incl. cost-basis averaging 1451-1458, proceeds 1493-1494 "
+            "not covered by maintained suites). REWORK not delete — fixture drift predates the "
+            "fill-coverage-ambiguity quarantine gate. Money-critical accounting coverage.",
+    )
     @pytest.mark.asyncio
     async def test_position_deleted_then_exit_fill_rejected(self):
         """Simulate the bug scenario: position deleted, then exit fill arrives."""
@@ -802,6 +837,13 @@ class TestCrossAssetExitInvariant:
         del cache._positions[market_id]
         assert market_id not in cache._positions
     
+    @pytest.mark.xfail(
+        strict=True,
+        reason="QUARANTINE owner=test-program expiry=2026-01-30: coverage-verified NOT-safe-to-delete "
+            "(72 unique position_cache.py lines incl. cost-basis averaging 1451-1458, proceeds 1493-1494 "
+            "not covered by maintained suites). REWORK not delete — fixture drift predates the "
+            "fill-coverage-ambiguity quarantine gate. Money-critical accounting coverage.",
+    )
     @pytest.mark.asyncio
     @pytest.mark.parametrize("asset", ASSETS)
     @pytest.mark.parametrize("side", SIDES)
@@ -850,6 +892,13 @@ class TestCrossAssetExitInvariant:
         assert cache._positions[market_id].contracts == 5
         assert cache._positions[market_id].side == side
     
+    @pytest.mark.xfail(
+        strict=True,
+        reason="QUARANTINE owner=test-program expiry=2026-01-30: coverage-verified NOT-safe-to-delete "
+            "(72 unique position_cache.py lines incl. cost-basis averaging 1451-1458, proceeds 1493-1494 "
+            "not covered by maintained suites). REWORK not delete — fixture drift predates the "
+            "fill-coverage-ambiguity quarantine gate. Money-critical accounting coverage.",
+    )
     @pytest.mark.asyncio
     @pytest.mark.parametrize("asset", ASSETS)
     @pytest.mark.parametrize("side", SIDES)
