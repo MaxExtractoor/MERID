@@ -3251,6 +3251,9 @@ except ImportError:
 
 logger = get_logger("merid.event_venues.kalshi.order_router")
 
+# Rate-limit state for SEV-0 no-live-data shadow telemetry (monotonic seconds).
+_SEV0_SHADOW_LAST_LOG_TS = 0.0
+
 # In-flight order idempotency.  The same client_order_id must not be routed
 # concurrently; a second coroutine sees a duplicate and returns immediately.
 _IN_FLIGHT_COIDS: set[str] = set()
@@ -17307,15 +17310,40 @@ async def _route_live_impl(
 
     # SEV-0 FIX: Global kill switches — halt all trading on system-wide issues
     try:
-        # Check 1: No live data kill switch
+        # Check 1: No live data kill switch.
+        #
+        # Born disabled in the 2026-06 15m-stack bring-up ("allow trading during
+        # warmup", commit 05f84947) and never enabled — the condition was
+        # literally `if False:` and the staleness computation below was dead
+        # work.  Re-enabled 2026-12-31 as a shadow-first rollout gated by
+        # MERID_NO_LIVE_DATA_KILL_SWITCH:
+        #   shadow  (default) — compute the condition and emit rate-limited
+        #           [SEV-0-SHADOW] would-reject telemetry, never reject.
+        #   enforce — reject entries while the condition holds.
+        #   off     — pre-2026-12-31 disabled behavior.
+        # Exit orders are always exempt: blocking exits traps positions, and a
+        # data-plane failure is exactly when exit freedom matters most.
+        # Entries already carry a per-order 90s snapshot-staleness rejection
+        # above; this switch is the system-wide correlated-failure layer.
         from merid.event_venues.kalshi.market_state import get_kalshi_market_state_store
         store = get_kalshi_market_state_store()
-        
+
+        _ks_mode = os.environ.get("MERID_NO_LIVE_DATA_KILL_SWITCH", "shadow").strip().lower()
+        try:
+            _ks_stale_s = float(os.environ.get("MERID_NO_LIVE_DATA_STALE_S", "5.0"))
+        except Exception:
+            _ks_stale_s = 5.0
+        try:
+            _ks_threshold = float(os.environ.get("MERID_NO_LIVE_DATA_KILL_THRESHOLD", "0.8"))
+        except Exception:
+            _ks_threshold = 0.8
+
         # Priority series for kill switch check
         priority_series = ["KXBTC15M", "KXETH15M", "KXSOL15M", "KXXRP15M", "KXDOGE15M"]
         stale_count = 0
         total_count = 0
-        
+        stale_series = []
+
         for series in priority_series:
             # Find any active market for this series
             series_markets = [k for k in store._states.keys() if k.startswith(series)]
@@ -17325,27 +17353,40 @@ async def _route_live_impl(
                 # orderbook timestamp only; catalog metadata is not a quote refresh.
                 series_stale = all(
                     (s is None or not s.executable or
-                     (_time.monotonic() - (s.last_book_update_ts or 0)) > 5.0)
+                     (_time.monotonic() - (s.last_book_update_ts or 0)) > _ks_stale_s)
                     for s in [store.get(k) for k in series_markets]
                 )
                 if series_stale:
                     stale_count += 1
-        
-        # SEV-0: Kill switch if >80% of priority series are stale
-        # DISABLED: Kill switch disabled to allow trading during warmup
-        if False:  # Disabled to reduce trade blocking
-            latency = (_time.monotonic() - t0) * 1000
-            logger.critical(
-                "[SEV-0-KILL-SWITCH] NO LIVE DATA - %d/%d series stale, halting all trading",
-                stale_count, total_count
-            )
-            _release_gate_record(intent, "kill_switch:no_live_data")
-            return OrderResult(
-                status="rejected",
-                mode=mode,
-                reason="kill_switch:no_live_data:system_wide_data_failure",
-                latency_ms=round(latency, 2),
-            )
+                    stale_series.append(series)
+
+        if _ks_mode != "off" and total_count > 0 and (stale_count / total_count) >= _ks_threshold:
+            _is_exit_ks = _is_exit_order(intent)
+            if _ks_mode == "enforce" and not _is_exit_ks:
+                latency = (_time.monotonic() - t0) * 1000
+                logger.critical(
+                    "[SEV-0-KILL-SWITCH] NO LIVE DATA - %d/%d series stale (%s), rejecting entry",
+                    stale_count, total_count, ",".join(stale_series),
+                )
+                _release_gate_record(intent, "kill_switch:no_live_data")
+                return OrderResult(
+                    status="rejected",
+                    mode=mode,
+                    reason="kill_switch:no_live_data:system_wide_data_failure",
+                    latency_ms=round(latency, 2),
+                )
+            # Shadow telemetry (also emitted in enforce mode for exits, which
+            # are exempt) — rate-limited to one event per 60s process-wide.
+            _now_mono = _time.monotonic()
+            global _SEV0_SHADOW_LAST_LOG_TS
+            if _now_mono - _SEV0_SHADOW_LAST_LOG_TS >= 60.0:
+                _SEV0_SHADOW_LAST_LOG_TS = _now_mono
+                logger.warning(
+                    "[SEV-0-SHADOW] no-live-data kill switch would reject: %d/%d series stale "
+                    "(%s) mode=%s exit=%s ticker=%s",
+                    stale_count, total_count, ",".join(stale_series), _ks_mode,
+                    _is_exit_ks, intent.ticker,
+                )
         
         # Check 2: Too many reconnects kill switch
         try:

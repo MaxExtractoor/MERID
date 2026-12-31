@@ -23,6 +23,25 @@ This durable authorization applies only to the configured production process and
 The system must never submit an entry merely because it restarted. It may execute the **next eligible strategy decision** after successful preflight and normal entry gating.
 
 
+## Expired-xfail defect triage (2026-12-31)
+
+The AUDIT-2026-09-22 defect series pinned `Expiry 2026-10-15` dates; every one
+lapsed silently for over two months.  Triage of the 7 distinct defects (the
+other ~175 expired markers are duplicates of these in legacy-surface test files
+that the test-remediation program is deleting anyway):
+
+| Defect | Severity | Disposition |
+|---|---|---|
+| AUDIT-2026-09-22-02: SEV-0 no-live-data kill switch disabled via `if False:` | **SEV-0** | **FIXED 2026-12-31** — re-enabled shadow-first (`MERID_NO_LIVE_DATA_KILL_SWITCH=shadow` default; `enforce` after shadow telemetry validates false-positive rate). Born disabled in the 2026-06 bring-up (05f84947); never ran in production. Anti-removal regression: tests/kalshi_alignment/test_no_live_data_kill_switch.py |
+| AUDIT-2026-09-22-01: backward/negative market-data timestamps no longer flagged (critical log dropped in market_state refactor) | Medium — monitoring blind spot, not a trading-safety gate | OPEN — fix due 2026-01-09. Owner: next production-hardening pass. |
+| AUDIT-2026-09-22-03: risk_controller kill-switch gate only runs inside _route_live (MOCK/PAPER bypass) | Low for production (all production flow is LIVE-mode); affects test fidelity only | OPEN — fix due 2026-01-16, or close as RISK-ACCEPTED if paper-mode parity is deliberately out of scope. |
+| AUDIT-2026-09-22-04/08/09/11: legacy frontend/UI/wiring contract violations | N/A — dead surface | Dies with the legacy test files in the remediation program's deletion batches. |
+
+Meta-guard: tests/test_no_expired_xfails.py now fails the suite if any
+`Expiry YYYY-MM-DD` xfail/defect marker is in the past, so deadline-driven
+remediation cannot lapse silently again.  It intentionally fails until the
+legacy files carrying expired markers are deleted or re-dated.
+
 ## Current runtime state — 2026-11-16 reconciliation
 
 This section is the authoritative statement of *resolved live config* as of
