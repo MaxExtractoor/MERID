@@ -128,7 +128,7 @@ class TestErrorExtractionInAgentGrid:
     def test_agent_grid_error_extraction_logic_exists(self):
         """Test that agent_grid_15m has the updated error extraction logic."""
         # Read the agent_grid_15m source file directly
-        with open('c:\\Dev\\MERID\\merid\\prediction\\agent_grid_15m.py', 'r') as f:
+        with open('c:\\Dev\\MERID\\merid\\prediction\\agent_grid_15m.py', 'r', encoding="utf-8") as f:
             source = f.read()
         
         # Verify the code checks for error_message first

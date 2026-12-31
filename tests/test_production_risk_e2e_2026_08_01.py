@@ -165,7 +165,7 @@ class TestE2EStaleBookRejection:
         """
         import os
         file_path = os.path.join(os.path.dirname(__file__), '..', 'merid', 'prediction', 'agent_grid_15m.py')
-        with open(file_path, 'r') as f:
+        with open(file_path, 'r', encoding='utf-8') as f:
             source = f.read()
 
         # Verify fallback spread logic exists
@@ -254,7 +254,7 @@ class TestConfigOverrideSafety:
         """
         import os
         file_path = os.path.join(os.path.dirname(__file__), '..', 'merid', 'prediction', 'agent_grid_15m.py')
-        with open(file_path, 'r') as f:
+        with open(file_path, 'r', encoding='utf-8') as f:
             source = f.read()
 
         # Verify fallback values are updated to 5c-85c
@@ -271,7 +271,7 @@ class TestConfigOverrideSafety:
         """
         import os
         file_path = os.path.join(os.path.dirname(__file__), '..', 'merid', 'event_venues', 'kalshi', 'order_gate.py')
-        with open(file_path, 'r') as f:
+        with open(file_path, 'r', encoding='utf-8') as f:
             source = f.read()
 
         # Verify fallback values are updated to 5c-85c

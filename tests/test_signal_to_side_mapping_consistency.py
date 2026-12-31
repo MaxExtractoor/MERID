@@ -19,7 +19,7 @@ class TestSignalToSideMappingConsistency:
     def test_agent_grid_signal_structure(self):
         """Verify agent_grid_15m.py uses signal["side"] and signal["action"]."""
         # Read the agent_grid_15m.py file
-        with open('merid/prediction/agent_grid_15m.py', 'r') as f:
+        with open('merid/prediction/agent_grid_15m.py', 'r', encoding="utf-8") as f:
             content = f.read()
         
         # Should use signal["side"] for contract side (yes/no)
@@ -34,7 +34,7 @@ class TestSignalToSideMappingConsistency:
     
     def test_velocity_to_side_mapping_consistency(self):
         """Verify velocity > 0 maps to YES in production stack."""
-        with open('merid/prediction/agent_grid_15m.py', 'r') as f:
+        with open('merid/prediction/agent_grid_15m.py', 'r', encoding="utf-8") as f:
             content = f.read()
         
         # Check that positive velocity favors YES in trend_following mode
@@ -55,7 +55,7 @@ class TestSignalToSideMappingConsistency:
     @pytest.mark.skip(reason="2026-07-18: Panic fade disabled - causing losses by betting against trend")
     def test_panic_fade_signal_mapping(self):
         """Verify panic fade signal uses correct side/action mapping."""
-        with open('merid/prediction/agent_grid_15m.py', 'r') as f:
+        with open('merid/prediction/agent_grid_15m.py', 'r', encoding="utf-8") as f:
             content = f.read()
         
         # Oversold should map to YES (expect reversion up)
@@ -69,7 +69,7 @@ class TestSignalToSideMappingConsistency:
     
     def test_price_based_signal_mapping(self):
         """Verify price-based signal uses correct side/action mapping."""
-        with open('merid/prediction/agent_grid_15m.py', 'r') as f:
+        with open('merid/prediction/agent_grid_15m.py', 'r', encoding="utf-8") as f:
             content = f.read()
         
         # Low price should map to YES (buy cheap)
@@ -114,7 +114,7 @@ class TestSignalToSideMappingConsistency:
     
     def test_kalshi_format_conversion_consistency(self):
         """Verify Kalshi format conversion follows official documentation."""
-        with open('merid/event_venues/kalshi/test_kalshi_format_conversion.py', 'r') as f:
+        with open('merid/event_venues/kalshi/test_kalshi_format_conversion.py', 'r', encoding="utf-8") as f:
             content = f.read()
         
         # Should test all four combinations
@@ -130,7 +130,7 @@ class TestSignalToSideMappingConsistency:
     
     def test_risk_enforcement_side_consistency(self):
         """Verify risk enforcement uses consistent side field."""
-        with open('merid/prediction/risk/_prediction_risk.py', 'r') as f:
+        with open('merid/prediction/risk/_prediction_risk.py', 'r', encoding="utf-8") as f:
             content = f.read()
         
         # Should use side.lower() == "yes" or side.lower() == "no"
@@ -142,7 +142,7 @@ class TestSignalToSideMappingConsistency:
     
     def test_order_candidate_side_action_fields(self):
         """Verify OrderCandidate uses side and action fields correctly."""
-        with open('merid/risk/profiles/global_allocator.py', 'r') as f:
+        with open('merid/risk/profiles/global_allocator.py', 'r', encoding="utf-8") as f:
             content = f.read()
         
         # OrderCandidate should have side (yes/no) and action (buy/sell)
@@ -152,7 +152,7 @@ class TestSignalToSideMappingConsistency:
     
     def test_signal_to_candidate_mapping(self):
         """Verify signal maps correctly to OrderCandidate in agent_grid_15m."""
-        with open('merid/prediction/agent_grid_15m.py', 'r') as f:
+        with open('merid/prediction/agent_grid_15m.py', 'r', encoding="utf-8") as f:
             content = f.read()
         
         # Should extract side and action from signal
@@ -171,7 +171,7 @@ class TestKalshiBestPracticesCompliance:
     def test_outcome_side_usage(self):
         """Verify system uses outcome_side concept (yes/no for directional exposure)."""
         # Check that production code uses yes/no for directional exposure
-        with open('merid/prediction/agent_grid_15m.py', 'r') as f:
+        with open('merid/prediction/agent_grid_15m.py', 'r', encoding="utf-8") as f:
             content = f.read()
         
         # Should use yes/no for contract side
@@ -187,7 +187,7 @@ class TestKalshiBestPracticesCompliance:
         # Production should use signal["side"] and signal["action"]
         # Legacy fields (action/side without outcome_side) should not be used
         
-        with open('merid/prediction/agent_grid_15m.py', 'r') as f:
+        with open('merid/prediction/agent_grid_15m.py', 'r', encoding="utf-8") as f:
             content = f.read()
         
         # Should use the new structure
@@ -196,7 +196,7 @@ class TestKalshiBestPracticesCompliance:
     
     def test_dual_side_evaluation(self):
         """Verify system evaluates both YES and NO sides for best edge."""
-        with open('merid/prediction/agent_grid_15m.py', 'r') as f:
+        with open('merid/prediction/agent_grid_15m.py', 'r', encoding="utf-8") as f:
             content = f.read()
         
         # Should evaluate both sides
@@ -212,7 +212,7 @@ class TestNoInversionsInProductionPath:
     
     def test_no_velocity_inversion(self):
         """Verify velocity > 0 does not invert to NO in production."""
-        with open('merid/prediction/agent_grid_15m.py', 'r') as f:
+        with open('merid/prediction/agent_grid_15m.py', 'r', encoding="utf-8") as f:
             content = f.read()
         
         lines = content.split('\n')
@@ -228,7 +228,7 @@ class TestNoInversionsInProductionPath:
     
     def test_no_market_price_inversion(self):
         """Verify market_price > 0.5 does not invert to NO in production."""
-        with open('merid/prediction/agent_grid_15m.py', 'r') as f:
+        with open('merid/prediction/agent_grid_15m.py', 'r', encoding="utf-8") as f:
             content = f.read()
         
         # market_price > 0.5 should indicate UP (kalshi_direction)

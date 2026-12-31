@@ -48,7 +48,7 @@ class TestA1LoopWiresSubscriber:
     def test_run_starts_subscriber_when_execution_enabled(self):
         """MeridLoop.run() must call ExecutionSubscriber.start() when
         enable_execution=True and 'prediction' is an active domain."""
-        src = LOOP_SRC.read_text()
+        src = LOOP_SRC.read_text(encoding="utf-8")
         assert "get_execution_subscriber" in src, (
             "MeridLoop.run() must import get_execution_subscriber"
         )
@@ -61,14 +61,14 @@ class TestA1LoopWiresSubscriber:
 
     def test_run_stops_subscriber_on_shutdown(self):
         """MeridLoop.run() must await ExecutionSubscriber.stop() before exit."""
-        src = LOOP_SRC.read_text()
+        src = LOOP_SRC.read_text(encoding="utf-8")
         assert "await self._execution_subscriber.stop()" in src, (
             "MeridLoop.run() must await ExecutionSubscriber.stop() on shutdown"
         )
 
     def test_subscriber_only_started_when_execution_enabled(self):
         """ExecutionSubscriber must NOT start when enable_execution=False."""
-        src = LOOP_SRC.read_text()
+        src = LOOP_SRC.read_text(encoding="utf-8")
         # The guard must be: enable_execution AND prediction in active_domains
         assert "self.config.enable_execution" in src
         # The start block must be inside the enable_execution conditional
@@ -84,7 +84,7 @@ class TestA1LoopWiresSubscriber:
 class TestB1AgentGridWarningLog:
     def test_agentgrid_failure_logs_warning_not_debug(self):
         """AgentGrid routing failure must use logger.warning, not logger.debug."""
-        src = SUB_SRC.read_text()
+        src = SUB_SRC.read_text(encoding="utf-8")
         # Find the except block that catches AgentGrid failures
         # It should contain logger.warning, not logger.debug
         assert "logger.warning(\"ExecutionSubscriber: AgentGrid routing failed" in src, (
@@ -93,7 +93,7 @@ class TestB1AgentGridWarningLog:
 
     def test_agentgrid_failure_debug_log_removed(self):
         """The old logger.debug for AgentGrid routing failure must be gone."""
-        src = SUB_SRC.read_text()
+        src = SUB_SRC.read_text(encoding="utf-8")
         assert 'logger.debug(f"AgentGrid routing failed: {exc}")' not in src, (
             "Old logger.debug for AgentGrid failure must have been replaced"
         )
@@ -105,15 +105,15 @@ class TestD1RouteToExecutionGates:
     """_route_to_execution must enforce VenueGate and ExecutionGuard."""
 
     def test_venue_gate_import_present(self):
-        src = SUB_SRC.read_text()
+        src = SUB_SRC.read_text(encoding="utf-8")
         assert "from merid.prediction.venue_gate import get_venue_gate" in src
 
     def test_execution_guard_import_present(self):
-        src = SUB_SRC.read_text()
+        src = SUB_SRC.read_text(encoding="utf-8")
         assert "from merid.execution_guard import get_execution_guard" in src
 
     def test_venue_gate_check_called_before_order(self):
-        src = SUB_SRC.read_text()
+        src = SUB_SRC.read_text(encoding="utf-8")
         route_start = src.find("async def _route_to_execution")
         route_end = src.find("\n    async def ", route_start + 1)
         route_body = src[route_start:route_end] if route_end != -1 else src[route_start:]
@@ -127,7 +127,7 @@ class TestD1RouteToExecutionGates:
         )
 
     def test_execution_guard_check_called_before_order(self):
-        src = SUB_SRC.read_text()
+        src = SUB_SRC.read_text(encoding="utf-8")
         route_start = src.find("async def _route_to_execution")
         route_end = src.find("\n    async def ", route_start + 1)
         route_body = src[route_start:route_end] if route_end != -1 else src[route_start:]
@@ -150,11 +150,11 @@ class TestD1RouteToExecutionGates:
 
 class TestF1ResetSubscriber:
     def test_reset_function_exists(self):
-        src = SUB_SRC.read_text()
+        src = SUB_SRC.read_text(encoding="utf-8")
         assert "async def reset_execution_subscriber" in src
 
     def test_reset_clears_global(self):
-        src = SUB_SRC.read_text()
+        src = SUB_SRC.read_text(encoding="utf-8")
         reset_start = src.find("async def reset_execution_subscriber")
         reset_end = src.find("\nasync def ", reset_start + 1)
         body = src[reset_start:reset_end] if reset_end != -1 else src[reset_start:]

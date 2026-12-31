@@ -29,6 +29,20 @@ from web.api.system_observability import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _placeholder_kalshi_credentials(monkeypatch):
+    """Hermetic placeholder venue credentials for this file's tests.
+
+    tests/conftest.py blanks KALSHI_API_KEY_ID/KALSHI_PRIVATE_KEY_PATH
+    fail-closed; tests in this file construct KalshiConfig/bridge/client
+    objects whose is-set validation then raises.  All network I/O is mocked,
+    so placeholders satisfy validation without enabling real venue access.
+    """
+    monkeypatch.setenv("KALSHI_API_KEY_ID", "test_key_id")
+    monkeypatch.setenv("KALSHI_PRIVATE_KEY_PATH", "test_key.pem")
+
+
+
 # ── Alert Rule Tests ──────────────────────────────────────────────────
 
 class TestSignalSLOBreachAlert:
