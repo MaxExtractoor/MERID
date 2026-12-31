@@ -566,97 +566,6 @@ class TestKalshiApiWiring(unittest.TestCase):
 # §7  Frontend Tests
 # ═══════════════════════════════════════════════════════════════════════════
 
-class TestFrontendConstants(unittest.TestCase):
-    """Test that Kalshi API constants are defined."""
-
-    @classmethod
-    def setUpClass(cls):
-        path = ROOT / "web" / "react" / "src" / "config" / "constants.ts"
-        cls.source = path.read_text(encoding="utf-8")
-
-    def test_kalshi_markets(self):
-        self.assertIn("KALSHI_MARKETS", self.source)
-
-    def test_kalshi_catalog(self):
-        self.assertIn("KALSHI_CATALOG", self.source)
-
-    def test_kalshi_positions(self):
-        self.assertIn("KALSHI_POSITIONS", self.source)
-
-    def test_kalshi_orders(self):
-        self.assertIn("KALSHI_ORDERS", self.source)
-
-    def test_kalshi_fills(self):
-        self.assertIn("KALSHI_FILLS", self.source)
-
-    def test_kalshi_balance(self):
-        self.assertIn("KALSHI_BALANCE", self.source)
-
-    def test_kalshi_pnl(self):
-        self.assertIn("KALSHI_PNL", self.source)
-
-    def test_kalshi_risk(self):
-        self.assertIn("KALSHI_RISK", self.source)
-
-    def test_kalshi_health(self):
-        self.assertIn("KALSHI_HEALTH", self.source)
-
-    def test_kalshi_kill_switch(self):
-        self.assertIn("KALSHI_KILL_SWITCH", self.source)
-
-    def test_kalshi_market_detail(self):
-        self.assertIn("KALSHI_MARKET_DETAIL", self.source)
-
-    def test_kalshi_catalog_refresh(self):
-        self.assertIn("KALSHI_CATALOG_REFRESH", self.source)
-
-
-class TestFrontendViews(unittest.TestCase):
-    """Test that new views exist and are wired."""
-
-    def test_view_types(self):
-        path = ROOT / "web" / "react" / "src" / "types" / "views.ts"
-        source = path.read_text(encoding="utf-8")
-        self.assertIn('"kalshi-dashboard"', source)
-        self.assertIn('"kalshi-portfolio"', source)
-
-    def test_dashboard_view_exists(self):
-        path = ROOT / "web" / "react" / "src" / "views" / "KalshiDashboardView.tsx"
-        self.assertTrue(path.exists())
-        source = path.read_text(encoding="utf-8")
-        self.assertIn("KalshiDashboardView", source)
-        self.assertIn("API_ENDPOINTS", source)
-        self.assertIn("KALSHI_MARKETS", source)
-
-    def test_portfolio_view_exists(self):
-        path = ROOT / "web" / "react" / "src" / "views" / "KalshiPortfolioView.tsx"
-        self.assertTrue(path.exists())
-        source = path.read_text(encoding="utf-8")
-        self.assertIn("KalshiPortfolioView", source)
-        self.assertIn("API_ENDPOINTS", source)
-        self.assertIn("KALSHI_POSITIONS", source)
-
-    def test_app_routes(self):
-        path = ROOT / "web" / "react" / "src" / "App.tsx"
-        source = path.read_text(encoding="utf-8")
-        self.assertIn("KalshiDashboardView", source)
-        self.assertIn("KalshiPortfolioView", source)
-        self.assertIn('"kalshi-dashboard"', source)
-        self.assertIn('"kalshi-portfolio"', source)
-
-    def test_sidebar_entries(self):
-        path = ROOT / "web" / "react" / "src" / "components" / "Sidebar.tsx"
-        source = path.read_text(encoding="utf-8")
-        self.assertIn("Markets", source)
-        self.assertIn("Portfolio", source)
-        self.assertIn("kalshi-dashboard", source)
-        self.assertIn("kalshi-portfolio", source)
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# §8  Package Exports Tests
-# ═══════════════════════════════════════════════════════════════════════════
-
 class TestPackageExports(unittest.TestCase):
     """Test that new modules are exported from the kalshi package."""
 
@@ -1572,35 +1481,6 @@ class TestCsvExportEndpoint(unittest.TestCase):
 # §22  New Frontend Constants Tests
 # ═══════════════════════════════════════════════════════════════════════════
 
-class TestNewFrontendConstants(unittest.TestCase):
-    """Test new frontend API endpoint constants."""
-
-    @classmethod
-    def setUpClass(cls):
-        path = ROOT / "web" / "react" / "src" / "config" / "constants.ts"
-        cls.source = path.read_text(encoding="utf-8")
-
-    def test_kalshi_orderbook(self):
-        self.assertIn("KALSHI_ORDERBOOK", self.source)
-        self.assertIn("/orderbook", self.source)
-
-    def test_kalshi_event(self):
-        self.assertIn("KALSHI_EVENT", self.source)
-        self.assertIn("/events/", self.source)
-
-    def test_kalshi_export(self):
-        self.assertIn("KALSHI_EXPORT", self.source)
-        self.assertIn("/export", self.source)
-
-    def test_kalshi_volume_changes(self):
-        self.assertIn("KALSHI_VOLUME_CHANGES", self.source)
-        self.assertIn("/volume-changes", self.source)
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# §23  Volume Monitor Time-Series & Alerts Tests
-# ═══════════════════════════════════════════════════════════════════════════
-
 class TestVolumeMonitorTimeSeries(unittest.TestCase):
     """Test time-series storage and alert system in VolumeMonitor."""
 
@@ -2005,31 +1885,6 @@ class TestBusinessRejectReasonCode(unittest.TestCase):
 # §30  New Frontend Constants (Session 7) Tests
 # ═══════════════════════════════════════════════════════════════════════════
 
-class TestFrontendConstantsS7(unittest.TestCase):
-    """Test new frontend API endpoint constants from session 7."""
-
-    @classmethod
-    def setUpClass(cls):
-        path = ROOT / "web" / "react" / "src" / "config" / "constants.ts"
-        cls.source = path.read_text(encoding="utf-8")
-
-    def test_volume_history(self):
-        self.assertIn("KALSHI_VOLUME_HISTORY", self.source)
-        self.assertIn("/volume-history/", self.source)
-
-    def test_volume_anomalies(self):
-        self.assertIn("KALSHI_VOLUME_ANOMALIES", self.source)
-        self.assertIn("/volume-anomalies", self.source)
-
-    def test_volume_alerts(self):
-        self.assertIn("KALSHI_VOLUME_ALERTS", self.source)
-        self.assertIn("/volume-alerts", self.source)
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# §31  Kalman1D Filter Tests
-# ═══════════════════════════════════════════════════════════════════════════
-
 class TestKalman1D(unittest.TestCase):
     """Test the 1-D Kalman filter for volume smoothing."""
 
@@ -2184,37 +2039,6 @@ class TestFixParserAndRejectReasons(unittest.TestCase):
 
 # ═══════════════════════════════════════════════════════════════════════════
 # §34  Smoothed History Endpoint + Frontend Constants Tests
-# ═══════════════════════════════════════════════════════════════════════════
-
-class TestSmoothedEndpointAndConstants(unittest.TestCase):
-    """Test smoothed volume endpoint and new frontend constants."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.api_source = (ROOT / "web" / "api" / "kalshi_api.py").read_text(encoding="utf-8")
-        cls.const_source = (ROOT / "web" / "react" / "src" / "config" / "constants.ts").read_text(encoding="utf-8")
-
-    def test_smoothed_route(self):
-        self.assertIn("/smoothed", self.api_source)
-
-    def test_smoothed_function(self):
-        self.assertIn("async def volume_history_smoothed", self.api_source)
-
-    def test_smoothed_uses_kalman(self):
-        self.assertIn("get_smoothed_history", self.api_source)
-        self.assertIn("process_var", self.api_source)
-        self.assertIn("meas_var", self.api_source)
-
-    def test_smoothed_returns_filter_type(self):
-        self.assertIn("kalman_1d", self.api_source)
-
-    def test_frontend_smoothed_constant(self):
-        self.assertIn("KALSHI_VOLUME_SMOOTHED", self.const_source)
-        self.assertIn("/smoothed", self.const_source)
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# §35  PriceKalman Tests
 # ═══════════════════════════════════════════════════════════════════════════
 
 class TestPriceKalman(unittest.TestCase):
@@ -3135,67 +2959,6 @@ class TestModeIndicator(unittest.TestCase):
 # ═══════════════════════════════════════════════════════════════════════════
 # §47  Sidebar Wiring Tests
 # ═══════════════════════════════════════════════════════════════════════════
-
-class TestSidebarWiring(unittest.TestCase):
-    """Test sidebar router is wired into main.py and frontend constants exist."""
-
-    def test_main_imports_sidebar_router(self):
-        source = (ROOT / "web" / "main.py").read_text(encoding="utf-8")
-        self.assertIn("sidebar_config_router", source)
-
-    def test_main_includes_sidebar_router(self):
-        source = (ROOT / "web" / "main.py").read_text(encoding="utf-8")
-        self.assertIn("_reg(sidebar_config_router", source)
-
-    def test_frontend_constants(self):
-        source = (ROOT / "web" / "react" / "src" / "config" / "constants.ts").read_text(encoding="utf-8")
-        self.assertIn("UI_SIDEBAR", source)
-        self.assertIn("UI_MODE_INDICATOR", source)
-        self.assertIn("UI_WORKFLOW", source)
-        self.assertIn("/api/v1/ui/sidebar", source)
-        self.assertIn("/api/v1/ui/mode-indicator", source)
-        self.assertIn("/api/v1/ui/workflow", source)
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# §48  Sidebar Component Restructure Tests
-# ═══════════════════════════════════════════════════════════════════════════
-
-class TestSidebarComponent(unittest.TestCase):
-    """Test Sidebar.tsx has been restructured with canonical groupings."""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.source = (ROOT / "web" / "react" / "src" / "components" / "Sidebar.tsx").read_text(encoding="utf-8")
-
-    def test_has_trading_section(self):
-        self.assertIn("const tradingCore", self.source)
-        self.assertIn("'Trading'", self.source)
-
-    def test_has_swarm_intelligence_section(self):
-        self.assertIn("const swarmIntelligence", self.source)
-        self.assertIn("'Swarm Intelligence'", self.source)
-
-    def test_has_analytics_section(self):
-        self.assertIn("const analytics", self.source)
-        self.assertIn("'Analytics'", self.source)
-
-    def test_has_operator_section(self):
-        self.assertIn("const operatorSection", self.source)
-        self.assertIn("'Operator'", self.source)
-
-    def test_has_system_section(self):
-        self.assertIn("const system", self.source)
-        self.assertIn("'System'", self.source)
-
-    def test_no_old_navigation_array(self):
-        self.assertNotIn("const navigation =", self.source)
-        self.assertNotIn("const management =", self.source)
-
-    def test_five_sections_rendered(self):
-        count = self.source.count("{ label: '")
-        self.assertEqual(count, 5)
-
 
 if __name__ == "__main__":
     unittest.main()

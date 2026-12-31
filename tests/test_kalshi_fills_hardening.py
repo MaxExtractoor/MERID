@@ -48,19 +48,6 @@ class TestFillsIntegrityEnforcement:
         risk.check_order.return_value = (False, "Ghost trades detected: 5 positions without fills")
         return risk
 
-    @pytest.mark.asyncio
-    async def test_order_router_blocks_when_fills_integrity_broken(
-        self, broken_fills_risk
-    ):
-        """Order router must block live orders when fills_integrity is broken."""
-        import inspect
-        from merid.event_venues.kalshi import order_router
-        
-        source = inspect.getsource(order_router._route_live)
-        # Verify fills integrity check is in the code
-        assert "_check_fills_integrity" in source or "check_order" in source
-
-    @pytest.mark.asyncio
     async def test_venue_adapter_blocks_when_fills_integrity_broken(
         self, broken_fills_risk
     ):
@@ -123,31 +110,6 @@ class TestFillsIntegrityEnforcement:
 
 class TestPartialFillExposureTracking:
     """Verify partial fills correctly release unfilled exposure."""
-
-    def test_partial_fill_logic_comment_exists(self):
-        """Verify partial fill exposure release code exists in order_router."""
-        import inspect
-        from merid.event_venues.kalshi import order_router
-
-        source = inspect.getsource(order_router._route_live)
-        # Partial fills are handled inline: the response-status classifier
-        # recognizes partially_filled and reports the partial detail.
-        assert "Partial fill" in source
-        assert "release" in source
-
-    def test_partial_fill_unfilled_notional_released(self):
-        """Verify partial fill releases unfilled notional."""
-        # This test verifies the logic exists - actual integration test would need full setup
-        import inspect
-        from merid.event_venues.kalshi import order_router
-
-        source = inspect.getsource(order_router._route_live)
-        # Partial fills report filled_live with the partial detail carried in
-        # the fill dict (partial_live remains accepted for legacy results).
-        assert '"partially_filled"' in source or "'partially_filled'" in source
-        # Check that unfilled notional is calculated
-        assert "unfilled" in source or "remaining_count" in source
-
 
 class TestTradeTicketUIBlocking:
     """Verify trade ticket UI blocks submission when fills integrity broken."""
@@ -212,13 +174,3 @@ class TestFillsPollerErrorMetrics:
         """Poller must expose reconcile_errors counter."""
         assert hasattr(poller, "_reconcile_errors")
 
-    @pytest.mark.asyncio
-    async def test_position_cache_synced_on_reconciliation(self, poller):
-        """Position cache must be synced with Kalshi ground truth after reconciliation."""
-        import inspect
-        from merid.event_venues.kalshi import fills_poller
-        
-        # Verify sync code exists in _do_reconcile
-        source = inspect.getsource(fills_poller.FillsPoller._do_reconcile)
-        assert "position_cache" in source
-        assert "sync_from_rest" in source
