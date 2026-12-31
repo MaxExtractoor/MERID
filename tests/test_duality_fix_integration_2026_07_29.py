@@ -9,11 +9,14 @@ Tests verify:
 """
 
 import time
+from pathlib import Path
 import pytest
 from unittest.mock import Mock, patch, MagicMock
 from typing import Dict, Any
 
 
+
+_REPO_POSIX = Path(__file__).resolve().parents[1].as_posix()
 class TestThinBookSimulation:
     """Test thin-book simulation with one-sided flow."""
 
@@ -328,7 +331,7 @@ class TestTelemetryCounters:
 
     def test_market_state_calls_telemetry_on_violation(self):
         """Test that market_state.py calls telemetry on duality violation."""
-        with open("c:/Dev/MERID/merid/event_venues/kalshi/market_state.py", "r", encoding="utf-8") as f:
+        with open(f"{_REPO_POSIX}/merid/event_venues/kalshi/market_state.py", "r", encoding="utf-8") as f:
             source = f.read()
         
         # Check for telemetry calls in _track_duality_violation
@@ -339,7 +342,7 @@ class TestTelemetryCounters:
 
     def test_market_state_calls_telemetry_on_resync(self):
         """Test that market_state.py calls telemetry on resync trigger."""
-        with open("c:/Dev/MERID/merid/event_venues/kalshi/market_state.py", "r", encoding="utf-8") as f:
+        with open(f"{_REPO_POSIX}/merid/event_venues/kalshi/market_state.py", "r", encoding="utf-8") as f:
             source = f.read()
         
         # Check for telemetry call in _schedule_duality_resync

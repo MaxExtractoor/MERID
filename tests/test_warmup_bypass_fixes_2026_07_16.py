@@ -13,12 +13,14 @@ import pytest
 from pathlib import Path
 
 
+
+_REPO_POSIX = Path(__file__).resolve().parents[1].as_posix()
 class TestCrypto15mIndicatorsNoColdStart:
     """Test that crypto_15m_indicators.py no longer has cold start bypass."""
     
     def test_min_bars_cold_start_removed(self):
         """Verify min_bars_cold_start is removed from IndicatorConfig."""
-        source = Path("c:/Dev/MERID/merid/signals/crypto_15m_indicators.py").read_text(encoding='utf-8')
+        source = Path(f"{_REPO_POSIX}/merid/signals/crypto_15m_indicators.py").read_text(encoding='utf-8')
         
         # Should NOT have active min_bars_cold_start field definition
         # (comments about removal are OK)
@@ -38,7 +40,7 @@ class TestCrypto15mIndicatorsNoColdStart:
     
     def test_min_bars_required_is_26(self):
         """Verify min_bars_required is 26 for MACD warmup."""
-        source = Path("c:/Dev/MERID/merid/signals/crypto_15m_indicators.py").read_text(encoding='utf-8')
+        source = Path(f"{_REPO_POSIX}/merid/signals/crypto_15m_indicators.py").read_text(encoding='utf-8')
         
         # CRITICAL FIX: 2026-08-01 - min_bars_required changed from 30 to 26 for MACD(8,21,5) warmup
         # MACD(8,21,5) needs 21 (slow) + 5 (signal) = 26 bars minimum
@@ -48,7 +50,7 @@ class TestCrypto15mIndicatorsNoColdStart:
     
     def test_composite_gate_no_cold_start_logic(self):
         """Verify composite gate no longer has cold start bypass logic."""
-        source = Path("c:/Dev/MERID/merid/signals/crypto_15m_indicators.py").read_text(encoding='utf-8')
+        source = Path(f"{_REPO_POSIX}/merid/signals/crypto_15m_indicators.py").read_text(encoding='utf-8')
         
         # Should NOT have cold start conditional in composite gate section
         # Look for the pattern that was removed
@@ -77,7 +79,7 @@ class TestAgentGridNoColdStartBypass:
     
     def test_agent_grid_no_cold_start_comments(self):
         """Verify agent_grid_15m.py no longer has cold start bypass comments."""
-        source = Path("c:/Dev/MERID/merid/prediction/agent_grid_15m.py").read_text(encoding='utf-8')
+        source = Path(f"{_REPO_POSIX}/merid/prediction/agent_grid_15m.py").read_text(encoding='utf-8')
         
         # Should NOT have old cold start comments
         assert "Use indicator stack's min_bars_cold_start for faster warmup" not in source, \
@@ -93,7 +95,7 @@ class TestAgentGridNoColdStartBypass:
     
     def test_agent_grid_requires_26_bars(self):
         """Verify agent_grid_15m.py requires 26 bars before signal generation."""
-        source = Path("c:/Dev/MERID/merid/prediction/agent_grid_15m.py").read_text()
+        source = Path(f"{_REPO_POSIX}/merid/prediction/agent_grid_15m.py").read_text(encoding="utf-8")
         
         # CRITICAL FIX: 2026-08-01 - Changed from 30 to 26 for MACD(8,21,5) warmup
         # Should have 26-bar requirement
@@ -114,7 +116,7 @@ class TestLoop15mNoWarmupOverride:
     
     def test_loop_15m_no_warmup_override(self):
         """Verify loop_15m.py no longer forces health checks to True during warmup."""
-        source = Path("c:/Dev/MERID/merid/loop_15m.py").read_text(encoding='utf-8')
+        source = Path(f"{_REPO_POSIX}/merid/loop_15m.py").read_text(encoding='utf-8')
         
         # All warmup override logic should be commented out
         lines = source.split('\n')
@@ -139,7 +141,7 @@ class TestLoop15mNoWarmupOverride:
     
     def test_loop_15m_no_allow_trading_during_warmup_comment(self):
         """Verify loop_15m.py no longer has comment about allowing trading during warmup."""
-        source = Path("c:/Dev/MERID/merid/loop_15m.py").read_text(encoding='utf-8')
+        source = Path(f"{_REPO_POSIX}/merid/loop_15m.py").read_text(encoding='utf-8')
         
         # Should NOT have old design decision comment (unless commented out)
         lines = source.split('\n')
@@ -159,8 +161,8 @@ class TestWarmupEnforcementIntegration:
     
     def test_all_components_require_26_bars(self):
         """Verify all components require 26 bars for trading."""
-        indicators_source = Path("c:/Dev/MERID/merid/signals/crypto_15m_indicators.py").read_text(encoding='utf-8')
-        agent_source = Path("c:/Dev/MERID/merid/prediction/agent_grid_15m.py").read_text(encoding='utf-8')
+        indicators_source = Path(f"{_REPO_POSIX}/merid/signals/crypto_15m_indicators.py").read_text(encoding='utf-8')
+        agent_source = Path(f"{_REPO_POSIX}/merid/prediction/agent_grid_15m.py").read_text(encoding='utf-8')
         
         # CRITICAL FIX: 2026-08-01 - Changed from 30 to 26 for MACD(8,21,5) warmup
         # Indicator config
@@ -173,9 +175,9 @@ class TestWarmupEnforcementIntegration:
     
     def test_no_cold_start_paths_exist(self):
         """Verify no cold start paths exist in the trading stack."""
-        indicators_source = Path("c:/Dev/MERID/merid/signals/crypto_15m_indicators.py").read_text(encoding='utf-8')
-        agent_source = Path("c:/Dev/MERID/merid/prediction/agent_grid_15m.py").read_text(encoding='utf-8')
-        loop_source = Path("c:/Dev/MERID/merid/loop_15m.py").read_text(encoding='utf-8')
+        indicators_source = Path(f"{_REPO_POSIX}/merid/signals/crypto_15m_indicators.py").read_text(encoding='utf-8')
+        agent_source = Path(f"{_REPO_POSIX}/merid/prediction/agent_grid_15m.py").read_text(encoding='utf-8')
+        loop_source = Path(f"{_REPO_POSIX}/merid/loop_15m.py").read_text(encoding='utf-8')
         
         # Check all components for active cold start references (not comments)
         for source, name in [(indicators_source, "crypto_15m_indicators"), 
@@ -192,7 +194,7 @@ class TestWarmupEnforcementIntegration:
     
     def test_warmup_blocks_trading(self):
         """Verify warmup blocks trading by returning None."""
-        agent_source = Path("c:/Dev/MERID/merid/prediction/agent_grid_15m.py").read_text(encoding='utf-8')
+        agent_source = Path(f"{_REPO_POSIX}/merid/prediction/agent_grid_15m.py").read_text(encoding='utf-8')
         
         # Should return None during warmup
         assert "return None" in agent_source, \

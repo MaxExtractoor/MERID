@@ -10,10 +10,13 @@ Tests cover:
 """
 
 import pytest
+from pathlib import Path
 import time
 from unittest.mock import Mock, patch, MagicMock
 
 
+
+_REPO_POSIX = Path(__file__).resolve().parents[1].as_posix()
 def test_price_cents_converted_from_float_mid_cents():
     """BUG #39 FIX: price_cents should be converted to integer from mid_cents.
     
@@ -2088,7 +2091,7 @@ def test_exit_reason_import_from_risk_module():
     but loop_15m.py needs TRAIL for swing mode logic (line 1251). Importing from
     merid.risk.exit_policy ensures TRAIL is available.
     """
-    with open("c:/Dev/MERID/merid/loop_15m.py", "r") as f:
+    with open(f"{_REPO_POSIX}/merid/loop_15m.py", "r", encoding="utf-8") as f:
         loop_source = f.read()
     
     # Verify ExitReason is imported from risk.exit_policy
@@ -2112,7 +2115,7 @@ def test_execute_candidate_returns_false_on_missing_ticker():
     preventing false positive duplicate exposure warnings.
     """
     # Verify the return type change in loop_15m.py
-    with open("c:/Dev/MERID/merid/loop_15m.py", "r") as f:
+    with open(f"{_REPO_POSIX}/merid/loop_15m.py", "r", encoding="utf-8") as f:
         loop_source = f.read()
     
     # Verify _execute_candidate signature returns bool
@@ -2130,7 +2133,7 @@ def test_execute_candidate_returns_false_on_missing_side_action():
     This ensures the calling code doesn't track candidates with missing side/action as executed,
     preventing false positive duplicate exposure warnings.
     """
-    with open("c:/Dev/MERID/merid/loop_15m.py", "r") as f:
+    with open(f"{_REPO_POSIX}/merid/loop_15m.py", "r", encoding="utf-8") as f:
         loop_source = f.read()
     
     # Verify early return for missing side/action returns False
@@ -2158,7 +2161,7 @@ def test_execute_candidate_returns_false_on_exit_policy_none():
     This ensures the calling code doesn't track candidates without exit policy as executed,
     preventing false positive duplicate exposure warnings.
     """
-    with open("c:/Dev/MERID/merid/loop_15m.py", "r") as f:
+    with open(f"{_REPO_POSIX}/merid/loop_15m.py", "r", encoding="utf-8") as f:
         loop_source = f.read()
     
     # Verify early return for None exit policy returns False
@@ -2186,7 +2189,7 @@ def test_execute_candidate_returns_true_on_successful_route():
     This ensures the calling code tracks only successfully submitted orders,
     preventing false positive duplicate exposure warnings.
     """
-    with open("c:/Dev/MERID/merid/loop_15m.py", "r") as f:
+    with open(f"{_REPO_POSIX}/merid/loop_15m.py", "r", encoding="utf-8") as f:
         loop_source = f.read()
     
     # Verify return True after successful order routing
@@ -2212,7 +2215,7 @@ def test_execute_candidate_returns_false_on_rejected_order():
     This ensures the calling code doesn't track rejected orders as executed,
     preventing false positive duplicate exposure warnings.
     """
-    with open("c:/Dev/MERID/merid/loop_15m.py", "r") as f:
+    with open(f"{_REPO_POSIX}/merid/loop_15m.py", "r", encoding="utf-8") as f:
         loop_source = f.read()
     
     # Verify return False after order rejection
@@ -2240,7 +2243,7 @@ def test_executed_candidates_only_tracked_on_true_return():
     This ensures only actually submitted orders are tracked in the duplicate exposure prevention set,
     preventing false positive duplicate exposure warnings.
     """
-    with open("c:/Dev/MERID/merid/loop_15m.py", "r") as f:
+    with open(f"{_REPO_POSIX}/merid/loop_15m.py", "r", encoding="utf-8") as f:
         loop_source = f.read()
     
     # Verify the calling code checks the return value
@@ -2279,7 +2282,7 @@ def test_execute_candidate_returns_false_on_parity_blocked():
     This ensures the calling code doesn't track parity-blocked orders as executed,
     preventing false positive duplicate exposure warnings.
     """
-    with open("c:/Dev/MERID/merid/loop_15m.py", "r") as f:
+    with open(f"{_REPO_POSIX}/merid/loop_15m.py", "r", encoding="utf-8") as f:
         loop_source = f.read()
     
     # Verify return False after parity block
@@ -2307,7 +2310,7 @@ def test_execute_candidate_returns_false_on_exception():
     This ensures the calling code doesn't track failed executions as executed,
     preventing false positive duplicate exposure warnings.
     """
-    with open("c:/Dev/MERID/merid/loop_15m.py", "r") as f:
+    with open(f"{_REPO_POSIX}/merid/loop_15m.py", "r", encoding="utf-8") as f:
         loop_source = f.read()
     
     # Verify return False in exception handler

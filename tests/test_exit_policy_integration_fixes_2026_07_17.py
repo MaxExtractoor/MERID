@@ -10,6 +10,7 @@ These fixes address the gaps identified in the exit policy layer audit.
 """
 
 import pytest
+from pathlib import Path
 import numpy as np
 from datetime import datetime, timedelta
 from unittest.mock import Mock, patch, MagicMock
@@ -21,6 +22,8 @@ from merid.position_management.exit_policy import ExitReason, ExitAction
 from merid.position_management.edge_based_exit_evaluator import EdgeBasedExitEvaluator
 
 
+
+_REPO_POSIX = Path(__file__).resolve().parents[1].as_posix()
 @dataclass
 class MockOHLCV:
     """Mock OHLCV bar for testing."""
@@ -365,7 +368,7 @@ class TestStagedTimeExitEnablement:
         """Test that staged_time_exit is enabled in kalshi_crypto_15m_v2.yaml."""
         import yaml
         
-        with open('c:/Dev/MERID/config/profiles/kalshi_crypto_15m_v2.yaml', 'r', encoding='utf-8') as f:
+        with open(f'{_REPO_POSIX}/config/profiles/kalshi_crypto_15m_v2.yaml', 'r', encoding='utf-8') as f:
             config = yaml.safe_load(f)
         
         # Verify staged_time_exit is enabled
@@ -376,7 +379,7 @@ class TestStagedTimeExitEnablement:
         """Test that staged time exit stages are properly configured."""
         import yaml
         
-        with open('c:/Dev/MERID/config/profiles/kalshi_crypto_15m_v2.yaml', 'r', encoding='utf-8') as f:
+        with open(f'{_REPO_POSIX}/config/profiles/kalshi_crypto_15m_v2.yaml', 'r', encoding='utf-8') as f:
             config = yaml.safe_load(f)
         
         # Verify stages are configured
@@ -399,7 +402,7 @@ class TestStagedTimeExitEnablement:
         """Test that staged time exit description reflects enablement."""
         import yaml
         
-        with open('c:/Dev/MERID/config/profiles/kalshi_crypto_15m_v2.yaml', 'r', encoding='utf-8') as f:
+        with open(f'{_REPO_POSIX}/config/profiles/kalshi_crypto_15m_v2.yaml', 'r', encoding='utf-8') as f:
             config = yaml.safe_load(f)
         
         # Verify description mentions enablement

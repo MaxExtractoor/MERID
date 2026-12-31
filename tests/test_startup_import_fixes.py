@@ -7,10 +7,13 @@ This test file validates:
 """
 
 import pytest
+from pathlib import Path
 import os
 from unittest.mock import patch, MagicMock
 
 
+
+_REPO_POSIX = Path(__file__).resolve().parents[1].as_posix()
 class TestUnifiedSpotServiceImportPath:
     """Test that unified_spot_service can be imported from correct path."""
 
@@ -70,7 +73,7 @@ class TestRiskEnvelopeServiceStartupGrace:
     def test_startup_validations_imports_correct_risk_envelope_service(self):
         """Test that startup_validations imports from correct risk_envelope_service path."""
         # Read the startup_validations file to verify import path
-        with open('c:/Dev/MERID/merid/startup_validations.py', 'r', encoding='utf-8') as f:
+        with open(f'{_REPO_POSIX}/merid/startup_validations.py', 'r', encoding='utf-8') as f:
             content = f.read()
         
         # Should have correct import path
@@ -86,7 +89,7 @@ class TestDiagnoseTradingStackGapsImportFix:
     def test_diagnostic_script_uses_correct_import_path(self):
         """Test that diagnostic script imports from data.unified_spot_service."""
         # Read the diagnostic script to verify import path
-        with open('c:/Dev/MERID/scripts/diagnose_trading_stack_gaps.py', 'r', encoding='utf-8') as f:
+        with open(f'{_REPO_POSIX}/scripts/diagnose_trading_stack_gaps.py', 'r', encoding='utf-8') as f:
             content = f.read()
         
         # Should have correct import path (may be in try/except block)

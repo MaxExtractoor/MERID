@@ -8,16 +8,19 @@ by using extract_asset(position.ticker) instead of position.asset.
 """
 
 import pytest
+from pathlib import Path
 from decimal import Decimal
 from unittest.mock import Mock, MagicMock, patch
 
 
+
+_REPO_POSIX = Path(__file__).resolve().parents[1].as_posix()
 class TestAssetPositionsDecimalConsistency:
     """Test that _asset_positions uses Decimal consistently throughout loop_15m.py."""
 
     def test_asset_positions_type_annotation(self):
         """Test that _asset_positions is annotated as Dict[str, Decimal]."""
-        with open("c:/Dev/MERID/merid/loop_15m.py", "r", encoding="utf-8") as f:
+        with open(f"{_REPO_POSIX}/merid/loop_15m.py", "r", encoding="utf-8") as f:
             source = f.read()
         
         # Check for the type annotation
@@ -134,7 +137,7 @@ class TestLoop15mSourceCodeDecimalFix:
 
     def test_loop_15m_uses_decimal_for_notional_value(self):
         """Test that loop_15m.py uses Decimal(str(position.notional_value))."""
-        with open("c:/Dev/MERID/merid/loop_15m.py", "r", encoding="utf-8") as f:
+        with open(f"{_REPO_POSIX}/merid/loop_15m.py", "r", encoding="utf-8") as f:
             source = f.read()
         
         # Check for the fix pattern in position reload
@@ -143,7 +146,7 @@ class TestLoop15mSourceCodeDecimalFix:
 
     def test_loop_15m_uses_decimal_for_notional_calculation(self):
         """Test that loop_15m.py uses Decimal for notional calculation."""
-        with open("c:/Dev/MERID/merid/loop_15m.py", "r", encoding="utf-8") as f:
+        with open(f"{_REPO_POSIX}/merid/loop_15m.py", "r", encoding="utf-8") as f:
             source = f.read()
         
         # Check for the exact Decimal centi-contract notional calculation.
@@ -152,7 +155,7 @@ class TestLoop15mSourceCodeDecimalFix:
 
     def test_loop_15m_uses_decimal_for_position_tracking(self):
         """Test that loop_15m.py uses Decimal for position tracking after fill."""
-        with open("c:/Dev/MERID/merid/loop_15m.py", "r", encoding="utf-8") as f:
+        with open(f"{_REPO_POSIX}/merid/loop_15m.py", "r", encoding="utf-8") as f:
             source = f.read()
         
         # Check for the fix pattern in position tracking
@@ -161,7 +164,7 @@ class TestLoop15mSourceCodeDecimalFix:
 
     def test_loop_15m_no_float_addition_to_asset_positions(self):
         """Test that loop_15m.py does not add float directly to _asset_positions."""
-        with open("c:/Dev/MERID/merid/loop_15m.py", "r", encoding="utf-8") as f:
+        with open(f"{_REPO_POSIX}/merid/loop_15m.py", "r", encoding="utf-8") as f:
             source = f.read()
         
         # Check that we don't have the buggy pattern
@@ -176,7 +179,7 @@ class TestLoop15mSourceCodeDecimalFix:
 
     def test_loop_15m_uses_extract_asset_not_position_asset(self):
         """Test that loop_15m.py uses extract_asset(position.market_id) instead of position.asset."""
-        with open("c:/Dev/MERID/merid/loop_15m.py", "r", encoding="utf-8") as f:
+        with open(f"{_REPO_POSIX}/merid/loop_15m.py", "r", encoding="utf-8") as f:
             source = f.read()
         
         # Check that we import extract_asset

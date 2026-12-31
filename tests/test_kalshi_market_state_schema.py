@@ -6,9 +6,12 @@ silent schema violations like the depth_yes/min_depth_yes mismatch.
 """
 
 import pytest
+from pathlib import Path
 from dataclasses import fields
 from merid.event_venues.kalshi.models import KalshiMarketState
 
+
+_REPO_POSIX = Path(__file__).resolve().parents[1].as_posix()
 pytestmark = pytest.mark.kalshi_15m
 
 
@@ -89,7 +92,7 @@ def test_md_health_fields_match_validator():
     validator_fields = set(re.findall(getattr_pattern, validator_source))
     
     # Read agent_grid_15m to find MD-HEALTH log
-    with open('c:/Dev/MERID/merid/prediction/agent_grid_15m.py', 'r', encoding='utf-8') as f:
+    with open(f'{_REPO_POSIX}/merid/prediction/agent_grid_15m.py', 'r', encoding='utf-8') as f:
         content = f.read()
     
     # Find MD-HEALTH log section

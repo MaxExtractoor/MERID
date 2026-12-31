@@ -24,7 +24,9 @@ from merid.prediction.unified_edge import UnifiedEdgeComputer, EdgeResult, SpotR
 from merid.prediction.model import EdgeEstimate
 from merid.risk.profiles.crypto_15m_profile import Crypto15mProfileAdapter
 
+from pathlib import Path
 
+_REPO_POSIX = Path(__file__).resolve().parents[1].as_posix()
 class TestConfidenceCalculationStandardization:
     """Test that confidence calculation uses the standardized formula."""
     
@@ -216,7 +218,7 @@ class TestConfidenceThresholdConsistency:
         # This is verified by reading the YAML file directly
         # The test ensures the documentation exists
         from pathlib import Path
-        yaml_path = Path("c:/Dev/MERID/config/profiles/kalshi_crypto_15m_v2.yaml")
+        yaml_path = Path(f"{_REPO_POSIX}/config/profiles/kalshi_crypto_15m_v2.yaml")
         assert yaml_path.exists(), "Profile YAML should exist"
         
         # Read with UTF-8 encoding to handle Unicode characters

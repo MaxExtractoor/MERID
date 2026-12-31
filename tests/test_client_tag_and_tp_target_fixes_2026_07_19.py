@@ -11,10 +11,13 @@ and raw_logit lookups to fail.
 """
 
 import pytest
+from pathlib import Path
 from unittest.mock import Mock, patch, MagicMock
 from dataclasses import dataclass
 
 
+
+_REPO_POSIX = Path(__file__).resolve().parents[1].as_posix()
 def test_kalshi_tools_sets_client_tag():
     """Test that kalshi_tools.py sets client_tag = intent_id on OrderIntent.
     
@@ -24,7 +27,7 @@ def test_kalshi_tools_sets_client_tag():
     This test verifies the code by checking the source code directly.
     """
     # Read kalshi_tools.py and verify client_tag assignment
-    with open('c:/Dev/MERID/merid/prediction/kalshi_tools.py', 'r') as f:
+    with open(f'{_REPO_POSIX}/merid/prediction/kalshi_tools.py', 'r', encoding="utf-8") as f:
         content = f.read()
     
     # Check for the critical fix: intent.client_tag = intent.intent_id
@@ -56,7 +59,7 @@ def test_universal_agent_sets_client_tag():
     This test verifies the code by checking the source code directly.
     """
     # Read universal_agent.py and verify client_tag assignment
-    with open('c:/Dev/MERID/merid/prediction/universal_agent.py', 'r') as f:
+    with open(f'{_REPO_POSIX}/merid/prediction/universal_agent.py', 'r', encoding="utf-8") as f:
         content = f.read()
     
     # Check for the critical fix: intent.client_tag = intent.intent_id
@@ -126,7 +129,7 @@ def test_position_cache_uses_get_fill_by_id():
     import re
     
     # Read position_cache.py
-    with open('c:/Dev/MERID/merid/event_venues/kalshi/position_cache.py', 'r') as f:
+    with open(f'{_REPO_POSIX}/merid/event_venues/kalshi/position_cache.py', 'r', encoding="utf-8") as f:
         content = f.read()
     
     # Count occurrences of get_fill (should be 0 in the context of ledger.get_fill)

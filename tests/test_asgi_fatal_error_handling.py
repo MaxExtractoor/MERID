@@ -11,12 +11,15 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 import sys
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+
+_REPO_POSIX = Path(__file__).resolve().parents[1].as_posix()
 # Ensure we can import web.asgi_guard
-sys.path.insert(0, "c:/Dev/MERID")
+sys.path.insert(0, f"{_REPO_POSIX}")
 
 
 class TestFatalErrorClassifier(unittest.TestCase):

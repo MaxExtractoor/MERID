@@ -10,13 +10,15 @@ from pathlib import Path
 import yaml
 
 
+
+_REPO_POSIX = Path(__file__).resolve().parents[1].as_posix()
 class TestDiagnosticScriptYAMLPathResolution:
     """Test that diagnostic script correctly resolves nested YAML paths."""
     
     @pytest.fixture
     def profile_yaml_path(self):
         """Path to the profile YAML file."""
-        return Path("c:/Dev/MERID/config/profiles/kalshi_crypto_15m_v2.yaml")
+        return Path(f"{_REPO_POSIX}/config/profiles/kalshi_crypto_15m_v2.yaml")
     
     @pytest.fixture
     def profile_config(self, profile_yaml_path):
@@ -107,7 +109,7 @@ class TestDiagnosticScriptImportPaths:
     
     def test_websocket_bridge_exists(self):
         """Test that ws_bridge.py exists (the production WebSocket implementation)."""
-        ws_bridge_path = Path("c:/Dev/MERID/merid/event_venues/kalshi/ws_bridge.py")
+        ws_bridge_path = Path(f"{_REPO_POSIX}/merid/event_venues/kalshi/ws_bridge.py")
         assert ws_bridge_path.exists()
     
     def test_legacy_main_py_renamed(self):
@@ -117,12 +119,12 @@ class TestDiagnosticScriptImportPaths:
         stub that re-exports from web/main_15m_lean. Production uses
         web/main_15m_lean exclusively.
         """
-        main_15m_lean_path = Path("c:/Dev/MERID/web/main_15m_lean.py")
+        main_15m_lean_path = Path(f"{_REPO_POSIX}/web/main_15m_lean.py")
         assert main_15m_lean_path.exists(), "Production 15m entry point must exist"
     
     def test_production_main_15m_lean_exists(self):
         """Test that production main_15m_lean.py exists."""
-        main_15m_path = Path("c:/Dev/MERID/web/main_15m_lean.py")
+        main_15m_path = Path(f"{_REPO_POSIX}/web/main_15m_lean.py")
         assert main_15m_path.exists()
 
 
@@ -279,7 +281,7 @@ class TestAssetCoverage:
     @pytest.fixture
     def profile_yaml_path(self):
         """Path to the profile YAML file."""
-        return Path("c:/Dev/MERID/config/profiles/kalshi_crypto_15m_v2.yaml")
+        return Path(f"{_REPO_POSIX}/config/profiles/kalshi_crypto_15m_v2.yaml")
     
     @pytest.fixture
     def profile_config(self, profile_yaml_path):
@@ -342,7 +344,7 @@ class Test75cSweetSpotThreshold:
 
     def test_75c_threshold_in_profile_yaml(self):
         """Test that current profile thresholds are reflected in YAML."""
-        profile_path = Path("c:/Dev/MERID/config/profiles/kalshi_crypto_15m_v2.yaml")
+        profile_path = Path(f"{_REPO_POSIX}/config/profiles/kalshi_crypto_15m_v2.yaml")
         with open(profile_path, 'r', encoding='utf-8') as f:
             profile = yaml.safe_load(f)
         

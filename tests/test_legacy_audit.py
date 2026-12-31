@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import List, Dict, Set
 
 
+
+_REPO_POSIX = Path(__file__).resolve().parents[1].as_posix()
 class LegacyTestAuditor:
     """Audits test files for legacy/obsolete content."""
 
@@ -117,7 +119,7 @@ class LegacyTestAuditor:
 
 def test_legacy_audit():
     """Test the legacy audit functionality."""
-    auditor = LegacyTestAuditor('c:/Dev/MERID/tests')
+    auditor = LegacyTestAuditor(f'{_REPO_POSIX}/tests')
     results = auditor.audit_all_tests()
     
     print(f"\n=== LEGACY TEST AUDIT REPORT ===")

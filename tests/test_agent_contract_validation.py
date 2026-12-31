@@ -115,7 +115,7 @@ class TestRegimeAgentInstantiation:
         from merid.agents.eth_15m_agent import Eth15mAgent
         
         agent = Eth15mAgent()
-        assert agent.agent_id == "eth_15m"
+        assert agent.agent_id == "eth_15m_regime"
         assert agent.category.value == "strategy"
 
     def test_sol_15m_agent_instantiation_no_side_effects(self):
@@ -123,7 +123,7 @@ class TestRegimeAgentInstantiation:
         from merid.agents.sol_15m_agent import Sol15mAgent
         
         agent = Sol15mAgent()
-        assert agent.agent_id == "sol_15m"
+        assert agent.agent_id == "sol_15m_regime"
         assert agent.category.value == "strategy"
 
     def test_xrp_15m_agent_instantiation_no_side_effects(self):
@@ -131,7 +131,7 @@ class TestRegimeAgentInstantiation:
         from merid.agents.xrp_15m_agent import Xrp15mAgent
         
         agent = Xrp15mAgent()
-        assert agent.agent_id == "xrp_15m"
+        assert agent.agent_id == "xrp_15m_regime"
         assert agent.category.value == "strategy"
 
     def test_doge_15m_agent_instantiation_no_side_effects(self):
@@ -139,7 +139,7 @@ class TestRegimeAgentInstantiation:
         from merid.agents.doge_15m_agent import Doge15mAgent
         
         agent = Doge15mAgent()
-        assert agent.agent_id == "doge_15m"
+        assert agent.agent_id == "doge_15m_regime"
         assert agent.category.value == "strategy"
 
 

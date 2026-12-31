@@ -9,12 +9,15 @@ Tests the validation functions in order_router.py that enforce:
 """
 
 import pytest
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Optional
 
+_REPO_POSIX = Path(__file__).resolve().parents[1].as_posix()
+
 # Import the validation functions from order_router
 import sys
-sys.path.insert(0, 'c:/Dev/MERID')
+sys.path.insert(0, f'{_REPO_POSIX}')
 
 from merid.event_venues.kalshi.order_router import (
     _validate_prob_price_consistency,

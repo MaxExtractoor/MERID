@@ -8,10 +8,13 @@ This test suite validates the critical fixes made to improve fill rate and execu
 """
 
 import pytest
+from pathlib import Path
 from unittest.mock import Mock, patch, MagicMock
 import time
 
 
+
+_REPO_POSIX = Path(__file__).resolve().parents[1].as_posix()
 class TestDepthMultiplierFix:
     """Test that depth thresholds are sourced from profile without 10x multiplier."""
     
@@ -39,7 +42,7 @@ class TestDepthMultiplierFix:
     def test_depth_multiplier_removed_from_validation(self):
         """Test that the 10x multiplier code path is removed from validation."""
         # Read the agent_grid_15m.py file and verify the multiplier is removed
-        with open('c:/Dev/MERID/merid/prediction/agent_grid_15m.py', 'r') as f:
+        with open(f'{_REPO_POSIX}/merid/prediction/agent_grid_15m.py', 'r', encoding="utf-8") as f:
             content = f.read()
         
         # Verify the 10x multiplier is removed
@@ -58,7 +61,7 @@ class TestMinDecisionMinuteImplementation:
         # The actual implementation loads from raw YAML file, not get_active_profile
         # Test that the YAML loading logic is present and correct
         
-        with open('c:/Dev/MERID/merid/prediction/agent_grid_15m.py', 'r') as f:
+        with open(f'{_REPO_POSIX}/merid/prediction/agent_grid_15m.py', 'r', encoding="utf-8") as f:
             content = f.read()
         
         # Verify YAML loading is present
@@ -73,7 +76,7 @@ class TestMinDecisionMinuteImplementation:
     def test_min_decision_minute_in_trading_window(self):
         """Test that min_decision_minute is used in trading window validation."""
         # Read the agent_grid_15m.py file and verify min_decision_minute is implemented
-        with open('c:/Dev/MERID/merid/prediction/agent_grid_15m.py', 'r') as f:
+        with open(f'{_REPO_POSIX}/merid/prediction/agent_grid_15m.py', 'r', encoding="utf-8") as f:
             content = f.read()
         
         # Verify min_decision_minute implementation is present
@@ -111,7 +114,7 @@ class TestRelaxedOneSidedRejection:
     def test_one_sided_rejection_relaxed_to_30s(self):
         """Test that one-sided books are allowed except in last 30 seconds."""
         # Read the agent_grid_15m.py file and verify the relaxed logic
-        with open('c:/Dev/MERID/merid/prediction/agent_grid_15m.py', 'r') as f:
+        with open(f'{_REPO_POSIX}/merid/prediction/agent_grid_15m.py', 'r', encoding="utf-8") as f:
             content = f.read()
         
         # Verify the 1-minute threshold is changed to 30 seconds

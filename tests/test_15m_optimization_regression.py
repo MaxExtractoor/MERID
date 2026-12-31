@@ -14,10 +14,13 @@ Tests verify:
 """
 
 import pytest
+from pathlib import Path
 from merid.signals.crypto_15m_indicators import DEFAULT_15M_CONFIG, IndicatorConfig
 import yaml
 
 
+
+_REPO_POSIX = Path(__file__).resolve().parents[1].as_posix()
 class Test15mOptimizationRegression:
     """Regression tests for 15m timeframe optimizations"""
 
@@ -103,7 +106,7 @@ class Test15mOptimizationRegression:
 
     def test_min_cents_reduced(self):
         """Verify min_cents reduced from 5 to 3 for 15m contracts"""
-        with open("c:/Dev/MERID/config/kalshi_agent_grid.yaml", "r", encoding="utf-8") as f:
+        with open(f"{_REPO_POSIX}/config/kalshi_agent_grid.yaml", "r", encoding="utf-8") as f:
             agent_cfg = yaml.safe_load(f)
 
         # Check all 15m agents have min_cents: 3
@@ -114,7 +117,7 @@ class Test15mOptimizationRegression:
     def test_max_spread_cents_from_profile_only(self):
         """Verify max_spread_cents comes only from 15m profile, no hardcoded 40c/60c"""
         # Check profile has the correct value
-        with open("c:/Dev/MERID/config/profiles/kalshi_crypto_15m_v2.yaml", "r", encoding="utf-8") as f:
+        with open(f"{_REPO_POSIX}/config/profiles/kalshi_crypto_15m_v2.yaml", "r", encoding="utf-8") as f:
             profile = yaml.safe_load(f)
 
         # Verify profile has guardrails.max_spread_cents set to 20
@@ -124,7 +127,7 @@ class Test15mOptimizationRegression:
         assert profile["guardrails"]["max_spread_cents"] == 20
 
         # Check candidate_optimizer.py uses profile-driven max_spread_cents
-        with open("c:/Dev/MERID/merid/prediction/candidate_optimizer.py", "r", encoding="utf-8") as f:
+        with open(f"{_REPO_POSIX}/merid/prediction/candidate_optimizer.py", "r", encoding="utf-8") as f:
             content = f.read()
 
         # Verify it reads from profile
