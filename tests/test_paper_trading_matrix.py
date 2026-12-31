@@ -27,10 +27,11 @@ def paper_config():
 
 
 @pytest.fixture
-def prediction_matching_engine():
-    import os
+def prediction_matching_engine(monkeypatch):
     # Set KALSHI_USE_DEMO=true to allow paper fills in matching engine
-    os.environ['KALSHI_USE_DEMO'] = 'true'
+    # (monkeypatch so the mutation is restored per-test — a raw os.environ
+    # write here leaked into unrelated tests in shared-suite runs)
+    monkeypatch.setenv('KALSHI_USE_DEMO', 'true')
     from merid.matching_engine import get_matching_engine
     engine = get_matching_engine("prediction")
     engine.reset()

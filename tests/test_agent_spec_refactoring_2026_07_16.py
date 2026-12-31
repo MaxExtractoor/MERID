@@ -89,7 +89,7 @@ class TestRSIPeriodConsistency:
         # The actual check is in the code: min_history_for_rsi = 15
         import re
 
-        with open("merid/prediction/agent_grid_15m.py", "r") as f:
+        with open("merid/prediction/agent_grid_15m.py", "r", encoding="utf-8") as f:
             content = f.read()
 
         # Check for the updated comment
@@ -128,7 +128,7 @@ class TestSignalFusionMicrostructureSignals:
         """Verify signal output includes orderflow_bias field."""
         import re
 
-        with open("merid/prediction/agent_grid_15m.py", "r") as f:
+        with open("merid/prediction/agent_grid_15m.py", "r", encoding="utf-8") as f:
             content = f.read()
 
         # Check for orderflow_bias in signal return dict
@@ -139,7 +139,7 @@ class TestSignalFusionMicrostructureSignals:
         """Verify signal output includes onchain_velocity field."""
         import re
 
-        with open("merid/prediction/agent_grid_15m.py", "r") as f:
+        with open("merid/prediction/agent_grid_15m.py", "r", encoding="utf-8") as f:
             content = f.read()
 
         # Check for onchain_velocity in signal return dict
@@ -150,7 +150,7 @@ class TestSignalFusionMicrostructureSignals:
         """Verify SignalFusion microstructure signals are documented in comments."""
         import re
 
-        with open("merid/prediction/agent_grid_15m.py", "r") as f:
+        with open("merid/prediction/agent_grid_15m.py", "r", encoding="utf-8") as f:
             content = f.read()
 
         # Check for SignalFusion comment
@@ -192,7 +192,7 @@ class TestAll5AssetsIncluded:
         """Verify agent_grid_15m.py initializes indicator stacks for all 5 assets."""
         import re
 
-        with open("merid/prediction/agent_grid_15m.py", "r") as f:
+        with open("merid/prediction/agent_grid_15m.py", "r", encoding="utf-8") as f:
             content = f.read()
 
         # Check for the loop that initializes all 5 assets
