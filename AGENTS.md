@@ -14,7 +14,7 @@ live_authorization_artifact: this file's front matter + resolved .env — both a
 
 # MERID Agent Notes
 
-## Dated task: fastapi/starlette upgrade — deadline 2026-02-28 (after SQLite stability window)
+## Dated task: fastapi/starlette upgrade — deadline 2027-01-31 (after SQLite stability window)
 
 2026-12-31 operator directive: test/CI repinned DOWN to production reality
 (fastapi 0.135.1 / starlette 0.52.1) so tests exercise what actually runs.

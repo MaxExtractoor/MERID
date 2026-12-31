@@ -1740,6 +1740,14 @@ class KalshiPositionCache:
         except Exception as recon_err:
             logger.debug("[POSITION-CACHE] Could not register reconciliation callbacks: %s", recon_err)
         self._applied_fill_ids: OrderedDict[str, float] = OrderedDict()
+        # Ordering-regression visibility (2026-12-31): fills must reach the
+        # ledger before on_fill applies them.  A fill processed without its
+        # ledger record is the "empty-ledger trap" signature — coverage
+        # classification loses its evidence and fails closed forever for that
+        # fill.  The market index can transiently lag benignly, so sustained
+        # firing of this counter is the regression signal, not one occurrence.
+        self._fill_no_ledger_record_count = 0
+        self._fill_no_ledger_warn_last_ts: dict = {}
         self._applied_fill_ids_max = 10000  # Max fill_ids to track (fills are unique and don't expire)
         # 2026-08-23: Persist applied fill ids so a process restart does not re-apply
         # durable fills and double-count exposure / PnL.
@@ -2018,6 +2026,30 @@ class KalshiPositionCache:
             # The market index can lag the fill record; the current fill is
             # still a ledger fill for coverage purposes.
             net += fill_delta_cc
+            # Ordering-regression visibility: production ingestion finalizes
+            # the ledger record before on_fill, so a fill arriving with NO
+            # ledger record means either a transient index lag (benign, rare)
+            # or a broken ordering guarantee (regression — coverage evidence
+            # is missing and the classifier degrades toward fail-closed
+            # quarantine on every subsequent fill for this market).  Count
+            # every occurrence and warn rate-limited; a climbing count in the
+            # logs is the regression alarm.
+            self._fill_no_ledger_record_count += 1
+            try:
+                now_ts = replay_time()
+            except Exception:
+                now_ts = 0.0
+            last = self._fill_no_ledger_warn_last_ts.get(market_id, 0.0)
+            if now_ts - last >= 300.0:
+                self._fill_no_ledger_warn_last_ts[market_id] = now_ts
+                logger.warning(
+                    "[POSITION-CACHE-FILL-NO-LEDGER-RECORD] fill_id=%s market=%s "
+                    "delta=%s processed with no ledger record (occurrence=%d) - "
+                    "transient index lag is benign, sustained occurrences indicate "
+                    "a fill-ingestion ordering regression",
+                    fill_id, market_id, fill_delta_cc,
+                    self._fill_no_ledger_record_count,
+                )
         expected_if_covered = net - others
         expected_if_new = expected_if_covered - fill_delta_cc
         if pre_position_yes == expected_if_covered:

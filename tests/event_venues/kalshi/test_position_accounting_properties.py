@@ -35,90 +35,18 @@ def _run(coro):
     return asyncio.run(coro)
 
 
-class _FakeLedger:
-    """Production-faithful fill evidence.  The ingestion pipeline finalizes
-    the ledger record BEFORE the cache sees the fill event; the quantity-
-    coverage classifier (2026-11-14, exactly-once across snapshot/event
-    paths) reads that evidence to distinguish new fills from already-covered
-    ones.  A cache fed fills WITHOUT ledger evidence falls into the
-    empty-ledger trap: every subsequent fill looks already-covered and is
-    skipped — the fixture-drift mechanism behind the entire retired lane."""
-
-    def __init__(self):
-        self._fills = []
-
-    def record(self, fill_id, yes_delta_cc):
-        self._fills.append(
-            SimpleNamespace(
-                fill_id=fill_id,
-                canonicalization_state="TRUSTED_LIVE_V1",
-                unmatched=False,
-                derived_id=False,
-                canonical_yes_delta_cc=yes_delta_cc,
-                is_live=True,
-            )
-        )
-
-    def get_fills_by_market(self, market_id):
-        return list(self._fills)
-
-    def get_fill_by_id(self, fill_id):
-        for f in self._fills:
-            if f.fill_id == fill_id:
-                return f
-        return None
-
-    def get_fills(self):
-        return list(self._fills)
-
-
-def _yes_delta(action, side, quantity_cc):
-    sign = 1 if (action, side) in (("buy", "yes"), ("sell", "no")) else -1
-    return sign * quantity_cc
-
-
-def _fresh_cache():
-    cache = KalshiPositionCache()
-    cache._positions.clear()
-    cache._applied_fill_ids.clear()
-    cache._fills_ledger = _FakeLedger()
-    return cache
-
-
-_fill_counter = [0]
-
-
-def _fill_kwargs(price_cents, quantity_cc, action="buy", side="yes", is_exit=False):
-    """Trusted fill with explicit leg prices.  For a YES-leg fill at P the
-    NO complement is 100-P; leg prices satisfy the coverage gate without
-    fabricating venue evidence."""
-    _fill_counter[0] += 1
-    n = _fill_counter[0]
-    return dict(
-        market_id=TICKER,
-        contracts=quantity_cc // 100,
-        price_cents=price_cents,
-        fee_cents=0,
-        side=side,
-        action=action,
-        is_exit=is_exit,
-        quantity_cc=quantity_cc,
-        client_order_id="prop-coid-%d" % n,
-        fill_id="prop-fill-%d" % n,
-        canonicalization_state="TRUSTED_LIVE_V1",
-        yes_price_cents=price_cents if side == "yes" else 100 - price_cents,
-        no_price_cents=(100 - price_cents) if side == "yes" else price_cents,
-    )
-
-
-async def _apply_sequence(cache, fills):
-    """Apply fills in production order: ledger record finalizes first, then
-    the cache consumes the fill event."""
-    for fk in fills:
-        cache._fills_ledger.record(
-            fk["fill_id"], _yes_delta(fk["action"], fk["side"], fk["quantity_cc"])
-        )
-        await cache.on_fill(**fk)
+# Shared production-faithful fixtures (2026-12-31 extraction — the legacy
+# fill-family tests adopt these for the empty-ledger-trap repair).
+import sys
+from pathlib import Path as _Path
+sys.path.insert(0, str(_Path(__file__).resolve().parent))
+from position_fixture_helpers import (  # noqa: E402
+    FakeFillsLedger as _FakeLedger,
+    yes_delta as _yes_delta,
+    fresh_cache as _fresh_cache,
+    fill_kwargs as _fill_kwargs,
+    apply_sequence_production_order as _apply_sequence,
+)
 
 
 # P1 — position size equals the net sum of applied fills

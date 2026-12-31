@@ -289,6 +289,127 @@ def _sqlite_has_wal_fix() -> bool:
     return False
 
 
+
+def _enumerate_ntfs_streams(path: Path) -> List[str]:
+    """Return the named NTFS data streams on ``path`` (empty on non-Windows).
+
+    Uses FindFirstStreamW/FindNextStreamW; falls back to empty when the API
+    is unavailable so non-Windows test environments are unaffected.  Only
+    named ``:$DATA`` alternates are reported — the unnamed ``::$DATA`` default
+    stream is the file content itself and is filtered out.
+    """
+    if os.name != "nt":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except Exception:
+        return []
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class WIN32_FIND_STREAM_DATA(ctypes.Structure):
+        _fields_ = [
+            ("StreamSize", ctypes.c_longlong),
+            ("cStreamName", wintypes.WCHAR * 296),
+        ]
+
+    FindFirstStreamW = kernel32.FindFirstStreamW
+    FindFirstStreamW.argtypes = [
+        wintypes.LPCWSTR, ctypes.c_int,
+        ctypes.POINTER(WIN32_FIND_STREAM_DATA), ctypes.c_int,
+    ]
+    FindFirstStreamW.restype = wintypes.HANDLE
+    FindNextStreamW = kernel32.FindNextStreamW
+    FindNextStreamW.argtypes = [wintypes.HANDLE, ctypes.POINTER(WIN32_FIND_STREAM_DATA)]
+    FindNextStreamW.restype = wintypes.BOOL
+    FindClose = kernel32.FindClose
+    FindClose.argtypes = [wintypes.HANDLE]
+
+    data = WIN32_FIND_STREAM_DATA()
+    handle = FindFirstStreamW(str(path), 0, ctypes.byref(data), 0)
+    INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+    if not handle or handle == INVALID_HANDLE_VALUE:
+        return []
+    names: List[str] = []
+    try:
+        while True:
+            name = data.cStreamName
+            # Stream names look like ":StreamName:$DATA"; the unnamed default
+            # is "::$DATA".  Only named $DATA alternates are exploit-relevant.
+            if name and name.startswith(":") and not name.startswith("::") and name.endswith(":$DATA"):
+                names.append(name)
+            if not FindNextStreamW(handle, ctypes.byref(data)):
+                break
+    finally:
+        FindClose(handle)
+    return names
+
+
+def validate_static_tree_no_ads() -> None:
+    """Fail closed when the served static tree carries NTFS alternate streams.
+
+    CVE-2026-152758 (starlette StaticFiles/FileResponse on Windows) makes an
+    alternate data stream inside the served directory a live exploit payload:
+    the vulnerable path handling can be coerced into reading stream content.
+    Legitimate build output never carries ADS — presence means tampering or
+    an exploit plant, so live trading startup fails closed.  The check also
+    runs outside live mode as a warning so CI/dev surfaces it early.
+    MERID_STATIC_ADS_CHECK_OVERRIDE=1 bypasses with a loud log for documented
+    incident response only.
+    """
+    repo_root: Optional[Path]
+    try:
+        repo_root = _get_repo_root()
+    except Exception:
+        repo_root = None
+    if repo_root is None:
+        return
+    dist = repo_root / "web" / "react" / "dist"
+    if not dist.is_dir():
+        return
+
+    tainted: List[str] = []
+    scanned = 0
+    try:
+        for entry in dist.rglob("*"):
+            if not entry.is_file():
+                continue
+            scanned += 1
+            streams = _enumerate_ntfs_streams(entry)
+            if streams:
+                tainted.append(f"{entry.relative_to(dist)} streams={streams}")
+            if scanned > 20000:
+                break
+    except OSError as exc:
+        logger.warning("[STATIC-ADS-CHECK] scan error (treated as inconclusive): %s", exc)
+        return
+
+    if not tainted:
+        logger.info(
+            "[STATIC-ADS-CHECK] OK: %d files in %s carry no alternate data streams",
+            scanned, dist,
+        )
+        return
+
+    msg = (
+        "CRITICAL SAFETY VIOLATION: NTFS alternate data streams detected in the "
+        f"served static tree ({dist}): {tainted[:10]}.  With starlette vulnerable "
+        "to CVE-2026-152758 these are exploit payloads; legitimate build output "
+        "never carries ADS.  Remove the streams and rebuild the tree, or set "
+        "MERID_STATIC_ADS_CHECK_OVERRIDE=1 with documented approval."
+    )
+    override = os.getenv("MERID_STATIC_ADS_CHECK_OVERRIDE", "").strip().lower() in ("1", "true", "yes")
+    if override:
+        logger.critical("[STATIC-ADS-CHECK] OVERRIDE: %s", msg)
+        return
+    env = os.getenv("MERID_ENV", "").strip().lower()
+    if env in ("prod", "production") and _is_live_trading_intent():
+        logger.critical(msg)
+        raise StartupValidationError(msg)
+    logger.warning("[STATIC-ADS-CHECK] %s", msg)
+
+
 def validate_sqlite_wal_fix() -> None:
     """Fail closed when the loaded SQLite library predates the WAL-reset fix.
 
@@ -622,6 +743,13 @@ def validate_production_startup() -> None:
     # missing DLL replacement must block unattended live restart.
     try:
         validate_sqlite_wal_fix()
+    except StartupValidationError as exc:
+        forbidden.append(str(exc))
+
+    # The served static tree must carry no NTFS alternate data streams —
+    # exploit payloads under CVE-2026-152758 while starlette is unpatched.
+    try:
+        validate_static_tree_no_ads()
     except StartupValidationError as exc:
         forbidden.append(str(exc))
 

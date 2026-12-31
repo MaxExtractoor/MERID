@@ -3253,6 +3253,12 @@ logger = get_logger("merid.event_venues.kalshi.order_router")
 
 # Rate-limit state for SEV-0 no-live-data shadow telemetry (monotonic seconds).
 _SEV0_SHADOW_LAST_LOG_TS = 0.0
+# Non-vacuous shadow telemetry (2026-12-31): would-reject events only fire when
+# the stale condition holds, so a healthy system emits NOTHING — indistinguishable
+# from the check never executing.  Count evaluations and emit a heartbeat so the
+# shadow rollout has positive evidence of execution before the enforce flip.
+_SEV0_EVAL_COUNT = 0
+_SEV0_HEARTBEAT_LAST_TS = 0.0
 
 # In-flight order idempotency.  The same client_order_id must not be routed
 # concurrently; a second coroutine sees a duplicate and returns immediately.
@@ -17359,6 +17365,23 @@ async def _route_live_impl(
                 if series_stale:
                     stale_count += 1
                     stale_series.append(series)
+
+        if _ks_mode != "off":
+            global _SEV0_EVAL_COUNT, _SEV0_HEARTBEAT_LAST_TS
+            _SEV0_EVAL_COUNT += 1
+            _hb_now = _time.monotonic()
+            if _SEV0_EVAL_COUNT == 1:
+                logger.info(
+                    "[SEV-0-SHADOW-ACTIVE] no-live-data kill switch evaluating: mode=%s "
+                    "stale_s=%.1f threshold=%.2f series_tracked=%d — first evaluation this process",
+                    _ks_mode, _ks_stale_s, _ks_threshold, total_count,
+                )
+            elif _hb_now - _SEV0_HEARTBEAT_LAST_TS >= 3600.0:
+                _SEV0_HEARTBEAT_LAST_TS = _hb_now
+                logger.info(
+                    "[SEV-0-SHADOW-HEARTBEAT] evaluations=%d mode=%s current_stale=%d/%d",
+                    _SEV0_EVAL_COUNT, _ks_mode, stale_count, total_count,
+                )
 
         if _ks_mode != "off" and total_count > 0 and (stale_count / total_count) >= _ks_threshold:
             _is_exit_ks = _is_exit_order(intent)
