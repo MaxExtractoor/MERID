@@ -29,6 +29,7 @@ from pathlib import Path
 CRITICAL = [
     "scripts/merid_server_watchdog.ps1",
     "scripts/_launch_watchdog.ps1",
+    "scripts/_launch_server.ps1",
     "scripts/install_watchdog_task.ps1",
     "start_15m.ps1",
 ]
