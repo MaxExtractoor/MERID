@@ -1459,6 +1459,30 @@ def _reset_global_slot_allocator_between_tests():
         pass
 
 
+@pytest.fixture(autouse=True)
+def _reset_exit_resolver_history_between_tests():
+    """Clear the ExitResolver singleton's decision history before/after each test.
+
+    The singleton is shared process-wide, so any test resolving exit decisions
+    leaves entries in the history observed by later tests.  Under randomized
+    ordering (pytest-randomly) the leak size varies by seed — e.g. CI run
+    53011739045 failed test_singleton_state_persistence with 13 leftover
+    records where it expects exactly its own 1.  Same isolation contract as
+    the slot allocator / unified risk manager resets above.
+    """
+    try:
+        from merid.position_management.exit_resolver import get_exit_resolver
+        get_exit_resolver().clear_history()
+    except (ImportError, AttributeError, OSError):
+        pass
+    yield
+    try:
+        from merid.position_management.exit_resolver import get_exit_resolver
+        get_exit_resolver().clear_history()
+    except (ImportError, AttributeError, OSError):
+        pass
+
+
 @pytest.fixture
 def fresh_paper_session(tmp_path):
     """Create a fresh paper trading session for testing.
