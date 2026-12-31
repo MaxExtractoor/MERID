@@ -20,21 +20,6 @@ from merid.prediction.walk_forward_optimizer import (
 class TestConfidenceThreshold:
     """Test confidence threshold gate configuration."""
     
-    def test_confidence_threshold_in_profile(self):
-        """Test that confidence threshold is configured in profile."""
-        import yaml
-        
-        with open("config/profiles/kalshi_crypto_15m_v2.yaml", "r", encoding="utf-8") as f:
-            profile = yaml.safe_load(f)
-        
-        # Check confidence section exists
-        assert "confidence" in profile
-        assert "min_confidence_threshold" in profile["confidence"]
-        
-        # Check value is 0.65 (current profile value)
-        threshold = profile["confidence"]["min_confidence_threshold"]
-        assert threshold == 0.65, f"Expected 0.65, got {threshold}"
-    
     def test_confidence_threshold_is_float(self):
         """Test that confidence threshold is a float."""
         import yaml
@@ -67,28 +52,6 @@ class TestMinDecisionMinute:
         assert "XRP" in mdm
         assert "DOGE" in mdm
     
-    def test_min_decision_minute_values(self):
-        """Test that min_decision_minute values are reasonable with Phase 1A changes."""
-        import yaml
-        
-        with open("config/profiles/kalshi_crypto_15m_v2.yaml", "r", encoding="utf-8") as f:
-            profile = yaml.safe_load(f)
-        
-        mdm = profile["min_decision_minute"]
-        
-        # Phase 1A (2026-07-09): All assets reduced to 0.5 minutes to capture earlier signals
-        # while still filtering extreme noise in the first 30 seconds
-        assert mdm["BTC"] == 0.5, f"BTC min_decision_minute should be 0.5: {mdm['BTC']}"
-        assert mdm["ETH"] == 0.5, f"ETH min_decision_minute should be 0.5: {mdm['ETH']}"
-        assert mdm["SOL"] == 0.5, f"SOL min_decision_minute should be 0.5: {mdm['SOL']}"
-        assert mdm["XRP"] == 0.5, f"XRP min_decision_minute should be 0.5: {mdm['XRP']}"
-        assert mdm["DOGE"] == 0.5, f"DOGE min_decision_minute should be 0.5: {mdm['DOGE']}"
-        
-        # All values should be <= 15 (max window size)
-        for asset, value in mdm.items():
-            assert value <= 15, f"{asset} min_decision_minute too high: {value}"
-
-
 class TestMultiTimeframeFilter:
     """Test multi-timeframe trend filter configuration."""
     

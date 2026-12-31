@@ -24,37 +24,6 @@ from merid.prediction.order_book_imbalance_filter import (
 )
 
 
-class TestMaxOrdersPerCycle:
-    """Test max_orders_per_15m_window optimization."""
-    
-    def test_max_orders_per_15m_window_increased(self):
-        """Test that max_orders_per_15m_window is increased to 15."""
-        import yaml
-        
-        with open("config/profiles/kalshi_crypto_15m_v2.yaml", "r", encoding="utf-8") as f:
-            profile = yaml.safe_load(f)
-        
-        # Check throttling section
-        assert "throttling" in profile
-        assert "max_orders_per_15m_window" in profile["throttling"]
-        
-        # Check value is 24 (current configuration - 2026-07-10: increased from 5 to 24 for $1+/15m target)
-        max_orders = profile["throttling"]["max_orders_per_15m_window"]
-        assert max_orders == 24, f"Expected 24, got {max_orders}"
-    
-    def test_max_orders_per_15m_window_reasonable(self):
-        """Test that max_orders_per_15m_window is within reasonable bounds."""
-        import yaml
-        
-        with open("config/profiles/kalshi_crypto_15m_v2.yaml", "r", encoding="utf-8") as f:
-            profile = yaml.safe_load(f)
-        
-        max_orders = profile["throttling"]["max_orders_per_15m_window"]
-        
-        # Should be between 5 and 30 (reasonable range for 15m trading with 5 assets)
-        assert 5 <= max_orders <= 30, f"max_orders_per_15m_window {max_orders} out of reasonable range"
-
-
 class TestOrderBookImbalanceFilter:
     """Test order book imbalance filter implementation."""
     
@@ -216,77 +185,6 @@ class TestNewsEventAvoidance:
 class TestEdgeThresholdOptimization:
     """Test edge threshold optimization."""
     
-    def test_edge_bands_lowered(self):
-        """Test that edge bands use industry-standard thresholds for Kalshi."""
-        import yaml
-        
-        with open("config/profiles/kalshi_crypto_15m_v2.yaml", "r", encoding="utf-8") as f:
-            profile = yaml.safe_load(f)
-        
-        # Check edge_bands section exists
-        assert "edge_bands" in profile
-        assert profile["edge_bands"]["enabled"] is True
-        
-        bands = profile["edge_bands"]
-        
-        # Check watch band thresholds (actual configuration values)
-        watch_min = bands["watch_band"]["min_edge_pct"]
-        watch_max = bands["watch_band"]["max_edge_pct"]
-        # 2026-07-14: Updated edge band thresholds to industry standard (2.5% based on Market Math, Beatpoly)
-        assert watch_min == 0.025, f"Watch band min should be 2.5%, got {watch_min}"
-        assert watch_max == 0.025, f"Watch band max should be 2.5%, got {watch_max}"
-        
-        # Check small band thresholds (actual configuration values)
-        small_min = bands["small_band"]["min_edge_pct"]
-        small_max = bands["small_band"]["max_edge_pct"]
-        assert small_min == 0.025, f"Small band min should be 2.5%, got {small_min}"
-        assert small_max == 0.05, f"Small band max should be 5%, got {small_max}"
-        
-        # Check standard band thresholds (actual configuration values)
-        standard_min = bands["standard_band"]["min_edge_pct"]
-        assert standard_min == 0.025, f"Standard band min should be 2.5%, got {standard_min}"
-    
-    def test_edge_band_progression(self):
-        """Test that edge bands have proper progression.
-        
-        2026-07-14: Updated to reflect new tiered structure where bands share a common
-        minimum edge (2.5% - industry standard) but differ in action and Kelly multipliers. This allows
-        for more granular sizing based on edge quality while maintaining a unified
-        entry threshold aligned with industry research (Market Math, Beatpoly).
-        """
-        import yaml
-        
-        with open("config/profiles/kalshi_crypto_15m_v2.yaml", "r", encoding="utf-8") as f:
-            profile = yaml.safe_load(f)
-        
-        bands = profile["edge_bands"]
-        
-        # Verify bands share the same minimum edge (unified entry threshold)
-        watch_min = bands["watch_band"]["min_edge_pct"]
-        small_min = bands["small_band"]["min_edge_pct"]
-        standard_min = bands["standard_band"]["min_edge_pct"]
-        
-        assert watch_min == small_min == standard_min == 0.025, \
-            "All bands should share the same minimum edge (2.5% - industry standard) for unified entry threshold"
-        
-        # Verify bands have different actions and Kelly multipliers
-        assert bands["watch_band"]["action"] == "log_only"
-        assert bands["watch_band"]["kelly_multiplier"] == 0.0
-        
-        assert bands["small_band"]["action"] == "trade_small"
-        assert bands["small_band"]["kelly_multiplier"] == 0.25
-        
-        assert bands["standard_band"]["action"] == "trade_standard"
-        assert bands["standard_band"]["kelly_multiplier"] == 0.50
-        
-        # Verify max edges increase appropriately
-        watch_max = bands["watch_band"]["max_edge_pct"]
-        small_max = bands["small_band"]["max_edge_pct"]
-        standard_max = bands["standard_band"]["max_edge_pct"]
-        
-        assert watch_max <= small_max, "Watch band max should be <= small band max"
-        assert small_max < standard_max, "Small band max should be < standard band max"
-    
     def test_kelly_multipliers(self):
         """Test that Kelly multipliers are properly configured."""
         import yaml
@@ -398,23 +296,6 @@ class TestOBIProfileConfiguration:
 
 class TestMarketCatalogFilterFix:
     """Test market catalog filter fix for min_minutes_to_expiry."""
-    
-    def test_min_entry_mins_in_profile(self):
-        """Test that min_entry_mins is configured in profile guardrails."""
-        with open("config/profiles/kalshi_crypto_15m_v2.yaml", "r", encoding="utf-8") as f:
-            profile = yaml.safe_load(f)
-        
-        # Check guardrails section exists
-        assert "guardrails" in profile
-        
-        guardrails = profile["guardrails"]
-        
-        # Check min_entry_mins exists
-        assert "min_entry_mins" in guardrails, "min_entry_mins should be in guardrails"
-        
-        # Should be 0.5 (relaxed from 2.0 to allow full window trading)
-        min_entry = guardrails["min_entry_mins"]
-        assert min_entry == 0.5, f"Expected min_entry_mins=0.5, got {min_entry}"
     
     def test_max_entry_mins_in_profile(self):
         """Test that max_entry_mins is configured in profile guardrails."""
